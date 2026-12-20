@@ -8,7 +8,7 @@ defmodule Comma.Data.PersonalIMSendAudit do
 
   @providers ~w(feishu lark slack)
   @target_types ~w(chat_id open_id)
-  @approval_modes ~w(card allowlist)
+  @approval_modes ~w(card allowlist direct)
   @statuses ~w(sent declined failed)
 
   @primary_key {:id, :binary_id, autogenerate: true}

@@ -79,6 +79,8 @@ pub struct Bridge {
   mut rename_rev_seen : Int
   mut rename_error_seen : Int
   mut auto_onboarding : Bool
+  // The host waits on this device's settings without the desktop's onboarding (the browser): told as they are read.
+  mut prefs_told : Bool
   mut prefs_ready_seen : Bool
   mut captcha : String
   mut tasks_seen : Array[comma_protocol::TaskConversation]
@@ -151,6 +153,8 @@ pub struct Bridge {
   // The Inbox: the feed last given, its rows' Inbox ids by conversation, the unread ids last given, the next-page
   // asks seen.
   mut inbox_seen : Option[comma_app_state::InboxFeed]
+  // Who last spoke in the Inbox's Tasks together, as last told the model.
+  mut inbox_said_seen : Array[comma_app_state::InboxTaskSaid]
   inbox_ids : Map[String, String]
   mut unread_seen : Array[String]
   mut more_seen : Int
@@ -208,6 +212,8 @@ pub struct Bridge {
   mut task_models_loading_seen : Bool
   // Quick Chat sends, live dictation tickets, and clip transcriptions (quick_chat.pion).
   qc : QuickChatBridge
+  // Router Chat threads (router_threads.pion).
+  rt : RtLink
 }
 
 pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
@@ -252,6 +258,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     rename_rev_seen: 0,
     rename_error_seen: 0,
     auto_onboarding: false,
+    prefs_told: false,
     prefs_ready_seen: false,
     captcha: "",
     tasks_seen: [],
@@ -303,6 +310,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     home_waiting: [],
     home_retries_seen: 0,
     inbox_seen: None,
+    inbox_said_seen: [],
     inbox_ids: Map::new(),
     unread_seen: [],
     more_seen: 0,
@@ -339,6 +347,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     task_models_seen: [],
     task_models_loading_seen: false,
     qc: QuickChatBridge::new(),
+    rt: RtLink::new(),
   }
   m.on_effect(fn(e : comma_app_state::Effect) { b.effect(e) })
   comma_app::on_preparing_outcome(fn(key : String, outcome : comma_app::PreparingOutcome) {
@@ -545,6 +554,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     // (nearby and AirDrop are the desktop host's: the others have none and never say they are available)
     comma_app_state::Effect::Nearby(_) => (self.shell)(e)
     comma_app_state::Effect::QuickChat(fx) => self.quick_chat_effect(fx)
+    comma_app_state::Effect::RouterThreads(fx) => self.rt_effect(fx)
     comma_app_state::Effect::AgentBrowser(fx) => self.agent_browser_fx(fx)
   }
   self.sync()
@@ -593,6 +603,13 @@ fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
     }
     Some(CardRef::AskRef(_, _, _)) | Some(CardRef::UiRef) | Some(CardRef::UiRetry(_, _, _, _)) | None => ()
   }
+}
+
+///|
+/// The model told as this device's settings are read (`PrefsReady`) on a host without the desktop's onboarding (the
+/// browser): a Router thread's link waits on them.
+pub fn Bridge::tell_prefs_ready(self : Bridge) -> Unit {
+  self.prefs_told = true
 }
 
 // Enable first-login desktop onboarding auto-trigger once device preferences settle (P1-240, called by comma_desktop).
@@ -703,6 +720,7 @@ fn Bridge::model_do(self : Bridge, a : comma_app_state::AppAction) -> Unit {
 // The account changed or signed out: nothing of the areas opened under the one before is kept.
 fn Bridge::forget_session(self : Bridge) -> Unit {
   self.account_seen = ""
+  self.rt.reset()
   self.sync_warning_seen = ""
   self.model.chat_sync_paused_set([])
   self.auth_error = None
@@ -725,6 +743,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.home_status_seen = ""
   self.home_waiting.clear()
   self.inbox_seen = None
+  self.inbox_said_seen = []
   self.inbox_ids.clear()
   self.unread_seen = []
   self.more_seen = signals::untracked(fn() { self.model.inbox_more.get() })
@@ -910,7 +929,9 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       (self.ports.dispatch)(comma_core::CoreCmd::OpenPlugins)
     }
   }
-  if self.auto_onboarding && self.extra.prefs_given && !self.prefs_ready_seen {
+  // (this device's settings read: what waits on them (the desktop's first-run onboarding, a Router thread's link with
+  // threads on or off) is decided then, on the hosts that say they wait on it)
+  if (self.auto_onboarding || self.prefs_told) && self.extra.prefs_given && !self.prefs_ready_seen {
     self.prefs_ready_seen = true
     self.model_do(comma_app_state::AppAction::PrefsReady)
   }
@@ -1146,6 +1167,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   if on {
     self.push_from_core()
     self.home_from_core()
+    self.rt_from_core()
     self.router_notices_from_core()
     self.committed_local_files_from_core()
     self.inbox_from_core()

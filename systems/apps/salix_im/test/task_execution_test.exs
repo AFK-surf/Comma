@@ -846,6 +846,21 @@ defmodule SalixIM.TaskExecutionTest do
              SalixIM.TaskExecution.task_requester(Map.put(context, "agent_id", f.router))
   end
 
+  test "oauth_requester_context/1 returns requester and source_refs", f do
+    {task, context} = create_task(f, %{"execution_requests" => nil})
+
+    {:ok, stored} =
+      SalixIM.Conversations.get_group_conversation_record(f.group, task["conversation_id"])
+
+    assert {:ok, requester, source_refs} = SalixIM.TaskExecution.oauth_requester_context(context)
+    assert requester == "comma_user|" <> f.user
+    assert is_map(source_refs)
+    assert source_refs == stored["source_refs"]
+
+    assert {:error, :requester_required} =
+             SalixIM.TaskExecution.oauth_requester_context(Map.put(context, "session_id", "bad"))
+  end
+
   test "a later command the Router sends into the Task names no one", f do
     {task, _context} = create_task(f, %{"execution_requests" => nil})
 

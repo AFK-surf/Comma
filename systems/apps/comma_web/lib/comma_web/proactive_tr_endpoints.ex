@@ -88,7 +88,7 @@ defmodule CommaWeb.ProactiveTrEndpoints do
                closed?(req, ["workspace_id"], ~w(expected_draft_rev)) and
                  text?(req["workspace_id"], 128) and text?(id, 256)
              ),
-           {:ok, expected} <- stream_revision(req["expected_draft_rev"]) do
+           {:ok, expected} <- revision(req["expected_draft_rev"]) do
         ProactiveTr.Drafts.prepare_stream(
           user,
           session,
@@ -298,7 +298,9 @@ defmodule CommaWeb.ProactiveTrEndpoints do
       (w["title"] in [nil, ""] or line?.(w["title"], 160)) and
       (is_nil(w["selection_mode"]) or is_boolean(w["selection_mode"])) and
       (is_nil(w["intent_hint"]) or w["intent_hint"] in @intent_hints) and
-      (is_nil(w["page_origin"]) or is_binary(w["page_origin"])) and
+      (w["page_origin"] in [nil, ""] or
+         (nul_free?(w["page_origin"], 512) and
+            not String.contains?(w["page_origin"], ["\n", "\r"]))) and
       is_binary(text) and byte_size(text) in 12..2_000 and String.valid?(text) and
       not String.contains?(text, <<0>>) and String.trim(text) != ""
   end
@@ -375,33 +377,23 @@ defmodule CommaWeb.ProactiveTrEndpoints do
 
   defp target?(_target), do: false
 
-  # A preview renewal names the revision it shows (`expected_draft_rev`).
+  # A preview or stream request may pass `expected_draft_rev=0` for an on-demand intent.
+  # Lease-only renewals (`lease_only=1`) still require a materialized revision (`> 0`).
   defp revision(nil), do: {:ok, nil}
 
   defp revision(value) when is_binary(value) do
-    case Integer.parse(value) do
-      {rev, ""} when rev > 0 -> {:ok, rev}
-      _ -> {:error, :invalid}
-    end
-  end
-
-  defp revision(_value), do: {:error, :invalid}
-
-  defp stream_revision(nil), do: {:ok, nil}
-
-  defp stream_revision(value) when is_binary(value) do
     case Integer.parse(value) do
       {rev, ""} when rev >= 0 -> {:ok, rev}
       _ -> {:error, :invalid}
     end
   end
 
-  defp stream_revision(_value), do: {:error, :invalid}
+  defp revision(_value), do: {:error, :invalid}
 
   defp lease_only(v, expected) do
     cond do
       v in [nil, "0", "false"] -> {:ok, false}
-      v in ["1", "true"] and is_integer(expected) -> {:ok, true}
+      v in ["1", "true"] and is_integer(expected) and expected > 0 -> {:ok, true}
       true -> {:error, :invalid}
     end
   end

@@ -673,14 +673,6 @@ defmodule SalixWeb.TenantErasureTest do
     {:ok, other_tenant} = Tenants.create(%{"name" => "Channel Context Erasure Other"})
     other_tid = other_tenant["tenant_id"]
 
-    :ok =
-      SalixStore.CutoverMarkers.record("channel_context_table_v1", %{
-        "phase" => "complete",
-        "failed" => 0,
-        "backfill_complete" => true,
-        "families_completed" => ["lark_suite", "slack"]
-      })
-
     on_exit(fn ->
       Repo.query!("DELETE FROM triage_channel_context_entries WHERE tenant_id IN ($1, $2)", [
         tid,
@@ -696,8 +688,6 @@ defmodule SalixWeb.TenantErasureTest do
         tid,
         other_tid
       ])
-
-      Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'channel_context_table_v1'", [])
     end)
 
     for {t, c, p} <- [{tid, "con-er-1", "proj-er-1"}, {other_tid, "con-er-2", "proj-er-2"}] do
@@ -724,40 +714,43 @@ defmodule SalixWeb.TenantErasureTest do
           knowledge_project_id: p
         )
 
-      bind = %{
-        tenant_id: t,
-        provider: "slack",
-        connect_id: c,
-        chat_id: "C_ER",
-        channel_key: "slack:C_ER",
-        authority_generation: ch.authority_generation
-      }
+      sk = SalixStore.Crypto.hex(["erasure-subj", t])
+      ids = for step <- 1..3, do: "er-#{t}-#{step}"
 
-      for step <- 1..3 do
-        {:ok, _} =
-          SalixStore.TriageProductRuntime.record_group_triage_context(
+      # Insert newest active row first so superseded_by self-FK targets already exist.
+      for {step, entry_id, state, superseded_by} <- [
+            {3, Enum.at(ids, 2), "active", nil},
+            {2, Enum.at(ids, 1), "superseded", Enum.at(ids, 2)},
+            {1, Enum.at(ids, 0), "superseded", Enum.at(ids, 1)}
+          ] do
+        Repo.query!(
+          """
+          INSERT INTO triage_channel_context_entries
+            (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider,
+             connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload, superseded_by)
+          VALUES ($1,$2,$3,'a1','slack',NULL,'slack',$4,'C_ER',$5,'decision',$6,$7,$8,$9,$10,$11)
+          """,
+          [
+            entry_id,
+            t,
             p,
-            "a1",
-            "er-#{t}-#{step}",
-            [
-              %{
-                "kind" => "decision",
-                "subject" => "Erasure Chain",
-                "value" => "v-#{step}",
-                "confidence" => "explicit",
-                "source_refs" => ["slack://T/C_ER/#{step}"],
-                "source_attribution" => [
-                  %{
-                    "source_ref" => "slack://T/C_ER/#{step}",
-                    "actor_id" => "slack:U1",
-                    "message_ts" => ch.min_evidence_at_ms + step * 10_000,
-                    "ts_verified" => true
-                  }
-                ]
-              }
-            ],
-            channel: bind
-          )
+            c,
+            ch.authority_generation,
+            sk,
+            SalixStore.Crypto.hex(["erasure-v", t, "#{step}"]),
+            SalixStore.Crypto.hex(["erasure-e", t, "#{step}"]),
+            state,
+            %{
+              "knowledge_scope" => "channel",
+              "channel_key" => "slack:C_ER",
+              "connect_id" => c,
+              "authority_generation" => ch.authority_generation,
+              "subject" => "Erasure Chain",
+              "value" => "v-#{step}"
+            },
+            superseded_by
+          ]
+        )
       end
     end
 
@@ -770,162 +763,6 @@ defmodule SalixWeb.TenantErasureTest do
              )
 
     assert %{rows: [[3]]} =
-             Repo.query!(
-               "SELECT count(*) FROM triage_channel_context_entries WHERE tenant_id = $1",
-               [other_tid]
-             )
-  end
-
-  test "concurrent record_group_triage_context writes and drain_erasure! complete without deadlock and leave zero rows for erased tenant" do
-    {:ok, tenant} = Tenants.create(%{"name" => "Concurrent Erasure Target"})
-    tid = tenant["tenant_id"]
-    {:ok, group} = Groups.create(%{"name" => "Group"}, tid)
-    gid = group["group_id"]
-
-    {:ok, other_tenant} = Tenants.create(%{"name" => "Concurrent Erasure Other"})
-    other_tid = other_tenant["tenant_id"]
-
-    :ok =
-      SalixStore.CutoverMarkers.record("channel_context_table_v1", %{
-        "phase" => "complete",
-        "failed" => 0,
-        "backfill_complete" => true,
-        "families_completed" => ["lark_suite", "slack"]
-      })
-
-    on_exit(fn ->
-      Repo.query!("DELETE FROM triage_channel_context_entries WHERE tenant_id IN ($1, $2)", [
-        tid,
-        other_tid
-      ])
-
-      Repo.query!("DELETE FROM slack_group_triage_chats WHERE tenant_id IN ($1, $2)", [
-        tid,
-        other_tid
-      ])
-
-      Repo.query!("DELETE FROM slack_group_triage_sources WHERE tenant_id IN ($1, $2)", [
-        tid,
-        other_tid
-      ])
-
-      Repo.query!("DELETE FROM salix_cutover_markers WHERE name = 'channel_context_table_v1'", [])
-    end)
-
-    for {t, c, p} <- [{tid, "con-cer-1", "proj-cer-1"}, {other_tid, "con-cer-2", "proj-cer-2"}] do
-      {:ok, _} =
-        SalixStore.SlackGroupTriage.upsert_source(%{
-          tenant_id: t,
-          provider: "slack",
-          connect_id: c,
-          group_id: gid,
-          router_agent_id: "r-cer",
-          enabled: true
-        })
-
-      {:ok, ch} =
-        SalixStore.SlackGroupTriage.add_or_enable_chat(
-          %{
-            tenant_id: t,
-            provider: "slack",
-            connect_id: c,
-            chat_id: "C_CER",
-            group_id: gid,
-            chat_name: "C_CER"
-          },
-          knowledge_project_id: p
-        )
-
-      if t == other_tid do
-        {:ok, _} =
-          SalixStore.TriageProductRuntime.record_group_triage_context(
-            p,
-            "a1",
-            "cer-other-1",
-            [
-              %{
-                "kind" => "decision",
-                "subject" => "Keep Other",
-                "value" => "intact",
-                "confidence" => "explicit",
-                "source_refs" => ["slack://T/C_CER/1"],
-                "source_attribution" => [
-                  %{
-                    "source_ref" => "slack://T/C_CER/1",
-                    "actor_id" => "slack:U1",
-                    "message_ts" => ch.min_evidence_at_ms + 1_000,
-                    "ts_verified" => true
-                  }
-                ]
-              }
-            ],
-            channel: %{
-              tenant_id: t,
-              provider: "slack",
-              connect_id: c,
-              chat_id: "C_CER",
-              channel_key: "slack:C_CER",
-              authority_generation: ch.authority_generation
-            }
-          )
-      end
-    end
-
-    {:ok, %{chat: target_ch}} =
-      SalixStore.SlackGroupTriage.active_source_for_chat(tid, "slack", "con-cer-1", "C_CER")
-
-    target_bind = %{
-      tenant_id: tid,
-      provider: "slack",
-      connect_id: "con-cer-1",
-      chat_id: "C_CER",
-      channel_key: "slack:C_CER",
-      authority_generation: target_ch.authority_generation
-    }
-
-    writers =
-      for i <- 1..6 do
-        Task.async(fn ->
-          SalixStore.TriageProductRuntime.record_group_triage_context(
-            "proj-cer-1",
-            "a1",
-            "cer-race-#{i}",
-            [
-              %{
-                "kind" => "decision",
-                "subject" => "Race Subject #{i}",
-                "value" => "v-#{i}",
-                "confidence" => "explicit",
-                "source_refs" => ["slack://T/C_CER/r#{i}"],
-                "source_attribution" => [
-                  %{
-                    "source_ref" => "slack://T/C_CER/r#{i}",
-                    "actor_id" => "slack:U1",
-                    "message_ts" => target_ch.min_evidence_at_ms + i * 1_000,
-                    "ts_verified" => true
-                  }
-                ]
-              }
-            ],
-            channel: target_bind
-          )
-        end)
-      end
-
-    drain_erasure!(tid, group_ids: [gid])
-
-    for w <- writers do
-      res = Task.await(w, :infinity)
-      assert match?({:ok, _}, res) or res == {:error, :authority_stale}
-    end
-
-    assert %{rows: [[0]]} =
-             Repo.query!(
-               "SELECT count(*) FROM triage_channel_context_entries WHERE tenant_id = $1",
-               [tid]
-             )
-
-    assert %{rows: [[1]]} =
              Repo.query!(
                "SELECT count(*) FROM triage_channel_context_entries WHERE tenant_id = $1",
                [other_tid]

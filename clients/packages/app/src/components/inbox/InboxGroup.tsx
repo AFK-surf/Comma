@@ -1,5 +1,5 @@
 import { uiClock } from "@comma/ui/clock";
-import { memo, useRef } from "react";
+import { memo, useContext, useRef } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   formatDate,
@@ -9,7 +9,11 @@ import {
 } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ProductInboxItem } from "@comma/core-client";
-import { MoreHorizontalIcon } from "@comma/ui/components/icons";
+import {
+  MoreHorizontalIcon,
+  PeopleGroupFilledIcon,
+  PeopleGroupIcon,
+} from "@comma/ui/components/icons";
 import { InboxItem } from "@comma/ui/components/inbox-item";
 import { taskStatusBucket, taskStatusLabel } from "@comma/ui/components/task-workspace";
 import { cx } from "@comma/ui/components/utils";
@@ -20,6 +24,9 @@ import {
   inboxOriginLabel,
   inboxStatusBadge,
 } from "./InboxAvatars";
+import { CommaAuthContext } from "../auth-context";
+import { usePeopleAvatars, usePersonName } from "../people/usePersonName";
+import { squish, taskRowLayout } from "./inboxRowContext";
 import {
   inboxItemMenuTrigger,
   InboxItemMenuPopover,
@@ -33,6 +40,16 @@ export type InboxGroupModel<T extends { updatedAt: number } = ProductInboxItem> 
   label: string;
 };
 
+/**
+ * The row's actions show at the end of its last line: a footer keeps clear of them while they do (hovered, focused,
+ * menu open), its text cut short before the button rather than under it.
+ */
+export function inboxFooterClearance(menuOpen: boolean) {
+  return menuOpen
+    ? "pr-[24px]"
+    : "group-hover/inbox-row:pr-[24px] group-focus-within/inbox-row:pr-[24px]";
+}
+
 export const InboxRow = memo(function InboxRow({
   conversationId,
   groupId,
@@ -44,6 +61,7 @@ export const InboxRow = memo(function InboxRow({
   loop,
   origin,
   requestedBy,
+  latestCollabMessage,
   selected,
   unread,
   onArchive,
@@ -53,7 +71,13 @@ export const InboxRow = memo(function InboxRow({
   onOpen,
 }: Pick<
   ProductInboxItem,
-  "conversationId" | "groupId" | "workspaceId" | "title" | "status" | "updatedAt"
+  | "conversationId"
+  | "groupId"
+  | "workspaceId"
+  | "title"
+  | "status"
+  | "updatedAt"
+  | "latestCollabMessage"
 > & {
   /** The row's second line: what the Task's Worker or the Router last said. */
   latestAgentText?: string | undefined;
@@ -82,6 +106,46 @@ export const InboxRow = memo(function InboxRow({
   const requester =
     origin === "task_request" && requestedBy ? requestedBy.name : undefined;
   const relativeTime = formatCompactRelative(updatedAt, locale);
+  const taskTitle = squish(title) || messages.inbox_task_untitled();
+  // Someone spoke in a Task together: who, over what they said, in the Task. Else the plain two lines.
+  const layout = taskRowLayout({ latestCollabMessage });
+  const said = layout.kind === "collab" ? layout.said : undefined;
+  const speakerId = layout.kind === "collab" ? layout.speakerId : undefined;
+  const auth = useContext(CommaAuthContext);
+  const speakerIsSelf = Boolean(speakerId && speakerId === auth?.userId);
+  const knownName = squish(usePersonName(speakerIsSelf ? undefined : speakerId));
+  const speakerName = speakerIsSelf
+    ? messages.inbox_speaker_you()
+    : (layout.kind === "collab" ? layout.speakerName : undefined) ||
+      knownName ||
+      messages.inbox_speaker_someone();
+  const speakerAvatar = usePeopleAvatars(Boolean(speakerId))(speakerId);
+  // The face is the person's own: their name (the reader's own, for them), not "You" or "Someone".
+  const speakerFaceName = speakerIsSelf
+    ? squish(auth?.userDisplayName)
+    : (layout.kind === "collab" ? layout.speakerName : undefined) || knownName;
+  const latestLine = squish(latestAgentText) || taskStatusLabel(statusBucket, locale);
+  const where =
+    layout.kind === "collab"
+      ? `${messages.inbox_row_collab_in()} ${taskTitle}`
+      : undefined;
+  const footer =
+    layout.kind === "collab" ? (
+      <>
+        <span className="inline-flex size-3 shrink-0 [&_svg]:size-full">
+          <PeopleGroupIcon />
+        </span>
+        <span className="min-w-0 truncate">
+          {messages.inbox_row_collab_in()} <span>{taskTitle}</span>
+        </span>
+      </>
+    ) : undefined;
+  const eyebrow =
+    layout.kind === "collab" ? (
+      <span className="text-secondary">{speakerName}</span>
+    ) : undefined;
+  const message = layout.kind === "collab" ? layout.said : taskTitle;
+  const rowLabel = [layout.kind === "collab" ? speakerName : undefined, message, where];
   const menuActions: InboxItemMenuAction[] = [
     unread ? "mark-read" : "mark-unread",
     ...(onArchive ? (["archive"] as const) : []),
@@ -93,7 +157,7 @@ export const InboxRow = memo(function InboxRow({
       <Link
         aria-current={selected ? "page" : undefined}
         aria-label={[
-          title,
+          ...rowLabel,
           requester ? messages.task_requests_from({ name: requester }) : undefined,
           loop ? taskLoopLabel(loop, messages) : undefined,
         ]
@@ -114,7 +178,14 @@ export const InboxRow = memo(function InboxRow({
       >
         <InboxItem
           avatar={
-            requester && requestedBy ? (
+            said ? (
+              // Who spoke: their own avatar, else their initials.
+              <InboxPersonAvatar
+                email={speakerIsSelf ? auth?.userEmail : undefined}
+                name={speakerFaceName || undefined}
+                source={speakerAvatar ?? undefined}
+              />
+            ) : requester && requestedBy ? (
               <InboxPersonAvatar
                 name={requestedBy.name}
                 source={
@@ -127,25 +198,37 @@ export const InboxRow = memo(function InboxRow({
               <InboxOriginAvatar origin={origin} />
             )
           }
-          avatarLabel={requester ?? inboxOriginLabel(messages, origin)}
-          {...inboxStatusBadge(statusBucket)}
+          avatarLabel={
+            said ? speakerName : (requester ?? inboxOriginLabel(messages, origin))
+          }
+          {...(said
+            ? { badge: <PeopleGroupFilledIcon />, badgeTone: "brand" as const }
+            : inboxStatusBadge(statusBucket))}
+          eyebrow={eyebrow}
+          footer={footer}
+          footerClassName={inboxFooterClearance(menu.isOpen)}
           className="group-hover/inbox-row:bg-sidebar-bg-item"
           selected={selected || menu.isOpen}
-          // What the Task's Worker last said; before it said anything, where the Task stands.
-          subtitle={latestAgentText || taskStatusLabel(statusBucket, locale)}
+          // What the Task's Worker last said; before it said anything, where the Task stands. A row with lines of its
+          // own says it there.
+          subtitle={layout.kind === "plain" ? latestLine : undefined}
           time={
             <span
               className={cx(
                 "transition-opacity duration-[50ms]",
-                menu.isOpen
-                  ? "opacity-0"
-                  : "group-hover/inbox-row:opacity-0 group-focus-within/inbox-row:opacity-0"
+                // The row's actions show at its foot: the time there makes way for them. A row with an eyebrow keeps its
+                // time on its first line, clear of them.
+                eyebrow
+                  ? undefined
+                  : menu.isOpen
+                    ? "opacity-0"
+                    : "group-hover/inbox-row:opacity-0 group-focus-within/inbox-row:opacity-0"
               )}
             >
               {relativeTime}
             </span>
           }
-          title={title}
+          title={message}
           titleIdentity={conversationId}
           unread={unread}
         />

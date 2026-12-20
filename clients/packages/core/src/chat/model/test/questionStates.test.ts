@@ -1,7 +1,7 @@
 import type { ChatMessage, ChatQuestionPart } from "@comma/chat-contract";
 import { describe, expect, it } from "vitest";
 import { questionPartValue } from "../inlineElementContract";
-import { createQuestionStates } from "../questionStates";
+import { createQuestionStates, preferDecider } from "../questionStates";
 
 function questionMessage(
   id: string,
@@ -292,6 +292,121 @@ describe("questionStates", () => {
       skipBehavior: "dismiss",
       independent: true,
       state: { status: "open" },
+    });
+  });
+
+  it("resolves folded cards via externalDeciders without leaking them into output or closing unrelated cards", () => {
+    const qs = createQuestionStates();
+    const raw = [
+      questionMessage("q_answered"),
+      questionMessage("q_independent", { independent: true }),
+      questionMessage("q_open"),
+    ];
+    const externalDeciders = [
+      userAnswer("a_folded", "q_answered", { choiceIds: ["c1"], text: "Proceed" }),
+      userAnswer("a_indep", "q_independent", {
+        choiceIds: ["c2"],
+        text: "",
+        clientRequestId: "sf-card-sync:q_independent",
+      }),
+    ];
+
+    const out = qs.inTranscript(raw, externalDeciders);
+    expect(out.map((m) => m.messageId)).toEqual([
+      "q_answered",
+      "q_independent",
+      "q_open",
+    ]);
+    expect(stateOf(out, "q_answered")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(stateOf(out, "q_independent")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
+    });
+    expect(stateOf(out, "q_open")).toEqual({ status: "open" });
+
+    // Stable cache hit when both inputs keep reference identity
+    expect(qs.inTranscript(raw, externalDeciders)).toBe(out);
+  });
+
+  it("prefers committed external deciders over failed or sending pending deciders", () => {
+    const qs = createQuestionStates();
+    const raw = [questionMessage("q_1")];
+    const failedPending = {
+      ...userAnswer("pending:req_1", "q_1", { choiceIds: ["c1"], text: "A" }),
+      delivery: "failed" as const,
+      error: "network error",
+    };
+    const sendingPending = {
+      ...userAnswer("pending:req_2", "q_1", { choiceIds: ["c2"], text: "B" }),
+      delivery: "sending" as const,
+    };
+    const committed = userAnswer("m_committed", "q_1", {
+      choiceIds: ["c1"],
+      text: "A",
+    });
+
+    expect(stateOf(qs.inTranscript(raw, [failedPending]), "q_1")).toEqual({
+      status: "failed",
+      choiceIds: ["c1"],
+      error: "network error",
+    });
+    expect(
+      stateOf(qs.inTranscript(raw, [failedPending, sendingPending]), "q_1")
+    ).toEqual({
+      status: "sending",
+      choiceIds: ["c2"],
+    });
+    expect(
+      stateOf(qs.inTranscript(raw, [committed, failedPending, sendingPending]), "q_1")
+    ).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+  });
+
+  it("always prefers an explicit question-answer over an earlier ordinary direct reply (including independent cards)", () => {
+    const qs = createQuestionStates();
+    const indep = questionMessage("q_indep", { independent: true });
+    const normal = questionMessage("q_normal");
+    const directEarlier = {
+      ...userText("r2", "Just a comment", { replyToMessageId: "q_indep" }),
+      seq: 2,
+    };
+    const explicitLater = {
+      ...userAnswer("a3", "q_indep", { choiceIds: ["c1"], text: "Confirm" }),
+      seq: 3,
+    };
+    const explicitEarlier = {
+      ...userAnswer("a4", "q_normal", { choiceIds: ["c2"], text: "Pick B" }),
+      seq: 4,
+    };
+    const directLater = {
+      ...userText("r5", "Follow up", { replyToMessageId: "q_normal" }),
+      seq: 5,
+    };
+
+    expect(preferDecider(directEarlier, explicitLater)).toBe(explicitLater);
+    expect(preferDecider(explicitLater, directEarlier)).toBe(explicitLater);
+    expect(preferDecider(explicitEarlier, directLater)).toBe(explicitEarlier);
+    expect(preferDecider(directLater, explicitEarlier)).toBe(explicitEarlier);
+
+    const resolved = qs.inTranscript(
+      [indep, normal],
+      [
+        preferDecider(directEarlier, explicitLater),
+        preferDecider(explicitEarlier, directLater),
+      ]
+    );
+    expect(stateOf(resolved, "q_indep")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(stateOf(resolved, "q_normal")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
     });
   });
 });

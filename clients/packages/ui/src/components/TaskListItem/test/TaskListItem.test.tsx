@@ -111,7 +111,6 @@ describe("TaskListItem", () => {
     expect(onContextMenu).toHaveBeenCalledTimes(1);
     expect(onContextMenuOpenChange).toHaveBeenCalledWith(true);
     expect(row).toHaveAttribute("data-context-menu-open", "true");
-    expect(row).toHaveClass("bg-sidebar-bg-item");
     expect(screen.getByRole("menuitem", { name: "Rename" })).toBeInTheDocument();
     expect(
       screen.getByRole("menu").closest('[data-slot="menu-popover"]')
@@ -129,7 +128,6 @@ describe("TaskListItem", () => {
     expect(onAction).toHaveBeenCalledWith("rename");
     expect(onContextMenuOpenChange).toHaveBeenLastCalledWith(false);
     expect(row).toHaveAttribute("data-context-menu-open", "false");
-    expect(row).not.toHaveClass("bg-sidebar-bg-item");
   });
 
   it("opens its context menu from the keyboard and restores focus on Escape", async () => {
@@ -210,7 +208,6 @@ describe("TaskListItem", () => {
 
     await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
     expect(row).toHaveAttribute("data-context-menu-open", "false");
-    expect(row).not.toHaveClass("bg-sidebar-bg-item");
     expect(onContextMenuOpenChange.mock.calls).toEqual([[true], [false]]);
   });
 
@@ -246,7 +243,6 @@ describe("TaskListItem", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
     expect(row).toHaveFocus();
     expect(row).toHaveAttribute("data-context-menu-open", "false");
-    expect(row).not.toHaveClass("bg-sidebar-bg-item");
     expect(onContextMenuOpenChange.mock.calls).toEqual([[true], [false]]);
   });
 

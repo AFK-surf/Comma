@@ -1991,7 +1991,9 @@ defmodule SalixIM.Provider.Slack.API do
   """
   @spec get_file!(credential(), String.t()) :: binary()
   def get_file!(token, url) do
-    case Req.get(url, headers: auth(token), retry: false, decode_body: false) do
+    unless file_host_allowed?(url), do: raise(Error, message: "slack file download refused: not a Slack file host")
+
+    case Req.get(url, headers: auth(token), retry: false, decode_body: false, redirect: false) do
       {:ok, %{status: 200, body: body}} when is_binary(body) ->
         body
 
@@ -2016,12 +2018,81 @@ defmodule SalixIM.Provider.Slack.API do
   Authenticated raw streaming GET for Slack file downloads.
 
   This keeps Slack file HTTP/auth behavior in the Slack API helper while
-  allowing callers such as `SalixIM.SlackFiles` to own their destination stream.
+  allowing callers such as `SalixIM.SlackFiles` to own their destination
+  stream. The workspace's bot token rides the request, so only Slack's own
+  file hosts (or the configured `:slack_files_base_url`, which a test may
+  point elsewhere) are asked, and no redirect is ever followed: the token
+  must not reach a host Slack did not name.
   """
   @spec stream_file(credential(), String.t(), function()) ::
           {:ok, Req.Response.t()} | {:error, term()}
   def stream_file(token, url, into, opts \\ []) when is_function(into, 2) do
-    Req.get(url, [headers: auth(token), retry: false, decode_body: false, into: into] ++ opts)
+    if file_host_allowed?(url) do
+      # A caller's opts shape the destination stream, never the safety of the
+      # request: the token, retries and decoding stay the helper's, and no
+      # redirect is ever followed.
+      req_opts =
+        Keyword.merge(
+          Keyword.put(opts, :redirect, false),
+          headers: auth(token),
+          retry: false,
+          decode_body: false,
+          into: into
+        )
+
+      Req.get(url, req_opts)
+    else
+      {:error, :slack_file_url_not_allowed}
+    end
+  end
+
+  defp file_host_allowed?(url) when is_binary(url) do
+    # Only the configured base keeps the scheme it was given (a test's local
+    # http listener); Slack's own hosts answer https only: the bot token never
+    # rides a plaintext request.
+    files_scheme =
+      files_base_url()
+      |> URI.parse()
+      |> Map.get(:scheme)
+
+    files_host =
+      files_base_url()
+      |> URI.parse()
+      |> Map.get(:host)
+      |> Kernel.||("")
+      |> String.trim()
+      |> String.downcase()
+
+    case URI.parse(url) do
+      # An unconfigured (empty) files host must not turn ". <> files_host"
+      # into a free pass for any domain that ends in a dot.
+      %URI{scheme: "https", host: host, userinfo: nil} when is_binary(host) ->
+        slack_file_host?(host, files_host)
+
+      %URI{scheme: scheme, host: host, userinfo: nil}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        normalized = host |> String.trim() |> String.downcase()
+        files_host != "" and scheme == files_scheme and
+          (normalized == files_host or String.ends_with?(normalized, "." <> files_host))
+
+      _ ->
+        false
+    end
+  end
+
+  defp file_host_allowed?(_), do: false
+
+  defp slack_file_host?(host, files_host) do
+    normalized = host |> String.trim() |> String.downcase()
+
+    # Only Slack's file hosts, never the API hosts: a download that reaches
+    # api.slack.com or bare slack.com with the bot token would be an
+    # authenticated Slack Web API call, not a file fetch. The bare dotted
+    # suffixes are no host of anyone's.
+    (files_host != "" and normalized == files_host) or
+      (files_host != "" and normalized != "." <> files_host and
+         String.ends_with?(normalized, "." <> files_host)) or
+      normalized in ~w(files.slack.com files-pri.slack.com)
   end
 
   # ---- canvases ----

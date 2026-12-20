@@ -455,7 +455,7 @@ fn plain_read_step(fd : Int, cap : Int, deadline_us : Int64) -> ReadStep {
     ReadStep::Data(bytes_from_ptr(p, n))
   } else if n == 0 {
     ReadStep::Eof
-  } else if remaining_ms(deadline_us) <= 0 {
+  } else if n == -2 || remaining_ms(deadline_us) <= 0 {
     ReadStep::Timeout
   } else {
     ReadStep::Failed
@@ -475,7 +475,22 @@ fn HttpConn::write(self : HttpConn, w : World, data : Bytes) -> Result[Unit, Str
   }
 }
 
-fn HttpConn::read(self : HttpConn, w : World, deadline_us : Int64) -> ReadStep {
+fn never_cancel() -> Bool { false }
+
+fn HttpConn::read(self : HttpConn, w : World, deadline_us : Int64, cancel : () -> Bool) -> Result[ReadStep, String] {
+  while true {
+    if cancel() { return Err("HTTP request cancelled") }
+    let slice = sd_mono_us() + 25000L
+    let until = if slice < deadline_us { slice } else { deadline_us }
+    match self.read_slice(w, until) {
+      ReadStep::Timeout if until < deadline_us => ()
+      step => return Ok(step)
+    }
+  }
+  Err("unreachable")
+}
+
+fn HttpConn::read_slice(self : HttpConn, w : World, deadline_us : Int64) -> ReadStep {
   match self {
     HttpConn::Plain(fd) => plain_read_step(fd, 16384, deadline_us)
     HttpConn::Tls(c) => {
@@ -501,7 +516,7 @@ fn HttpConn::close(self : HttpConn, w : World, intr : comma_tls::Interrupt) -> U
 
 // Asks the proxy on `fd` for a tunnel to `authority` (`host:port`) and reads its answer's head byte by byte (nothing
 // past it, which is the server's TLS): Ok once it says 2xx.
-fn tunnel_through(fd : Int, proxy : ProxyServer, authority : String, deadline_us : Int64) -> Result[Unit, String] {
+fn tunnel_through(fd : Int, proxy : ProxyServer, authority : String, deadline_us : Int64, should_cancel~ : () -> Bool = never_cancel) -> Result[Unit, String] {
   let auth = match proxy.authorization {
     Some(a) => "Proxy-Authorization: " + a + "\r\n"
     None => ""
@@ -513,7 +528,10 @@ fn tunnel_through(fd : Int, proxy : ProxyServer, authority : String, deadline_us
   let head = StringBuilder::new()
   let mut n = 0
   while true {
-    match plain_read_step(fd, 1, deadline_us) {
+    if should_cancel() { return Err("HTTP request cancelled") }
+    let slice = sd_mono_us() + 25000L
+    match plain_read_step(fd, 1, if slice < deadline_us { slice } else { deadline_us }) {
+      ReadStep::Timeout if slice < deadline_us => continue
       ReadStep::Data(b) => {
         head.write_string(b.to_string())
         n = n + 1
@@ -617,7 +635,7 @@ fn decode_content(enc_raw : String, body : Bytes) -> Result[Bytes, String] {
 }
 
 // Reads the final response's head (1xx interim responses, `100 Continue`, skipped): it and the bytes read past it.
-fn read_response_head(conn : HttpConn, w : World, deadline_us : Int64) -> Result[(http1::Response, Bytes), String] {
+fn read_response_head(conn : HttpConn, w : World, deadline_us : Int64, cancel : () -> Bool) -> Result[(http1::Response, Bytes), String] {
   let mut buf = Bytes::new(0)
   while true {
     match http1::parse_response(buf) {
@@ -631,7 +649,7 @@ fn read_response_head(conn : HttpConn, w : World, deadline_us : Int64) -> Result
         if buf.length() > MAX_HEAD_BYTES {
           return Err("HTTP response head is too large")
         }
-        match conn.read(w, deadline_us) {
+        match conn.read(w, deadline_us, cancel)? {
           ReadStep::Data(b) => buf = bytes_cat(buf, b)
           ReadStep::Timeout => return Err("HTTP read timed out")
           ReadStep::Failed => return Err("HTTP read failed")
@@ -645,9 +663,24 @@ fn read_response_head(conn : HttpConn, w : World, deadline_us : Int64) -> Result
   Err("unreachable")
 }
 
+// Retry-After delay-seconds only. Saturate before arithmetic can overflow.
+fn retry_after_ms(value : String) -> Int64 {
+  let text = value.trim()
+  if text == "" { return 0L }
+  let mut seconds = 0
+  for i in 0..<text.length() {
+    let digit = text.slice(i, i + 1).to_int().unwrap_or(-1)
+    if digit < 0 || digit > 9 { return 0L }
+    if seconds < 15 { seconds = seconds * 10 + digit }
+  }
+  if seconds < 1 { 1000L } else if seconds > 15 { 15000L } else { seconds.to_int64() * 1000L }
+}
+
+fn ignore_retry_after(ms : Int64) -> Unit { let _ = ms }
+
 // Reads one response from `conn` by its framing; the socket is never read past its end.
-fn read_response(conn : HttpConn, w : World, deadline_us : Int64) -> Result[(Int, Bytes), String] {
-  let (resp, buf) = read_response_head(conn, w, deadline_us)?
+fn read_response(conn : HttpConn, w : World, deadline_us : Int64, cancel : () -> Bool, retry : (Int64) -> Unit) -> Result[(Int, Bytes), String] {
+  let (resp, buf) = read_response_head(conn, w, deadline_us, cancel)?
   let parts : Array[Bytes] = []
   let mut total = 0
   match http1::effective_response_framing(resp.status, resp.framing) {
@@ -666,7 +699,7 @@ fn read_response(conn : HttpConn, w : World, deadline_us : Int64) -> Result[(Int
           }
           Ok(http1::ChunkStep::Done(_)) => done = true
           Ok(http1::ChunkStep::NeedMore) =>
-          match conn.read(w, deadline_us) {
+          match conn.read(w, deadline_us, cancel)? {
             ReadStep::Data(b) => dec.feed(b)
             ReadStep::Timeout => return Err("HTTP read timed out")
             ReadStep::Failed => return Err("HTTP read failed")
@@ -685,7 +718,7 @@ fn read_response(conn : HttpConn, w : World, deadline_us : Int64) -> Result[(Int
       parts.push(first)
       total = first.length()
       while total < want {
-        match conn.read(w, deadline_us) {
+        match conn.read(w, deadline_us, cancel)? {
           ReadStep::Data(b) => {
             let take = if total + b.length() > want { bytes_slice_copy(b, 0, want - total) } else { b }
             parts.push(take)
@@ -705,7 +738,7 @@ fn read_response(conn : HttpConn, w : World, deadline_us : Int64) -> Result[(Int
       total = buf.length()
       let mut eof = false
       while !eof {
-        match conn.read(w, deadline_us) {
+        match conn.read(w, deadline_us, cancel)? {
           ReadStep::Data(b) => {
             total = total + b.length()
             if total > MAX_BODY_BYTES {
@@ -722,6 +755,7 @@ fn read_response(conn : HttpConn, w : World, deadline_us : Int64) -> Result[(Int
   }
   let body = bytes_join(parts, total)
   let decoded = decode_content(resp.header("content-encoding").unwrap_or(""), body)?
+  retry(retry_after_ms(resp.header("retry-after").unwrap_or("")))
   Ok((resp.status, decoded))
 }
 
@@ -732,6 +766,8 @@ fn http_post(
   raw_url : String,
   headers : Array[(String, String)],
   body_str : String,
+  should_cancel~ : () -> Bool = never_cancel,
+  retry~ : (Int64) -> Unit = ignore_retry_after,
 ) -> Result[(Int, String), String] {
   http_post_with(w, raw_url, headers, body_str, fn(is_tls : Bool, host : String, port : Int) -> Option[ProxyServer] {
     if is_loopback_host(host) {
@@ -739,7 +775,7 @@ fn http_post(
     } else {
       current_proxy_settings(w).for_target(is_tls, host, port)
     }
-  })
+  }, should_cancel=should_cancel, retry=retry)
 }
 
 // `http_post` through the proxy `proxy_for` picks for (HTTPS?, host, port).
@@ -749,6 +785,8 @@ fn http_post_with(
   headers : Array[(String, String)],
   body_str : String,
   proxy_for : (Bool, String, Int) -> Option[ProxyServer],
+  should_cancel~ : () -> Bool = never_cancel,
+  retry~ : (Int64) -> Unit = ignore_retry_after,
 ) -> Result[(Int, String), String] {
   let u = match url::Url::parse(raw_url) {
     Ok(v) => v
@@ -774,12 +812,15 @@ fn http_post_with(
     _ => path
   }
   let deadline_us = sd_mono_us() + HTTP_TIMEOUT_MS.to_int64() * 1000L
+  if should_cancel() { return Err("HTTP request cancelled") }
   let intr = comma_tls::Interrupt::new()
 
   // Through the proxy when it answers; one that cannot be reached leaves the request direct.
   let mut via : Option[ProxyServer] = None
   let mut fd = -1
-  match proxy_for(is_tls, host, port) {
+  let proxy = proxy_for(is_tls, host, port)
+  if should_cancel() { return Err("HTTP request cancelled") }
+  match proxy {
     Some(p) =>
     match comma_tls::plain_connect_timeout(w, p.host, p.port, remaining_ms(deadline_us), intr) {
       Ok(f) => {
@@ -791,17 +832,22 @@ fn http_post_with(
     None => ()
   }
   if fd < 0 {
+    if should_cancel() { return Err("HTTP request cancelled") }
     fd = match comma_tls::plain_connect_timeout(w, host, port, remaining_ms(deadline_us), intr) {
       Ok(f) => f
       Err(e) => return Err("TCP connect failed: " + e)
     }
+  }
+  if should_cancel() {
+    comma_tls::plain_close(w, fd, intr)
+    return Err("HTTP request cancelled")
   }
   let _ = comma_tls::plain_set_write_timeout(fd, HTTP_TIMEOUT_MS)
 
   let (conn, target, proxy_auth) = if is_tls {
     match via {
       Some(p) =>
-      match tunnel_through(fd, p, authority, deadline_us) {
+      match tunnel_through(fd, p, authority, deadline_us, should_cancel=should_cancel) {
         Ok(_) => ()
         Err(e) => {
           comma_tls::plain_close(w, fd, intr)
@@ -809,6 +855,10 @@ fn http_post_with(
         }
       }
       None => ()
+    }
+    if should_cancel() {
+      comma_tls::plain_close(w, fd, intr)
+      return Err("HTTP request cancelled")
     }
     let rem = remaining_ms(deadline_us)
     if rem <= 0 {
@@ -835,6 +885,10 @@ fn http_post_with(
       return Err(e)
     }
   }
+  if should_cancel() {
+    conn.close(w, intr)
+    return Err("HTTP request cancelled")
+  }
   match conn.write(w, req) {
     Ok(_) => ()
     Err(e) => {
@@ -842,7 +896,7 @@ fn http_post_with(
       return Err(e)
     }
   }
-  let res = read_response(conn, w, deadline_us)
+  let res = if should_cancel() { Err("HTTP request cancelled") } else { read_response(conn, w, deadline_us, should_cancel, retry) }
   conn.close(w, intr)
   match res {
     Ok((status, body)) => Ok((status, body.to_string()))

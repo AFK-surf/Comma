@@ -1,0 +1,275 @@
+// Router Chat threads on Home as the reader sees and uses them (bc46b027b2 `ThreadReplyBar.test.tsx`,
+// `RouterThreadPane.test.tsx`, `routerThreadsEnabled.test.tsx`, `AppSettingsRoute.test.tsx`): the bar under a root and
+// what it says, the pane it opens beside the chat with its header's controls, the switches in Settings, and nothing of
+// threads while they are off.
+
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+fn rtu_chat() -> Array[comma_app_state::Message] {
+  [
+    comma_app_state::Message::{ id: "u-q4", from: "", at_ms: comma_app_state::fixture_now_ms - 3000000L, parts: [comma_app_state::Part::Said("Pull the Q4 numbers")] },
+    comma_app_state::Message::{ id: "a-q4", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 2900000L, parts: [comma_app_state::Part::Markdown("On it.")] },
+  ]
+}
+
+fn rtu_bar(unread~ : Bool = false) -> comma_app_state::ThreadBar {
+  comma_app_state::ThreadBar::{ root: "u-q4", replies: 3, last_reply_at_ms: comma_app_state::fixture_now_ms - 2700000L, last_reply: "u-q4-r3", last_reply_seq: 9L, read_seq: if unread { 0L } else { 9L }, unread, muted: false, pending_card: false, faces: [] }
+}
+
+fn rtu_model(on~ : Bool = true) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=rtu_chat())
+  if on {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars([rtu_bar()])))
+  m
+}
+
+test "thread bar: under a folded root it says its replies and when; pressed it opens the thread beside the chat with its header" {
+  let m = rtu_model()
+  let t = page(m)
+  t.run_shown(400.0)
+  let label = thread_bar_label(Some(rtu_bar()), false, m.clock.get())
+  debug_assert(label.contains(thread_replies_words(3)), "the replies, in words: \{label}")
+  debug_assert(t.query(view::Role::Button, label~) is Some(_), "the bar under its root")
+  debug_assert(shows(t, thread_replies_words(3)), "drawn")
+  t.click(view::Role::Button, label~)
+  t.run_shown(700.0)
+  debug_assert(m.rt_open_root() == "u-q4", "opened")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(rtu_chat()[0]),
+    replies: [comma_app_state::Message::{ id: "u-q4-r1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Q4 came in at 4.82M")] }],
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rtu_bar()),
+  }))))
+  t.run_shown(600.0)
+  debug_assert(t.query(view::Role::Group, label=msg("router_thread_region")) is Some(_), "the thread's region")
+  debug_assert(shows(t, msg("router_thread_title")) && shows(t, "Q4 came in at 4.82M"), "its title and replies")
+  debug_assert(t.query(view::Role::Button, label=msg("router_thread_more")) is Some(_), "its menu")
+  debug_assert(t.query(view::Role::TextField, label=msg("router_thread_reply_placeholder")) is Some(_), "its own composer")
+  t.click(view::Role::Button, label=msg("router_thread_close"))
+  t.run_shown(900.0)
+  debug_assert(m.rt_open_root() == "" && !shows(t, "Q4 came in at 4.82M"), "closed, and gone once its sidebar left")
+}
+
+test "thread bar: unread says so in words instead of when; a reply being written says that" {
+  let unread = thread_bar_label(Some(rtu_bar(unread=true)), false, comma_app_state::fixture_now_ms)
+  debug_assert(unread.contains(msg("router_thread_unread")), "unread: \{unread}")
+  let writing = thread_bar_label(None, true, comma_app_state::fixture_now_ms)
+  debug_assert(writing.contains(msg("router_thread_open")) && writing.contains(msg("router_thread_streaming")), "first reply streaming: \{writing}")
+  let m = rtu_model()
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars([rtu_bar(unread=true)])))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("router_thread_unread")), "the unread mark drawn")
+}
+
+test "threads off: no bar, no thread, the chat as before" {
+  let m = rtu_model(on=false)
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(!shows(t, thread_replies_words(3)), "no bar")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label=msg("router_thread_region")) is None, "nothing opens")
+}
+
+test "settings: Debug's Router threads switch, and General's Show thread replies only while threads are on, found by its words" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = page(m)
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(500.0)
+  debug_assert(!shows(t, msg("settings_show_thread_replies")), "off: General has no such row")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
+  t.run_shown(500.0)
+  debug_assert(shows(t, msg("settings_debug_router_threads_title")) && shows(t, msg("settings_debug_router_threads")), "Debug's section")
+  t.click(view::Role::Switch, label=msg("settings_debug_router_threads"))
+  t.run_shown(300.0)
+  debug_assert(m.rt_enabled(), "on")
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_shown(500.0)
+  debug_assert(shows(t, msg("settings_show_thread_replies")), "General's row while on")
+  let found = settings_items(m, [comma_app_state::SettingsTab::General])
+  let mut by_word = false
+  for it in found {
+    if it.title == msg("settings_show_thread_replies") && it.keywords.contains("话题") && it.keywords.contains("router") {
+      by_word = true
+    }
+  }
+  debug_assert(by_word, "found by thread, router, 话题")
+}
+
+fn rtu_pane(root : String, draft~ : String = "", loaded~ : Bool = true) -> comma_app_state::ThreadPane {
+  comma_app_state::ThreadPane::{
+    root_id: root,
+    status: if loaded { "ready" } else { "loading" },
+    root: if loaded { Some(comma_app_state::Message::{ id: root, from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Root " + root)] }) } else { None },
+    replies: [],
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft,
+    bar: None,
+  }
+}
+
+fn rtu_open(m : comma_app_state::AppModel, t : ui::Tester, root : String, pane : comma_app_state::ThreadPane) -> Unit {
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open(root, comma_app_state::ThreadIntent::ThreadReply, "")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(pane))))
+  t.run_shown(600.0)
+}
+
+fn rtu_composer_text(t : ui::Tester) -> String {
+  t.field_words()
+}
+
+test "thread composer: each thread its own words; one typed in a thread never shows in another's, the core's draft for each comes back" {
+  let m = rtu_model()
+  let t = page(m)
+  t.run_shown(300.0)
+  rtu_open(m, t, "u-a", rtu_pane("u-a"))
+  t.click(view::Role::TextField, label=msg("router_thread_reply_placeholder"))
+  t.type_text("words for A")
+  t.run_shown(200.0)
+  debug_assert(rtu_composer_text(t) == "words for A", "typed: " + rtu_composer_text(t))
+  rtu_open(m, t, "u-b", rtu_pane("u-b"))
+  debug_assert(rtu_composer_text(t) == "", "B's composer holds none of A's words: " + rtu_composer_text(t))
+  rtu_open(m, t, "u-a", rtu_pane("u-a", draft="words for A"))
+  debug_assert(rtu_composer_text(t) == "words for A", "A's draft back: " + rtu_composer_text(t))
+}
+
+test "thread composer: a send refused (its root not read yet, or one under way) keeps the words; accepted, they go" {
+  let m = rtu_model()
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  rtu_open(m, t, "u-a", rtu_pane("u-a", loaded=false))
+  t.click(view::Role::TextField, label=msg("router_thread_reply_placeholder"))
+  t.type_text("keep me")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(rtu_composer_text(t) == "keep me", "refused: the words stay: " + rtu_composer_text(t))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(rtu_pane("u-a")))))
+  t.run_shown(200.0)
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(rtu_composer_text(t) == "" && fx.contains(comma_app_state::Effect::RouterThreads(comma_app_state::RtFx::RtSend("u-a", "keep me"))), "taken: sent and cleared")
+  t.type_text("next")
+  t.key(ui::key_enter)
+  t.run_shown(200.0)
+  debug_assert(rtu_composer_text(t) == "next", "while the first is on its way: kept")
+}
+
+test "thread composer: a long paste alone goes, all of it, once, by Enter and by the send arrow" {
+  for by_button in [false, true] {
+    let m = rtu_model()
+    let fx = effects_of(m)
+    let t = page(m)
+    t.run_shown(300.0)
+    rtu_open(m, t, "u-a", rtu_pane("u-a"))
+    t.click(view::Role::TextField, label=msg("router_thread_reply_placeholder"))
+    let long = StringBuilder::new()
+    for i in 0..<5200 {
+      long.write_string(if i % 50 == 25 { "\n" } else { "x" })
+    }
+    let words = long.to_string()
+    t.paste(words)
+    t.run_shown(200.0)
+    debug_assert(rtu_composer_text(t) == "", "pasted as a card, not words")
+    if by_button {
+      // (the thread's arrow: the rightmost, the pane beside the chat)
+      let arrows = t.all(view::Role::Button, label=msg("ui_ai_send_message"))
+      debug_assert(arrows.length() > 0, "an arrow to send it")
+      let mut at = arrows[0]
+      for a in arrows {
+        if a.rect.0 > at.rect.0 {
+          at = a
+        }
+      }
+      t.tap(at.rect.0 + at.rect.2 * 0.5, at.rect.1 + at.rect.3 * 0.5)
+    } else {
+      t.key(ui::key_enter)
+    }
+    t.run_shown(200.0)
+    let mut sent = 0
+    for e in fx {
+      match e {
+        comma_app_state::Effect::RouterThreads(comma_app_state::RtFx::RtSend("u-a", w)) => {
+          debug_assert(w.contains(words), "all of it goes: \{w.length()} of \{words.length()}")
+          sent += 1
+        }
+        _ => ()
+      }
+    }
+    debug_assert(sent == 1, "sent once (by the button: \{by_button}): \{sent}")
+    t.dispose()
+  }
+}
+
+test "thread pane: Escape leaves the composer first, then closes the thread; the drawer takes presses from its first frame in, none from its first frame out" {
+  let m = rtu_model()
+  m.act(comma_app_state::AppAction::Resized(860.0, 760.0, 0.0))
+  let t = page(m, w=860.0, h=760.0)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadReply, "")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(rtu_pane("u-q4")))))
+  t.run_shown(16.0)
+  // (the drawer still sliding in: its Close is pressed, not the chat under it)
+  debug_assert(m.folds.get().tasks, "860: a drawer")
+  t.run_shown(600.0)
+  t.click(view::Role::TextField, label=msg("router_thread_reply_placeholder"))
+  t.run_shown(100.0)
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  debug_assert(m.rt_open_root() == "u-q4" && t.focused().is_none(), "first Escape: out of the composer, the thread still open")
+  // (the next, no field holding the keys: the window's, as the host hands it the model)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, t.focused().is_some()))
+  t.run_shown(700.0)
+  debug_assert(m.rt_open_root() == "", "second Escape: closed")
+  // (opened again: 48 ms in, still sliding, a real press on its field lands in the drawer, not on the chat under it)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  t.run_shown(48.0)
+  let field = t.get(view::Role::TextField, label=msg("router_thread_reply_placeholder"))
+  let (fx, fy, fw, fh) = field.rect
+  let at = (fx + fw * 0.5, fy + fh * 0.5)
+  debug_assert(fx < 860.0, "48 ms in: the drawer's field in the window")
+  t.tap(at.0, at.1)
+  t.run_shown(16.0)
+  let took = match t.focused() { Some(n) => n.label; None => "" }
+  debug_assert(took == msg("router_thread_reply_placeholder"), "48 ms in: the press went to the drawer's field, not the chat's (\{took})")
+  debug_assert(m.rt_open_root() == "u-q4", "the thread still open")
+  t.run_shown(600.0)
+  // (closed: from its first frame out the drawer takes no press; one where its field was reaches what is under it)
+  t.key(ui::key_escape)
+  t.run_shown(16.0)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+  t.run_shown(16.0)
+  // (the chat's own composer beside it, pressed the first frame out: it takes the press)
+  let chat_field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  let (cx, cy, cw, ch) = chat_field.rect
+  let edge = t.get(view::Role::TextField, label=msg("router_thread_reply_placeholder")).rect.0
+  let right = if cx + cw < edge { cx + cw } else { edge }
+  debug_assert(cx + 8.0 < right, "some of the chat's composer shows beside the drawer: \{cx}..\{right}")
+  t.tap(cx + 4.0, cy + ch * 0.5)
+  t.run_shown(16.0)
+  let took_chat = match t.focused() { Some(n) => n.label; None => "" }
+  debug_assert(took_chat == msg("chat_composer_placeholder"), "first frame out: the chat under it takes the press (\{took_chat}) field \{cx},\{cy},\{cw},\{ch} edge \{edge} lands \{t.press_lands_at(cx + 4.0, cy + ch * 0.5)}")
+  t.key(ui::key_escape)
+  t.tap(at.0, at.1)
+  t.run_shown(16.0)
+  let after = match t.focused() { Some(n) => n.label; None => "" }
+  debug_assert(after != msg("router_thread_reply_placeholder"), "the leaving drawer's field takes no press")
+  debug_assert(m.rt_open_root() == "", "closed")
+  t.run_shown(700.0)
+}

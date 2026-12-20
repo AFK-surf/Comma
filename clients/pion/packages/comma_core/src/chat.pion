@@ -84,6 +84,9 @@ fn new_chat(group : String, conv : String) -> ChatState {
     applied_scope: None,
     highest_observed_seq: None,
     thread_summaries: Map::new(),
+    seen_folded: [],
+    muted_roots: [],
+    notice_watermark: None,
   }
 }
 
@@ -1089,6 +1092,12 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
     }
   }
   let had_canonical = c.canonical
+  // (read again in another scope: what was seen before the switch is no arrival)
+  match (newest, c.notice_watermark) {
+    (Some(n), Some(w)) => if w > n { newest = Some(w) }
+    (None, Some(w)) => newest = Some(w)
+    _ => ()
+  }
   let arrived : Map[String, Bool] = Map::new()
   if had_canonical {
     for m in incoming {
@@ -1102,6 +1111,7 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
     }
   }
   let fold_replies = should_fold_thread_replies(c)
+  note_read_mutes(c, incoming)
   let visible = filter_visible_thread_messages(c, incoming)
   record_root_summaries(c, visible)
   merge_messages(c, visible)
@@ -1159,9 +1169,16 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
     }
   }
   let notices : Array[ChatNotice] = []
-  for m in (if all_seq { c.messages } else { incoming }) {
+  // (a folded thread's replies are notified too, though the transcript does not hold them: as they came)
+  for m in (if all_seq && !fold_replies { c.messages } else { incoming }) {
     if arrived.contains(m.message_id) {
       arrived.remove(m.message_id)
+      if is_folded_thread_reply(m) {
+        if c.seen_folded.contains(m.message_id) {
+          continue
+        }
+        note_folded_seen(c, m.message_id)
+      }
       match self.notice_of(c, m) { Some(n) => notices.push(n); None => () }
       if is_home_kind && active_call_id is Some(cid) {
         if call_file_delivery_of(c, m, cid) is Some(d) {
@@ -1171,10 +1188,14 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
       }
     }
   }
+  self.push_chat_notices(notices)
+}
+
+// (the notices one read brought, together; the newest 50 reads' kept should nobody take them, index.ts `RING`)
+fn Core::push_chat_notices(self : Core, notices : Array[ChatNotice]) -> Unit {
   if notices.length() == 0 {
     return
   }
-  // (the newest 50 reads' should nobody take them, index.ts `RING`)
   let l = self.live
   let batches : Array[Array[ChatNotice]] = []
   for i, x in l.chat_notices {
@@ -1186,10 +1207,66 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
   l.chat_notices = batches
 }
 
+// (a folded reply notified: never again, the 512 newest kept)
+fn note_folded_seen(c : ChatState, id : String) -> Unit {
+  c.seen_folded.push(id)
+  while c.seen_folded.length() > 512 {
+    let _ = c.seen_folded.remove(0)
+  }
+}
+
+// (a Router thread's mute as the server told it: kept among the 512 told last, an unmute let go
+// (conversationChannel.ts `setThreadRootMuted`))
+fn note_thread_muted(c : ChatState, root : String, muted : Bool) -> Unit {
+  if root == "" { return }
+  // (one word on it, wherever it came from: its summary held says it too, so an older one never speaks over it)
+  match c.thread_summaries.get(root) {
+    Some(s) if s.muted != muted => c.thread_summaries.set(root, comma_protocol::ThreadSummary::{ ..s, muted })
+    _ => ()
+  }
+  let kept : Array[String] = []
+  for r in c.muted_roots { if r != root { kept.push(r) } }
+  if muted { kept.push(root) }
+  while kept.length() > 512 { let _ = kept.remove(0) }
+  c.muted_roots = kept
+}
+
+// (what a read tells of its threads' mutes: each root's summary, each reply's `thread_muted`)
+fn note_read_mutes(c : ChatState, ms : Array[comma_protocol::SalixMessage]) -> Unit {
+  for m in ms {
+    match m.thread_summary() { Some(sum) if sum.root_message_id == m.message_id => note_thread_muted(c, sum.root_message_id, sum.muted); _ => () }
+    match (m.raw.get("thread_muted"), m.thread_root_message_id) {
+      (Some(json::Json::Bool(b)), Some(r)) if r != "" && r != m.message_id => note_thread_muted(c, r, b)
+      _ => ()
+    }
+  }
+}
+
+// (whether the thread a reply is in is muted as this read says it: the summary it came with, the message's own
+// `thread_muted`, its root's summary held, else the mutes told (conversationChannel.ts `isMutedThreadReply`))
+fn thread_muted_of(c : ChatState, m : comma_protocol::SalixMessage, incoming : Option[comma_protocol::ThreadSummary]) -> Bool {
+  let root = match m.thread_root_message_id {
+    Some(r) if r != "" && r != m.message_id => r
+    _ => return false
+  }
+  match incoming {
+    Some(s) if s.root_message_id == root => return s.muted
+    _ => ()
+  }
+  match m.raw.get("thread_muted") {
+    Some(json::Json::Bool(b)) => return b
+    _ => ()
+  }
+  match c.thread_summaries.get(root) {
+    Some(s) => s.muted
+    None => c.muted_roots.contains(root)
+  }
+}
+
 // (conversationChannel.ts `noticeOf`, `messageActorRole`, `contentBlocksToText`; index.ts `noticesFor`: an assistant's
 // message, no platform's nor the system's, the Router's (Home's chat, or a Task's `delegator`), with words to show: a
 // notice for it)
-fn Core::notice_of(self : Core, c : ChatState, m : comma_protocol::SalixMessage) -> Option[ChatNotice] {
+fn Core::notice_of(self : Core, c : ChatState, m : comma_protocol::SalixMessage, incoming_summary~ : Option[comma_protocol::ThreadSummary] = None) -> Option[ChatNotice] {
   if m.actor_type != "agent" || m.from_platform() {
     return None
   }
@@ -1202,6 +1279,10 @@ fn Core::notice_of(self : Core, c : ChatState, m : comma_protocol::SalixMessage)
   if preview == "" {
     return None
   }
+  let thread_root = match m.thread_root_message_id {
+    Some(r) if home && c.message_scope is Some(_) && r.trim(" \t\r\n") != "" && r != m.message_id => r.trim(" \t\r\n").to_string()
+    _ => ""
+  }
   Some(ChatNotice::{
     workspace_id: self.chat_workspace(c),
     group_id: c.group_id,
@@ -1210,6 +1291,8 @@ fn Core::notice_of(self : Core, c : ChatState, m : comma_protocol::SalixMessage)
     title: if home { "" } else { self.task_title(c) },
     message_id: m.message_id,
     preview,
+    thread_root,
+    thread_muted: thread_root != "" && thread_muted_of(c, m, incoming_summary),
   })
 }
 
@@ -2250,6 +2333,13 @@ fn Core::set_chat_scope(self : Core, conv : String, next_scope : Option[comma_pr
   if c.older_req >= 0 { self.cancel_request(c.older_req); c.older_req = -1 }
   if c.gap_req >= 0 { self.cancel_request(c.gap_req); c.gap_req = -1 }
   c.detail_round = c.detail_round + 1; c.loading_older = false; c.filling = false
+  // (the transcript read again in the other scope: what it holds up to the newest seq seen so far was seen, never
+  // notified again; what is newer arrived meanwhile and is notified)
+  match (c.highest_observed_seq, c.notice_watermark) {
+    (Some(h), Some(w)) => if h > w { c.notice_watermark = Some(h) }
+    (Some(h), None) => c.notice_watermark = Some(h)
+    _ => ()
+  }
   c.messages = []; c.coverage = []; c.history_head = None; c.suppress_next_invalidation = false
   c.highest_observed_seq = None; c.applied_scope = next_scope
   c.activity_data_rev = c.activity_data_rev + 1; self.ver_chats = self.ver_chats + 1
@@ -2258,6 +2348,7 @@ fn Core::set_chat_scope(self : Core, conv : String, next_scope : Option[comma_pr
 
 fn Core::apply_chat_thread_summary_patch(self : Core, conv : String, root_id : String, read_seq : Int64, unread : Bool, muted : Bool, unread_count : Option[Int]) -> Unit {
   let c = match self.chats.get(conv) { Some(c) => c; None => return }
+  note_thread_muted(c, root_id, muted)
   let mut changed = false
   let existing = match c.thread_summaries.get(root_id) {
     Some(s) => Some(s)
@@ -2292,6 +2383,12 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
   let m = match ev.message { Some(m) => m; None => return }
   if !c.canonical { return }
   let fold_replies = should_fold_thread_replies(c); let prev_tail = cov_tail_end(c.coverage); let is_reply = is_folded_thread_reply(m)
+  // (a message the transcript gained, newer than the newest it saw, notified as a read's are (conversationChannel.ts
+  // `onCanonicalMessagesAppended` on `event: message`), a folded reply once)
+  let mut was_known = c.seen_folded.contains(m.message_id)
+  for x in c.messages { if x.message_id == m.message_id { was_known = true; break } }
+  let seen_to = match (c.highest_observed_seq, c.notice_watermark) { (Some(h), Some(w)) => Some(if h > w { h } else { w }); (Some(h), None) => Some(h); (None, w) => w }
+  let newer = match (seen_to, m.seq) { (Some(h), Some(s)) => s > h; _ => true }
   match m.seq {
     Some(s) => {
       match c.highest_observed_seq { Some(h) if h >= s => (); _ => c.highest_observed_seq = Some(s) }
@@ -2337,6 +2434,14 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
   }
   settle_awaited_reply(c)
   if (match (prev_tail, m.seq) { (Some(pt), Some(s)) => fold_replies || s <= pt + 1L; _ => true }) { c.suppress_next_invalidation = true }
+  match ev.thread_summary { Some(sum) => note_thread_muted(c, sum.root_message_id, sum.muted); None => () }
+  note_read_mutes(c, [m])
+  // (only where the Router chat has threads (a scope asked: the Debug setting on): without them a chat's notices are
+  // its reads' alone, as before threads)
+  if c.message_scope is Some(_) && !was_known && newer && !m.is_runtime_hidden() {
+    if is_reply && fold_replies { note_folded_seen(c, m.message_id) }
+    match self.notice_of(c, m, incoming_summary=ev.thread_summary) { Some(n) => self.push_chat_notices([n]); None => () }
+  }
   self.rt_observe_message(c, m, ev.thread_summary); self.ver_chats = self.ver_chats + 1
 }
 

@@ -8,7 +8,7 @@ A `dynamic_ui` block is a Message value (`version`, `ui_ref`, `path`, `file_name
 
 ## Question cards
 
-A `question` block (Agent only): `prompt`, 2–6 `choices` (`id`, `label`, optional `description`, `reply`, one `recommended`), `multi_select`, `allow_other`, plus a `text` fallback (`fallback_for: "question"`). The answer is a user Message replying to it with a `question_answer` block (`question_message_id`, `choice_ids`, `other`, `skipped`) under `client_request_id` `question-answer:<message_id>`; the first answer wins. No answer state is stored ([validation](../../systems/apps/salix_im/lib/salix_im/conversation_question.ex), [client state](../../clients/packages/core/src/chat/model/questionStates.ts)).
+A `question` block (Agent only): `prompt`, 2–6 `choices` (`id`, `label`, optional `description`, `reply`, one `recommended`), `multi_select`, `allow_other`, plus a `text` fallback (`fallback_for: "question"`). The answer is a user Message replying to it with a `question_answer` block (`question_message_id`, `choice_ids`, `other`, `skipped`) under `client_request_id` `question-answer:<message_id>`; the first answer wins. Messages remain the sole source of truth; `salix_conversation_question_deciders` and `salix_conversation_threads.pending_question_state` are rebuildable projections gated by `question_state_indexed_seq >= message_tail_seq` (until caught up, `scope="main"` falls back to `applied_scope: "all"` and long question-root thread reads return 503 `question_state_indexing`) ([validation](../../systems/apps/salix_im/lib/salix_im/conversation_question.ex), [client state](../../clients/packages/core/src/chat/model/questionStates.ts)).
 
 ## Task milestone content
 

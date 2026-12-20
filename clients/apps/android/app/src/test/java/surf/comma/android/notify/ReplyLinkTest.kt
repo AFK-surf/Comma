@@ -12,6 +12,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import surf.comma.android.MainActivity
 import surf.comma.android.chat.live.mapConversation
+import surf.comma.android.conversation.TimelineEntry
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -40,6 +41,28 @@ class ReplyLinkTest {
         assertNull(link.targetFor(scope(account = ACCOUNT_B)))
         assertNull(link.targetFor(scope(chat = "cnv_test_other")))
         assertNull(link.targetFor(null))
+    }
+
+    @Test fun `a thread reply's link opens its thread, only in its own account and Workspace`() {
+        val link = ReplyLink.of(ReplyNotice(ACCOUNT_A, CHAT, "Comma", "hi", "m:msg_test_9", threadRootMessageId = "msg_test_1",
+            workspaceId = "wsp_test_1"))
+        assertEquals(link, ReplyLink.from(link.intent(context)))
+        val here = surf.comma.android.auth.ConversationScope(1, ACCOUNT_A, "grp_test_1", CHAT, "wsp_test_1")
+        assertEquals("msg_test_1", link.threadFor(here))
+        assertNull(link.threadFor(surf.comma.android.auth.ConversationScope(1, ACCOUNT_A, "grp_test_1", CHAT, "wsp_test_2")))
+        assertNull(link.threadFor(surf.comma.android.auth.ConversationScope(1, ACCOUNT_B, "grp_test_1", CHAT, "wsp_test_1")))
+        // A main-chat reply's link opens no thread.
+        assertNull(ReplyLink.of(ReplyNotice(ACCOUNT_A, CHAT, "Comma", "hi", "m:msg_test_4")).threadFor(here))
+    }
+
+    @Test fun `a reply notice finds its thread from the reply itself or from its root's summary`() {
+        val inline = userEntry(1).let { it.copy(message = it.message.copy()) }
+        val reply = agentEntry(2).let { TimelineEntry.Message(it.key, it.message.copy(threadRootMessageId = "msg_test_1")) }
+        assertEquals("msg_test_1", threadRootOf(listOf(inline, reply), "msg_test_2"))
+        val folded = TimelineEntry.Message(inline.key, inline.message.copy(threadSummary = surf.comma.android.conversation
+            .readThreadSummary(surf.comma.android.conversation.summaryJson(root = "msg_test_1"))))
+        assertEquals("msg_test_1", threadRootOf(listOf(folded), "msg_test_9"))
+        assertNull(threadRootOf(listOf(inline, agentEntry(3)), "msg_test_3"))
     }
 
     @Test fun `notification tags are per account and conversation`() {

@@ -158,8 +158,10 @@ defmodule SalixAgent.OAuthCredentials do
   """
   @spec resolve_for_call(map(), String.t(), term()) ::
           {:ok, %{String.t() => String.t()}} | {:error, String.t()}
-  def resolve_for_call(ctx, agent_id, entries),
-    do: resolve(agent_id, entries, acting_for: acting_for(ctx))
+  def resolve_for_call(ctx, agent_id, entries) do
+    {person, origin} = acting_context(ctx)
+    resolve(agent_id, entries, acting_for: person, acting_origin: origin)
+  end
 
   @doc """
   `resolve_for_call/3` for a command whose output reaches the model: also the
@@ -169,8 +171,14 @@ defmodule SalixAgent.OAuthCredentials do
   @spec resolve_for_command(map(), String.t(), term()) ::
           {:ok, %{String.t() => String.t()}, [String.t()]} | {:error, String.t()}
   def resolve_for_command(ctx, agent_id, entries) do
+    {person, origin} = acting_context(ctx)
+
     with {:ok, resolved} <-
-           resolve_entries(agent_id, entries, acting_for: acting_for(ctx), for_command: true) do
+           resolve_entries(agent_id, entries,
+             acting_for: person,
+             acting_origin: origin,
+             for_command: true
+           ) do
       {:ok, Map.new(resolved, fn {env_var, value, _secret} -> {env_var, value} end),
        for({_env_var, value, true} <- resolved, do: value)}
     end
@@ -249,21 +257,48 @@ defmodule SalixAgent.OAuthCredentials do
   """
   @spec acting_for(map()) :: String.t() | nil
   def acting_for(ctx) do
-    case ctx |> SalixStore.ActingPerson.person!() |> origin_person() do
-      person when is_binary(person) -> person
-      nil -> task_oauth_requester(ctx)
+    {person, _origin} = acting_context(ctx)
+    person
+  end
+
+  @doc """
+  The person a tool call acts for (encoded, or nil) paired with the sealed
+  origin or Task `source_refs` backing that attribution.
+  """
+  @spec acting_context(map()) :: {String.t() | nil, map() | nil}
+  def acting_context(ctx) do
+    origin = SalixStore.ActingPerson.person!(ctx)
+
+    case origin_person(origin) do
+      person when is_binary(person) -> {person, origin}
+      nil -> task_oauth_requester_context(ctx, origin)
     end
   end
 
-  defp task_oauth_requester(ctx) do
+  defp task_oauth_requester_context(ctx, origin) do
     case SystemsRuntime.get_env(:salix_agent, :task_oauth_requester_mod) do
       nil ->
-        nil
+        {nil, origin}
 
       mod ->
-        case mod.oauth_requester(ctx) do
-          {:ok, person} when is_binary(person) and person != "" -> person
-          _ -> nil
+        cond do
+          Code.ensure_loaded?(mod) and function_exported?(mod, :oauth_requester_context, 1) ->
+            case mod.oauth_requester_context(ctx) do
+              {:ok, person, task_origin} when is_binary(person) and person != "" ->
+                {person, task_origin}
+
+              _ ->
+                {nil, origin}
+            end
+
+          Code.ensure_loaded?(mod) and function_exported?(mod, :oauth_requester, 1) ->
+            case mod.oauth_requester(ctx) do
+              {:ok, person} when is_binary(person) and person != "" -> {person, nil}
+              _ -> {nil, origin}
+            end
+
+          true ->
+            {nil, origin}
         end
     end
   end
@@ -286,6 +321,74 @@ defmodule SalixAgent.OAuthCredentials do
       owner -> owner == acting_for
     end
   end
+
+  @doc """
+  True when the person `acting_for` (encoded, or nil) may use `binding` in
+  `group_id`. In addition to `usable_by?/2`, an active sole-owner personal
+  Workspace allows human 1:1 external-IM `provider_user` turns (e.g., WeChat or
+  Telegram DMs) to resolve the sole owner's `comma_user|<uid>` bindings while
+  still refusing `nil` (unattributed/system/proactive), multi-person group
+  chats, and foreign `comma_user` principals.
+  """
+  @spec usable_by?(map(), String.t() | nil, String.t() | nil, keyword()) :: boolean()
+  def usable_by?(binding, acting_for, group_id, opts \\ []) do
+    usable_by?(binding, acting_for) or
+      personal_provider_user_for_owner?(binding, acting_for, group_id, opts[:acting_origin])
+  end
+
+  @doc """
+  True when `acting_for` is a `provider_user|<connect>|<subject>` whose
+  `acting_origin` positively identifies a 1:1 DM (failing closed on `nil` or
+  missing `chat_type`) and whose `(connect, subject)` is verified as belonging
+  to `owner_uid` in active sole-owner personal Workspace `group_id`.
+  """
+  @spec personal_owner_provider_user?(
+          String.t() | nil,
+          String.t() | nil,
+          String.t() | nil,
+          term()
+        ) ::
+          boolean()
+  def personal_owner_provider_user?(acting_for, group_id, owner_uid, acting_origin)
+      when is_binary(acting_for) and acting_for != "" and is_binary(group_id) and
+             group_id != "" and is_binary(owner_uid) and owner_uid != "" do
+    with {:ok, {:provider_user, connect_id, subject_id}} <- Principal.decode(acting_for),
+         true <- Principal.direct_dm_origin?(acting_origin) do
+      SalixAgent.PersonalIMSendPort.personal_provider_user_owner?(
+        group_id,
+        connect_id,
+        subject_id,
+        owner_uid
+      )
+    else
+      _ -> false
+    end
+  end
+
+  def personal_owner_provider_user?(_acting_for, _group_id, _owner_uid, _acting_origin),
+    do: false
+
+  defp personal_provider_user_for_owner?(binding, acting_for, group_id, acting_origin)
+       when is_map(binding) and is_binary(acting_for) and is_binary(group_id) and
+              group_id != "" do
+    case binding["owner"] do
+      owner when is_binary(owner) and owner != "" ->
+        case SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_user_id(group_id) do
+          {:ok, uid} ->
+            owner == Principal.encode!({:comma_user, uid}) and
+              personal_owner_provider_user?(acting_for, group_id, uid, acting_origin)
+
+          :none ->
+            false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp personal_provider_user_for_owner?(_binding, _acting_for, _group_id, _acting_origin),
+    do: false
 
   @doc """
   `result` with every credential value in `values` replaced, in each string of
@@ -394,65 +497,87 @@ defmodule SalixAgent.OAuthCredentials do
          :ok <- check_binding_enabled(binding),
          {:ok, conn_id} <- connection_id(binding),
          {:ok, conn} <- load_connection(conn_id),
-         :ok <- check_status(conn) do
-      with {:ok, proxy_required?} <- member_egress_proxy_required?(ref, binding, conn, opts) do
-        if proxy_required? do
-          resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts)
-        else
-          with {:ok, value} <-
-                 resolve_conn_value(
-                   ref,
-                   tenant,
-                   conn_id,
-                   conn,
-                   Keyword.put(opts, :binding, binding)
-                 ) do
-            {:ok, value, secret_value?(ref, conn)}
-          end
+         :ok <- check_status(conn),
+         {:ok, org_policy} <- check_member_org_policy(ref, conn, opts) do
+      if member_egress_proxy_required?(ref, conn, org_policy, opts) do
+        resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts)
+      else
+        with {:ok, value} <-
+               resolve_conn_value(
+                 ref,
+                 tenant,
+                 conn_id,
+                 conn,
+                 Keyword.put(opts, :binding, binding)
+               ) do
+          {:ok, value, secret_value?(ref, conn)}
         end
       end
     end
   end
 
-  defp member_egress_proxy_required?(
+  defp check_member_org_policy(
          %{provider: provider, alias: alias_name, value: value},
-         _binding,
          conn,
          opts
        )
        when provider in ["feishu", "lark"] do
-    if opts[:for_command] == true and alias_name == "#{provider}-member" and value != "client_id" do
-      case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(opts[:group_id]) do
+    if alias_name == "#{provider}-member" and value != "client_id" do
+      case SalixStore.OAuth.LarkSuite.OrgPolicy.check_member_connection(opts[:group_id], conn) do
+        {:ok, org_policy} ->
+          {:ok, org_policy}
+
+        {:error, :directory_email_verification_required} ->
+          {:error,
+           "organization policy requires a directory-email-verified account for #{provider}-member"}
+
         {:error, :org_policy_unavailable} ->
           {:error,
-           "organization member IM policy is currently unavailable; refusing to inject raw #{provider}-member credential"}
-
-        {:ok, {:team, %{disabled_personal_im_capabilities: [_ | _]}}} ->
-          {:ok, true}
-
-        {:ok, _other} ->
-          {:ok, EgressPolicy.has_member_im_send_scope?(provider, conn)}
+           "organization member IM policy is currently unavailable; refusing to resolve #{provider}-member credential"}
       end
     else
-      {:ok, false}
+      {:ok, :not_applicable}
+    end
+  end
+
+  defp check_member_org_policy(_ref, _conn, _opts), do: {:ok, :not_applicable}
+
+  defp member_egress_proxy_required?(
+         %{provider: provider, alias: alias_name, value: value},
+         conn,
+         org_policy,
+         opts
+       )
+       when provider in ["feishu", "lark"] do
+    if opts[:for_command] == true and alias_name == "#{provider}-member" and value != "client_id" do
+      case org_policy do
+        {:team, %{disabled_personal_im_capabilities: [_ | _]}} ->
+          true
+
+        {:team, %{require_directory_email_match: true}} ->
+          true
+
+        _other ->
+          not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(opts[:group_id]) and
+            EgressPolicy.has_member_im_send_scope?(provider, conn)
+      end
+    else
+      false
     end
   end
 
   defp member_egress_proxy_required?(
          %{provider: "slack", value: value},
-         _binding,
          conn,
+         _org_policy,
          opts
        ) do
-    if opts[:for_command] == true and value != "client_id" and
-         EgressPolicy.has_member_im_send_scope?("slack", conn) do
-      {:ok, true}
-    else
-      {:ok, false}
-    end
+    opts[:for_command] == true and value != "client_id" and
+      not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(opts[:group_id]) and
+      EgressPolicy.has_member_im_send_scope?("slack", conn)
   end
 
-  defp member_egress_proxy_required?(_ref, _binding, _conn, _opts), do: {:ok, false}
+  defp member_egress_proxy_required?(_ref, _conn, _org_policy, _opts), do: false
 
   defp resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts) do
     owner = opts[:acting_for]
@@ -588,11 +713,14 @@ defmodule SalixAgent.OAuthCredentials do
   end
 
   defp check_owner(binding, opts) do
-    if not Keyword.has_key?(opts, :acting_for) or usable_by?(binding, opts[:acting_for]),
-      do: :ok,
-      else:
-        {:error,
-         "belongs to another person; the person this work is for connects their own account with oauth.request_authorization under another alias"}
+    if not Keyword.has_key?(opts, :acting_for) or
+         usable_by?(binding, opts[:acting_for], opts[:group_id],
+           acting_origin: opts[:acting_origin]
+         ),
+       do: :ok,
+       else:
+         {:error,
+          "belongs to another person; the person this work is for connects their own account with oauth.request_authorization under another alias"}
   end
 
   # Under the CFT organization's strict Swarm governance

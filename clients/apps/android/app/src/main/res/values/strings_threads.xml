@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="thread_replies">
+        <item quantity="other">%d 条回复</item>
+    </plurals>
+    <string name="thread_title">Thread</string>
+    <string name="thread_replying">正在回复…</string>
+    <string name="thread_waiting_for_you">等你处理</string>
+    <string name="thread_open">打开 Thread</string>
+    <string name="thread_mute">静音</string>
+    <string name="thread_unmute">取消静音</string>
+    <string name="thread_muted">已静音</string>
+    <string name="thread_mark_unread">标为未读</string>
+    <string name="thread_read">已读</string>
+    <string name="thread_unread">未读</string>
+    <string name="thread_reply_hint">回复…</string>
+    <string name="thread_send">发送</string>
+    <string name="thread_open_in_chat">在聊天中查看</string>
+    <string name="thread_load_failed">Thread 加载失败</string>
+    <string name="thread_not_found">这个 Thread 已不存在</string>
+    <string name="thread_send_failed">没有发出去，请再试一次</string>
+    <string name="thread_you">你</string>
+    <string name="inbox_tab_all">全部</string>
+    <string name="inbox_tab_tasks">任务</string>
+    <string name="inbox_tab_threads">Threads</string>
+    <string name="inbox_threads_failed">Thread 列表加载失败</string>
+    <string name="inbox_threads_empty">还没有 Thread</string>
+    <string name="inbox_threads_empty_detail">在 Router 聊天里回复的消息会出现在这里。</string>
+    <string name="inbox_threads_mark_all_read">全部 Thread 标为已读</string>
+    <string name="ds_router_show_thread_replies">在 Router 主聊天中显示 Thread 回复</string>
+    <string name="ds_router_threads">Thread</string>
+    <string name="ds_router_show_thread_replies_footer">关闭时，Thread 回复收在原消息下方，点开查看。</string>
+    <string name="inbox_thread_in">Thread 位于 %1$s</string>
+    <string name="inbox_collab_in">在 %1$s</string>
+    <string name="inbox_router">Router</string>
+    <string name="inbox_you">你</string>
+    <string name="inbox_someone">有人</string>
+    <string name="inbox_thread_pending">等你确认</string>
+</resources>

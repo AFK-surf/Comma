@@ -193,7 +193,9 @@ defmodule CommaWeb.OrganizationDriveTest do
 
     # The policy reaches the mount through the round's disclosure, as in a round.
     as = fn policy ->
-      Map.put(swarm, :tool_disclosure, %{"privacy_cft_policy" => policy})
+      swarm
+      |> Map.delete(:privacy_cft_policy)
+      |> Map.put(:tool_disclosure, %{"privacy_cft_policy" => policy})
     end
 
     internal = as.("internal")
@@ -706,6 +708,7 @@ defmodule CommaWeb.OrganizationDriveTest do
       group_id: group,
       acting: {:person, %{"principal_ref" => %{"subject_id" => user["id"]}}, nil}
     }
+    |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
   end
 
   defp insert_workspace!(kind, user, tool, tenant, extra) do
@@ -748,7 +751,10 @@ defmodule CommaWeb.OrganizationDriveTest do
     })
     |> Repo.insert!()
 
-    %{agent_id: Ids.new_agent_id(group), group_id: group}
+    SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+      agent_id: Ids.new_agent_id(group),
+      group_id: group
+    })
   end
 
   defp drive_file_url(group_id, path, expected_etag \\ nil) do

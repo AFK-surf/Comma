@@ -172,6 +172,8 @@ class DynamicUiSheet private constructor(
         "arrivesBy" to R.string.dynamic_ui_copy_arrives_by, "orderHeadline" to R.string.dynamic_ui_copy_order_headline,
         "offline" to R.string.dynamic_ui_copy_offline, "upNext" to R.string.dynamic_ui_copy_up_next,
         "partFailed" to R.string.dynamic_ui_copy_part_failed,
+        "diffRemoved" to R.string.dynamic_ui_copy_diff_removed,
+        "diffAdded" to R.string.dynamic_ui_copy_diff_added,
     ).mapValues { activity.getString(it.value) } + ("versus" to "VS")
 
     override fun onRemoved() {

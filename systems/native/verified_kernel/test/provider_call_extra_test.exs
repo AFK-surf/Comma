@@ -7,26 +7,14 @@ defmodule SalixVerifiedKernel.ProviderCallExtraTest do
   @model "google-ai-studio/gemini-4-hydrogen"
   @extra %{"google" => %{"thought_signature" => "sig-lookup"}}
 
-  defp complete(resp) do
-    {:ok, {:value, result}} =
-      SalixVerifiedKernel.invoke(:provider, :complete, {"chat", resp, @model, false})
+  defp complete(resp),
+    do: SalixVerifiedKernel.Provider.call(:complete, {"chat", resp, @model, false})
 
-    result
-  end
+  defp decode_stream(raw),
+    do: SalixVerifiedKernel.Provider.call(:decode_stream, {"chat", raw, @model})
 
-  defp decode_stream(raw) do
-    {:ok, {:value, result}} =
-      SalixVerifiedKernel.invoke(:provider, :decode_stream, {"chat", raw, @model})
-
-    result
-  end
-
-  defp wire(messages, model \\ @model) do
-    {:ok, {:value, wire}} =
-      SalixVerifiedKernel.invoke(:provider, :chat_messages, {messages, model})
-
-    wire
-  end
+  defp wire(messages, model \\ @model),
+    do: SalixVerifiedKernel.Provider.call(:chat_messages, {messages, model})
 
   # The assistant message the runtime stores from a provider result.
   defp stored({:assistant, text, calls, meta}),

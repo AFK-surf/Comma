@@ -16,11 +16,14 @@ export const grafanaAlertingContract = {
   receiverTitle: "comma-app-alerts",
 } as const;
 
+export type AlertNoDataState = "OK" | "NoData" | "Alerting";
+
 interface AlertRuleDefinition {
   readonly uid: string;
   readonly title: string;
   readonly domain: "可用性" | "容量";
   readonly policyId: string;
+  readonly noDataState: AlertNoDataState;
   readonly expression: string;
   readonly dashboardUid: string;
   readonly panelId: number;
@@ -37,7 +40,7 @@ export interface TerraformAlertRule {
   readonly name: string;
   readonly condition: string;
   readonly for: string;
-  readonly no_data_state: "OK";
+  readonly no_data_state: AlertNoDataState;
   readonly exec_err_state: "KeepLast";
   readonly is_paused: false;
   readonly labels: Readonly<Record<string, string>>;
@@ -77,6 +80,8 @@ const proactiveAcceptance: AlertRuleDefinition = {
   title: "[P2][STG][可用性] Proactive T/R 7 日接受率低于 20%",
   domain: "可用性",
   policyId: "comma_grafana:stg_proactive_tr_accept_rate",
+  // Traffic-gated rule: empty series when decided volume < 200 or no traffic.
+  noDataState: "OK",
   expression:
     businessAlertShadowContracts.proactiveTrAcceptance.breachExpression,
   dashboardUid: "comma-staging-comma-product",
@@ -94,6 +99,9 @@ const proactiveAcceptance: AlertRuleDefinition = {
     "7 日窗口内 accepted + dismissed + discarded >= 200 且 accepted / (accepted + dismissed + discarded) < 20%，条件连续成立 15 分钟。",
 };
 
+const eventArchiveLostSignal =
+  'sum by (workload) (increase(salix_analytics_event_archive_lost_total{namespace="comma",workload="comma"}[30m]))';
+
 // The IM ingress 5xx condition moved engines on 2026-08-12: it is now the
 // two-environment Cloud Monitoring policy `comma_alerting:im_ingress_5xx`
 // (k8s/comma/cloud-monitoring/policies/im-ingress-5xx.v1.json.tmpl). The shadow
@@ -105,6 +113,8 @@ const definitions: readonly AlertRuleDefinition[] = [
     title: "[P2][STG][可用性] LLM 最终请求错误率持续过高",
     domain: "可用性",
     policyId: "comma_grafana:stg_llm_logical_error",
+    // Traffic-gated rule: empty series when LLM request volume is absent.
+    noDataState: "OK",
     expression:
       businessAlertShadowContracts.llmLogicalRequestError.breachExpression,
     dashboardUid: "comma-staging-salix-runtime",
@@ -125,6 +135,8 @@ const definitions: readonly AlertRuleDefinition[] = [
     title: "[P2][STG][容量] LLM TTFT p95 持续过高",
     domain: "容量",
     policyId: "comma_grafana:stg_llm_ttft",
+    // Traffic-gated rule: empty series when TTFT sample volume is absent.
+    noDataState: "OK",
     expression: businessAlertShadowContracts.llmTtft.breachExpression,
     dashboardUid: "comma-staging-salix-runtime",
     panelId: 562,
@@ -144,6 +156,8 @@ const definitions: readonly AlertRuleDefinition[] = [
     title: "[P2][STG][可用性] 会议因运行时失联被判为记录不完整",
     domain: "可用性",
     policyId: "comma_grafana:stg_meeting_runtime_lost",
+    // Lazy failure counter: legitimately absent while healthy.
+    noDataState: "OK",
     expression:
       businessAlertShadowContracts.meetingRuntimeLost.breachExpression,
     dashboardUid: "comma-staging-salix-runtime",
@@ -164,6 +178,8 @@ const definitions: readonly AlertRuleDefinition[] = [
     title: "[P2][STG][可用性] 会议卡在非终态且没有时间锚点",
     domain: "可用性",
     policyId: "comma_grafana:stg_meeting_stuck_nonterminal",
+    // Lazy failure counter: legitimately absent while healthy.
+    noDataState: "OK",
     expression:
       businessAlertShadowContracts.meetingStuckNonterminal.breachExpression,
     dashboardUid: "comma-staging-salix-runtime",
@@ -184,6 +200,8 @@ const definitions: readonly AlertRuleDefinition[] = [
     title: "[P2][STG][可用性] 会议总结投递持续报错",
     domain: "可用性",
     policyId: "comma_grafana:stg_meeting_delivery_error",
+    // Lazy failure counter: legitimately absent while healthy.
+    noDataState: "OK",
     expression:
       businessAlertShadowContracts.meetingDeliveryError.breachExpression,
     dashboardUid: "comma-staging-salix-runtime",
@@ -199,6 +217,47 @@ const definitions: readonly AlertRuleDefinition[] = [
     criteria: "30 分钟内投递 error 结局非零，条件连续成立 15 分钟。",
   },
   proactiveAcceptance,
+  {
+    uid: "comma-stg-telemetry-scrape-liveness",
+    title: "[P2][STG][可用性] 应用指标抓取失活或无数据",
+    domain: "可用性",
+    policyId: "comma_grafana:stg_telemetry_scrape_liveness",
+    // Liveness probe: `up` is always emitted while scraping works; missing data is abnormal.
+    noDataState: "NoData",
+    expression: '1 - min by (workload) (up{namespace="comma",job="comma"})',
+    dashboardUid: "comma-staging-telemetry-pipeline",
+    panelId: 201,
+    summary: "Staging 应用指标抓取目标失活或连续无样本返回。",
+    impact:
+      "业务与运行时监控指标可能已失明，依赖惰性失败计数器的告警无法反映真实故障。",
+    evidence:
+      'PromQL `up{namespace="comma",job="comma"}` 返回 0 或连续 15 分钟无数据（NoData）。',
+    unknown: "尚未确认是应用 Pod 不可达、Managed Prometheus 抓取异常还是数据源故障。",
+    action:
+      "先看 Telemetry Pipeline 面板 201 与 202，确认应用目标与 Collector 抓取状态。",
+    criteria:
+      'up{namespace="comma",job="comma"} 最小值为 0 或无数据，条件连续成立 15 分钟。',
+  },
+  {
+    uid: "comma-stg-event-archive-lost",
+    title: "[P2][STG][可用性] 事件归档持续丢弃事件",
+    domain: "可用性",
+    policyId: "comma_grafana:stg_event_archive_lost",
+    // Lazy failure counter: legitimately absent while healthy.
+    noDataState: "OK",
+    expression: `((${eventArchiveLostSignal}) > 0) or on(workload) (0 * (${eventArchiveLostSignal}))`,
+    dashboardUid: "comma-staging-telemetry-pipeline",
+    panelId: 231,
+    summary: "Staging 的事件归档管线在 30 分钟窗口内出现事件丢失。",
+    impact:
+      "部分分析事件未能写入归档存储，后续回放或审计将缺少这些事件。",
+    evidence:
+      "salix_analytics_event_archive_lost_total 在 30 分钟内持续大于 0。",
+    unknown: "尚未确认丢弃原因属于表结构失配、写入失败还是背压溢流。",
+    action:
+      "先看 Telemetry Pipeline 面板 231，并检查应用日志中的 event_archive 写入与接收方告警。",
+    criteria: "30 分钟内事件归档丢失计数非零，条件连续成立 15 分钟。",
+  },
 ];
 
 export const businessAlertRules: readonly TerraformAlertRule[] =
@@ -253,9 +312,13 @@ export function validateTerraformAlertingProjection(): readonly string[] {
     }
   }
 
-  if (businessAlertRules.length !== 6) {
-    errors.push("exactly six staging business alert rules are required");
+  if (businessAlertRules.length !== 8) {
+    errors.push("exactly eight staging business alert rules are required");
   }
+
+  const declaredByUid = new Map(
+    definitions.map((definition) => [definition.uid, definition]),
+  );
 
   for (const rule of businessAlertRules) {
     if (names.has(rule.uid)) {
@@ -277,9 +340,11 @@ export function validateTerraformAlertingProjection(): readonly string[] {
         `${rule.uid}: routing labels must be team=comma, source=grafana, environment=staging`,
       );
     }
+    const declared = declaredByUid.get(rule.uid);
     if (
+      declared === undefined ||
       rule.for !== "15m" ||
-      rule.no_data_state !== "OK" ||
+      rule.no_data_state !== declared.noDataState ||
       rule.exec_err_state !== "KeepLast" ||
       rule.is_paused
     ) {
@@ -287,6 +352,17 @@ export function validateTerraformAlertingProjection(): readonly string[] {
     }
     if (JSON.stringify(rule).includes("production")) {
       errors.push(`${rule.uid}: production is outside this rollout`);
+    }
+  }
+
+  for (const rule of terraformAlertingProjection.production_rules) {
+    if (
+      rule.for !== "15m" ||
+      rule.no_data_state !== proactiveAcceptance.noDataState ||
+      rule.exec_err_state !== "KeepLast" ||
+      rule.is_paused
+    ) {
+      errors.push(`${rule.uid}: active rollout lifecycle contract drift`);
     }
   }
 
@@ -304,7 +380,7 @@ function buildAlertRule(
     name: definition.title,
     condition: "C",
     for: "15m",
-    no_data_state: "OK",
+    no_data_state: definition.noDataState,
     exec_err_state: "KeepLast",
     is_paused: false,
     labels: {

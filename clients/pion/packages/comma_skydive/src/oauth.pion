@@ -53,6 +53,7 @@ pub struct PkceChallenge {
 pub struct OAuthTokens {
   pub access_token : String
   pub refresh_token : String
+  pub sub : String
   pub account_id : String
   pub email : String
   pub expires_at_ms : Int64
@@ -62,6 +63,7 @@ pub fn OAuthTokens::empty() -> OAuthTokens {
   OAuthTokens::{
     access_token: "",
     refresh_token: "",
+    sub: "",
     account_id: "",
     email: "",
     expires_at_ms: 0L,
@@ -321,6 +323,18 @@ pub fn jwt_exp_ms(jwt : String) -> Option[Int64] {
   }
 }
 
+pub fn jwt_subject(jwt : String) -> String {
+  match jwt_payload_json(jwt) {
+    Some(p) => json_opt_non_empty(p, "sub").unwrap_or("")
+    None => ""
+  }
+}
+
+fn token_subject(access : String, id_token : Option[String]) -> String {
+  let sub = jwt_subject(access)
+  if sub != "" { sub } else { jwt_subject(id_token.unwrap_or("")) }
+}
+
 /// Extracts `email` claim from JWT payload (top-level or `https://api.openai.com/profile.email`).
 pub fn jwt_email(jwt : String) -> Option[String] {
   let p = match jwt_payload_json(jwt) {
@@ -464,10 +478,11 @@ pub fn parse_token_response(
     Some(exp) => exp
     None => now_ms + (if expires_in_s > 0L { expires_in_s * 1000L } else { 3600000L })
   }
-  let account_id = extract_account_id(access, id_token)
-  let email = extract_email(access, id_token)
+  let account_id = json_opt_non_empty(body, "account_id").unwrap_or(extract_account_id(access, id_token))
+  let email = json_opt_non_empty(body, "email").unwrap_or(extract_email(access, id_token))
   Ok(OAuthTokens::{
     access_token: access,
+    sub: token_subject(access, id_token),
     refresh_token: refresh,
     account_id,
     email,
@@ -528,6 +543,7 @@ pub fn parse_isolated_auth_json(raw_json : String) -> Result[OAuthTokens, String
   }
   Ok(OAuthTokens::{
     access_token: access,
+    sub: token_subject(access, id_token),
     refresh_token: refresh,
     account_id,
     email,

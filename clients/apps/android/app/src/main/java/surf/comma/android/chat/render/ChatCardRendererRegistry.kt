@@ -29,6 +29,12 @@ internal interface ChatCardRenderer {
     /** [cardWidthDp] 是卡片自己的宽度，也就是行宽减掉 [CARD_SIDE_INSET_DP]。 */
     fun bodyHeightDp(message: ChatMessage, cardWidthDp: Float): Float
 
+    /**
+     * Empty space at the bottom of the card's body that is part of its touch target. It counts toward the gap to the
+     * next row, as a bubble's tail does, so the next row does not add its full gap below it.
+     */
+    fun bottomSlackDp(): Float = 0f
+
     fun create(context: Context): View
     fun bind(view: View, item: PreparedChatMessage)
     fun release(view: View) = Unit
@@ -60,6 +66,8 @@ internal object ChatCardRendererRegistry {
     private const val SUGGESTIONS_VIEW_TYPE = 115
     private const val DYNAMIC_UI_VIEW_TYPE = 116
     private const val TASK_LIST_VIEW_TYPE = 117
+    private const val THREAD_REPLIES_VIEW_TYPE = 118
+    private const val THREAD_DIVIDER_VIEW_TYPE = 119
     private val renderers: List<ChatCardRenderer> = listOf(
         surf.comma.android.settings.devices.DeviceSetupOfferCardRenderer(111),
         PhotoCardRenderer(TimelineBlockKinds.PHOTO_GRID, PHOTO_VIEW_TYPE),
@@ -74,6 +82,8 @@ internal object ChatCardRendererRegistry {
         surf.comma.android.miniapps.MiniAppCardRenderer(MINI_APP_VIEW_TYPE),
         surf.comma.android.chat.live.ChatSuggestionsRenderer(SUGGESTIONS_VIEW_TYPE),
         surf.comma.android.dynamicui.DynamicUiCardRenderer(DYNAMIC_UI_VIEW_TYPE),
+        surf.comma.android.chat.live.ThreadRepliesRenderer(THREAD_REPLIES_VIEW_TYPE),
+        surf.comma.android.chat.live.ThreadDividerRenderer(THREAD_DIVIDER_VIEW_TYPE),
     )
 
     fun forKind(kind: String?): ChatCardRenderer? =

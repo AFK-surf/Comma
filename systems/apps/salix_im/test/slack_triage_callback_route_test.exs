@@ -264,18 +264,15 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
       do: {:ok, %{project_id: "slack-mention-project", agent_id: "agent-1"}}
   end
 
-  test "a direct mention in a watched internal channel carries the channel's own knowledge",
+  test "a direct mention in a watched internal channel carries the project's unified knowledge",
        %{connect: connect} do
-    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
     previous = SystemsRuntime.get_env(:salix_im, :group_triage_scope)
     SystemsRuntime.put_env(:salix_im, :group_triage_scope, MentionScope)
 
     on_exit(fn ->
       restore_env(:salix_im, :group_triage_scope, previous)
 
-      Repo.query!(
-        "DELETE FROM triage_channel_context_entries WHERE project_id = 'slack-mention-project'"
-      )
+      Repo.query!("DELETE FROM triage_context_entries WHERE project_id = 'slack-mention-project'")
     end)
 
     channel = connect["approved_channel_id"]
@@ -299,7 +296,7 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
         t0
       )
 
-    {:ok, chat} =
+    {:ok, _chat} =
       SalixStore.SlackGroupTriage.add_or_enable_chat(
         Map.merge(scope, Map.merge(project, %{chat_id: channel, chat_name: "triage"})),
         t0
@@ -328,13 +325,7 @@ defmodule SalixIM.SlackTriageCallbackRouteTest do
               }
             ]
           }
-        ],
-        channel:
-          Map.merge(Map.take(scope, [:tenant_id, :provider, :connect_id]), %{
-            chat_id: channel,
-            channel_key: "slack:" <> channel,
-            authority_generation: chat.authority_generation
-          })
+        ]
       )
 
     envelope =

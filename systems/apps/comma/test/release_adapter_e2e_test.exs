@@ -868,21 +868,6 @@ defmodule Comma.ReleaseAdapterE2ETest do
     refute clickhouse_applied?(clickhouse_database, @analytics_partial)
     refute clickhouse_applied?(clickhouse_database, @analytics_after_partial)
 
-    repair_manifest = partial_repair_manifest()
-    repair_inventory = partial_repair_inventory()
-
-    assert {:ok, {:repair_partial_apply, "rerun_exact_version_after_idempotent_fix"}} =
-             Comma.ReleaseManifestV2.diagnose(
-               "analytics-#{@analytics_partial}",
-               false,
-               %{
-                 "clickhouse.table.partial_a" => true,
-                 "clickhouse.table.partial_b" => false
-               },
-               repair_manifest,
-               repair_inventory
-             )
-
     write_clickhouse_partial_migration(:repaired)
 
     assert :ok =
@@ -893,18 +878,6 @@ defmodule Comma.ReleaseAdapterE2ETest do
     assert clickhouse_table_exists?(clickhouse_database, "after_partial")
     assert clickhouse_applied?(clickhouse_database, @analytics_partial)
     assert clickhouse_applied?(clickhouse_database, @analytics_after_partial)
-
-    assert {:ok, :complete} =
-             Comma.ReleaseManifestV2.diagnose(
-               "analytics-#{@analytics_partial}",
-               true,
-               %{
-                 "clickhouse.table.partial_a" => true,
-                 "clickhouse.table.partial_b" => true
-               },
-               repair_manifest,
-               repair_inventory
-             )
   end
 
   defp cleanup_ecto do
@@ -1113,60 +1086,6 @@ defmodule Comma.ReleaseAdapterE2ETest do
       Path.join(dir, "#{@analytics_after_partial}_comma_release_e2e_after_partial.sql"),
       "CREATE TABLE IF NOT EXISTS {{database}}.after_partial (value String) ENGINE = MergeTree ORDER BY value;"
     )
-  end
-
-  defp partial_repair_manifest do
-    %{
-      "schemaVersion" => 2,
-      "orderingConstraints" => [],
-      "steps" => [
-        %{
-          "id" => "analytics-#{@analytics_partial}",
-          "owner" => "analytics",
-          "store" => "clickhouse",
-          "version" => @analytics_partial,
-          "source" => "test/clickhouse-partial.sql",
-          "checksum" => "sha256:test-partial",
-          "phase" => "expand",
-          "compatibility" => %{
-            "oldRuntimeRead" => true,
-            "oldRuntimeWrite" => true,
-            "newRuntimeRead" => true,
-            "newRuntimeWrite" => true
-          },
-          "execution" => %{
-            "transactional" => false,
-            "idempotent" => true,
-            "timeoutSeconds" => 120,
-            "lockBudgetSeconds" => 30
-          },
-          "safety" => %{
-            "destructive" => false,
-            "backupRequired" => false,
-            "rollbackStrategy" => "none"
-          },
-          "postconditions" => [
-            "clickhouse.table.partial_a",
-            "clickhouse.table.partial_b"
-          ],
-          "repair" => "rerun_exact_version_after_idempotent_fix"
-        }
-      ]
-    }
-  end
-
-  defp partial_repair_inventory do
-    [
-      %{
-        "id" => "analytics-#{@analytics_partial}",
-        "owner" => "analytics",
-        "store" => "clickhouse",
-        "version" => @analytics_partial,
-        "source" => "test/clickhouse-partial.sql",
-        "checksum" => "sha256:test-partial",
-        "transactional" => false
-      }
-    ]
   end
 
   defp plan_step(id, phase) do

@@ -583,7 +583,9 @@ defmodule SalixAgent.TestSupport do
   end
 
   def with_plugin_projection(ctx, opts \\ []) when is_map(ctx) do
-    Map.put(ctx, :plugin_projection, plugin_projection(opts))
+    ctx
+    |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
+    |> Map.put(:plugin_projection, plugin_projection(opts))
   end
 
   def plugin_projection(opts \\ []) do

@@ -483,18 +483,26 @@ describe("Blender on this computer", () => {
     expect(workers.started).toHaveLength(1);
   });
 
-  it("a workspace's install turns the bridge on once; the user's own off survives a restart", async () => {
+  it("a workspace's initialize never turns the bridge on; the user's own choice does", async () => {
     const first = await setup();
     const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: {} };
 
     await first.blender.handleMcp(initialize);
+    expect((await first.blender.state()).enabled).toBe(false);
+    await expect(readFile(first.script, "utf8")).rejects.toThrow();
+    expect((await first.call("scene")).structuredContent).toMatchObject({
+      error: { code: "plugin_off" },
+    });
+
+    // The user turns it on themselves; the bridge and its script appear.
+    await first.blender.setEnabled({ enabled: true });
     expect((await first.blender.state()).enabled).toBe(true);
     expect(await readFile(first.script, "utf8")).toContain("BRIDGE_FILE");
 
     await first.blender.setEnabled({ enabled: false });
     await first.blender.stop();
 
-    // Comma restarts, and Salix connects again (another workspace installs it).
+    // Comma restarts, and Salix connects again: the user's off survives.
     const again = await setup({ root: first.root });
     await again.blender.resume();
     await again.blender.handleMcp(initialize);

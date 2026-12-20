@@ -1,61 +1,28 @@
 defmodule SalixStore.TriageProductRuntime do
   @moduledoc """
   PostgreSQL store for shared project context entries
-  (`triage_context_entries`) and dedicated channel-scoped entries
-  (`triage_channel_context_entries`) used by group triage
+  (`triage_context_entries`) and read-only fallback over legacy
+  channel-scoped entries (`triage_channel_context_entries`) used by group triage
   (`SalixIM.GroupTriage.Knowledge`) and project Knowledge.
   """
 
-  alias SalixStore.{Crypto, Repo}
+  alias SalixStore.{Crypto, Repo, TriageContextQuery}
 
-  @channel_context_table_marker "channel_context_table_v1"
-  @ctx_cols "entry_id, kind, state, payload, next_check_at, resolved_at, extract(epoch FROM inserted_at) * 1000, extract(epoch FROM updated_at) * 1000"
-  @raw_cols "entry_id, kind, state, payload, next_check_at, resolved_at, inserted_at, updated_at"
   @max_recent 100
   @max_group_triage_candidates 3
   @max_context_subject_chars 160
   @max_context_value_chars 2_000
+  @max_resolution_note_chars 500
+  @resolve_reasons ~w(evidenced_completion obsolete cancelled follow_up_expired)
+  @retired_watermark_page_size 200
   @max_seconds_epoch 10_000_000_000
   @max_millis_epoch 100_000_000_000_000
   @max_micros_epoch 100_000_000_000_000_000
 
-  @doc "Whether dedicated-table channel writes are permitted by `channel_context_table_v1`."
-  @spec channel_context_writes_enabled?() :: boolean()
-  def channel_context_writes_enabled? do
-    channel_marker_ok?(query_channel_marker(""))
-  rescue
-    _ -> false
-  catch
-    _, _ -> false
-  end
-
-  defp query_channel_marker(lock_sql),
-    do:
-      Repo.query("SELECT evidence FROM salix_cutover_markers WHERE name = $1#{lock_sql}", [
-        @channel_context_table_marker
-      ])
-
-  defp channel_marker_ok?({:ok, %{rows: [[%{} = ev]]}}) do
-    ev["phase"] == "complete" and ev["failed"] === 0 and ev["backfill_complete"] === true and
-      ev["families_completed"] == ["lark_suite", "slack"] and
-      Map.get(ev, "manual_pause", false) === false and
-      Map.get(ev, "requires_rescan", false) === false
-  end
-
-  defp channel_marker_ok?(_), do: false
-
-  defp lock_channel_write_marker_for_share! do
-    case query_channel_marker(" FOR SHARE") do
-      {:error, _} -> {:error, :unavailable}
-      res -> if channel_marker_ok?(res), do: :ok, else: {:error, :channel_writes_disabled}
-    end
-  end
-
   @doc """
-  Records durable `project_fact` and `decision` context candidates learned by
-  group triage (`SalixIM.GroupTriage`) or `knowledge.record` into
-  `triage_context_entries` (non-channel) or `triage_channel_context_entries`
-  (when `channel:` is supplied).
+  Records durable `project_fact`, `decision`, and `follow_up` context candidates
+  learned by group triage (`SalixIM.GroupTriage`) or `knowledge.record` into
+  `triage_context_entries`.
 
   Only what takes effect is kept: `inferred` / `unattributed` candidates return
   `not_retained` before any duplicate or reinforcement check; `explicit`
@@ -65,43 +32,35 @@ defmodule SalixStore.TriageProductRuntime do
   original provenance); conflicting `explicit` values atomically supersede
   (`proposed` -> `superseded` -> `active`) only when both the active entry and
   incoming candidate carry complete verified explicit timestamps and the
-  incoming timestamp is strictly newer; when `channel` is `nil`, passing
-  `supersedes_entry_id` also atomically supersedes an active `project`-scoped
-  `project_fact` / `decision` entry in the same `project_id` across subjects or
-  kinds (and unlocks legacy unwatermarked rows) while enforcing strict verified
-  watermark monotonicity; all other conflicts (missing/out-of-scope target,
+  incoming timestamp is strictly newer; passing `supersedes_entry_id` also
+  atomically supersedes an active `project`-scoped `project_fact` / `decision` /
+  `follow_up` entry in the same `project_id` across subjects or kinds (and
+  unlocks legacy unwatermarked rows) while enforcing strict verified watermark
+  monotonicity;
+  all other conflicts (missing/out-of-scope target,
   missing/incomplete/older/same-timestamp) and replays of superseded/resolved
   entries return `stale_ignored`.
   """
   @spec record_group_triage_context(String.t(), String.t(), String.t(), [map()], keyword()) ::
-          {:ok, map()}
-          | {:error, :invalid | :authority_stale | :channel_writes_disabled | :unavailable}
+          {:ok, map()} | {:error, :invalid | :unavailable}
   def record_group_triage_context(project_id, agent_id, batch_id, candidates, opts \\ [])
 
   def record_group_triage_context(project_id, agent_id, batch_id, candidates, opts)
       when is_binary(project_id) and is_binary(agent_id) and is_binary(batch_id) and
              is_list(candidates) and is_list(opts) do
-    channel = Keyword.get(opts, :channel)
-
     cond do
-      Keyword.keys(opts) -- [:channel] != [] ->
+      opts != [] ->
         {:error, :invalid}
 
       not (nonempty?(project_id) and nonempty?(agent_id) and nonempty?(batch_id)) ->
-        {:error, :invalid}
-
-      not valid_channel_opt?(channel) ->
         {:error, :invalid}
 
       candidates == [] ->
         {:ok, %{"candidate_count" => 0, "active_count" => 0, "entries" => []}}
 
       length(candidates) > @max_group_triage_candidates or
-          not Enum.all?(candidates, &valid_group_triage_candidate?(&1, channel)) ->
+          not Enum.all?(candidates, &valid_group_triage_candidate?/1) ->
         {:error, :invalid}
-
-      is_map(channel) and not channel_context_writes_enabled?() ->
-        {:error, :channel_writes_disabled}
 
       true ->
         obligation_id = "group-triage:" <> batch_id
@@ -110,53 +69,27 @@ defmodule SalixStore.TriageProductRuntime do
           candidates
           |> Enum.with_index()
           |> Enum.map(fn {candidate, idx} ->
-            prepare_context_candidate(project_id, candidate, idx, channel)
+            prepare_context_candidate(project_id, candidate, idx)
           end)
 
         Repo.transaction(fn ->
-          min_evidence_at_ms =
-            case channel do
-              nil ->
-                nil
-
-              %{} = ch ->
-                with :ok <- lock_channel_write_marker_for_share!(),
-                     {:ok, min_ms} <- verify_channel_write_authority!(project_id, ch) do
-                  min_ms
-                else
-                  {:error, reason} -> Repo.rollback(reason)
-                end
-            end
-
           # Acquire transaction-scoped advisory locks in a global deterministic
           # order (including cross-subject/kind supersede targets) so concurrent
           # inserts and corrections serialize without deadlocks under PostgreSQL
           # READ COMMITTED.
-          target_subjects =
-            if is_nil(channel),
-              do: lookup_supersede_lock_subjects!(project_id, prepared),
-              else: []
+          target_subjects = lookup_supersede_lock_subjects!(project_id, prepared)
 
           (Enum.map(prepared, &{&1.kind, &1.subject_key}) ++ target_subjects)
           |> Enum.uniq()
           |> Enum.sort()
           |> Enum.each(fn {kind, subject_key} ->
-            lock_subject_xact!(project_id, kind, subject_key, channel)
+            lock_subject_xact!(project_id, kind, subject_key)
           end)
 
           entries =
             prepared
             |> Enum.map(fn item ->
-              res =
-                apply_context_candidate(
-                  project_id,
-                  agent_id,
-                  obligation_id,
-                  item,
-                  channel,
-                  min_evidence_at_ms
-                )
-
+              res = apply_context_candidate(project_id, agent_id, obligation_id, item)
               {item.idx, res}
             end)
             |> Enum.sort_by(&elem(&1, 0))
@@ -170,8 +103,6 @@ defmodule SalixStore.TriageProductRuntime do
         end)
         |> case do
           {:ok, summary} -> {:ok, summary}
-          {:error, :channel_writes_disabled} -> {:error, :channel_writes_disabled}
-          {:error, :authority_stale} -> {:error, :authority_stale}
           {:error, _reason} -> {:error, :unavailable}
         end
     end
@@ -183,6 +114,99 @@ defmodule SalixStore.TriageProductRuntime do
 
   def record_group_triage_context(_project_id, _agent_id, _batch_id, _candidates, _opts),
     do: {:error, :invalid}
+
+  @doc "Marks an active `project`-scoped context entry as `resolved` (idempotent on resolved/superseded)."
+  @spec resolve_project_context(String.t(), String.t(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, :invalid | :not_found | :unavailable}
+  def resolve_project_context(project_id, agent_id, entry_id, opts \\ [])
+
+  def resolve_project_context(pid, aid, eid, opts)
+      when is_binary(pid) and is_binary(aid) and is_binary(eid) and is_list(opts) do
+    reason = Keyword.get(opts, :reason, "evidenced_completion")
+    raw_note = Keyword.get(opts, :note)
+
+    with true <- Keyword.keys(opts) -- [:reason, :note] == [],
+         true <- nonempty?(pid) and nonempty?(aid) and nonempty?(eid) and byte_size(eid) <= 256,
+         true <- reason in @resolve_reasons,
+         {:ok, note} <- normalize_resolution_note(raw_note) do
+      case Repo.transaction(fn -> do_resolve_project_context!(pid, aid, eid, reason, note) end) do
+        {:ok, result} -> {:ok, result}
+        {:error, :invalid} -> {:error, :invalid}
+        {:error, :not_found} -> {:error, :not_found}
+        {:error, _reason} -> {:error, :unavailable}
+      end
+    else
+      _ -> {:error, :invalid}
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  def resolve_project_context(_pid, _aid, _eid, _opts), do: {:error, :invalid}
+
+  defp normalize_resolution_note(nil), do: {:ok, nil}
+
+  defp normalize_resolution_note(note) when is_binary(note) do
+    case String.trim(note) do
+      "" -> {:ok, nil}
+      t -> if String.length(t) <= @max_resolution_note_chars, do: {:ok, t}, else: :error
+    end
+  end
+
+  defp normalize_resolution_note(_), do: :error
+
+  defp do_resolve_project_context!(pid, aid, eid, reason, note) do
+    q1 =
+      "SELECT kind, subject_key FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND kind IN ('project_fact', 'decision', 'follow_up') AND payload->>'knowledge_scope' = 'project'"
+
+    q2 =
+      "SELECT state, payload, superseded_by FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 FOR UPDATE"
+
+    with {:ok, %{rows: [[kind, sk]]}} <- Repo.query(q1, [pid, eid]),
+         :ok <-
+           if(reason == "follow_up_expired" and kind != "follow_up", do: :invalid, else: :ok),
+         :ok <- lock_subject_xact!(pid, kind, sk),
+         {:ok, %{rows: [[state, payload, sup_by]]}} <- Repo.query(q2, [pid, eid]) do
+      case state do
+        "active" ->
+          now = SystemsClock.utc_now()
+          next = Map.merge(payload, %{"resolved_reason" => reason, "resolved_by_agent_id" => aid})
+          next = if note, do: Map.put(next, "resolution_note", note), else: next
+
+          Repo.query!(
+            "UPDATE triage_context_entries SET state = 'resolved', resolved_at = $3, updated_at = $3, payload = $4 WHERE project_id = $1 AND entry_id = $2 AND state = 'active'",
+            [pid, eid, now, next]
+          )
+
+          %{
+            "entry_id" => eid,
+            "state" => "resolved",
+            "disposition" => "resolved",
+            "resolved_reason" => reason
+          }
+
+        "resolved" ->
+          %{"entry_id" => eid, "state" => "resolved", "disposition" => "already_resolved"}
+
+        "superseded" ->
+          %{
+            "entry_id" => eid,
+            "state" => "superseded",
+            "disposition" => "already_superseded",
+            "superseded_by" => sup_by
+          }
+
+        _ ->
+          Repo.rollback(:not_found)
+      end
+    else
+      :invalid -> Repo.rollback(:invalid)
+      {:ok, %{rows: []}} -> Repo.rollback(:not_found)
+      {:error, _} -> Repo.rollback(:unavailable)
+    end
+  end
 
   @doc "Returns bounded context entries for one project."
   @spec list_context(String.t(), keyword()) ::
@@ -240,11 +264,14 @@ defmodule SalixStore.TriageProductRuntime do
     kinds = Keyword.get(opts, :kinds)
     knowledge_scopes = Keyword.get(opts, :knowledge_scopes)
     channel = Keyword.get(opts, :channel)
+    due_before = Keyword.get(opts, :due_before)
 
-    if Keyword.keys(opts) -- [:limit, :query, :entry_ids, :kinds, :knowledge_scopes, :channel] ==
-         [] and
+    if Keyword.keys(opts) --
+         [:limit, :query, :entry_ids, :kinds, :knowledge_scopes, :channel, :due_before] == [] and
          nonempty?(project_id) and
          valid_channel_opt?(channel) and
+         (is_nil(due_before) or
+            (match?(%DateTime{}, due_before) and is_nil(channel) and entry_ids == [])) and
          is_list(entry_ids) and length(entry_ids) <= 20 and
          Enum.all?(entry_ids, &(nonempty?(&1) and byte_size(&1) <= 256)) and
          valid_context_filter?(kinds, ~w(project_fact decision follow_up)) and
@@ -279,7 +306,8 @@ defmodule SalixStore.TriageProductRuntime do
                    query,
                    kinds,
                    knowledge_scopes,
-                   nil
+                   nil,
+                   due_before
                  ) do
             {:ok, (pinned ++ relevant) |> Enum.uniq_by(& &1.entry_id) |> Enum.take(limit)}
           end
@@ -310,49 +338,6 @@ defmodule SalixStore.TriageProductRuntime do
 
   defp valid_channel_opt?(_other), do: false
 
-  defp channel_tables("slack"), do: {"slack_group_triage_sources", "slack_group_triage_chats"}
-  defp channel_tables(_provider), do: {"lark_suite_triage_sources", "lark_suite_triage_chats"}
-
-  # High-frequency runtime commit guard: does NOT take the admin advisory lock.
-  # Locks strictly top-down: sources FOR SHARE -> chats FOR SHARE.
-  defp verify_channel_write_authority!(project_id, channel) do
-    {sources_table, chats_table} = channel_tables(channel.provider)
-
-    with {:ok, %{rows: [[true, nil]]}} <-
-           Repo.query(
-             """
-             SELECT enabled, retired_at
-             FROM #{sources_table}
-             WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3
-             FOR SHARE
-             """,
-             [channel.tenant_id, channel.provider, channel.connect_id]
-           ),
-         {:ok, %{rows: [[true, ^project_id, gen, min_ms]]}}
-         when is_integer(gen) and gen > 0 and gen == channel.authority_generation and
-                is_integer(min_ms) <-
-           Repo.query(
-             """
-             SELECT enabled, knowledge_project_id, authority_generation, min_evidence_at_ms
-             FROM #{chats_table}
-             WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
-             FOR SHARE
-             """,
-             [channel.tenant_id, channel.provider, channel.connect_id, channel.chat_id]
-           ) do
-      {:ok, min_ms}
-    else
-      {:error, _reason} -> {:error, :unavailable}
-      _stale -> {:error, :authority_stale}
-    end
-  end
-
-  defp channel_key_parts(ch),
-    do: [ch.tenant_id, ch.provider, ch.connect_id, ch.chat_id, "#{ch.authority_generation}"]
-
-  defp ch_scope(ch, pid),
-    do: [ch.tenant_id, pid, ch.provider, ch.connect_id, ch.chat_id, ch.authority_generation]
-
   defp read_channel_active_context(pid, lim, nil, [], k, s, ch),
     do: run_ctx_query(active_context_query(pid, lim, k, s, ch))
 
@@ -360,7 +345,7 @@ defmodule SalixStore.TriageProductRuntime do
     do: run_ctx_query(combined_active_context_query(pid, lim, ids, k, s, ch), lim)
 
   defp read_channel_active_context(pid, lim, query, ids, k, s, ch) do
-    with {:ok, terms} <- query_terms(query) do
+    with {:ok, terms} <- TriageContextQuery.query_terms(query) do
       cond do
         terms == [] and ids == [] ->
           {:ok, []}
@@ -395,19 +380,14 @@ defmodule SalixStore.TriageProductRuntime do
            "value" => value,
            "confidence" => confidence,
            "source_refs" => source_refs
-         } = candidate,
-         channel
+         } = candidate
        )
-       when kind in ["project_fact", "decision"] and confidence in ["explicit", "inferred"] and
+       when kind in ["project_fact", "decision", "follow_up"] and
+              confidence in ["explicit", "inferred"] and
               is_binary(subject) and is_binary(value) and is_list(source_refs) and
               source_refs != [] do
     trimmed_subject = String.trim(subject)
     trimmed_value = String.trim(value)
-
-    allowed_scopes =
-      if is_nil(channel),
-        do: [nil, "project", "unattributed"],
-        else: [nil, "channel", "project", "unattributed"]
 
     trimmed_subject != "" and
       String.length(trimmed_subject) <= @max_context_subject_chars and
@@ -417,68 +397,80 @@ defmodule SalixStore.TriageProductRuntime do
       length(source_refs) == length(Enum.uniq(source_refs)) and
       Enum.all?(source_refs, &(is_binary(&1) and nonempty?(&1) and byte_size(&1) <= 512)) and
       valid_source_attribution?(candidate["source_attribution"], source_refs) and
-      valid_supersedes_entry_id?(candidate["supersedes_entry_id"], channel) and
-      candidate["knowledge_scope"] in allowed_scopes
+      valid_supersedes_entry_id?(candidate["supersedes_entry_id"]) and
+      valid_follow_up_fields?(kind, candidate) and
+      candidate["knowledge_scope"] in [nil, "project", "unattributed"]
   end
 
-  defp valid_group_triage_candidate?(_candidate, _channel), do: false
+  defp valid_group_triage_candidate?(_candidate), do: false
 
-  defp valid_supersedes_entry_id?(nil, _channel), do: true
+  defp valid_follow_up_fields?("follow_up", candidate) do
+    match?({:ok, %DateTime{}}, parse_next_check_at(candidate["next_check_at"])) and
+      candidate["follow_up_basis"] in [nil, "unconfirmed", "reminder_confirmed", "agent_owned"]
+  end
 
-  defp valid_supersedes_entry_id?(id, nil) when is_binary(id),
+  defp valid_follow_up_fields?(_kind, candidate),
+    do: is_nil(candidate["next_check_at"]) and is_nil(candidate["follow_up_basis"])
+
+  defp parse_next_check_at(%DateTime{} = dt) do
+    ms = DateTime.to_unix(dt, :millisecond)
+
+    if ms >= 0 and ms < @max_millis_epoch,
+      do: DateTime.from_unix(div(ms, 1000), :second),
+      else: :error
+  end
+
+  defp parse_next_check_at(raw) when is_binary(raw) do
+    case DateTime.from_iso8601(String.trim(raw)) do
+      {:ok, dt, _offset} -> parse_next_check_at(dt)
+      _ -> :error
+    end
+  end
+
+  defp parse_next_check_at(ms) when is_integer(ms) and ms >= 0 and ms < @max_millis_epoch,
+    do: DateTime.from_unix(div(ms, 1000), :second)
+
+  defp parse_next_check_at(_), do: :error
+
+  defp valid_supersedes_entry_id?(nil), do: true
+
+  defp valid_supersedes_entry_id?(id) when is_binary(id),
     do: nonempty?(id) and byte_size(id) <= 256
 
-  defp valid_supersedes_entry_id?(_other, _channel), do: false
+  defp valid_supersedes_entry_id?(_other), do: false
 
-  defp prepare_context_candidate(project_id, candidate, idx, channel) do
+  defp prepare_context_candidate(project_id, candidate, idx) do
+    kind = candidate["kind"]
+
+    next_check_at =
+      if kind == "follow_up", do: elem(parse_next_check_at(candidate["next_check_at"]), 1)
+
+    follow_up_basis =
+      if kind == "follow_up", do: candidate["follow_up_basis"] || "agent_owned"
+
+    scope = if candidate["knowledge_scope"] == "unattributed", do: "unattributed", else: "project"
+
     normalized =
-      cond do
-        candidate["knowledge_scope"] == "unattributed" ->
-          candidate
-          |> Map.take(~w(kind subject value confidence source_refs source_attribution))
-          |> Map.put("knowledge_scope", "unattributed")
-          |> Map.put("scope_owner", %{"kind" => "unattributed", "id" => project_id})
+      candidate
+      |> Map.take(~w(kind subject value confidence source_refs source_attribution))
+      |> then(
+        &if(kind == "follow_up",
+          do: Map.put(&1, "follow_up_basis", follow_up_basis),
+          else: &1
+        )
+      )
+      |> Map.put("knowledge_scope", scope)
+      |> Map.put("scope_owner", %{"kind" => scope, "id" => project_id})
 
-        is_map(channel) ->
-          candidate
-          |> Map.take(~w(kind subject value confidence source_refs source_attribution))
-          |> Map.put("knowledge_scope", "channel")
-          |> Map.put("visibility", "channel")
-          |> Map.put("channel_key", channel.channel_key)
-          |> Map.put("channel_id", channel.chat_id)
-          |> Map.put("connect_id", channel.connect_id)
-          |> Map.put("authority_generation", channel.authority_generation)
-          |> Map.put("scope_owner", %{"kind" => "channel", "id" => channel.channel_key})
-
-        true ->
-          candidate
-          |> Map.take(~w(kind subject value confidence source_refs source_attribution))
-          |> Map.put("knowledge_scope", "project")
-          |> Map.put("scope_owner", %{"kind" => "project", "id" => project_id})
-      end
-
-    kind = normalized["kind"]
     subject = String.trim(normalized["subject"])
     value = String.trim(normalized["value"])
     source_refs = normalized["source_refs"] |> Enum.uniq() |> Enum.sort()
 
-    subject_identity =
-      if normalized["knowledge_scope"] do
-        [
-          normalized["knowledge_scope"],
-          get_in(normalized, ["scope_owner", "id"]) || "",
-          String.downcase(subject)
-        ]
-      else
-        [String.downcase(subject)]
-      end
-
-    ch_entry? = is_map(channel) and normalized["knowledge_scope"] == "channel"
-
-    subject_identity =
-      if ch_entry?,
-        do: ["channel" | channel_key_parts(channel) ++ [String.downcase(subject)]],
-        else: subject_identity
+    subject_identity = [
+      normalized["knowledge_scope"],
+      get_in(normalized, ["scope_owner", "id"]) || "",
+      String.downcase(subject)
+    ]
 
     subject_key =
       Crypto.hex([
@@ -489,7 +481,15 @@ defmodule SalixStore.TriageProductRuntime do
         Enum.intersperse(subject_identity, <<0>>)
       ])
 
-    value_key = Crypto.hex(["triage-context-value-v1", <<0>>, value])
+    value_key =
+      Crypto.hex(
+        ["triage-context-value-v1", <<0>>, value] ++
+          if(kind == "follow_up",
+            do: [<<0>>, DateTime.to_iso8601(next_check_at), <<0>>, follow_up_basis],
+            else: []
+          )
+      )
+
     evidence_key = Crypto.hex(["triage-context-evidence-v1", <<0>>, framed(source_refs)])
 
     entry_id =
@@ -506,16 +506,6 @@ defmodule SalixStore.TriageProductRuntime do
           evidence_key
         ])
 
-    entry_id =
-      if ch_entry? do
-        parts =
-          channel_key_parts(channel) ++ [project_id, kind, subject_key, value_key, evidence_key]
-
-        "triage-channel-context-" <> Crypto.hex(Enum.intersperse(parts, <<0>>))
-      else
-        entry_id
-      end
-
     %{
       idx: idx,
       candidate: normalized,
@@ -525,6 +515,7 @@ defmodule SalixStore.TriageProductRuntime do
       evidence_key: evidence_key,
       entry_id: entry_id,
       source_refs: source_refs,
+      next_check_at: next_check_at,
       evidence_bounds: extract_evidence_timestamp_bounds(normalized),
       supersedes_entry_id: candidate["supersedes_entry_id"]
     }
@@ -557,247 +548,70 @@ defmodule SalixStore.TriageProductRuntime do
   defp valid_context_filter?(_values, _allowed), do: false
 
   @doc false
-  def pinned_context_query(pid, ids, k, s, %{} = ch) do
-    tail = "SELECT #{@ctx_cols} FROM pinned_all ORDER BY entry_id ASC"
-    ch_query(ch, 5, [pid, ids, k, s], pinned_union_cte("$2", "$3", "$4"), tail)
-  end
+  defdelegate pinned_context_query(pid, ids, k, s, ch), to: TriageContextQuery
+  @doc false
+  defdelegate active_context_query(pid, lim, k, s, ch, due_before \\ nil), to: TriageContextQuery
+  @doc false
+  defdelegate combined_active_context_query(pid, lim, ids, k, s, ch), to: TriageContextQuery
+  @doc false
+  defdelegate combined_matching_context_query(
+                pid,
+                lim,
+                t,
+                ids,
+                k,
+                s,
+                ch,
+                now \\ SystemsClock.utc_now()
+              ),
+              to: TriageContextQuery
 
-  def pinned_context_query(project_id, entry_ids, kinds, scopes, channel) do
-    {channel_sql, channel_params} = channel_read_filter_sql(channel, 5)
-
-    sql = """
-    SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
-           extract(epoch FROM inserted_at) * 1000,
-           extract(epoch FROM updated_at) * 1000
-    FROM triage_context_entries
-    WHERE project_id = $1 AND state = 'active' AND entry_id = ANY($2::text[])
-      AND ($3::text[] IS NULL OR kind = ANY($3::text[]))
-      AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[]))
-      #{channel_sql}
-    ORDER BY entry_id
-    """
-
-    {sql, [project_id, entry_ids, kinds, scopes] ++ channel_params}
-  end
+  @doc false
+  defdelegate matching_context_query(
+                pid,
+                lim,
+                t,
+                k,
+                s,
+                ch,
+                now \\ SystemsClock.utc_now(),
+                due_before \\ nil
+              ),
+              to: TriageContextQuery
 
   defp read_pinned_context(_project_id, [], _kinds, _scopes, _channel), do: {:ok, []}
 
-  defp read_pinned_context(project_id, entry_ids, kinds, scopes, channel) do
-    {sql, params} = pinned_context_query(project_id, entry_ids, kinds, scopes, channel)
+  defp read_pinned_context(project_id, entry_ids, kinds, scopes, channel),
+    do: run_ctx_query(pinned_context_query(project_id, entry_ids, kinds, scopes, channel))
 
-    case Repo.query(sql, params) do
-      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
-      {:error, _reason} -> {:error, :unavailable}
+  defp read_active_context(project_id, limit, nil, kinds, scopes, channel, due_before),
+    do: run_ctx_query(active_context_query(project_id, limit, kinds, scopes, channel, due_before))
+
+  defp read_active_context(project_id, limit, query, kinds, scopes, channel, due_before) do
+    with {:ok, terms} <- TriageContextQuery.query_terms(query) do
+      if terms == [],
+        do: {:ok, []},
+        else:
+          run_ctx_query(
+            matching_context_query(
+              project_id,
+              limit,
+              terms,
+              kinds,
+              scopes,
+              channel,
+              SystemsClock.utc_now(),
+              due_before
+            )
+          )
     end
   end
 
-  @doc false
-  def active_context_query(pid, lim, k, s, %{} = ch) do
-    tail =
-      "SELECT #{@ctx_cols} FROM relevant_all ORDER BY updated_at DESC, entry_id DESC LIMIT $2"
-
-    ch_query(ch, 5, [pid, lim, k, s], active_union_ctes("$2", "$3", "$4"), tail)
-  end
-
-  def active_context_query(project_id, limit, kinds, scopes, channel) do
-    {channel_sql, channel_params} = channel_read_filter_sql(channel, 5)
-
-    sql = """
-    SELECT entry_id, kind, state, payload, next_check_at, resolved_at,
-           extract(epoch FROM inserted_at) * 1000,
-           extract(epoch FROM updated_at) * 1000
-    FROM triage_context_entries
-    WHERE project_id = $1
-      AND state = 'active'
-      AND ($3::text[] IS NULL OR kind = ANY($3::text[]))
-      AND ($4::text[] IS NULL OR payload->>'knowledge_scope' = ANY($4::text[]))
-      #{channel_sql}
-    ORDER BY updated_at DESC, entry_id DESC
-    LIMIT $2
-    """
-
-    {sql, [project_id, limit, kinds, scopes] ++ channel_params}
-  end
-
-  defp read_active_context(project_id, limit, nil, kinds, scopes, channel) do
-    {sql, params} = active_context_query(project_id, limit, kinds, scopes, channel)
-
-    case Repo.query(sql, params) do
-      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
-      {:error, _reason} -> {:error, :unavailable}
-    end
-  end
-
-  # The query keeps at most 24 ASCII words and 48 non-ASCII bigrams, each in
-  # the order they first occur in the question. `triage_context_search_terms`
-  # sorts its terms, so a plain slice would let ASCII words crowd out every CJK
-  # bigram. The selected terms go to the entry query as one array parameter,
-  # so the planner estimates `&&` against the GIN index on `search_terms`. An
-  # entry then needs at least two matching terms, or one when the query has
-  # only one.
-  defp read_active_context(project_id, limit, query, kinds, scopes, channel) do
-    with {:ok, terms} <- query_terms(query) do
-      read_matching_context(project_id, limit, terms, kinds, scopes, channel)
-    end
-  end
-
-  defp query_terms(query) do
-    case Repo.query(
-           """
-           SELECT coalesce(array_agg(term ORDER BY ascii, first_at, term), ARRAY[]::text[])
-           FROM (
-             SELECT term, ascii, first_at,
-                    row_number() OVER (PARTITION BY ascii ORDER BY first_at, term) AS rank
-             FROM (
-               SELECT term, term ~ '^[a-z0-9_]+$' AS ascii, strpos(lower($1), term) AS first_at
-               FROM unnest(triage_context_search_terms($1)) AS term
-             ) AS split
-           ) AS ranked
-           WHERE (ascii AND rank <= 24) OR (NOT ascii AND rank <= 48)
-           """,
-           [query]
-         ) do
-      {:ok, %{rows: [[terms]]}} -> {:ok, terms}
-      {:error, _reason} -> {:error, :unavailable}
-    end
-  end
-
-  @doc false
-  def combined_active_context_query(pid, lim, ids, k, s, %{} = ch) do
-    ctes = "#{pinned_union_cte("$3", "$4", "$5")}, #{active_union_ctes("$2", "$4", "$5")}"
-    ch_query(ch, 6, [pid, lim, ids, k, s], ctes, combined_sql("updated_at DESC, entry_id DESC"))
-  end
-
-  @doc false
-  def combined_matching_context_query(pid, lim, terms, ids, k, s, %{} = ch) do
-    ctes = "#{pinned_union_cte("$4", "$5", "$6")}, #{matching_union_ctes("$2", "$3", "$5", "$6")}"
-    tail = combined_sql("score DESC, hits DESC, updated_at DESC, entry_id DESC")
-    ch_query(ch, 7, [pid, lim, terms, ids, k, s], ctes, tail)
-  end
-
-  @doc false
-  def matching_context_query(pid, lim, terms, k, s, %{} = ch) do
-    ctes = matching_union_ctes("$2", "$3", "$4", "$5")
-
-    tail =
-      "SELECT #{@ctx_cols} FROM relevant_all ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC LIMIT $2"
-
-    ch_query(ch, 6, [pid, lim, terms, k, s], ctes, tail)
-  end
-
-  def matching_context_query(project_id, limit, terms, kinds, scopes, channel) do
-    {channel_sql, channel_params} = channel_read_filter_sql(channel, 6)
-
-    sql = """
-    WITH candidates AS (
-      SELECT entry_id, updated_at, search_terms,
-             triage_context_search_terms(coalesce(payload->>'subject', '')) AS subject_terms,
-             matched.hits
-      FROM triage_context_entries,
-           LATERAL (
-             SELECT count(*) AS hits FROM unnest($3::text[]) AS term
-             WHERE term = ANY(search_terms)
-           ) AS matched
-      WHERE project_id = $1 AND state = 'active' AND search_terms && $3::text[]
-        AND matched.hits >= LEAST(2, cardinality($3::text[]))
-        AND ($4::text[] IS NULL OR kind = ANY($4::text[]))
-        AND ($5::text[] IS NULL OR payload->>'knowledge_scope' = ANY($5::text[]))
-        #{channel_sql}
-    ),
-    term_df AS MATERIALIZED (
-      SELECT term, count(*) AS df
-      FROM candidates, LATERAL unnest($3::text[]) AS term
-      WHERE term = ANY(candidates.search_terms)
-      GROUP BY term
-    ),
-    scored AS (
-      SELECT c.entry_id, c.updated_at, c.hits,
-             COALESCE((
-               SELECT sum(
-                 (CASE WHEN t.term = ANY(c.subject_terms) THEN 2.0 ELSE 1.0 END)
-                 / (1.0 + t.df)
-               )
-               FROM term_df t
-               WHERE t.term = ANY(c.search_terms)
-             ), 0.0) AS score
-      FROM candidates c
-    ),
-    top_ids AS (
-      SELECT entry_id, updated_at, hits, score
-      FROM scored
-      ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC
-      LIMIT $2
-    )
-    SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at,
-           extract(epoch FROM t.inserted_at) * 1000,
-           extract(epoch FROM t.updated_at) * 1000
-    FROM top_ids
-    JOIN triage_context_entries t ON t.project_id = $1 AND t.entry_id = top_ids.entry_id
-    ORDER BY top_ids.score DESC, top_ids.hits DESC, top_ids.updated_at DESC, top_ids.entry_id DESC
-    """
-
-    {sql, [project_id, limit, terms, kinds, scopes] ++ channel_params}
-  end
-
-  defp read_matching_context(_project_id, _limit, [], _kinds, _scopes, _channel), do: {:ok, []}
-
-  defp read_matching_context(project_id, limit, terms, kinds, scopes, channel) do
-    {sql, params} = matching_context_query(project_id, limit, terms, kinds, scopes, channel)
-
-    case Repo.query(sql, params) do
-      {:ok, %{rows: rows}} -> {:ok, Enum.map(rows, &context_row/1)}
-      {:error, _reason} -> {:error, :unavailable}
-    end
-  end
-
-  defp channel_read_filter_sql(nil, _base_idx),
-    do: {"AND COALESCE(payload->>'knowledge_scope', '') <> 'channel'", []}
-
-  defp combined_sql(rel_order),
-    do:
-      "SELECT #{@ctx_cols} FROM (SELECT 1 AS bucket, row_number() OVER (ORDER BY entry_id ASC) AS rn, #{@raw_cols} FROM pinned_all UNION ALL SELECT 2 AS bucket, row_number() OVER (ORDER BY #{rel_order}) AS rn, #{@raw_cols} FROM relevant_all) merged ORDER BY bucket ASC, rn ASC"
-
-  defp ch_query(ch, i, base, ctes, tail) do
-    {auth_sql, ap} = channel_auth_cte(ch, i)
-    {"WITH #{auth_sql}, #{ctes} #{tail}", base ++ ap}
-  end
-
-  defp channel_auth_cte(ch, i) do
-    {s_tbl, c_tbl} = channel_tables(ch.provider)
-    ap = [ch.tenant_id, ch.provider, ch.connect_id, ch.chat_id, ch.authority_generation]
-
-    {"auth AS (SELECT s.tenant_id, s.provider, s.connect_id, c.chat_id, c.authority_generation, c.knowledge_project_id AS project_id FROM #{s_tbl} s JOIN #{c_tbl} c ON c.tenant_id = s.tenant_id AND c.provider = s.provider AND c.connect_id = s.connect_id WHERE s.tenant_id = $#{i} AND s.provider = $#{i + 1} AND s.connect_id = $#{i + 2} AND c.chat_id = $#{i + 3} AND s.enabled = true AND s.retired_at IS NULL AND c.enabled = true AND c.knowledge_project_id = $1 AND c.authority_generation = $#{i + 4} AND c.authority_generation > 0 LIMIT 1)",
-     ap}
-  end
-
-  defp ch_join,
-    do:
-      "JOIN auth a ON c.tenant_id = a.tenant_id AND c.provider = a.provider AND c.connect_id = a.connect_id AND c.chat_id = a.chat_id AND c.authority_generation = a.authority_generation AND c.project_id = a.project_id"
-
-  defp ch_fallback_sql,
-    do:
-      "AND NOT EXISTS (SELECT 1 FROM triage_context_entries t WHERE t.project_id = c.project_id AND t.state = 'active' AND t.payload->>'knowledge_scope' = 'project' AND t.kind = c.kind AND lower(btrim(COALESCE(t.payload->>'subject', ''))) = lower(btrim(COALESCE(c.payload->>'subject', ''))))"
-
-  defp pinned_union_cte(p_ids, p_k, p_s),
-    do:
-      "pinned_all AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at FROM triage_context_entries t WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND t.entry_id = ANY(#{p_ids}::text[]) AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' UNION ALL SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at FROM triage_channel_context_entries c #{ch_join()} WHERE c.state = 'active' AND c.entry_id = ANY(#{p_ids}::text[]) AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) #{ch_fallback_sql()})"
-
-  defp active_union_ctes(p_lim, p_k, p_s),
-    do:
-      "proj_rows AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at FROM triage_context_entries t WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel' ORDER BY t.updated_at DESC, t.entry_id DESC LIMIT #{p_lim}), ch_rows AS (SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at FROM triage_channel_context_entries c #{ch_join()} WHERE c.state = 'active' AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) #{ch_fallback_sql()} ORDER BY c.updated_at DESC, c.entry_id DESC LIMIT #{p_lim}), relevant_all AS (SELECT * FROM (SELECT * FROM proj_rows UNION ALL SELECT * FROM ch_rows) u ORDER BY updated_at DESC, entry_id DESC LIMIT #{p_lim})"
-
-  defp matching_union_ctes(p_lim, p_t, p_k, p_s),
-    do:
-      "proj_cand AS (SELECT 'p'::text AS src, t.entry_id, t.updated_at, triage_context_search_terms(coalesce(t.payload->>'subject', '')) AS subject_terms, t.search_terms, matched.hits FROM triage_context_entries t, LATERAL (SELECT count(*) AS hits FROM unnest(#{p_t}::text[]) AS term WHERE term = ANY(t.search_terms)) AS matched WHERE EXISTS (SELECT 1 FROM auth) AND t.project_id = $1 AND t.state = 'active' AND t.search_terms && #{p_t}::text[] AND matched.hits >= LEAST(2, cardinality(#{p_t}::text[])) AND (#{p_k}::text[] IS NULL OR t.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR t.payload->>'knowledge_scope' = ANY(#{p_s}::text[])) AND COALESCE(t.payload->>'knowledge_scope', '') <> 'channel'), ch_cand AS (SELECT 'c'::text AS src, c.entry_id, c.updated_at, triage_context_search_terms(coalesce(c.payload->>'subject', '')) AS subject_terms, c.search_terms, matched.hits FROM triage_channel_context_entries c #{ch_join()}, LATERAL (SELECT count(*) AS hits FROM unnest(#{p_t}::text[]) AS term WHERE term = ANY(c.search_terms)) AS matched WHERE c.state = 'active' AND c.search_terms && #{p_t}::text[] AND matched.hits >= LEAST(2, cardinality(#{p_t}::text[])) AND (#{p_k}::text[] IS NULL OR c.kind = ANY(#{p_k}::text[])) AND (#{p_s}::text[] IS NULL OR 'channel' = ANY(#{p_s}::text[])) #{ch_fallback_sql()}), all_cand AS (SELECT * FROM proj_cand UNION ALL SELECT * FROM ch_cand), term_df AS MATERIALIZED (SELECT term, count(*) AS df FROM all_cand, LATERAL unnest(#{p_t}::text[]) AS term WHERE term = ANY(all_cand.search_terms) GROUP BY term), scored AS (SELECT c.src, c.entry_id, c.updated_at, c.hits, COALESCE((SELECT sum((CASE WHEN t.term = ANY(c.subject_terms) THEN 2.0 ELSE 1.0 END) / (1.0 + t.df)) FROM term_df t WHERE t.term = ANY(c.search_terms)), 0.0) AS score FROM all_cand c), top_rows AS (SELECT src, entry_id, updated_at, hits, score FROM scored ORDER BY score DESC, hits DESC, updated_at DESC, entry_id DESC LIMIT #{p_lim}), relevant_all AS (SELECT t.entry_id, t.kind, t.state, t.payload, t.next_check_at, t.resolved_at, t.inserted_at, t.updated_at, r.hits, r.score FROM top_rows r JOIN triage_context_entries t ON r.src = 'p' AND t.project_id = $1 AND t.entry_id = r.entry_id UNION ALL SELECT c.entry_id, c.kind, c.state, c.payload, NULL::timestamptz AS next_check_at, c.resolved_at, c.inserted_at, c.updated_at, r.hits, r.score FROM top_rows r JOIN triage_channel_context_entries c ON r.src = 'c' AND c.project_id = $1 AND c.entry_id = r.entry_id)"
-
-  defp lock_subject_xact!(project_id, kind, subject_key, ch) do
-    parts =
-      if is_map(ch),
-        do: ["triage-channel-subject-v1" | channel_key_parts(ch)],
-        else: ["triage-subject-v1"]
-
+  defp lock_subject_xact!(project_id, kind, subject_key) do
     {k1, k2} =
-      advisory_lock_keys(Enum.intersperse(parts ++ [project_id, kind, subject_key], <<0>>))
+      advisory_lock_keys(
+        Enum.intersperse(["triage-subject-v1", project_id, kind, subject_key], <<0>>)
+      )
 
     Repo.query!("SELECT pg_advisory_xact_lock($1, $2)", [k1, k2])
     :ok
@@ -808,15 +622,7 @@ defmodule SalixStore.TriageProductRuntime do
     {k1, k2}
   end
 
-  defp apply_context_candidate(
-         project_id,
-         agent_id,
-         obligation_id,
-         item,
-         channel,
-         min_evidence_at_ms,
-         retries \\ 1
-       ) do
+  defp apply_context_candidate(project_id, agent_id, obligation_id, item, retries \\ 1) do
     %{
       candidate: candidate,
       kind: kind,
@@ -835,150 +641,109 @@ defmodule SalixStore.TriageProductRuntime do
         _ -> :none
       end
 
-    channel_evidence_ok? =
-      case {channel, evidence_bounds} do
-        {nil, _} ->
-          true
+    if candidate["confidence"] != "explicit" or candidate["knowledge_scope"] == "unattributed" do
+      %{"state" => "ignored", "disposition" => "not_retained"}
+    else
+      active = lock_active_context!(project_id, kind, subject_key)
+      exact = lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key)
 
-        {%{} = _ch, {:ok, %{min_ms: min_ms, complete?: true}}}
-        when is_integer(min_evidence_at_ms) ->
-          min_ms > min_evidence_at_ms
+      target =
+        if is_binary(supersedes_entry_id),
+          do: find_active_by_id!(project_id, supersedes_entry_id),
+          else: nil
 
-        _ ->
-          false
+      retry_or = fn
+        :retry when retries > 0 ->
+          apply_context_candidate(project_id, agent_id, obligation_id, item, retries - 1)
+
+        :retry ->
+          Repo.rollback(:unavailable)
+
+        result ->
+          result
       end
 
-    cond do
-      candidate["confidence"] != "explicit" or candidate["knowledge_scope"] == "unattributed" ->
-        %{"state" => "ignored", "disposition" => "not_retained"}
+      cond do
+        exact != nil and
+            (is_nil(target) or target.entry_id == exact.entry_id or exact.state != "active") ->
+          if exact.state == "active",
+            do: %{
+              "entry_id" => exact.entry_id,
+              "state" => "active",
+              "disposition" => "duplicate"
+            },
+            else: stale_ignored(exact.entry_id)
 
-      not channel_evidence_ok? ->
-        %{"state" => "ignored", "disposition" => "stale_ignored"}
+        target != nil and active == nil ->
+          case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
+            {:stale, ref_id} ->
+              stale_ignored(ref_id)
 
-      true ->
-        active = lock_active_context!(project_id, kind, subject_key, channel)
+            :ok ->
+              handle_conflicting_candidate(
+                target,
+                project_id,
+                agent_id,
+                obligation_id,
+                item,
+                evidence_ts
+              )
+              |> retry_or.()
+          end
 
-        exact =
-          lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key, channel)
+        target != nil and active != nil and target.entry_id != active.entry_id ->
+          handle_cross_supersede_occupied(
+            target,
+            active,
+            project_id,
+            agent_id,
+            obligation_id,
+            item,
+            evidence_ts
+          )
+          |> retry_or.()
 
-        target =
-          if is_nil(channel) and is_binary(supersedes_entry_id),
-            do: find_active_by_id!(project_id, supersedes_entry_id),
-            else: nil
+        is_binary(supersedes_entry_id) and target == nil ->
+          stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
 
-        retry_or = fn
-          :retry when retries > 0 ->
-            apply_context_candidate(
-              project_id,
-              agent_id,
-              obligation_id,
-              item,
-              channel,
-              min_evidence_at_ms,
-              retries - 1
-            )
+        active != nil and active.value_key == value_key ->
+          reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts)
+          |> retry_or.()
 
-          :retry ->
-            Repo.rollback(:unavailable)
+        active != nil ->
+          handle_conflicting_candidate(
+            active,
+            project_id,
+            agent_id,
+            obligation_id,
+            item,
+            evidence_ts
+          )
+          |> retry_or.()
 
-          result ->
-            result
-        end
+        true ->
+          case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
+            {:stale, ref_id} ->
+              stale_ignored(ref_id)
 
-        cond do
-          exact != nil and
-              (is_nil(target) or target.entry_id == exact.entry_id or exact.state != "active") ->
-            if exact.state == "active",
-              do: %{
-                "entry_id" => exact.entry_id,
-                "state" => "active",
-                "disposition" => "duplicate"
-              },
-              else: stale_ignored(exact.entry_id)
-
-          target != nil and active == nil ->
-            case retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
-              {:stale, ref_id} ->
-                stale_ignored(ref_id)
-
-              :ok ->
-                handle_conflicting_candidate(
-                  target,
-                  project_id,
-                  agent_id,
-                  obligation_id,
-                  item,
-                  evidence_ts,
-                  nil
-                )
-                |> retry_or.()
-            end
-
-          target != nil and active != nil and target.entry_id != active.entry_id ->
-            handle_cross_supersede_occupied(
-              target,
-              active,
-              project_id,
-              agent_id,
-              obligation_id,
-              item,
-              evidence_ts
-            )
-            |> retry_or.()
-
-          is_nil(channel) and is_binary(supersedes_entry_id) and target == nil ->
-            stale_ignored(if(active != nil, do: active.entry_id, else: supersedes_entry_id))
-
-          active != nil and active.value_key == value_key ->
-            reinforce_context(
-              active,
-              source_refs,
-              obligation_id,
-              candidate,
-              evidence_ts,
-              channel
-            )
-            |> retry_or.()
-
-          active != nil ->
-            handle_conflicting_candidate(
-              active,
-              project_id,
-              agent_id,
-              obligation_id,
-              item,
-              evidence_ts,
-              channel
-            )
-            |> retry_or.()
-
-          true ->
-            case if(is_nil(channel) and kind in ["project_fact", "decision"],
-                   do:
-                     retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts),
-                   else: :ok
-                 ) do
-              {:stale, ref_id} ->
-                stale_ignored(ref_id)
-
-              :ok ->
-                insert_context_entry(
-                  entry_id,
-                  project_id,
-                  agent_id,
-                  kind,
-                  subject_key,
-                  value_key,
-                  evidence_key,
-                  "active",
-                  candidate,
-                  source_refs,
-                  obligation_id,
-                  evidence_ts,
-                  channel
-                )
-            end
-        end
+            :ok ->
+              insert_context_entry(
+                entry_id,
+                project_id,
+                agent_id,
+                kind,
+                subject_key,
+                value_key,
+                evidence_key,
+                "active",
+                candidate,
+                source_refs,
+                obligation_id,
+                evidence_ts,
+                item.next_check_at
+              )
+          end
+      end
     end
   end
 
@@ -990,8 +755,12 @@ defmodule SalixStore.TriageProductRuntime do
       {{:ok, in_ms}, {:ok, act_ms}} ->
         in_ms > act_ms
 
-      {{:ok, _in_ms}, :unknown} ->
-        is_binary(supersedes_entry_id) and supersedes_entry_id == active.entry_id
+      {{:ok, in_ms}, :unknown}
+      when is_binary(supersedes_entry_id) and supersedes_entry_id == active.entry_id ->
+        case retired_evidence_watermark(active.payload) do
+          {:ok, known_ms} -> in_ms > known_ms
+          :unknown -> true
+        end
 
       _ ->
         false
@@ -1004,13 +773,12 @@ defmodule SalixStore.TriageProductRuntime do
          agent_id,
          obligation_id,
          item,
-         evidence_ts,
-         channel
+         evidence_ts
        ) do
-    sup = if is_nil(channel), do: item.supersedes_entry_id, else: nil
+    sup = item.supersedes_entry_id
 
     with true <- can_supersede?(active, evidence_ts, sup),
-         %{} = fresh <- lock_active_for_update!(active.entry_id, channel) || :retry do
+         %{} = fresh <- lock_active_for_update!(active.entry_id) || :retry do
       if can_supersede?(fresh, evidence_ts, sup),
         do:
           supersede_context_entry(
@@ -1019,8 +787,7 @@ defmodule SalixStore.TriageProductRuntime do
             agent_id,
             obligation_id,
             item,
-            evidence_ts,
-            channel
+            evidence_ts
           ),
         else: stale_ignored(fresh.entry_id)
     else
@@ -1102,8 +869,7 @@ defmodule SalixStore.TriageProductRuntime do
                   agent_id,
                   obligation_id,
                   item,
-                  evidence_ts,
-                  nil
+                  evidence_ts
                 )
             end
         end
@@ -1116,8 +882,7 @@ defmodule SalixStore.TriageProductRuntime do
          agent_id,
          obligation_id,
          item,
-         evidence_ts,
-         channel
+         evidence_ts
        ) do
     [primary | _] = list = List.wrap(targets)
 
@@ -1131,21 +896,19 @@ defmodule SalixStore.TriageProductRuntime do
         evidence_ts
       )
 
-    table = context_table(channel)
-
     row =
       {item.entry_id, project_id, agent_id, item.kind, item.subject_key, item.value_key,
        item.evidence_key}
 
-    case insert_row(row, "proposed", payload, channel, "entry_id") do
+    case insert_row(row, "proposed", payload, item.next_check_at, "entry_id") do
       {:ok, %{rows: [[new_id]]}} ->
         Repo.query!(
-          "UPDATE #{table} SET state = 'superseded', superseded_by = $2, updated_at = statement_timestamp() WHERE entry_id = ANY($1::text[]) AND state = 'active'",
+          "UPDATE triage_context_entries SET state = 'superseded', superseded_by = $2, updated_at = statement_timestamp() WHERE entry_id = ANY($1::text[]) AND state = 'active'",
           [list |> Enum.map(& &1.entry_id) |> Enum.sort(), new_id]
         )
 
         Repo.query!(
-          "UPDATE #{table} SET state = 'active', updated_at = statement_timestamp() WHERE entry_id = $1",
+          "UPDATE triage_context_entries SET state = 'active', updated_at = statement_timestamp() WHERE entry_id = $1",
           [new_id]
         )
 
@@ -1165,21 +928,7 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp context_table(nil), do: "triage_context_entries"
-  defp context_table(%{}), do: "triage_channel_context_entries"
-
-  defp lock_active_context!(pid, kind, sk, %{} = ch) do
-    f = fn [id, vk, p] -> %{entry_id: id, value_key: vk, payload: p} end
-
-    ch_row_query!(
-      "entry_id, value_key, payload",
-      "AND state = 'active'",
-      ch_scope(ch, pid) ++ [kind, sk],
-      f
-    )
-  end
-
-  defp lock_active_context!(project_id, kind, subject_key, nil) do
+  defp lock_active_context!(project_id, kind, subject_key) do
     case Repo.query(
            """
            SELECT entry_id, value_key, payload
@@ -1199,15 +948,7 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp lock_exact_context!(pid, kind, sk, vk, ek, %{} = ch) do
-    extra = "AND value_key = $9 AND evidence_key = $10"
-
-    ch_row_query!("entry_id, state", extra, ch_scope(ch, pid) ++ [kind, sk, vk, ek], fn [id, st] ->
-      %{entry_id: id, state: st}
-    end)
-  end
-
-  defp lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key, nil) do
+  defp lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key) do
     case Repo.query(
            """
            SELECT entry_id, state
@@ -1223,22 +964,11 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp ch_row_query!(cols, extra, params, map_fn) do
-    q =
-      "SELECT #{cols} FROM triage_channel_context_entries WHERE tenant_id = $1 AND project_id = $2 AND provider = $3 AND connect_id = $4 AND chat_id = $5 AND authority_generation = $6 AND kind = $7 AND subject_key = $8 #{extra}"
-
-    case Repo.query(q, params) do
-      {:ok, %{rows: [row]}} -> map_fn.(row)
-      {:ok, %{rows: []}} -> nil
-      {:error, _} -> Repo.rollback(:unavailable)
-    end
-  end
-
   defp lookup_supersede_lock_subjects!(project_id, prepared) do
     ids = for %{supersedes_entry_id: id} <- prepared, is_binary(id), uniq: true, do: id
 
     sql =
-      "SELECT kind, subject_key FROM triage_context_entries WHERE project_id = $1 AND entry_id = ANY($2::text[]) AND state = 'active' AND kind IN ('project_fact', 'decision') AND payload->>'knowledge_scope' = 'project'"
+      "SELECT kind, subject_key FROM triage_context_entries WHERE project_id = $1 AND entry_id = ANY($2::text[]) AND state = 'active' AND kind IN ('project_fact', 'decision', 'follow_up') AND payload->>'knowledge_scope' = 'project'"
 
     if ids == [] do
       []
@@ -1252,7 +982,7 @@ defmodule SalixStore.TriageProductRuntime do
 
   defp find_active_by_id!(project_id, entry_id) do
     sql =
-      "SELECT entry_id, value_key, payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND state = 'active' AND kind IN ('project_fact', 'decision') AND payload->>'knowledge_scope' = 'project'"
+      "SELECT entry_id, value_key, payload FROM triage_context_entries WHERE project_id = $1 AND entry_id = $2 AND state = 'active' AND kind IN ('project_fact', 'decision', 'follow_up') AND payload->>'knowledge_scope' = 'project'"
 
     case Repo.query(sql, [project_id, entry_id]) do
       {:ok, %{rows: [[id, vk, payload]]}} -> %{entry_id: id, value_key: vk, payload: payload}
@@ -1262,40 +992,58 @@ defmodule SalixStore.TriageProductRuntime do
   end
 
   defp retired_slot_watermark_conflict!(project_id, kind, subject_key, evidence_ts) do
-    sql =
-      "SELECT t.entry_id, t.payload, s.entry_id, s.payload FROM triage_context_entries t LEFT JOIN triage_context_entries s ON s.entry_id = t.superseded_by WHERE t.project_id = $1 AND t.kind = $2 AND t.subject_key = $3 AND t.state = 'superseded' ORDER BY t.updated_at DESC, t.entry_id DESC LIMIT 1"
+    case scan_retired_watermark!(project_id, kind, subject_key, nil, :unknown) do
+      {:ok, max_wm, wid} ->
+        if match?({:ok, ms} when ms > max_wm, evidence_ts), do: :ok, else: {:stale, wid}
 
-    case Repo.query(sql, [project_id, kind, subject_key]) do
-      {:ok, %{rows: [[t_id, t_payload, s_id, s_payload]]}} ->
-        t_wm = active_evidence_watermark(%{payload: t_payload})
-
-        s_wm =
-          if is_map(s_payload),
-            do: active_evidence_watermark(%{payload: s_payload}),
-            else: :unknown
-
-        case max_watermark(t_wm, s_wm) do
-          {:ok, wm} ->
-            if match?({:ok, in_ms} when in_ms > wm, evidence_ts),
-              do: :ok,
-              else: {:stale, s_id || t_id}
-
-          :unknown ->
-            :ok
-        end
-
-      {:ok, %{rows: []}} ->
+      :unknown ->
         :ok
+    end
+  end
+
+  defp scan_retired_watermark!(pid, kind, sk, after_id, acc) do
+    sql =
+      "SELECT t.entry_id, t.payload, s.entry_id, s.payload FROM triage_context_entries t LEFT JOIN triage_context_entries s ON s.entry_id = t.superseded_by WHERE t.project_id = $1 AND t.kind = $2 AND t.subject_key = $3 AND t.state IN ('superseded', 'resolved') AND ($4::text IS NULL OR t.entry_id > $4) ORDER BY t.entry_id ASC LIMIT #{@retired_watermark_page_size}"
+
+    case Repo.query(sql, [pid, kind, sk, after_id]) do
+      {:ok, %{rows: rows}} ->
+        next = max_retired_watermark(rows, acc)
+
+        if length(rows) == @retired_watermark_page_size,
+          do: scan_retired_watermark!(pid, kind, sk, hd(List.last(rows)), next),
+          else: next
 
       {:error, _} ->
         Repo.rollback(:unavailable)
     end
   end
 
-  defp max_watermark({:ok, a}, {:ok, b}), do: {:ok, max(a, b)}
-  defp max_watermark({:ok, a}, :unknown), do: {:ok, a}
-  defp max_watermark(:unknown, {:ok, b}), do: {:ok, b}
-  defp max_watermark(:unknown, :unknown), do: :unknown
+  defp max_retired_watermark(rows, acc) do
+    Enum.reduce(rows, acc, fn [t_id, tp, s_id, sp], cur ->
+      best =
+        case {retired_evidence_watermark(tp), retired_evidence_watermark(sp)} do
+          {{:ok, tv}, {:ok, sv}} when sv >= tv -> {:ok, sv, s_id || t_id}
+          {{:ok, tv}, _} -> {:ok, tv, t_id}
+          {_, {:ok, sv}} -> {:ok, sv, s_id || t_id}
+          _ -> :unknown
+        end
+
+      case {cur, best} do
+        {:unknown, b} -> b
+        {{:ok, a, oid}, {:ok, b, id}} when b > a or (b == a and id > oid) -> {:ok, b, id}
+        _ -> cur
+      end
+    end)
+  end
+
+  defp retired_evidence_watermark(%{} = p) do
+    ms = p["evidence_at_ms"]
+    c = if p["evidence_ts_explicit"] == true and is_integer(ms) and ms >= 0, do: [ms], else: []
+    a = with {:ok, %{max_ms: m}} <- extract_evidence_timestamp_bounds(p), do: [m], else: (_ -> [])
+    if c ++ a == [], do: :unknown, else: {:ok, Enum.max(c ++ a)}
+  end
+
+  defp retired_evidence_watermark(_), do: :unknown
 
   defp lock_active_pair_for_update!(target_id, active_id) do
     sql =
@@ -1316,11 +1064,11 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp lock_active_for_update!(entry_id, channel) do
+  defp lock_active_for_update!(entry_id) do
     case Repo.query(
            """
            SELECT entry_id, value_key, payload
-           FROM #{context_table(channel)}
+           FROM triage_context_entries
            WHERE entry_id = $1 AND state = 'active'
            FOR UPDATE
            """,
@@ -1376,13 +1124,13 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts, channel) do
+  defp reinforce_context(active, source_refs, obligation_id, candidate, evidence_ts) do
     case compute_reinforce_payload(active, source_refs, obligation_id, candidate, evidence_ts) do
       :noop ->
         %{"entry_id" => active.entry_id, "state" => "active", "disposition" => "duplicate"}
 
       {:update, _initial_payload} ->
-        case lock_active_for_update!(active.entry_id, channel) do
+        case lock_active_for_update!(active.entry_id) do
           nil ->
             :retry
 
@@ -1403,7 +1151,7 @@ defmodule SalixStore.TriageProductRuntime do
 
               {:update, payload} ->
                 Repo.query!(
-                  "UPDATE #{context_table(channel)} SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
+                  "UPDATE triage_context_entries SET payload = $2 WHERE entry_id = $1 AND state = 'active'",
                   [fresh.entry_id, payload]
                 )
 
@@ -1496,7 +1244,6 @@ defmodule SalixStore.TriageProductRuntime do
       list ->
         {:ok,
          %{
-           min_ms: Enum.min(list),
            max_ms: Enum.max(list),
            complete?: attrs_complete? and refs_complete?
          }}
@@ -1558,12 +1305,7 @@ defmodule SalixStore.TriageProductRuntime do
         "confidence" => candidate["confidence"],
         "source_refs" => source_refs
       }
-      |> Map.merge(
-        Map.take(
-          candidate,
-          ~w(knowledge_scope scope_owner visibility channel_key channel_id connect_id authority_generation)
-        )
-      )
+      |> Map.merge(Map.take(candidate, ~w(knowledge_scope scope_owner follow_up_basis)))
       |> merge_context_attribution(candidate)
 
     case evidence_ts do
@@ -1601,21 +1343,11 @@ defmodule SalixStore.TriageProductRuntime do
     end
   end
 
-  defp insert_row({id, pid, aid, kind, sk, vk, ek}, state, payload, nil, ret) do
+  defp insert_row({id, pid, aid, kind, sk, vk, ek}, state, payload, next_check_at, ret) do
     q =
-      "INSERT INTO triage_context_entries (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key, state, payload, next_check_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULL) ON CONFLICT (project_id, kind, subject_key, value_key, evidence_key) DO NOTHING RETURNING #{ret}"
+      "INSERT INTO triage_context_entries (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key, state, payload, next_check_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (project_id, kind, subject_key, value_key, evidence_key) DO NOTHING RETURNING #{ret}"
 
-    Repo.query(q, [id, pid, aid, kind, sk, vk, ek, state, payload])
-  end
-
-  defp insert_row({id, pid, aid, kind, sk, vk, ek}, state, payload, %{} = ch, ret) do
-    {lp, sp} = if ch.provider == "slack", do: {nil, "slack"}, else: {ch.provider, nil}
-
-    q =
-      "INSERT INTO triage_channel_context_entries (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider, connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (tenant_id, project_id, provider, connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key) DO NOTHING RETURNING #{ret}"
-
-    params = [id, ch.tenant_id, pid, aid, ch.provider, lp, sp, ch.connect_id, ch.chat_id]
-    Repo.query(q, params ++ [ch.authority_generation, kind, sk, vk, ek, state, payload])
+    Repo.query(q, [id, pid, aid, kind, sk, vk, ek, state, payload, next_check_at])
   end
 
   defp insert_context_entry(
@@ -1631,19 +1363,19 @@ defmodule SalixStore.TriageProductRuntime do
          source_refs,
          obligation_id,
          evidence_ts,
-         channel
+         next_check_at
        ) do
     payload =
       build_entry_payload(entry_id, obligation_id, kind, candidate, source_refs, evidence_ts)
 
     row = {entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key}
 
-    case insert_row(row, state, payload, channel, "entry_id, state") do
+    case insert_row(row, state, payload, next_check_at, "entry_id, state") do
       {:ok, %{rows: [[stored_id, stored_state]]}} ->
         %{"entry_id" => stored_id, "state" => stored_state, "disposition" => "created"}
 
       {:ok, %{rows: []}} ->
-        case lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key, channel) do
+        case lock_exact_context!(project_id, kind, subject_key, value_key, evidence_key) do
           %{entry_id: stored_id, state: "active"} ->
             %{"entry_id" => stored_id, "state" => "active", "disposition" => "duplicate"}
 

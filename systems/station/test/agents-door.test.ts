@@ -45,3 +45,19 @@ test("the agents' door answers /mcp, /jobs/notify and /health, and finishes its 
   await closing;
   await assert.rejects(fetch(`${base}/health`));
 });
+
+test("the agents' door rejects oversized /mcp bodies with 413 without draining", async () => {
+  const mcp = new McpEndpoint((t) => (t === "tok" ? "s1" : undefined), []);
+  const door = await openAgentsDoor({ port: 0 }, mcp, () => ({ status: 200, body: { ok: true } }), { mcpLimit: 1024 });
+  try {
+    const oversized = await fetch(door.url, {
+      method: "POST",
+      headers: { authorization: "Bearer tok", "content-type": "application/json" },
+      body: "x".repeat(4096),
+    });
+    assert.equal(oversized.status, 413);
+    assert.deepEqual(await oversized.json(), { error: "length limit exceeded" });
+  } finally {
+    await door.close();
+  }
+});

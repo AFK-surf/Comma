@@ -1007,9 +1007,14 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     end
   end
 
-  defp truthy?(true), do: true
-  defp truthy?("true"), do: true
-  defp truthy?(_), do: false
+  # The same truth the :boolean changeset casts: "1" and 1 also mean true, so
+  # an admin cannot reach an SSO enable the owner gate never saw.
+  defp truthy?(value) do
+    case Ecto.Type.cast(:boolean, value) do
+      {:ok, true} -> true
+      _ -> false
+    end
+  end
 
   defp cast_feishu_app_id(id) do
     case Ecto.UUID.cast(id) do

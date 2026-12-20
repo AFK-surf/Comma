@@ -35,6 +35,10 @@ struct ChatViewState: Sendable {
     /// The composer's draft text as the core keeps it, and the epoch a change of it was made in.
     var draft = ""
     var draftEpoch: Int?
+    /// Router chat: threads with replies this account has not read, and the timeline the core shows (`main` keeps
+    /// thread replies out of it).
+    var unreadThreadCount = 0
+    var appliedScope: ChatThreadScope?
     /// Orders this state against the receipt of a call: a receipt's revision is in every later state.
     var revision = 0
 }
@@ -118,10 +122,12 @@ struct ChatItem: Sendable, Equatable {
     var replyPreview: ChatReplyPreview? = nil
     /// Optional server message type (e.g. `quick_chat`).
     var messageType: String? = nil
+    /// A Router chat root's thread: its replies, the newest one and this account's read state.
+    var threadSummary: ChatThreadSummary? = nil
 
     static func == (left: ChatItem, right: ChatItem) -> Bool {
         left.id == right.id && left.participantID == right.participantID && left.replyPreview == right.replyPreview &&
-            left.messageType == right.messageType &&
+            left.messageType == right.messageType && left.threadSummary == right.threadSummary &&
             left.text == right.text && left.parts == right.parts && left.attachments == right.attachments &&
             left.platformSource == right.platformSource &&
             left.attachedTexts == right.attachedTexts &&
@@ -319,10 +325,12 @@ struct ChatDraft: Sendable, Equatable {
     let markdown: CoreJSON?
     /// The server ended the draft; it stays until the canonical message replaces it.
     let ended: Bool
+    /// The Router chat thread the reply goes into, as the server resolved it when the draft started.
+    var threadRootMessageID: String? = nil
 
     static func == (left: ChatDraft, right: ChatDraft) -> Bool {
         left.responseKey == right.responseKey && left.sourceMessageIDs == right.sourceMessageIDs &&
-            left.text == right.text && left.ended == right.ended
+            left.text == right.text && left.ended == right.ended && left.threadRootMessageID == right.threadRootMessageID
     }
 }
 
@@ -423,7 +431,8 @@ final class ChatViewReader: @unchecked Sendable {
             let reply = ChatDraft(responseKey: draft.text("responseKey") ?? "", sourceMessageIDs: draft.strings("sourceMessageIds"),
                                   draftID: draft.text("draftId") ?? "", text: draft.text("text") ?? "",
                                   markdown: draft.array("markdown").map { CoreJSON(value: $0) },
-                                  ended: draft.string("status") == "completed")
+                                  ended: draft.string("status") == "completed",
+                                  threadRootMessageID: draft.string("threadRootMessageId"))
             timeline.append(.draft(key: "d:" + reply.responseKey + ":" + reply.sourceMessageIDs.joined(separator: ","), reply))
         }
         let status = json.string("status")
@@ -504,6 +513,8 @@ final class ChatViewReader: @unchecked Sendable {
         }
         state.draft = json.text("draft") ?? ""
         state.draftEpoch = view.int("draftEpoch")
+        state.unreadThreadCount = max(0, json.int("unreadThreadCount") ?? 0)
+        state.appliedScope = json.string("appliedScope").flatMap(ChatThreadScope.init(rawValue:))
         state.revision = revision
         return state
     }
@@ -613,7 +624,8 @@ final class ChatViewReader: @unchecked Sendable {
                         parts: parts, attachments: attachments, refs: refs, brief: json.bool("brief"),
                         markdown: markdown.map { CoreJSON(value: $0) }, platformSource: json.string("platformSource"),
                         participantID: json.string("participantId"), replyPreview: replyPreview,
-                        messageType: json.string("messageType"))
+                        messageType: json.string("messageType"),
+                        threadSummary: ChatThreadSummary(json.object("threadSummary")).flatMap { $0.replyCount > 0 ? $0 : nil })
     }
 
     private func files(_ display: NSDictionary?) -> [ChatFile] {

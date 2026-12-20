@@ -1,7 +1,7 @@
 defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
   use BridgeForTeamsWeb.DashboardCase, async: false
 
-  alias BridgeForTeams.{Cmft, Memberships, Observability, Projects}
+  alias BridgeForTeams.{Cmft, Memberships, Observability, Projects, SwarmGovernance}
   alias BridgeForTeams.Salix.Reconciler
 
   @now ~U[2026-11-25 03:00:00.000000Z]
@@ -678,6 +678,68 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
 
       member_page = page(member_conn, org, target)
       assert member_page["available_org_stations"] == []
+    end
+
+    test "an org admin derives nothing from the org role alone under strict governance",
+         %{conn: conn, user: owner, org: org, project: target} do
+      {:ok, src_a} = Projects.create_project(org.id, %{"name" => "Alpha", "slug" => "alpha"})
+
+      SystemsRuntime.put_env(
+        :bridge_for_teams_core,
+        :stillfail_page_test_tenant_owned,
+        {:ok,
+         [
+           %{
+             "group_id" => src_a.salix_group_id,
+             "device_id" => "dev_a",
+             "workspace_id" => "ws_a",
+             "workspace_name" => "Alpha WS",
+             "station_name" => "Alpha Mac",
+             "connected" => true
+           }
+         ]}
+      )
+
+      SystemsRuntime.put_env(:bridge_for_teams_core, :stillfail_page_test_stations, {:ok, []})
+
+      org_admin = user_fixture()
+      {:ok, _} = Memberships.put_org_member(org.id, org_admin.id, "admin")
+      # An explicit grant on the target Swarm, which survives the switch: the
+      # refusal below is about the source Swarm, not the target.
+      {:ok, _} = Memberships.put_project_member(target.id, org_admin.id, "admin")
+      admin_conn = log_in_user(build_conn(), org_admin)
+
+      # Without the switch the org admin still derives admin on Alpha.
+      assert Enum.map(page(admin_conn, org, target)["available_org_stations"], & &1["device_id"]) ==
+               ["dev_a"]
+
+      # Under strict governance the derived role is gone: neither enumerated
+      # nor reusable, while the owner keeps both.
+      {:ok, _} = SwarmGovernance.set(org, true, actor_user_id: owner.id)
+
+      assert page(admin_conn, org, target)["available_org_stations"] == []
+
+      assert %{"error" => %{"code" => "forbidden"}} =
+               admin_conn
+               |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+                 "source_project_id" => src_a.id,
+                 "device_id" => "dev_a"
+               })
+               |> json_response(403)
+
+      assert Enum.map(page(conn, org, target)["available_org_stations"], & &1["device_id"]) == [
+               "dev_a"
+             ]
+
+      resp =
+        conn
+        |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+          "source_project_id" => src_a.id,
+          "device_id" => "dev_a"
+        })
+        |> json_response(200)
+
+      assert resp["data"]["station"]["id"] == "dev_a"
     end
   end
 

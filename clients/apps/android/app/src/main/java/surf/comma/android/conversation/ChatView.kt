@@ -53,6 +53,12 @@ class ChatView internal constructor(
     private val main: Boolean = true,
     private val io: CoroutineDispatcher = Background.files,
     private val newRequestId: () -> String = { UUID.randomUUID().toString() },
+    /**
+     * The Router Chat's own view only: whether its thread replies show in the main chat (true) or fold behind their
+     * root's thread bar (false), as the local setting says. The window then asks the core for scope `all` or `main`.
+     * Null for every other conversation (a Task, a Task together): those never pass a scope and never fold.
+     */
+    private val threadReplies: ThreadRepliesSetting? = null,
 ) {
     private val root = CoroutineScope(SupervisorJob() + io)
     private val lock = Any()
@@ -65,15 +71,20 @@ class ChatView internal constructor(
     /** A UI preparation can outlive the account that produced its snapshot. */
     fun isCurrent(state: ConversationState): Boolean = state.scope?.let(sessions::isCurrent) ?: (state.groupId == null)
 
-    private class Target(val scope: ConversationScope, val conversationId: String) {
+    private class Target(val scope: ConversationScope, val conversationId: String, val messageScope: String? = null) {
         fun json(): JSONObject = JSONObject().put("workspace", scope.workspaceId).put("group", scope.groupId)
             .put("conversation", conversationId).put("surface", SURFACE)
+
+        /** The `chatView` topic: the calls name the window without the scope, which only the topic takes. */
+        fun topic(): JSONObject = json().put("topic", "chatView").apply { messageScope?.let { put("scope", it) } }
     }
 
     // Guarded by [lock].
     private var scope: ConversationScope? = null
     private var opened: String? = null
     private var target: Target? = null
+    /** `main` or `all` for the Router Chat's view once [threadReplies] said; null otherwise. */
+    private var messageScope: String? = null
     private var foreground = false
     /** What keeps the conversation shown to the core while the chat is hidden; see [setHold]. */
     private val holds = mutableSetOf<Hold>()
@@ -96,10 +107,35 @@ class ChatView internal constructor(
             if (started) return
             started = true
         }
+        // The thread setting there is now applies to the first window too: it is never asked for twice.
+        threadReplies?.now?.invoke()?.let { synchronized(lock) { messageScope = scopeOf(it) } }
         // The scope there is now applies before this returns: what is asked right after finds it.
         switchTo(sessions.scopes.value)
         root.launch { sessions.scopes.collect(::switchTo) }
+        threadReplies?.let { setting -> root.launch { setting.changes.collect(::showThreadReplies) } }
     }
+
+    /**
+     * Shows the Router Chat's thread replies in the main chat ([inMain]) or folds them behind their root's thread bar.
+     * The window keeps what it shows until the core's next value for the new scope replaces it: a scope change is a
+     * new reading of the same conversation, not a move, so nothing animates.
+     */
+    fun showThreadReplies(inMain: Boolean) = synchronized(lock) {
+        val next = scopeOf(inMain)
+        if (messageScope == next) return@synchronized
+        messageScope = next
+        val current = target ?: return@synchronized
+        flushDraft()
+        target = Target(current.scope, current.conversationId, next)
+        // The window for the new scope takes over the conversation before the old one lets it go, so the core keeps
+        // it (and its stream) throughout; the old window's last values are not this target's and are dropped.
+        val previous = showing
+        showing = null
+        show(replacing = previous)
+    }
+
+    /** Whether the Router Chat's thread replies fold behind their root's thread bar; false for any other view. */
+    val foldsThreadReplies: Boolean get() = synchronized(lock) { messageScope == SCOPE_MAIN }
 
     private fun switchTo(next: ConversationScope?) = synchronized(lock) {
         val wanted = next?.takeIf(sessions::isCurrent)
@@ -129,7 +165,7 @@ class ChatView internal constructor(
         holds -= Hold.PICKER
         val current = scope
         val conversation = if (main) current?.conversationId else opened
-        target = if (current != null && conversation != null) Target(current, conversation) else null
+        target = if (current != null && conversation != null) Target(current, conversation, messageScope) else null
         showing?.cancel()
         showing = null
         mutableState.value = target?.let { ConversationState(groupId = it.scope.groupId, conversationId = it.conversationId, scope = it.scope) }
@@ -185,10 +221,12 @@ class ChatView internal constructor(
     }
 
     /** Shows the conversation to the core while it is wanted, and lets it go when it is not. Call under [lock]. */
-    private fun show() {
+    /** [replacing]: a window this one takes over from, let go once this one has the conversation. */
+    private fun show(replacing: Job? = null) {
         val current = target
         val wanted = current != null && (foreground || holds.isNotEmpty()) && core != null
         if (!wanted) {
+            replacing?.cancel()
             // The core takes an edit only for a conversation it shows.
             flushDraft()
             showing?.cancel()
@@ -198,9 +236,14 @@ class ChatView internal constructor(
                 mutableState.value = shown.copy(connection = Connection.BACKGROUND)
             return
         }
-        if (showing?.isActive == true) return
+        if (showing?.isActive == true) {
+            replacing?.cancel()
+            return
+        }
         val reader = ChatViewReader(current!!.scope, current.conversationId)
         showing = root.launch {
+            // However this window ends, the one it replaces does not outlive it.
+            coroutineContext[Job]?.invokeOnCompletion { replacing?.cancel() }
             launch {
                 val topic = JSONObject().put("topic", "agentRequests").put("group", current.scope.groupId)
                     .put("conversation", current.conversationId)
@@ -212,8 +255,9 @@ class ChatView internal constructor(
                     }
                 }
             }
-            core!!.subscribe(current.json().put("topic", "chatView"), reader::read).collect { value ->
+            core!!.subscribe(current.topic(), reader::read).collect { value ->
                 if (value !is TopicValue.Value) return@collect
+                replacing?.cancel()
                 synchronized(lock) {
                     if (target === current && sessions.isCurrent(current.scope)) mutableState.value = value.value
                 }
@@ -514,6 +558,10 @@ class ChatView internal constructor(
     private companion object {
         /** The window this app is to the core: it has one. */
         const val SURFACE = "android"
+        const val SCOPE_MAIN = "main"
+        const val SCOPE_ALL = "all"
+
+        fun scopeOf(inMain: Boolean) = if (inMain) SCOPE_ALL else SCOPE_MAIN
     }
 }
 
@@ -557,7 +605,7 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
         json.optJSONObject("assistantDraft")?.let { draft ->
             val reply = ReplyDraft(draft.optString("responseKey"), strings(draft.optJSONArray("sourceMessageIds")),
                 draft.optString("draftId"), draft.optLongOrNull("revision"), draft.optString("text"),
-                ended = draft.optString("status") == "completed")
+                ended = draft.optString("status") == "completed", threadRootMessageId = draft.string("threadRootMessageId"))
             timeline += TimelineEntry.Draft(reply.key, reply)
         }
         val conversation = json.optJSONObject("conversation")
@@ -641,6 +689,9 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
                 place.optString("kind") == "sandbox" && place.optJSONObject("repo") != null
             } == true,
             revision = revision,
+            unreadThreadCount = json.optLongOrNull("unreadThreadCount")?.toInt(),
+            threadsIndexed = if (json.has("threadsIndexed")) json.optBoolean("threadsIndexed") else null,
+            appliedScope = json.string("appliedScope"),
             scope = scope,
         )
     }
@@ -716,8 +767,15 @@ internal class ChatViewReader(private val scope: ConversationScope, private val 
             actorRole = json.string("actorRole"),
             participantId = json.string("participantId"),
             messageType = json.string("messageType"),
+            threadSummary = readThreadSummary(json.optJSONObject("threadSummary")),
         )
     }
+
+    /** One message of a thread's page ([RouterThreads]), read the way this chat reads its own. */
+    fun readMessage(json: JSONObject): ChatMessage? = if (read.containsKey(json)) read[json] else message(json)
+
+    /** One send of a thread's page still on its way. */
+    fun readPending(json: JSONObject): PendingMessage? = pending(json, emptyMap())
 
     private fun part(json: JSONObject): MessagePart? = when (json.optString("kind")) {
         "markdown" -> MessagePart.Text(json.optString("text"))
@@ -835,3 +893,9 @@ internal fun JSONObject.optLongOrNull(key: String): Long? = when (val value = op
     is Number -> value.toDouble().takeIf { it % 1.0 == 0.0 && it in -9.0e15..9.0e15 }?.toLong()
     else -> null
 }
+
+/**
+ * The Router Chat's device setting for its thread replies: whether they show in the main chat [now], and its
+ * [changes]. The view reads it in its own scope, so nothing outlives the view.
+ */
+class ThreadRepliesSetting(val now: () -> Boolean, val changes: Flow<Boolean>)

@@ -48,12 +48,14 @@ defmodule CommaWeb.ProactiveRequest do
 
   @conflicts ~w(already_accepted burn_window_elapsed draft_rev_changed
     intent_epoch_changed proposal_dismissed source_closed source_revoked
-    daily_budget_exhausted draft_mismatch unsupported_artifact_kind
+    daily_budget_exhausted image_budget_exhausted demo_budget_exhausted
+    draft_mismatch unsupported_artifact_kind
     tr_rewrite_limit tr_draft_changed tr_already_accepted tr_already_delivered
     mail_source_changed mail_source_handled profile_reset)a
 
   @denied ~w(proactivity_unavailable forbidden not_eligible consent_revoked object_access_denied local_cli_consent_required)a
   @missing [:draft_unavailable, :proposal_unavailable]
+  @gone [:draft_expired]
   @unprocessable [:invalid_draft, :draft_too_large]
 
   @statuses [
@@ -61,6 +63,7 @@ defmodule CommaWeb.ProactiveRequest do
     {403, @denied},
     {404, @missing},
     {409, @conflicts},
+    {410, @gone},
     {422, @unprocessable}
   ]
   @status for {status, codes} <- @statuses, code <- codes, into: %{}, do: {code, status}
@@ -69,6 +72,9 @@ defmodule CommaWeb.ProactiveRequest do
 
   def respond(conn, {:error, code}) when is_map_key(@status, code),
     do: json(conn, @status[code], %{error: code})
+
+  def respond(conn, {:error, :rate_limited}),
+    do: json(conn, 429, %{error: :rate_limited, retryable: true})
 
   def respond(conn, {:error, {:already_accepted, %{} = info}}),
     do: json(conn, 409, Map.put(info, :error, "already_accepted"))

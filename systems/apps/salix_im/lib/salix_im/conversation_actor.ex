@@ -3958,6 +3958,12 @@ defmodule SalixIM.ConversationActor do
               else: map
           end)
           |> then(fn map ->
+            case SalixIM.ProactiveScope.compact(value["scope"]) do
+              %{} = scope -> Map.put(map, "scope", scope)
+              _ -> map
+            end
+          end)
+          |> then(fn map ->
             if is_map(command["delivery"]),
               do: Map.put(map, "delivery", command["delivery"]),
               else: map
@@ -4435,8 +4441,7 @@ defmodule SalixIM.ConversationActor do
         %{
           "id" => "mute",
           "label" => "以后不再提醒这类",
-          "description" => "静音 #{label}（登录验证码除外）",
-          "recommended" => true
+          "description" => "静音 #{label}（登录验证码除外）"
         },
         %{
           "id" => "brief_only",
@@ -4469,8 +4474,7 @@ defmodule SalixIM.ConversationActor do
         %{
           "id" => "mute",
           "label" => "Stop reminding me about these",
-          "description" => "Mute #{label} (verification codes still come through)",
-          "recommended" => true
+          "description" => "Mute #{label} (verification codes still come through)"
         },
         %{
           "id" => "brief_only",
@@ -10190,7 +10194,7 @@ defmodule SalixIM.ConversationActor do
              request_disposition
            ),
          {:ok, rec} <- assign_reply_thread(store_pid, conversation, rec, request_disposition),
-         :ok <- admit_question_answer(store_pid, rec, request_disposition),
+         {:ok, rec} <- admit_question_answer(store_pid, rec, request_disposition),
          :ok <- admit_station_task_advice(store_pid, rec, request_disposition),
          :ok <- admit_archive_message(store_pid, conversation, rec, request_disposition),
          :ok <-
@@ -10803,14 +10807,14 @@ defmodule SalixIM.ConversationActor do
 
   # An answer to a question card must pick from the question it replies to.
   # The reply target was already found in this Conversation above.
-  defp admit_question_answer(_store_pid, _rec, :committed_retry), do: :ok
+  defp admit_question_answer(_store_pid, rec, :committed_retry), do: {:ok, rec}
 
   defp admit_question_answer(store_pid, rec, :uncommitted) do
     with {:ok, prefetched} <-
            admit_reserved_proactive_answer_identity(store_pid, rec, :uncommitted) do
       case SalixIM.ConversationQuestion.answer_block(rec["content"]) do
         nil ->
-          :ok
+          {:ok, rec}
 
         answer ->
           reply_to = rec["reply_to_message_id"]
@@ -10823,7 +10827,9 @@ defmodule SalixIM.ConversationActor do
 
           case fetched do
             {:ok, question_message} ->
-              SalixIM.ConversationQuestion.admit_answer(answer, question_message)
+              with :ok <- SalixIM.ConversationQuestion.admit_answer(answer, question_message) do
+                {:ok, maybe_mark_silent_independent_answer(rec, question_message)}
+              end
 
             {:error, :not_found} ->
               {:error,
@@ -10835,6 +10841,38 @@ defmodule SalixIM.ConversationActor do
       end
     end
   end
+
+  defp maybe_mark_silent_independent_answer(
+         %{"actor_type" => "user"} = rec,
+         question_message
+       )
+       when is_map(question_message) do
+    case SalixIM.ConversationQuestion.question_block(question_message["content"]) do
+      %{"independent" => true} ->
+        attachments = rec["attachments"]
+        refs = rec["refs"]
+        content = if is_list(rec["content"]), do: rec["content"], else: []
+
+        has_non_text_block =
+          Enum.any?(content, fn
+            %{"type" => type} when type in ["text", "question_answer"] -> false
+            _ -> true
+          end)
+
+        if (is_nil(attachments) or attachments == []) and (is_nil(refs) or refs == []) and
+             not has_non_text_block do
+          metadata = if is_map(rec["metadata"]), do: rec["metadata"], else: %{}
+          Map.put(rec, "metadata", Map.put(metadata, "silent_question_answer", true))
+        else
+          rec
+        end
+
+      _ ->
+        rec
+    end
+  end
+
+  defp maybe_mark_silent_independent_answer(rec, _question_message), do: rec
 
   defp admit_reserved_proactive_answer_identity(_store_pid, _rec, :committed_retry),
     do: {:ok, nil}

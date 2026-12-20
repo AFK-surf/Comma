@@ -324,6 +324,7 @@ defmodule SalixAgent.Tools.ComposioTest do
       |> SalixAgent.TestSupport.with_plugin_projection()
 
     # An old or overly broad catalog is not authority to bypass dispatch.
+    ctx = SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
     disclosure = SalixAgent.ToolDisclosure.materialize_static("worker", :internal, ctx)
 
     ctx =

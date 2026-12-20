@@ -56,6 +56,8 @@ defmodule CommaWeb.ProactiveBriefing do
   @placeholder_re ~r/\[(?:TODO|TBD|NAME|DATE|TIME|YOUR[ _-][^]]+|INSERT[^]]+|填[^]]+|待[^]]+)\]/iu
   @angle_mailbox_re ~r/^(?:"(?:[^"\\]|\\.)*"|[^<>,"]*)\s*<([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>\s*$/u
   @bare_mailbox_re ~r/^\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$/
+  @via_group_relay_re ~r/\bvia\b.+<[^>]+>/iu
+  @automated_gmail_local_re ~r/(?:^|[^a-z])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|bounces?|notifications?|alert(?:s|ing)?)(?:$|[^a-z])/iu
   @grounded_code_kinds MapSet.new(~w(sandbox_pr sandbox_repo new_station_task))
 
   @doc "Whether a decided matter is eligible for post-decision briefing enrichment."
@@ -67,7 +69,7 @@ defmodule CommaWeb.ProactiveBriefing do
     members = [item | List.wrap(item["members"])]
 
     String.trim(message) != "" and
-      item["decision"] in ~w(interrupt ask signal) and
+      item["decision"] in ~w(interrupt ask) and
       not ProactiveTrust.untrusted?(item) and
       not Enum.any?(members, &code_item?/1) and
       not Enum.any?(members, &prep_item?/1) and
@@ -84,8 +86,12 @@ defmodule CommaWeb.ProactiveBriefing do
 
     item["decision"] in ~w(interrupt ask) and
       role == "act" and
-      item["toolkit"] in ~w(slack gmail) and
-      ProactiveDirectHome.card_allowed?(item)
+      ProactiveDirectHome.card_allowed?(item) and
+      case item["toolkit"] do
+        "slack" -> true
+        "gmail" -> is_binary(groundable_gmail_reply_mailbox(item))
+        _ -> false
+      end
   end
 
   def reply_eligible?(_item), do: false
@@ -727,7 +733,7 @@ defmodule CommaWeb.ProactiveBriefing do
     record = item["record"]
     provider_ids = if is_struct(record), do: record.provider_ids || %{}, else: %{}
     subject = ProviderDisplay.humanize_text(item["title"], facts) |> to_string() |> String.trim()
-    to_email = parse_single_mailbox(facts["from"] || facts["sender"])
+    to_email = groundable_gmail_reply_mailbox(item)
     thread_id = provider_ids["threadId"] || facts["threadId"]
     message_id = provider_ids["messageId"] || facts["messageId"]
 
@@ -747,6 +753,24 @@ defmodule CommaWeb.ProactiveBriefing do
       nil
     end
   end
+
+  defp groundable_gmail_reply_mailbox(item) when is_map(item) do
+    facts = if is_map(item["facts"]), do: item["facts"], else: %{}
+    raw = facts["from"] || facts["sender"]
+
+    with raw when is_binary(raw) <- raw,
+         false <- Regex.match?(@via_group_relay_re, raw),
+         email when is_binary(email) <- parse_single_mailbox(raw),
+         [local | _] <- String.split(email, "@", parts: 2),
+         [base_local | _] <- String.split(local, "+", parts: 2),
+         false <- Regex.match?(@automated_gmail_local_re, base_local) do
+      email
+    else
+      _ -> nil
+    end
+  end
+
+  defp groundable_gmail_reply_mailbox(_), do: nil
 
   @doc false
   def parse_single_mailbox(raw) when is_binary(raw) do

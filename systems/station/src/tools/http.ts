@@ -12,6 +12,8 @@ export type Notified = (authorization: string | undefined, body: Buffer) => { st
 
 /// A job's words: no more than this is read.
 const NOTIFY_LIMIT = 64 * 1024;
+/// Upper bound on an /mcp JSON-RPC request body.
+const MCP_BODY_LIMIT = 16 * 1024 * 1024;
 
 export type AgentsDoor = {
   /// Where agents reach it: `http://127.0.0.1:<port>/mcp` (the launcher's entrance's port when it has one).
@@ -22,23 +24,48 @@ export type AgentsDoor = {
   close(graceMs?: number): Promise<void>;
 };
 
-/// A request's body, up to `limit` bytes (null when longer).
+/// A request's body, up to `limit` bytes (null when longer, stopping reads immediately).
 function bodyOf(req: IncomingMessage, limit: number): Promise<Buffer | null> {
   return new Promise((resolve, reject) => {
     const parts: Buffer[] = [];
     let size = 0;
-    req.on("data", (chunk: Buffer) => {
+    let settled = false;
+    const onData = (chunk: Buffer) => {
       size += chunk.length;
-      if (size <= limit) parts.push(chunk);
+      if (size > limit) {
+        settled = true;
+        req.off("data", onData);
+        req.pause();
+        resolve(null);
+        return;
+      }
+      parts.push(chunk);
+    };
+    req.on("data", onData);
+    req.on("end", () => {
+      if (!settled) {
+        settled = true;
+        resolve(Buffer.concat(parts));
+      }
     });
-    req.on("end", () => resolve(size > limit ? null : Buffer.concat(parts)));
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
   });
 }
 
 /// Opens the door on the launcher's fd, or on `port` at 127.0.0.1 (0: any free one): with no launcher, or behind a
 /// launcher's entrance (`shown`, its port, is then the one agents are told: launcher.ts `ports`).
-export function openAgentsDoor(at: { fd: number } | { port: number; shown?: number }, mcp: McpEndpoint, notified: Notified): Promise<AgentsDoor> {
+export function openAgentsDoor(
+  at: { fd: number } | { port: number; shown?: number },
+  mcp: McpEndpoint,
+  notified: Notified,
+  opts?: { mcpLimit?: number },
+): Promise<AgentsDoor> {
+  const mcpLimit = opts?.mcpLimit ?? MCP_BODY_LIMIT;
   let busy = 0;
   let idle: (() => void) | null = null;
   const server: Server = createServer(async (req, res) => {
@@ -47,20 +74,28 @@ export function openAgentsDoor(at: { fd: number } | { port: number; shown?: numb
       if (body === undefined) res.writeHead(status).end();
       else res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
     };
+    const rejectTooLarge = (status: number) => {
+      res
+        .writeHead(status, { "content-type": "application/json", connection: "close" })
+        .end(JSON.stringify({ error: "length limit exceeded" }), () => req.destroy());
+    };
     try {
       const path = new URL(req.url ?? "/", "http://agents").pathname;
       if (path === "/health") send(200, { ok: true });
       else if (path === "/jobs/notify" && req.method === "POST") {
         const body = await bodyOf(req, NOTIFY_LIMIT);
-        if (body === null) send(400, { error: "length limit exceeded" });
+        if (body === null) rejectTooLarge(400);
         else {
           const answer = notified(req.headers.authorization, body);
           send(answer.status, answer.body);
         }
       } else if (path === "/mcp") {
-        const body = (await bodyOf(req, Number.MAX_SAFE_INTEGER))!;
-        const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body);
-        send(reply.status, reply.body);
+        const body = await bodyOf(req, mcpLimit);
+        if (body === null) rejectTooLarge(413);
+        else {
+          const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body);
+          send(reply.status, reply.body);
+        }
       } else res.writeHead(404, { "content-type": "text/plain" }).end();
     } catch (error) {
       log.warn("mcp", "a request to the agents' door failed", { error: (error as Error).message });

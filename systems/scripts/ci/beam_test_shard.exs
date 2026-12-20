@@ -54,7 +54,7 @@ defmodule BeamTestShard do
   @apps_dir Path.expand("../../apps", __DIR__)
   # Paths outside an umbrella app that can change a BEAM test result: the rest
   # of systems/, the build and CI inputs of the BEAM jobs, and Storage's MinIO.
-  @beam_inputs ~r{^(systems/|\.github/actions/|\.github/scripts/|\.github/workflows/systems-ci\.yml$|scripts/(checkout-pvg|synch-lock)\.sh$|selfhost/Storage\.Dockerfile$|Makefile$)}
+  @beam_inputs ~r{^(systems/|\.github/actions/|\.github/scripts/|\.github/workflows/systems-ci\.yml$|scripts/synch-lock\.sh$|selfhost/Storage\.Dockerfile$|Makefile$)}
 
   @auth_chain_inputs ~r{^(?:clients/packages/core/src/(?:session/|testing/|(?:host|session|core|contract|record|index)\.ts$|hosts/(?:mobile|node|utility-protocol)\.ts$)|clients/packages/(?:core-kernel|session-contract)/|clients/packages/test-utils/src/setup-network\.ts$|scripts/test-network-guard\.mjs$|clients/apps/electron/src/main/modules/session/|clients/apps/electron/src/main/(?:secure-store|clock)\.ts$|clients/apps/electron/src/test-support/in-process-core\.ts$|clients/apps/electron/e2e/auth-abuse-chain|clients/scripts/local-auth-abuse-chain\.mjs$|(?:clients/|clients/apps/electron/|clients/packages/core/|clients/packages/i18n/)?package\.json$|pnpm-(?:lock\.yaml|workspace\.yaml)$|\.npmrc$|patches/)}
 
@@ -65,7 +65,8 @@ defmodule BeamTestShard do
     {"salix-web", ~w(salix_web)},
     {"product-comma",
      ~w(systems_observability comma comma_log alert_router billing_core comma_core comma_tui
-        comma_ssh billing_commerce billing_stripe billing_apple comma_web systems_clock systems_runtime systems_sim)},
+        comma_ssh billing_commerce billing_stripe billing_apple comma_web product_analytics
+        systems_clock systems_runtime systems_sim)},
     {"product-bft", ~w(bridge_for_teams_core bridge_for_teams_web)}
   ]
 

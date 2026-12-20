@@ -29,6 +29,7 @@ import surf.comma.android.conversation.ChatView
 import surf.comma.android.core.CoreApi
 import surf.comma.android.core.CoreError
 import surf.comma.android.core.TopicValue
+import surf.comma.android.tasks.CollabLatestMessage
 import surf.comma.android.tasks.TaskHost
 import surf.comma.android.tasks.TaskLabel
 import surf.comma.android.tasks.TaskModelSummary
@@ -282,7 +283,11 @@ class ServerTaskRepository internal constructor(
                 groupId = itemGroup.takeIf(String::isNotEmpty),
                 model = readTaskModel(item.optJSONObject("model")),
                 requestedByName = requestedBy?.optString("name")?.takeIf(String::isNotEmpty),
-                requestedByAvatar = readRequesterAvatar(requestedBy?.optJSONObject("avatar")))
+                requestedByAvatar = readRequesterAvatar(requestedBy?.optJSONObject("avatar")),
+                originThreadPreview = wireText(item, "originThreadPreview", "origin_thread_preview"),
+                originThreadRootMessageId = wireText(item, "originThreadRootMessageId", "origin_thread_root_message_id"),
+                latestCollabMessage = readCollabMessage(item),
+                latestAgentText = wireText(item, "latestAgentText", "latest_agent_text"))
         }
         return Listed(tasks, json.optBoolean("hasMore"), workspaces, json.optString("source"), json.optLong("lastSyncedAt"),
             json.optString("errorCode").takeIf { it.isNotEmpty() })
@@ -498,7 +503,28 @@ internal fun taskSummaryOf(row: JSONObject): TaskSummary? {
         groupId = row.optString("group_id").takeIf(String::isNotEmpty),
         model = readTaskModel(row.optJSONObject("model")),
         requestedByName = row.optString("requested_by").takeIf(String::isNotEmpty),
-        requestedByAvatar = readRequesterAvatar(row.optJSONObject("requested_by_avatar")))
+        requestedByAvatar = readRequesterAvatar(row.optJSONObject("requested_by_avatar")),
+        originThreadPreview = wireText(row, "originThreadPreview", "origin_thread_preview"),
+        originThreadRootMessageId = wireText(row, "originThreadRootMessageId", "origin_thread_root_message_id"),
+        latestCollabMessage = readCollabMessage(row),
+        latestAgentText = wireText(row, "latestAgentText", "latest_agent_text"))
+}
+
+/** The first of [keys] [json] holds as words, trimmed; null when none does. The wire may name a field either way. */
+internal fun wireText(json: JSONObject?, vararg keys: String): String? {
+    json ?: return null
+    for (key in keys) {
+        if (!json.has(key) || json.isNull(key)) continue
+        (json.opt(key) as? String)?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+    }
+    return null
+}
+
+/** A Collaborative Task's newest member message (`latestCollabMessage`); null without words. */
+internal fun readCollabMessage(row: JSONObject): CollabLatestMessage? {
+    val json = row.optJSONObject("latestCollabMessage") ?: row.optJSONObject("latest_collab_message") ?: return null
+    val text = wireText(json, "text") ?: return null
+    return CollabLatestMessage(wireText(json, "userId", "user_id"), wireText(json, "userName", "user_name"), text)
 }
 
 internal fun readRequesterAvatar(json: JSONObject?): String? {

@@ -188,6 +188,7 @@
   "station.profile.envUnchecked": "Custom env vars; Comma can't check them",
   "station.profile.keyRefused": "{provider} refused this key ({status})",
   "station.profile.keyRequired": "Key required",
+  "station.profile.managersOnly": "Only workspace admins can change profiles",
   "station.profile.lastForRuntime": "It's the last {runtime} Profile, and {users} still run on it",
   "station.profile.modelOff": "“{profile}” doesn't have {model} turned on",
   "station.profile.modelsStale": "{detail}; can't refresh models now",

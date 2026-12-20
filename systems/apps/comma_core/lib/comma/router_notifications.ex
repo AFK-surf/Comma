@@ -7,6 +7,7 @@ defmodule Comma.RouterNotifications.MessagePosition do
     field(:seq, :integer, primary_key: true)
     field(:message_id, :string)
     field(:ordinal, :integer)
+    field(:thread_root_message_id, :string)
   end
 end
 
@@ -338,29 +339,72 @@ defmodule Comma.RouterNotifications do
       row = locked_workspace(workspace)
       if row.router_notification_state != expected, do: Repo.rollback(:projection_changed)
 
+      salix_id = next["conversation_id"]
+      baseline_seq = Comma.RouterThreads.baseline_from_state(expected)
+
+      thread_root_ids =
+        messages
+        |> Enum.map(&thread_root_id/1)
+        |> Enum.reject(&is_nil/1)
+        |> Enum.uniq()
+
+      thread_states =
+        if thread_root_ids != [] and is_binary(salix_id) do
+          Repo.all(
+            from(s in Comma.RouterThreads.ThreadState,
+              where:
+                s.user_id == ^row.owner_user_id and
+                  s.workspace_id == ^row.id and
+                  s.conversation_id == ^salix_id and
+                  s.root_message_id in ^thread_root_ids,
+              select: {s.root_message_id, s.muted, s.read_seq}
+            )
+          )
+          |> Map.new(fn {root_id, muted, read_seq} ->
+            {root_id, %{muted: muted == true, read_seq: read_seq || 0}}
+          end)
+        else
+          %{}
+        end
+
       {next, positions} =
         Enum.reduce(messages, {next, []}, fn message, {state, entries} ->
-          ordinal = state["total_count"] + 1
+          root_id = thread_root_id(message)
 
-          state =
-            state
-            |> Map.put("total_count", ordinal)
-            |> Map.put("latest_seq", message["seq"])
-            |> Map.put("latest_message_id", message["message_id"])
-            |> Map.put("latest_thread_root_message_id", thread_root_id(message))
-            |> Map.put("latest_thread_root_seq", message["seq"])
-            |> Map.put("latest_preview", message_preview(message))
+          skip? =
+            if is_binary(root_id) do
+              tstate = Map.get(thread_states, root_id, %{muted: false, read_seq: 0})
+              tstate.muted == true or message["seq"] <= max(baseline_seq, tstate.read_seq)
+            else
+              false
+            end
 
-          {state,
-           [
-             %{
-               workspace_id: row.id,
-               seq: message["seq"],
-               message_id: message["message_id"],
-               ordinal: ordinal
-             }
-             | entries
-           ]}
+          if skip? do
+            {state, entries}
+          else
+            ordinal = state["total_count"] + 1
+
+            state =
+              state
+              |> Map.put("total_count", ordinal)
+              |> Map.put("latest_seq", message["seq"])
+              |> Map.put("latest_message_id", message["message_id"])
+              |> Map.put("latest_thread_root_message_id", root_id)
+              |> Map.put("latest_thread_root_seq", message["seq"])
+              |> Map.put("latest_preview", message_preview(message))
+
+            {state,
+             [
+               %{
+                 workspace_id: row.id,
+                 seq: message["seq"],
+                 message_id: message["message_id"],
+                 ordinal: ordinal,
+                 thread_root_message_id: root_id
+               }
+               | entries
+             ]}
+          end
         end)
 
       if positions != [], do: Repo.insert_all(MessagePosition, positions)
@@ -371,6 +415,148 @@ defmodule Comma.RouterNotifications do
 
       next
     end)
+  end
+
+  @doc false
+  def lock_workspace_for_update(workspace) when is_map(workspace) do
+    locked_workspace(workspace)
+  end
+
+  def clear_thread_unread(workspace, salix_id, root_message_id, seq_or_all)
+      when is_map(workspace) and is_binary(salix_id) and is_binary(root_message_id) and
+             (seq_or_all == :all or (is_integer(seq_or_all) and seq_or_all >= 0)) do
+    Repo.transaction(fn ->
+      row = locked_workspace(workspace)
+      clear_thread_unread_in_tx(row, salix_id, root_message_id, seq_or_all)
+    end)
+  end
+
+  @doc false
+  def clear_thread_unread_in_tx(%Workspace{} = row, salix_id, root_message_id, seq_or_all)
+      when is_binary(salix_id) and is_binary(root_message_id) and
+             (seq_or_all == :all or (is_integer(seq_or_all) and seq_or_all >= 0)) do
+    state = row.router_notification_state || %{}
+
+    if state["conversation_id"] == salix_id do
+      query =
+        case seq_or_all do
+          :all ->
+            from(p in MessagePosition,
+              where:
+                p.workspace_id == ^row.id and
+                  p.thread_root_message_id == ^root_message_id
+            )
+
+          seq ->
+            from(p in MessagePosition,
+              where:
+                p.workspace_id == ^row.id and
+                  p.thread_root_message_id == ^root_message_id and
+                  p.seq <= ^seq
+            )
+        end
+
+      {deleted, _} = Repo.delete_all(query)
+
+      if deleted > 0 do
+        next_state = reconcile_positions_after_delete(row.id, state, deleted)
+
+        Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
+          set: [router_notification_state: next_state]
+        )
+
+        :changed
+      else
+        :unchanged
+      end
+    else
+      :unchanged
+    end
+  end
+
+  def clear_all_thread_unread(workspace, salix_id, tail_seq)
+      when is_map(workspace) and is_binary(salix_id) and is_integer(tail_seq) and tail_seq >= 0 do
+    Repo.transaction(fn ->
+      row = locked_workspace(workspace)
+      state = row.router_notification_state || %{}
+
+      case clear_all_thread_unread_in_tx(row.id, state, salix_id, tail_seq) do
+        {:changed, next_state} ->
+          Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
+            set: [router_notification_state: next_state]
+          )
+
+          :changed
+
+        {:unchanged, _state} ->
+          :unchanged
+      end
+    end)
+  end
+
+  @doc false
+  def clear_all_thread_unread_in_tx(workspace_id, state, salix_id, tail_seq)
+      when is_binary(workspace_id) and is_map(state) and is_binary(salix_id) and
+             is_integer(tail_seq) and tail_seq >= 0 do
+    if state["conversation_id"] == salix_id do
+      {deleted, _} =
+        Repo.delete_all(
+          from(p in MessagePosition,
+            where:
+              p.workspace_id == ^workspace_id and
+                not is_nil(p.thread_root_message_id) and
+                p.seq <= ^tail_seq
+          )
+        )
+
+      if deleted > 0 do
+        {:changed, reconcile_positions_after_delete(workspace_id, state, deleted)}
+      else
+        {:unchanged, state}
+      end
+    else
+      {:unchanged, state}
+    end
+  end
+
+  defp reconcile_positions_after_delete(workspace_id, state, deleted)
+       when is_binary(workspace_id) and is_map(state) and is_integer(deleted) and deleted > 0 do
+    total_count = state["total_count"] || 0
+
+    newest =
+      Repo.one(
+        from(p in MessagePosition,
+          where: p.workspace_id == ^workspace_id,
+          order_by: [desc: p.seq],
+          limit: 1
+        )
+      )
+
+    case newest do
+      nil ->
+        state
+        |> Map.put("read_count", total_count)
+        |> Map.put("latest_seq", 0)
+        |> Map.put("latest_message_id", nil)
+        |> Map.put("latest_thread_root_message_id", nil)
+        |> Map.put("latest_thread_root_seq", 0)
+        |> Map.put("latest_preview", nil)
+
+      %MessagePosition{} = pos ->
+        read_count = min(max(total_count - 1, 0), (state["read_count"] || 0) + deleted)
+        next = Map.put(state, "read_count", read_count)
+
+        if pos.seq == state["latest_seq"] do
+          next
+        else
+          next
+          |> Map.put("latest_seq", pos.seq)
+          |> Map.put("latest_message_id", pos.message_id)
+          |> Map.put("latest_thread_root_message_id", pos.thread_root_message_id)
+          |> Map.put("latest_thread_root_seq", pos.seq)
+          |> Map.put("latest_preview", nil)
+        end
+    end
   end
 
   defp commit_read(workspace, id, seq, scope) do
@@ -385,60 +571,60 @@ defmodule Comma.RouterNotifications do
         seq > state["observed_seq"] ->
           Repo.rollback(:router_notifications_pending)
 
-        seq <= state["read_seq"] ->
-          if scope == "all" and Comma.RouterThreads.baseline_from_state(state) < seq do
-            next_state = Map.put(state, "threads_read_all_seq", seq)
-
-            Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
-              set: [router_notification_state: next_state]
-            )
-
-            public(next_state)
-          else
-            public(state)
-          end
+        scope == "main" and seq <= (state["read_seq"] || 0) ->
+          public(state)
 
         true ->
-          ordinal =
-            Repo.one(
-              from(p in MessagePosition,
-                where: p.workspace_id == ^row.id and p.seq <= ^seq,
-                order_by: [desc: p.seq],
-                limit: 1,
-                select: p.ordinal
-              )
-            ) || state["read_count"]
+          {deleted, _} =
+            case scope do
+              "main" ->
+                Repo.delete_all(
+                  from(p in MessagePosition,
+                    where:
+                      p.workspace_id == ^row.id and
+                        p.seq <= ^seq and
+                        is_nil(p.thread_root_message_id)
+                  )
+                )
+
+              "all" ->
+                Repo.delete_all(
+                  from(p in MessagePosition,
+                    where: p.workspace_id == ^row.id and p.seq <= ^seq
+                  )
+                )
+            end
+
+          reconciled =
+            if deleted > 0,
+              do: reconcile_positions_after_delete(row.id, state, deleted),
+              else: state
 
           # On scope="main", preserve the pre-existing threads baseline before
           # advancing main-chat read_seq so unread threads are never silently cleared.
-          state =
+          next_state =
             case scope do
               "main" ->
-                if Map.has_key?(state, "threads_read_all_seq"),
-                  do: state,
-                  else: Map.put(state, "threads_read_all_seq", state["read_seq"] || 0)
+                if Map.has_key?(reconciled, "threads_read_all_seq"),
+                  do: reconciled,
+                  else: Map.put(reconciled, "threads_read_all_seq", state["read_seq"] || 0)
 
               "all" ->
                 Map.put(
-                  state,
+                  reconciled,
                   "threads_read_all_seq",
                   max(Comma.RouterThreads.baseline_from_state(state), seq)
                 )
             end
+            |> Map.put("read_seq", max(state["read_seq"] || 0, seq))
 
-          state = state |> Map.put("read_seq", seq) |> Map.put("read_count", ordinal)
-
-          Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
-            set: [router_notification_state: state]
-          )
-
-          Repo.delete_all(
-            from(p in MessagePosition,
-              where: p.workspace_id == ^row.id and p.seq <= ^seq
+          if next_state != state do
+            Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
+              set: [router_notification_state: next_state]
             )
-          )
+          end
 
-          public(state)
+          public(next_state)
       end
     end)
   end

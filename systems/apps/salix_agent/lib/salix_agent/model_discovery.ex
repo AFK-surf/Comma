@@ -45,6 +45,7 @@ defmodule SalixAgent.ModelDiscovery do
 
     with true <- Enum.all?(Map.keys(attrs), &(&1 in ~w(base_url api_key protocol))),
          true <- endpoint?(base),
+         :ok <- public_destination(base),
          true <-
            is_nil(key) or
              (is_binary(key) and byte_size(key) in 1..8192 and String.trim(key) != "") do
@@ -71,6 +72,9 @@ defmodule SalixAgent.ModelDiscovery do
         {:error, :invalid_model_configuration}
       end
     else
+      # The blocked-destination error names the egress decision; the caller
+      # tells the member which of their settings to change.
+      {:error, :model_discovery_blocked_destination} = error -> error
       _ -> {:error, :invalid_model_configuration}
     end
   end
@@ -89,6 +93,55 @@ defmodule SalixAgent.ModelDiscovery do
   end
 
   def endpoint?(_), do: false
+
+  # A usable endpoint for a request from the platform's own network position:
+  # well-formed, and its host a public destination. Loopback, RFC 1918,
+  # internal cluster names and cloud metadata endpoints never answer from
+  # here, so they are refused up front instead of being dialed.
+  # The destination module is the egress policy: tests that serve endpoints
+  # from this machine name a permissive one (systems/config/test.exs), the
+  # production default is the real policy.
+  def public_endpoint?(value) do
+    destination = egress_destination()
+
+    with true <- endpoint?(value),
+         {:ok, host} <- host_of(value),
+         false <- destination.blocked_name?(host),
+         {:ok, _addresses} <- destination.resolve(host) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp public_destination(base) do
+    destination = egress_destination()
+
+    case host_of(base) do
+      {:ok, host} ->
+        if destination.blocked_name?(host) do
+          {:error, :model_discovery_blocked_destination}
+        else
+          case destination.resolve(host) do
+            {:ok, _addresses} -> :ok
+            {:error, _reason} -> {:error, :model_discovery_blocked_destination}
+          end
+        end
+
+      :error ->
+        {:error, :invalid_model_configuration}
+    end
+  end
+
+  defp egress_destination,
+    do: SystemsRuntime.get_env(:salix_agent, :egress_destination, SalixAgent.Egress.Destination)
+
+  defp host_of(value) do
+    case URI.new(String.trim(value)) do
+      {:ok, %URI{host: host}} when is_binary(host) and host != "" -> {:ok, host}
+      _ -> :error
+    end
+  end
 
   def normalize_url(value, protocol) do
     base = value |> String.trim() |> String.trim_trailing("/")

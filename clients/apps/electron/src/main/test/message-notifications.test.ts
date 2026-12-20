@@ -16,7 +16,9 @@ import {
   createTaskRequestNotificationTracker,
   decodeRestoredNotificationClick,
   encodeMessageNotificationGroupId,
+  encodeMessageNotificationThreadId,
   encodeTaskRequestNotificationId,
+  routerNotificationRoute,
   type MessageNotificationEmission,
   type MessageNotificationShowInput,
   type RestoredMessageNotification,
@@ -58,6 +60,7 @@ function createHarness({
   notifyRouterMessages = true,
   replyError,
   requestSound = true,
+  routerThreadsEnabled,
   systemNotifications = true,
 }: {
   /** Per-banner OS outcome; a single value answers every banner. */
@@ -68,6 +71,7 @@ function createHarness({
   notifyRouterMessages?: boolean;
   replyError?: Error;
   requestSound?: boolean;
+  routerThreadsEnabled?: (() => boolean) | undefined;
   systemNotifications?: boolean;
 } = {}) {
   const shown: MessageNotificationShowInput[] = [];
@@ -114,6 +118,7 @@ function createHarness({
       requestSound,
       systemNotifications,
     }),
+    ...(routerThreadsEnabled ? { routerThreadsEnabled } : {}),
     selectWorkspace,
     sendReply,
   });
@@ -442,6 +447,250 @@ describe("MessageNotificationsService", () => {
         id: "comma:task-request:%ZZ",
       })
     ).toBeUndefined();
+  });
+
+  it("routes thread notices with encoded thread id, thread route, click metadata, and inline thread reply", async () => {
+    const { emitted, selectWorkspace, sendReply, service, shown } = createHarness({
+      routerThreadsEnabled: () => true,
+    });
+    await service.show({
+      target,
+      notices: [
+        notice({
+          messageId: "msg_reply_1",
+          threadRootMessageId: "msg_root_1",
+          body: "Thread reply.",
+        }),
+        notice({
+          messageId: "msg_main_1",
+          body: "Main reply.",
+        }),
+      ],
+    });
+
+    expect(shown[0]).toMatchObject({
+      body: "Thread reply.",
+      groupId: encodeMessageNotificationGroupId(target),
+      id: encodeMessageNotificationThreadId("msg_root_1", "msg_reply_1"),
+      route: "/?thread=msg_root_1&workspace=ws_1&message=msg_reply_1",
+    });
+    expect(shown[1]).toMatchObject({
+      body: "Main reply.",
+      groupId: encodeMessageNotificationGroupId(target),
+      route: ROUTER_NOTIFICATION_ROUTE,
+    });
+    expect("id" in shown[1]!).toBe(false);
+
+    shown[0]?.onClick();
+    expect(selectWorkspace).toHaveBeenCalledWith("ws_1");
+    expect(emitted).toEqual([
+      {
+        target: {
+          ...target,
+          messageId: "msg_reply_1",
+          threadRootMessageId: "msg_root_1",
+        },
+        type: "clicked",
+      },
+    ]);
+
+    shown[0]?.onReply?.("Reply in thread");
+    expect(sendReply).toHaveBeenCalledWith(target, "Reply in thread", "msg_root_1");
+
+    shown[1]?.onReply?.("Reply in main");
+    expect(sendReply).toHaveBeenCalledWith(target, "Reply in main");
+  });
+
+  it("suppresses thread notification routing, ids, inline reply targets, and restored thread targets while routerThreadsEnabled is false", async () => {
+    let threadsEnabled = false;
+    const { emitted, onRestoredClick, selectWorkspace, sendReply, service, shown } =
+      createHarness({
+        routerThreadsEnabled: () => threadsEnabled,
+      });
+
+    // Default (omitted routerThreadsEnabled) also suppresses thread routing.
+    const defaultHarness = createHarness();
+    await defaultHarness.service.show({
+      target,
+      notices: [
+        notice({
+          messageId: "msg_default_reply",
+          threadRootMessageId: "msg_default_root",
+          body: "Default off.",
+        }),
+      ],
+    });
+    expect(defaultHarness.shown[0]).toMatchObject({
+      body: "Default off.",
+      groupId: encodeMessageNotificationGroupId(target),
+      route: ROUTER_NOTIFICATION_ROUTE,
+    });
+    expect("id" in defaultHarness.shown[0]!).toBe(false);
+    defaultHarness.shown[0]?.onClick();
+    expect(defaultHarness.emitted).toEqual([{ target, type: "clicked" }]);
+    defaultHarness.shown[0]?.onReply?.("Default flat reply");
+    expect(defaultHarness.sendReply).toHaveBeenCalledWith(target, "Default flat reply");
+
+    // Explicit false suppresses thread id, ?thread= route, click thread target, and inline replyToMessageId.
+    await service.show({
+      target,
+      notices: [
+        notice({
+          messageId: "msg_reply_off",
+          threadRootMessageId: "msg_root_off",
+          body: "Thread reply while off.",
+        }),
+      ],
+    });
+    expect(shown[0]).toMatchObject({
+      body: "Thread reply while off.",
+      groupId: encodeMessageNotificationGroupId(target),
+      route: ROUTER_NOTIFICATION_ROUTE,
+    });
+    expect("id" in shown[0]!).toBe(false);
+    shown[0]?.onClick();
+    expect(selectWorkspace).toHaveBeenCalledWith("ws_1");
+    expect(emitted).toEqual([{ target, type: "clicked" }]);
+    shown[0]?.onReply?.("Flat reply");
+    expect(sendReply).toHaveBeenCalledWith(target, "Flat reply");
+
+    // Restored previous-launch thread notification also falls back to flat Home routing when disabled.
+    const handle = onRestoredClick();
+    const restoredOff = handle({
+      groupId: encodeMessageNotificationGroupId(target),
+      id: encodeMessageNotificationThreadId("root_off", "msg_off"),
+    });
+    expect(restoredOff.route).toBe(ROUTER_NOTIFICATION_ROUTE);
+    restoredOff.onOpened?.();
+    expect(emitted[1]).toEqual({ target, type: "clicked" });
+    restoredOff.onReply?.("Restored flat reply");
+    expect(sendReply).toHaveBeenLastCalledWith(target, "Restored flat reply");
+
+    // Enabling routerThreadsEnabled turns thread routing, id, inline reply, and restore back on.
+    threadsEnabled = true;
+    await service.show({
+      target,
+      notices: [
+        notice({
+          messageId: "msg_reply_on",
+          threadRootMessageId: "msg_root_on",
+          body: "Thread reply while on.",
+        }),
+      ],
+    });
+    expect(shown[1]).toMatchObject({
+      body: "Thread reply while on.",
+      groupId: encodeMessageNotificationGroupId(target),
+      id: encodeMessageNotificationThreadId("msg_root_on", "msg_reply_on"),
+      route: "/?thread=msg_root_on&workspace=ws_1&message=msg_reply_on",
+    });
+    shown[1]?.onClick();
+    expect(emitted[2]).toEqual({
+      target: {
+        ...target,
+        messageId: "msg_reply_on",
+        threadRootMessageId: "msg_root_on",
+      },
+      type: "clicked",
+    });
+    shown[1]?.onReply?.("Thread reply");
+    expect(sendReply).toHaveBeenLastCalledWith(target, "Thread reply", "msg_root_on");
+
+    const restoredOn = handle({
+      groupId: encodeMessageNotificationGroupId(target),
+      id: encodeMessageNotificationThreadId("root_on", "msg_on"),
+    });
+    expect(restoredOn.route).toBe("/?thread=root_on&workspace=ws_1&message=msg_on");
+    restoredOn.onOpened?.();
+    expect(emitted[3]).toEqual({
+      target: {
+        ...target,
+        messageId: "msg_on",
+        threadRootMessageId: "root_on",
+      },
+      type: "clicked",
+    });
+    restoredOn.onReply?.("Restored thread reply");
+    expect(sendReply).toHaveBeenLastCalledWith(
+      target,
+      "Restored thread reply",
+      "root_on"
+    );
+  });
+
+  it("restores previous-launch thread notifications with thread route, click target, and thread reply", () => {
+    const { emitted, onRestoredClick, selectWorkspace, sendReply } = createHarness({
+      routerThreadsEnabled: () => true,
+    });
+    const handle = onRestoredClick();
+
+    const threadAction = handle({
+      groupId: encodeMessageNotificationGroupId(target),
+      id: encodeMessageNotificationThreadId("root:1/a", "msg:2/b"),
+    });
+    expect(threadAction.route).toBe(
+      "/?thread=root%3A1%2Fa&workspace=ws_1&message=msg%3A2%2Fb"
+    );
+    threadAction.onOpened?.();
+    expect(selectWorkspace).toHaveBeenCalledWith("ws_1");
+    expect(emitted).toEqual([
+      {
+        target: {
+          ...target,
+          messageId: "msg:2/b",
+          threadRootMessageId: "root:1/a",
+        },
+        type: "clicked",
+      },
+    ]);
+    threadAction.onReply?.("restored thread reply");
+    expect(sendReply).toHaveBeenCalledWith(target, "restored thread reply", "root:1/a");
+
+    // Malformed or legacy thread id falls back cleanly to base conversation target.
+    expect(
+      decodeRestoredNotificationClick({
+        groupId: encodeMessageNotificationGroupId(target),
+        id: "comma:chat-thread:only-one-part",
+      })
+    ).toEqual({ target, type: "clicked" });
+    expect(
+      decodeRestoredNotificationClick({
+        groupId: encodeMessageNotificationGroupId(target),
+        id: "comma:chat-thread:%ZZ:msg_1",
+      })
+    ).toEqual({ target, type: "clicked" });
+    expect(
+      decodeRestoredNotificationClick({
+        groupId: encodeMessageNotificationGroupId(target),
+        id: "comma:chat-thread::msg_1",
+      })
+    ).toEqual({ target, type: "clicked" });
+  });
+
+  it("builds router notification routes with optional message deduplication", () => {
+    expect(routerNotificationRoute({ workspaceId: "ws_1" })).toBe(
+      ROUTER_NOTIFICATION_ROUTE
+    );
+    expect(
+      routerNotificationRoute({
+        workspaceId: "ws_1",
+        threadRootMessageId: "root_1",
+      })
+    ).toBe("/?thread=root_1&workspace=ws_1");
+    expect(
+      routerNotificationRoute({
+        workspaceId: "ws_1",
+        threadRootMessageId: "root_1",
+        messageId: "root_1",
+      })
+    ).toBe("/?thread=root_1&workspace=ws_1");
+    expect(
+      routerNotificationRoute({
+        workspaceId: "ws_1",
+        threadRootMessageId: "root_1",
+        messageId: "msg_2",
+      })
+    ).toBe("/?thread=root_1&workspace=ws_1&message=msg_2");
   });
 });
 

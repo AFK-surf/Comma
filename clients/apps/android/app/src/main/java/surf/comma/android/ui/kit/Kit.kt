@@ -180,18 +180,20 @@ class CapsuleButton(context: Context, text: CharSequence, primary: Boolean = fal
     }
 }
 
-/** The small brand dot an unread row and the tab bar's Inbox carry. */
-class AttentionDot(context: Context) : View(context) {
+/** The small brand dot an unread row and the tab bar's Inbox carry, [sizeDp] across. */
+class AttentionDot(context: Context, private val sizeDp: Int = SIZE_DP) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.token_bg_brand_solid) }
 
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
-        setMeasuredDimension(context.dp(SIZE_DP), context.dp(SIZE_DP))
+        setMeasuredDimension(context.dp(sizeDp), context.dp(sizeDp))
 
     override fun onDraw(canvas: Canvas) = canvas.drawCircle(width / 2f, height / 2f, minOf(width, height) / 2f, paint)
 
-    companion object { const val SIZE_DP = 8 }
+    companion object {
+        const val SIZE_DP = 8
+    }
 }
 
 /**

@@ -46,6 +46,7 @@ export class ChatEntries {
     options: Pick<
       ChatCoordinatorOptions,
       | "env"
+      | "findExternalQuestion"
       | "getClientDeviceId"
       | "locale"
       | "onCanonicalMessagesAppended"
@@ -58,6 +59,7 @@ export class ChatEntries {
     >
   ) {
     const {
+      findExternalQuestion,
       getClientDeviceId,
       onCanonicalMessagesAppended,
       onInitialCanonicalSnapshot,
@@ -68,6 +70,7 @@ export class ChatEntries {
     } = options;
     this.#channelHost = {
       env: options.env,
+      findExternalQuestion,
       getClientDeviceId,
       // Read when an entry opens: a host whose language can change (Electron
       // Main follows the account language) exposes it as a getter.

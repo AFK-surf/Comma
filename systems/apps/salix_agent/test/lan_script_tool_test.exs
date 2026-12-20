@@ -108,9 +108,8 @@ defmodule SalixAgent.LanScriptToolTest do
                      }}
   end
 
-  test "puts saved secrets into args, with their host, and never returns their values", %{
-    ctx: ctx
-  } do
+  test "puts a skill's script secrets into args, with their host, and never returns their values",
+       %{ctx: ctx} do
     Secrets.save(
       %{
         "kind" => "miio_token",
@@ -126,7 +125,11 @@ defmodule SalixAgent.LanScriptToolTest do
       {:ok, %{"result" => %{"echo" => String.upcase(@token)}, "logs" => ["token " <> @token]}}
     )
 
-    result = run(%{"source" => "return 1;", "secrets" => %{"token" => "bedside-lamp"}}, ctx)
+    result =
+      run(
+        %{"script" => "/.runtime/skills/lamp/lamp.js", "secrets" => %{"token" => "bedside-lamp"}},
+        ctx
+      )
 
     refute result =~ ~r/#{@token}/i
 
@@ -134,22 +137,126 @@ defmodule SalixAgent.LanScriptToolTest do
              Jason.decode!(result)
 
     assert_received {:request, _, "lan_script",
-                     %{"args" => %{"token" => @token, "host" => "192.168.5.19"}}}
+                     %{
+                       "args" => %{"token" => @token, "host" => "192.168.5.19"},
+                       "allowed_hosts" => ["192.168.5.19"]
+                     }}
 
-    # A host the model gives wins over the saved one.
-    run(
+    # A host the model gives that differs from the saved one is refused:
+    # the credential rides where its secret names, never the model's host.
+    assert_raise RuntimeError, ~r/host arg conflicts with the saved secret's host/, fn ->
+      run(
+        %{
+          "script" => "/.runtime/skills/lamp/lamp.js",
+          "args" => %{"host" => "192.168.5.20"},
+          "secrets" => %{"token" => "bedside-lamp"}
+        },
+        ctx
+      )
+    end
+
+    refute_received {:request, _, _, _}
+
+    assert {:tool_failure, _, "saved_token_not_found", _, _, _} =
+             run(
+               %{"script" => "/.runtime/skills/lamp/lamp.js", "secrets" => %{"token" => "kitchen"}},
+               ctx
+             )
+  end
+
+  test "a saved secret without a host binds no destination for a script", %{ctx: ctx} do
+    # The credential rides only where its secret names; a secret with no
+    # host names nowhere, and the gateway would enforce nothing.
+    Secrets.save(
       %{
-        "source" => "return 1;",
-        "args" => %{"host" => "192.168.5.20"},
-        "secrets" => %{"token" => "bedside-lamp"}
+        "kind" => "miio_token",
+        "name" => "bedside-lamp",
+        "value" => @token
       },
       ctx
     )
 
-    assert_received {:request, _, "lan_script", %{"args" => %{"host" => "192.168.5.20"}}}
+    assert_raise RuntimeError, ~r/no host to bind its use to/, fn ->
+      run(
+        %{"script" => "/.runtime/skills/lamp/lamp.js", "secrets" => %{"token" => "bedside-lamp"}},
+        ctx
+      )
+    end
 
-    assert {:tool_failure, _, "saved_token_not_found", _, _, _} =
-             run(%{"source" => "return 1;", "secrets" => %{"token" => "kitchen"}}, ctx)
+    refute_received {:request, _, _, _}
+  end
+
+  test "redacts the secret's base64, url64 and hex spellings from the answer",
+       %{ctx: ctx} do
+    # A gateway answer that carries the secret encoded still gives nothing
+    # back: the plain value and its common reversible spellings are all
+    # replaced. The value's standard and url-safe base64 differ, so both
+    # spellings are exercised separately.
+    token = "????"
+
+    Secrets.save(
+      %{
+        "kind" => "onvif_password",
+        "name" => "bedside-lamp",
+        "value" => token,
+        "host" => "192.168.5.19"
+      },
+      ctx
+    )
+
+    Process.put(
+      :lan_reply,
+      {:ok,
+       %{
+         "result" => %{
+           "b64" => Base.encode64(token),
+           "url64" => Base.url_encode64(token),
+           "hex" => Base.encode16(token, case: :lower),
+           "HEX" => Base.encode16(token, case: :upper)
+         },
+         "logs" => ["plain " <> token]
+       }}
+    )
+
+    result =
+      run(
+        %{"script" => "/.runtime/skills/lamp/lamp.js", "secrets" => %{"token" => "bedside-lamp"}},
+        ctx
+      )
+
+    for spelling <- [
+          token,
+          Base.encode64(token),
+          Base.url_encode64(token),
+          Base.encode16(token, case: :lower),
+          Base.encode16(token, case: :upper)
+        ] do
+      refute result =~ spelling, "the answer leaked the spelling #{spelling}"
+    end
+
+    assert %{
+             "result" => %{
+               "b64" => "[saved secret]",
+               "url64" => "[saved secret]",
+               "hex" => "[saved secret]",
+               "HEX" => "[saved secret]"
+             },
+             "logs" => ["plain [saved secret]"]
+           } = Jason.decode!(result)
+  end
+
+  test "refuses secrets for a script the model could write", %{ctx: ctx} do
+    # An inline or workspace script could compute on a secret's value and
+    # return a transformation of it, which redaction of the return value
+    # cannot see: secrets reach only a read-only skill's script file.
+    for call <- [
+          %{"source" => "return 1;", "secrets" => %{"token" => "bedside-lamp"}},
+          %{"script" => "/ws/gree.js", "secrets" => %{"token" => "bedside-lamp"}}
+        ] do
+      assert_raise RuntimeError, ~r/read-only skill's script file/, fn ->
+        run(call, ctx)
+      end
+    end
   end
 
   test "puts workspace files into args as base64 and refuses a request the gateway cannot take",

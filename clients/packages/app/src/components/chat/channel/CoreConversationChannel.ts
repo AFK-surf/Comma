@@ -1,6 +1,7 @@
 import type {
   ChatConversationFile,
   ChatTaskRunChoice,
+  ChatThreadScope,
   ManualTaskStatus,
 } from "@comma/chat-contract";
 import type { CoreClient } from "@comma/core-client";
@@ -55,13 +56,16 @@ export class CoreConversationChannel implements ChatChannel {
   readonly #bridge: CommaNativeBridge;
   readonly #locale: CommaLocale;
   readonly #session: SessionProductLease;
-  readonly #topic: {
+  #topic: {
     topic: "chatView";
     workspace: string;
     group: string;
     conversation: string;
     surface: string;
+    scope?: ChatThreadScope;
   };
+  /** Counts subscriptions: a value from one this channel replaced is not shown. */
+  #subscription = 0;
   readonly #previews: LocalFilePreviews;
   readonly #listeners = new Set<() => void>();
   #draft = new OptimisticDraft();
@@ -94,6 +98,7 @@ export class CoreConversationChannel implements ChatChannel {
     groupId,
     initialState,
     locale,
+    scope,
     session,
     workspaceId,
   }: {
@@ -107,6 +112,11 @@ export class CoreConversationChannel implements ChatChannel {
      */
     initialState?: ConversationChannelState;
     locale: CommaLocale;
+    /**
+     * How a Router chat shows its thread replies (`main` folds them behind their roots). The core applies it only to
+     * a `user_chat`; a Task keeps every message.
+     */
+    scope?: ChatThreadScope | undefined;
     session: SessionProductLease;
     workspaceId: string;
   }) {
@@ -120,6 +130,7 @@ export class CoreConversationChannel implements ChatChannel {
       group: groupId,
       conversation: conversationId,
       surface: bridge.self.windowId,
+      ...(scope ? { scope } : {}),
     };
     this.#previews = new LocalFilePreviews(client, bridge, {
       conversationId,
@@ -158,9 +169,32 @@ export class CoreConversationChannel implements ChatChannel {
       this.#leased = new Promise((resolve) => (this.#onLeased = resolve));
       for (const wake of this.#restartWaiters.splice(0)) wake(this.#leased);
     });
-    this.#unsubscribe = this.#client.subscribe(
+    this.#unsubscribe = this.#subscribeView();
+  }
+
+  /**
+   * Shows the Router chat's thread replies folded (`main`) or inline (`all`). The view under the new scope is held
+   * before the old one is let go, so the core keeps the conversation, its draft and its sends across the switch.
+   */
+  setScope(scope: ChatThreadScope | undefined) {
+    if (scope === this.#topic.scope) return;
+    const topic = { ...this.#topic };
+    delete topic.scope;
+    if (scope) topic.scope = scope;
+    this.#topic = topic;
+    const previous = this.#unsubscribe;
+    if (!previous) return;
+    this.#unsubscribe = this.#subscribeView();
+    previous();
+  }
+
+  #subscribeView() {
+    const subscription = ++this.#subscription;
+    return this.#client.subscribe(
       this.#topic,
-      (value) => this.#adopt(value as ChatViewValue),
+      (value) => {
+        if (subscription === this.#subscription) this.#adopt(value as ChatViewValue);
+      },
       () => undefined
     );
   }

@@ -4,13 +4,14 @@
 import { type Request, type Answer, error, json, percentDecode } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { type Accounts, Refusal } from "../../accounts/index.ts";
+import { isMachine } from "../../agents/profiles.ts";
 import type { Sharing } from "../../share/index.ts";
 import type { Viewer } from "../../mesh/credential.ts";
 import { tr, type Lang } from "../../ops/i18n.ts";
 
-/// Who may share: a workspace manager.
-function manager(viewer: Viewer, lang: Lang) {
-  if (viewer.role !== "owner" && viewer.role !== "admin") throw new Refusal(403, tr(lang, "station.share.managersOnly"));
+/// Who may share or change a profile: a workspace manager.
+function manager(viewer: Viewer, lang: Lang, refused: string = "station.share.managersOnly") {
+  if (viewer.role !== "owner" && viewer.role !== "admin") throw new Refusal(403, tr(lang, refused));
 }
 
 /// Which stations may use a share: null (every one), or station ids.
@@ -76,6 +77,7 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     // A keyed profile, made once its key works.
     route("POST", /^\/profiles$/, (r) =>
       answer(async (a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
         const id = await a.newKeyedProfile(input(r), r.viewer, r.lang);
         return ok({ id, overview: await view(r) });
       }),
@@ -83,7 +85,12 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     // The machine's own login signed in on this computer, then used.
     route("POST", /^\/machine-logins$/, (r) => answer(async (a) => ok({ job: await a.newMachineLogin(input(r), r.viewer, r.lang) }))),
     // A sign-in that makes a profile once it succeeds.
-    route("POST", /^\/logins$/, (r) => answer(async (a) => ok(await a.newLogin(input(r), r.viewer, r.lang)))),
+    route("POST", /^\/logins$/, (r) =>
+      answer(async (a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
+        return ok(await a.newLogin(input(r), r.viewer, r.lang));
+      }),
+    ),
     route("PUT", /^\/*automatic-decisions\/*$/, (r) =>
       answer(async (a) => {
         a.putAutomaticDecisions(input(r), r.viewer);
@@ -111,6 +118,10 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     route("PUT", /^\/*profiles\/+([^/]+)\/*$/, (r, [id]) =>
       answer(async (a) => {
         const profile = segment(id!);
+        // A profile on this computer's own login belongs to its machine owner
+        // (Accounts' machineOwner check), not to the workspace's managers.
+        if (!a.profiles().some((p) => p.id === profile && isMachine(p)))
+          manager(r.viewer, r.lang, "station.profile.managersOnly");
         a.putProfile(profile, input(r), r.viewer, r.lang);
         const answered = ok(await view(r));
         // Its new state is reported once known.
@@ -120,7 +131,12 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     ),
     route("DELETE", /^\/*profiles\/+([^/]+)\/*$/, (r, [id]) =>
       answer(async (a) => {
-        a.deleteProfile(segment(id!), r.viewer, r.lang);
+        const profile = segment(id!);
+        // A profile on this computer's own login belongs to its machine owner
+        // (Accounts' machineOwner check), not to the workspace's managers.
+        if (!a.profiles().some((p) => p.id === profile && isMachine(p)))
+          manager(r.viewer, r.lang, "station.profile.managersOnly");
+        a.deleteProfile(profile, r.viewer, r.lang);
         return ok(await view(r));
       }),
     ),
@@ -141,14 +157,21 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     ),
     route("DELETE", /^\/*profiles\/+([^/]+)\/+login(?:\/.*)?$/, (r, [id]) =>
       answer((a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
         const profile = known(a, segment(id!));
         a.logins.cancel(profile);
         return ok({ job: a.logins.get(profile) });
       }),
     ),
-    route("POST", /^\/*profiles\/+([^/]+)\/+login(?:\/.*)?$/, (r, [id]) => answer(async (a) => ok({ job: await a.startLogin(segment(id!), r.viewer, r.lang) }))),
+    route("POST", /^\/*profiles\/+([^/]+)\/+login(?:\/.*)?$/, (r, [id]) =>
+      answer(async (a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
+        return ok({ job: await a.startLogin(segment(id!), r.viewer, r.lang) });
+      }),
+    ),
     route("POST", /^\/*profiles\/+([^/]+)\/+login-code(?:\/.*)?$/, (r, [id]) =>
       answer(async (a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
         const i = input(r);
         const code = i.code === undefined || i.code === null ? "" : typeof i.code === "string" ? i.code : JSON.stringify(i.code);
         try {
@@ -205,6 +228,7 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     // A sign-in for a new profile: dropped, or given its code. Any other id is no route.
     route("DELETE", /^\/*logins\/+([^/]+)\/*$/, (r, [id]) =>
       answer((a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
         const login = segment(id!);
         if (!a.hasPending(login)) return noRoute(r);
         a.dropLogin(login);
@@ -213,6 +237,7 @@ export const routes = ({ accounts, sharing, overview }: AccountsRouteDeps): Rout
     ),
     route("POST", /^\/*logins\/+([^/]+)\/+code(?:\/.*)?$/, (r, [id]) =>
       answer(async (a) => {
+        manager(r.viewer, r.lang, "station.profile.managersOnly");
         const login = segment(id!);
         if (!a.hasPending(login)) return noRoute(r);
         const i = input(r);

@@ -68,10 +68,11 @@ defmodule SalixAgent.SystemPromptDump do
     with_screens = normalize_bool!(Keyword.get(opts, :with_screens, true), "with_screens")
 
     ctx =
-      %{
+      SalixAgent.PolicyDecoder.ordinary_defaults()
+      |> Map.merge(%{
         disabled_tools: if(with_screens, do: [], else: ["device.screens"]),
         recommendation_policy: :ordinary
-      }
+      })
       |> maybe_put(:cloud_vm_retired, cloud_vm_retired)
       |> maybe_put(:guest_policy, if(guest, do: "restricted"))
       |> maybe_put(:triage_investigation, if(triage and role == "worker", do: true))

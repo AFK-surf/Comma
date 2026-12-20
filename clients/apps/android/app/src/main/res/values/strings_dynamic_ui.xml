@@ -32,4 +32,6 @@
     <string name="dynamic_ui_copy_offline">离线</string>
     <string name="dynamic_ui_copy_up_next">接下来播放</string>
     <string name="dynamic_ui_copy_part_failed">这部分无法显示</string>
+    <string name="dynamic_ui_copy_diff_removed">删除</string>
+    <string name="dynamic_ui_copy_diff_added">新增</string>
 </resources>

@@ -107,20 +107,20 @@ such as `飞书` or `vscode`) runs `open -a` there, with no call; a name that no
 Strict whole-sentence system volume and mute commands (`静音`, `取消静音`, `音量调大`, `音量调小`, `音量调到 N%`, `最大音量`, `最小音量`, `mute`, `unmute`, `volume up/down`, `set volume to N%`; never app-scoped or
 compound requests) run locally via zero-prompt StandardAdditions `osascript`. One that only opens one `http:` or `https:` address (`open github.com` gets `https://`) and names no
 installed app runs `open -u` with it; other schemes, credentials, spaces, non-ASCII text, a trailing question mark or more steps go to the Router. One leading connector such as `然后` or
-`please` is allowed on these local commands. If a remote request is still running in the same Workspace, commands with a connector go to the Router in order. Manual Point-to-Ask and Quick
-Control Computer are mutually exclusive overlays (opening either closes the other without cancelling cloud Tasks). A CUA-bridge-driven Point-to-Ask session keeps Quick Control Computer as
-the sole active voice listener: the panel suppresses its own recording in `beforeStart` (`bridgeOwned`) and Main rejects bridge-owned panel dictation calls, so two microphones or command
-listeners never run concurrently. A Router on the platform Router route runs Quick Control Computer turns as `gpt-6.1-terra` (`low`) on that route where policy and a platform key allow,
-settled as the Tenant's platform Router record says. Quick Control Computer hangs up its own text-only call of its `generation` and Workspace 60 s after the overlay is closed and none of
-its requests runs, and a call that no request went on 15 s after it is idle, or at once when the overlay closes. The overlay asks screen captures to leave it out (`sharingType`); a
-capture of the whole display can still show it ([QuickCua](../clients/apps/electron/src/main/quick-cua.ts)).
+`please` is allowed on these local commands. If a remote request is still running in the same Workspace, commands with a connector go to the Router in order. Manual Point-to-Ask and Quick Control Computer close each other without cancelling cloud Tasks.
+In CUA bridge sessions, only Quick Control Computer listens. The panel skips recording in `beforeStart` and Main rejects `bridgeOwned` dictation.
+Where policy and a platform key permit, the platform Router runs these turns as `gpt-6.1-terra` (`low`), settled per Tenant Router record.
+Quick Control Computer ends its Workspace and `generation` text call after 60 s with the overlay closed and no requests running.
+Unused calls end after 15 s idle or on close. Full-display captures can include the [overlay](../clients/apps/electron/src/main/quick-cua.ts).
 
-Desktop Quick Control Computer supports macOS and Windows. Windows uses Skydive.
-Set or clear `quickControlComputerShortcut` in Settings › Debug or Settings › Keyboard Shortcuts (default Alt+Space, ⌥Space on macOS).
-With `quickControlComputerEngine: "skydive"`, local `SkydiveHost` uses the lightweight `skydive-rtc` media pipeline to connect directly
-to your ChatGPT account at `chatgpt.com/realtime/sd`. Skydive supports Dry Run (`quickControlComputerDryRun`) and confirmation cards.
-Press Ctrl+Alt+End to stop. An injected Escape does not trigger Stop.
-Skydive captures the desktop and sends keyboard and mouse input outside LiveControl's Station and computer-use daemon isolation.
+Set or clear `quickControlComputerShortcut` in Settings > Debug or Keyboard Shortcuts (macOS ⌥Space, Windows Alt+Space).
+Windows uses Skydive. On macOS, select Skydive in Debug > Quick Control Computer (`quickControlComputerEngine: "skydive"`).
+`SkydiveHost` uses `skydive-rtc` to connect directly to ChatGPT at `chatgpt.com/realtime/sd`.
+Set `quickControlComputerDryRun` and `quickControlComputerReasoning` (low, medium by default, high) there for the next session.
+Takeover pauses input. Resume captures a fresh frame and preserves Dry Run.
+You can confirm actions, mute, clear annotations and send follow-ups (8192 UTF-8 bytes each).
+Ctrl+Alt+End stops control. Injected Escape does not.
+Skydive bypasses LiveControl Station and daemon isolation for capture and input.
 macOS uses `SCContentFilter` with `excludingWindows:@[]` and `CGEventPost(kCGHIDEventTap)`. Windows uses GDI and `SendInput`.
 
 ### Voice call file delivery

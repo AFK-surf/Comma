@@ -98,6 +98,9 @@ test("a Linux runner restores and saves path snapshots through its gateway", asy
       const { stdout } = await run("bash", [script], {
         env: {
           ...process.env,
+          // Main builds publish their caches: trusted runs, whatever event
+          // the CI job itself runs under.
+          GITHUB_EVENT_NAME: "push",
           RUNNER_OS: "Linux",
           SYNCH_CACHE_SLOT: slot,
           SYNCH_CACHE_SHARED_DIRECTORY: shared,
@@ -240,10 +243,10 @@ test("a Linux runner restores and saves path snapshots through its gateway", asy
     assert.deepEqual(
       [...objects.keys()].filter((key) => key.includes("/mix/")).sort(),
       [
-        `comma-cache/${process.platform === "darwin" ? "Darwin" : "Linux"}-${(
+        `comma-cache/v2/${process.platform === "darwin" ? "Darwin" : "Linux"}-${(
           await run("uname", ["-m"])
         ).stdout.trim()}/mix/mix-abc-3.tar`,
-        `comma-cache/${process.platform === "darwin" ? "Darwin" : "Linux"}-${(
+        `comma-cache/v2/${process.platform === "darwin" ? "Darwin" : "Linux"}-${(
           await run("uname", ["-m"])
         ).stdout.trim()}/mix/mix-abc-4.tar`,
       ],
@@ -259,6 +262,72 @@ test("a Linux runner restores and saves path snapshots through its gateway", asy
     assert.equal(hosted.outputs.gateway, "false");
     assert.match(hosted.stdout, /no gateway on this runner/);
     assert.equal(existsSync(join(hosted.workspace, "systems", "deps")), false);
+  } finally {
+    server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a rewritten s3.env never runs as Bash, and a pull_request save never publishes", async () => {
+  const { server, objects } = gateway();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const root = mkdtempSync(join(tmpdir(), "synch hardening-"));
+  try {
+    const shared = join(root, "cache");
+    mkdirSync(join(shared, "synch"), { recursive: true });
+    const s3env = (extra = []) =>
+      writeFileSync(
+        join(shared, "synch", "s3.env"),
+        [
+          `SYNCH_S3_ENDPOINT=http://127.0.0.1:${server.address().port}`,
+          "SYNCH_S3_ACCESS_KEY=ci-vm",
+          "SYNCH_S3_SECRET_KEY=secret",
+          "SYNCH_S3_READ_BUCKET=cinet",
+          "SYNCH_S3_WRITE_BUCKET=cinet-own",
+          ...extra,
+        ].join("\n"),
+      );
+    const workspace = join(root, "workspace");
+    const temp = join(root, "temp");
+    mkdirSync(join(workspace, "deps"), { recursive: true });
+    mkdirSync(temp, { recursive: true });
+    writeFileSync(join(workspace, "deps", "lib"), "deps");
+    const call = (event, mode) =>
+      run("bash", [script], {
+        env: {
+          ...process.env,
+          RUNNER_OS: "Linux",
+          SYNCH_CACHE_SLOT: "ci-linux09",
+          SYNCH_CACHE_SHARED_DIRECTORY: shared,
+          RUNNER_TEMP: temp,
+          GITHUB_WORKSPACE: workspace,
+          GITHUB_OUTPUT: join(temp, "output"),
+          HOME: join(root, "home"),
+          RESTORE_KEYS: "",
+          KEEP: "3",
+          MODE: mode,
+          FAMILY: "mix",
+          KEY: "mix-sec-1",
+          PATHS: "deps",
+          GITHUB_EVENT_NAME: event,
+        },
+      });
+
+    // An untrusted job rewrote s3.env with shell code: the load refuses it,
+    // nothing is published and nothing is executed.
+    s3env(["SYNCH_S3_SECRET_KEY=$(touch " + JSON.stringify(join(root, "executed")) + ")"]);
+    const injected = await call("push", "save");
+    assert.equal(objects.size, 0, "an injected s3.env published a snapshot");
+    assert.equal(existsSync(join(root, "executed")), false, "s3.env was executed as Bash");
+
+    // A pull_request run publishes nothing; a push run still does.
+    s3env();
+    const pr = await call("pull_request", "save");
+    assert.match(pr.stdout, /pull_request runs keep their snapshots/);
+    assert.equal(objects.size, 0, "a pull_request run published a snapshot");
+    const push = await call("push", "save");
+    assert.match(push.stdout, /published mix-sec-1/);
+    assert.equal(objects.size, 1);
   } finally {
     server.close();
     rmSync(root, { recursive: true, force: true });

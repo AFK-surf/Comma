@@ -416,9 +416,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
     if not needs_source_lookup? and not can_manage? do
       {Enum.map(stations, &decorate_station(&1, %{})), []}
     else
-      org_role = org_role(org.id, user.id)
-      org_admin? = org_role in ~w(owner admin)
-
       org_projects =
         Projects.list_projects(org.id, kinds: :all, limit: @max_org_projects)
 
@@ -432,7 +429,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
       available =
         if can_manage? do
           bound_device_ids = MapSet.new(decorated, & &1["id"])
-          list_available_org_stations(org, user, project, org_admin?, by_group, bound_device_ids)
+          list_available_org_stations(org, user, project, by_group, bound_device_ids)
         else
           []
         end
@@ -456,7 +453,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
     |> Map.put("source_project", source_project)
   end
 
-  defp list_available_org_stations(org, user, project, org_admin?, by_group, bound_device_ids) do
+  defp list_available_org_stations(org, user, project, by_group, bound_device_ids) do
     case Client.call_optional(:list_tenant_stillfail_stations, [org.salix_tenant_id]) do
       {:ok, owned} when is_list(owned) ->
         candidates =
@@ -472,20 +469,19 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
             {src_project, item}
           end
 
-        allowed =
-          if org_admin? do
-            candidates
-          else
-            roles =
-              candidates
-              |> Enum.map(fn {src_project, _item} -> src_project.id end)
-              |> Enum.uniq()
-              |> Memberships.project_roles(user.id)
+        roles =
+          candidates
+          |> Enum.map(fn {src_project, _item} -> src_project.id end)
+          |> Enum.uniq()
+          |> Memberships.project_roles(user.id)
 
-            Enum.filter(candidates, fn {src_project, _item} ->
-              Map.get(roles, src_project.id) == "admin"
-            end)
-          end
+        # The effective role carries the restrictions: no role on a Swarm an
+        # org admin does not hold under strict governance, none on a "cxo" or
+        # "privacy" Swarm for anyone but the owner.
+        allowed =
+          Enum.filter(candidates, fn {src_project, _item} ->
+            Map.get(roles, src_project.id) == "admin"
+          end)
 
         Enum.map(allowed, fn {src_project, item} ->
           %{
@@ -523,10 +519,10 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   end
 
   defp reuse_source_admin(org, user, project, source_project, device_id) do
-    org_admin? = org_role(org.id, user.id) in ~w(owner admin)
-
-    source_admin? =
-      org_admin? or Memberships.project_role(source_project.id, user.id) == {:ok, "admin"}
+    # The effective role, not the org role: an org admin without a grant holds
+    # no role under strict governance, and a "cxo" or "privacy" Swarm answers
+    # only to the owner.
+    source_admin? = Memberships.project_role(source_project.id, user.id) == {:ok, "admin"}
 
     if source_admin? do
       :ok
@@ -545,7 +541,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
 
       {:error, 403, "forbidden",
        gettext(
-         "You must be an organization admin or an admin of the source Agent Swarm to reuse its Monoid workspace."
+         "You must hold an admin role on the source Agent Swarm (under strict governance, and for CXO or privacy Swarms, its owner must approve) to reuse its Monoid workspace."
        ), %{}}
     end
   end
@@ -630,13 +626,6 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
       {:error, reason} ->
         {:error, 503, "unavailable",
          gettext("Salix did not answer: %{reason}", reason: inspect(reason)), %{}}
-    end
-  end
-
-  defp org_role(org_id, user_id) do
-    case Memberships.org_role(org_id, user_id) do
-      {:ok, role} -> role
-      _ -> nil
     end
   end
 

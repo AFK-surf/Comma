@@ -841,7 +841,6 @@ describe("AgentRequestCard (personal_im_send)", () => {
       text: longMessage,
       textPreview: longMessage.slice(0, 280),
       contentSha256: "a".repeat(64),
-      digestMatches: true,
       attributionApplied: true,
       attributionText: "Sent via Comma",
       ...overrides,
@@ -865,7 +864,7 @@ describe("AgentRequestCard (personal_im_send)", () => {
     };
   }
 
-  it("renders full text, verifies digest synchronously, and submits digest with trustTarget", async () => {
+  it("renders full text and submits digest with trustTarget", async () => {
     const user = userEvent.setup();
     const req = asked();
     const { core } = show(req);
@@ -908,14 +907,6 @@ describe("AgentRequestCard (personal_im_send)", () => {
         contentSha256: req.personalImSend.contentSha256,
       },
     ]);
-  });
-
-  it("blocks approval when digestMatches is false", () => {
-    const req = asked({}, { digestMatches: false });
-    show(req);
-
-    expect(screen.getByTestId("personal-im-digest-mismatch")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Confirm & send" })).toBeDisabled();
   });
 
   it("hides allowlist checkbox for unverified target and shows uncertain-outcome error on approve failure", async () => {

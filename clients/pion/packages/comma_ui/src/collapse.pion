@@ -19,7 +19,7 @@ pub fn collapse_content_ease() -> comma_tokens::Bezier {
 /// Comma's collapse in `parent`: `title` (text-sm semibold `text-primary`) with a chevron (`text-quaternary`, turned
 /// half a circle while open over `--collapse-container-duration`) that opens and closes it (a disclosure button), and
 /// what `body` makes under it while `open`. The node.
-pub fn collapse_node(parent : view::View, title : () -> String, open : signals::Signal[Bool], body : (view::View) -> Unit) -> view::View {
+pub fn collapse_node(parent : view::View, title : () -> String, open : signals::Signal[Bool], body : (view::View) -> Unit, subtitle? : () -> String) -> view::View {
   parent.box(fn(c : view::View) -> Unit {
     let _ = headless::disclosure(c, title, fn() { open.get() }, fn(_v : view::View) { open.set(!signals::untracked(fn() { open.get() })) }, fn(h : view::View, _d : headless::Disclosure) -> Unit {
       let ease = comma_tokens::Bezier::{ x1: comma_tokens::css_collapse_container_bezier_x1, y1: comma_tokens::css_collapse_container_bezier_y1, x2: comma_tokens::css_collapse_container_bezier_x2, y2: comma_tokens::css_collapse_container_bezier_y2 }
@@ -29,12 +29,28 @@ pub fn collapse_node(parent : view::View, title : () -> String, open : signals::
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_md))
       .padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
-      let _ = h.box(fn(w : view::View) -> Unit {
-        let _ = w
-        .grow(view::Live::Is(1.0))
-        .words(view::Live::By(title), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold))
-        .ink(view::Live::By(fn() { colors().text_primary }))
-      })
+      match subtitle {
+        None => {
+          let _ = h.box(fn(w : view::View) -> Unit {
+            let _ = w
+            .grow(view::Live::Is(1.0))
+            .words(view::Live::By(title), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold))
+            .ink(view::Live::By(fn() { colors().text_primary }))
+          })
+        }
+        // (a quiet line under the title, `text-xs text-tertiary`)
+        Some(sub) => {
+          let _ = h.box(fn(w : view::View) -> Unit {
+            let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+            let _ = w.box(fn(t : view::View) -> Unit {
+              let _ = t.words(view::Live::By(title), look=words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { colors().text_primary }))
+            })
+            let _ = w.box(fn(u : view::View) -> Unit {
+              let _ = u.words(view::Live::By(sub), look=words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { colors().text_tertiary }))
+            })
+          })
+        }
+      }
       let chevron = icon_node(h, comma_icons::outlined_chevron_down_small, comma_tokens::space_2xl, fn() { colors().fg_quaternary })
       let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(h) }))
       ring_node(h, ink=focus_ink_gray())

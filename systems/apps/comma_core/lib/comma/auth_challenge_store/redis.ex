@@ -291,10 +291,9 @@ defmodule Comma.AuthChallengeStore.Redis do
       Map.fetch!(opts, :ip_request_window_seconds)
     ]
 
-    with_connection(:reserve_attempt, fn conn ->
+    with_connection(fn conn ->
       case command(
              conn,
-             :reserve_attempt,
              ["EVAL", @reserve_attempt_script, Integer.to_string(length(keys))] ++
                keys ++ stringify(args)
            ) do
@@ -318,8 +317,8 @@ defmodule Comma.AuthChallengeStore.Redis do
 
   @impl true
   def verify(id, code_hash, max_attempts) when is_binary(id) and is_binary(code_hash) do
-    with_connection(:verify_attempt, fn conn ->
-      case command(conn, :verify_attempt, [
+    with_connection(fn conn ->
+      case command(conn, [
              "EVAL",
              @consume_script,
              "1",
@@ -362,10 +361,9 @@ defmodule Comma.AuthChallengeStore.Redis do
       Map.fetch!(opts, :ip_request_window_seconds)
     ]
 
-    with_connection(:reserve, fn conn ->
+    with_connection(fn conn ->
       case command(
              conn,
-             :reserve,
              ["EVAL", @reserve_script, Integer.to_string(length(keys))] ++ keys ++ stringify(args)
            ) do
         {:ok, ["ok", _retry_ms]} ->
@@ -392,9 +390,9 @@ defmodule Comma.AuthChallengeStore.Redis do
   @impl true
   def verify(id, code_hash, max_attempts, opts)
       when is_binary(id) and is_binary(code_hash) and is_map(opts) do
-    with_connection(:verify, fn conn ->
+    with_connection(fn conn ->
       with {:ok, raw} when is_binary(raw) <-
-             command(conn, :verify, ["GET", challenge_key(id)]),
+             command(conn, ["GET", challenge_key(id)]),
            {:ok, %{"email_fingerprint" => email_fingerprint}}
            when is_binary(email_fingerprint) and email_fingerprint != "" <- Jason.decode(raw) do
         keys = [challenge_key(id), verification_window_key(email_fingerprint)]
@@ -409,7 +407,6 @@ defmodule Comma.AuthChallengeStore.Redis do
 
         case command(
                conn,
-               :verify,
                ["EVAL", @verify_script, "2"] ++ keys ++ stringify(args)
              ) do
           {:ok, [status, result_raw, retry_ms]} -> decode_verify(status, result_raw, retry_ms)
@@ -426,8 +423,8 @@ defmodule Comma.AuthChallengeStore.Redis do
 
   @impl true
   def record_delivery(:ok, _opts) do
-    with_connection(:record_delivery, fn conn ->
-      case command(conn, :record_delivery, ["DEL", delivery_failure_key(), circuit_key()]) do
+    with_connection(fn conn ->
+      case command(conn, ["DEL", delivery_failure_key(), circuit_key()]) do
         {:ok, _count} -> :ok
         {:error, _reason} = error -> error
       end
@@ -441,10 +438,9 @@ defmodule Comma.AuthChallengeStore.Redis do
       Map.fetch!(opts, :provider_circuit_open_seconds)
     ]
 
-    with_connection(:record_delivery, fn conn ->
+    with_connection(fn conn ->
       case command(
              conn,
-             :record_delivery,
              ["EVAL", @delivery_failure_script, "2", delivery_failure_key(), circuit_key()] ++
                stringify(args)
            ) do
@@ -458,8 +454,8 @@ defmodule Comma.AuthChallengeStore.Redis do
 
   @impl true
   def delete(id) when is_binary(id) do
-    with_connection(:delete, fn conn ->
-      case command(conn, :delete, ["DEL", challenge_key(id)]) do
+    with_connection(fn conn ->
+      case command(conn, ["DEL", challenge_key(id)]) do
         {:ok, _count} -> :ok
         {:error, _reason} = error -> error
       end
@@ -476,37 +472,27 @@ defmodule Comma.AuthChallengeStore.Redis do
 
   defp decode_verify(other, _raw, _retry_ms), do: {:error, other}
 
-  defp with_connection(operation, fun) do
+  defp with_connection(fun) do
     case SystemsRuntime.Proc.whereis(@connection_name) do
-      nil -> observe_failure(operation, {:error, :redis_unavailable})
+      nil -> {:error, :redis_unavailable}
       _pid -> fun.(@connection_name)
     end
   end
 
-  defp command(connection, operation, redis_command) do
+  defp command(connection, redis_command) do
     case Redix.command(connection, redis_command) do
-      {:error, _reason} = error -> observe_failure(operation, error)
+      {:error, _reason} = error -> error
       result -> result
     end
   rescue
-    _error -> observe_failure(operation, {:error, :redis_unavailable})
+    _error -> {:error, :redis_unavailable}
   catch
-    :exit, _reason -> observe_failure(operation, {:error, :redis_unavailable})
+    :exit, _reason -> {:error, :redis_unavailable}
   end
 
   defp redis_url do
     get_in(SystemsRuntime.get_env(:comma_core, :auth, []), [:redis_url]) ||
       "redis://127.0.0.1:6379/0"
-  end
-
-  defp observe_failure(operation, error) do
-    SystemsRuntime.Telemetry.execute(
-      [:comma, :auth_challenge, :redis, :error],
-      %{count: 1},
-      %{operation: operation}
-    )
-
-    error
   end
 
   defp prefix do

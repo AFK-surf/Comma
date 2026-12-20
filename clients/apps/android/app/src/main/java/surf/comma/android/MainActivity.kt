@@ -226,9 +226,16 @@ class MainActivity : ComponentActivity() {
         val link = ReplyLink.from(intent) ?: return
         val notifications = replies ?: return
         lifecycleScope.launch {
-            notifications.target(link)?.let {
+            val entry = notifications.target(link) ?: return@launch
+            val thread = notifications.threadTarget(link)
+            if (thread != null) {
+                // A thread reply: the Router Chat comes forward with that thread's page over it.
+                shell?.revealRouterThread(thread.first, thread.second)
+            } else {
+                // A main-chat reply: a thread page left open would cover it.
+                shell?.closeRouterThreads()
                 shell?.revealRouter()
-                live?.reveal(it)
+                live?.reveal(entry)
             }
         }
     }

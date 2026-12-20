@@ -4,15 +4,24 @@ import "json"
 
 pub enum HostCmd {
   Configure(Bool, String, Bool) // mock_mode, signaling_url, dry_run
-  AuthSet(String, String, String, Int64, String) // access_token, refresh_token, account_id, expires_at_ms, email
+  AuthSet(String, String, String, Int64, String, String) // access_token, refresh_token, account_id, expires_at_ms, email, sub
   AuthLogin
   AuthCancelLogin
   AuthImportFile(String) // path
   AuthLogout
   Start(String, String, Bool, Bool) // prompt, reasoning, voice_mode, dry_run
+  Pause
+  Resume
+  ClearAnnotations
+  SendText(String, String)
+  SetReasoning(String)
   SetDryRun(Bool)
   SetMic(Bool)
   SetMicDevice(String)
+  CheckPermissions
+  OpenPermissionSettings(String)
+  ListDisplays
+  SetDisplay(Int64)
   ListMics
   ConfirmReply(String, ConfirmReview) // command_id, review
   Stop
@@ -43,7 +52,7 @@ pub fn parse_host_cmd(line : String) -> Result[HostCmd, String] {
       let account_id = v.get_str("account_id").unwrap_or("")
       let expires_at_ms = v.get_i64("expires_at_ms").unwrap_or(0L)
       let email = v.get_str("email").unwrap_or("")
-      Ok(HostCmd::AuthSet(access_token, refresh_token, account_id, expires_at_ms, email))
+      Ok(HostCmd::AuthSet(access_token, refresh_token, account_id, expires_at_ms, email, v.get_str("sub").unwrap_or("")))
     }
     "auth_login" => Ok(HostCmd::AuthLogin)
     "auth_cancel_login" => Ok(HostCmd::AuthCancelLogin)
@@ -59,9 +68,27 @@ pub fn parse_host_cmd(line : String) -> Result[HostCmd, String] {
       let dry_run = v.get_bool("dry_run").unwrap_or(false)
       Ok(HostCmd::Start(prompt, reasoning, voice_mode, dry_run))
     }
+    "pause" => Ok(HostCmd::Pause)
+    "resume" => Ok(HostCmd::Resume)
+    "clear_annotations" => Ok(HostCmd::ClearAnnotations)
+    "send_text" => Ok(HostCmd::SendText(v.get_str("text").unwrap_or(""), v.get_str("submission_id").unwrap_or("")))
+    "set_reasoning" => Ok(HostCmd::SetReasoning(v.get_str("reasoning").unwrap_or("")))
     "set_dry_run" => Ok(HostCmd::SetDryRun(v.get_bool("dry_run").unwrap_or(false)))
     "set_mic" => Ok(HostCmd::SetMic(v.get_bool("on").unwrap_or(false)))
     "set_mic_device" => Ok(HostCmd::SetMicDevice(v.get_str("name").unwrap_or("")))
+    "check_permissions" => Ok(HostCmd::CheckPermissions)
+    "open_permission_settings" => {
+      let kind = v.get_str("kind").unwrap_or("")
+      match kind {
+        "screen" | "accessibility" | "microphone" => Ok(HostCmd::OpenPermissionSettings(kind))
+        _ => Err("invalid permission kind")
+      }
+    }
+    "list_displays" => Ok(HostCmd::ListDisplays)
+    "set_display" => match v.get_i64("display_id") {
+      Some(id) => Ok(HostCmd::SetDisplay(id))
+      None => Err("missing display_id")
+    }
     "list_mics" => Ok(HostCmd::ListMics)
     "confirm_reply" => {
       let cid = v.get_str("command_id").unwrap_or("")
@@ -94,6 +121,20 @@ fn stringify_obj(pairs : Array[(String, json::Json)]) -> String {
   }
 }
 
+pub fn encode_text_status(gen : Int64, id : String, status : String, text : String, error : String) -> String {
+  let pairs = [
+    ("type", json::Json::Str("text_status")),
+    ("session_gen", json::Json::Int(gen)),
+    ("submission_id", json::Json::Str(id)),
+    ("status", json::Json::Str(status)),
+  ]
+  if status == "failed" || status == "unconfirmed" {
+    pairs.push(("text", json::Json::Str(text)))
+    pairs.push(("error", json::Json::Str(error)))
+  }
+  stringify_obj(pairs)
+}
+
 pub fn encode_ready(version : String, platform : String, mics : Array[String]) -> String {
   stringify_obj([
     ("type", json::Json::Str("ready")),
@@ -116,9 +157,11 @@ pub fn encode_auth_state(
   email : String,
   account_id : String,
   error : String,
+  generation : Int64,
 ) -> String {
   stringify_obj([
     ("type", json::Json::Str("auth_state")),
+    ("auth_gen", json::Json::Int(generation)),
     ("signed_in", json::Json::Bool(signed_in)),
     ("status", json::Json::Str(status)),
     ("email", json::Json::Str(email)),
@@ -127,20 +170,29 @@ pub fn encode_auth_state(
   ])
 }
 
-pub fn encode_auth_tokens(tokens : OAuthTokens) -> String {
+pub fn encode_auth_tokens(tokens : OAuthTokens, generation : Int64) -> String {
   stringify_obj([
     ("type", json::Json::Str("auth_tokens")),
+    ("auth_gen", json::Json::Int(generation)),
     ("access_token", json::Json::Str(tokens.access_token)),
     ("refresh_token", json::Json::Str(tokens.refresh_token)),
     ("account_id", json::Json::Str(tokens.account_id)),
+    ("sub", json::Json::Str(tokens.sub)),
     ("expires_at_ms", json::Json::Int(tokens.expires_at_ms)),
     ("email", json::Json::Str(tokens.email)),
   ])
 }
 
 fn encode_annotation(a : Annotation) -> json::Json {
+  let points : Array[json::Json] = []
+  for pt in a.points { points.push(json::Json::Array([json::Json::Float(pt.0), json::Json::Float(pt.1)])) }
   json::Json::obj([
     ("kind", json::Json::Str(a.kind)),
+    ("id", json::Json::Str(a.id)),
+    ("style", json::Json::Str(a.style)),
+    ("stroke_w", json::Json::Float(a.stroke_w)),
+    ("opacity", json::Json::Float(a.opacity)),
+    ("points", json::Json::Array(points)),
     ("x", json::Json::Float(a.x)),
     ("y", json::Json::Float(a.y)),
     ("w", json::Json::Float(a.w)),
@@ -177,12 +229,17 @@ pub fn encode_snapshot(s : SessionSnapshot) -> String {
     ("phase", json::Json::Str(s.phase)),
     ("agent_message", json::Json::Str(s.agent_message)),
     ("activity", json::Json::Str(s.activity)),
+    ("paused_by_user", json::Json::Bool(s.paused_by_user)),
+    ("annotations_count", json::Json::Int(s.annotations_count.to_int64())),
     ("dry_run", json::Json::Bool(s.dry_run)),
+    ("active_display_id", json::Json::Int(s.active_display_id)),
+    ("online", json::Json::Bool(s.online)),
     ("mic_on", json::Json::Bool(s.mic_on)),
     ("voice_mode", json::Json::Bool(s.voice_mode)),
     ("reasoning", json::Json::Str(s.reasoning)),
     ("mic_device", json::Json::Str(s.mic_device)),
     ("mic_rms", json::Json::Float(s.mic_rms)),
+    ("mic_frames_sent", json::Json::Int(s.mic_frames_sent)),
     ("frames_sent", json::Json::Int(s.frames_sent)),
     ("cursor_visible", json::Json::Bool(s.cursor_visible)),
     ("cursor_x", json::Json::Float(s.cursor_x)),
@@ -191,7 +248,8 @@ pub fn encode_snapshot(s : SessionSnapshot) -> String {
     ("confirm_action", json::Json::Str(s.confirm_action)),
     ("confirm_remaining_ms", json::Json::Int(s.confirm_remaining_ms)),
     ("confirm_total_ms", json::Json::Int(s.confirm_total_ms)),
-    ("annotations", annotation_array(s.annotations)),
+    // Geometry belongs to the native overlay. Desktop clients use annotations_count.
+    ("annotations", json::Json::Array([])),
     ("last_error", json::Json::Str(s.last_error)),
   ])
 }
@@ -202,4 +260,18 @@ pub fn encode_mics(devices : Array[String], active : String) -> String {
     ("devices", str_array_json(devices)),
     ("active", json::Json::Str(active)),
   ])
+}
+
+pub fn encode_displays(raw : String, active : Int64, selected~ : Int64 = 0L) -> String {
+  let displays = match json::parse(raw) {
+    Ok(json::Json::Array(xs)) => json::Json::Array(xs)
+    _ => json::Json::Array([])
+  }
+  stringify_obj([("type", json::Json::Str("displays")), ("displays", displays),
+    ("selected_display_id", json::Json::Int(selected)), ("active_display_id", json::Json::Int(active))])
+}
+
+pub fn encode_permissions(screen : Bool, accessibility : Bool, microphone : Bool) -> String {
+  stringify_obj([("type", json::Json::Str("permissions")), ("screen", json::Json::Bool(screen)),
+    ("accessibility", json::Json::Bool(accessibility)), ("microphone", json::Json::Bool(microphone))])
 }

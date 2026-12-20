@@ -577,6 +577,13 @@ class ChatTimelineView @JvmOverloads constructor(
     }
 
     /** What a chat media tile does when tapped: open the viewer at it. */
+    /** What a folded thread's bar does: opens that thread, by its root message. */
+    internal var onOpenThread: ((String) -> Unit)?
+        get() = timelineAdapter.onOpenThread
+        set(value) {
+            timelineAdapter.onOpenThread = value
+        }
+
     internal var onOpenMedia: ((PreparedChatMessage, Int) -> Unit)?
         get() = timelineAdapter.onOpenMedia
         set(value) {
@@ -656,18 +663,25 @@ class ChatTimelineView @JvmOverloads constructor(
         if (first != NO_POSITION && first <= LOAD_OLDER_THRESHOLD) onLoadOlderHistory?.invoke()
     }
 
+    /**
+     * Rows that always stay first (a thread's root and the line under it), set with the rows they count: older rows
+     * read later go in after them, and the reader keeps their place as at the top of a chat.
+     */
+    var pinnedHead = 0
+
     private fun isHeadPrepend(
         next: List<PreparedChatMessage>,
         previous: List<PreparedChatMessage>,
     ): Boolean {
-        // Row ids are opaque; a prepend is the old first row reappearing further down.
-        val previousHead = previous.firstOrNull()?.message?.id ?: return false
+        // Row ids are opaque; a prepend is the old first row after the pinned ones reappearing further down.
+        val previousHead = previous.getOrNull(pinnedHead)?.message?.id ?: return false
         if (next.size <= previous.size) return false
-        return next.indexOfFirst { it.message.id == previousHead } > 0
+        return next.indexOfFirst { it.message.id == previousHead } > pinnedHead
     }
 
     private fun captureRestoreAnchor() {
-        val position = timelineLayoutManager.findFirstVisibleItemPosition()
+        // A pinned row stays where it is: the first row after them is what the reader keeps in place.
+        val position = timelineLayoutManager.findFirstVisibleItemPosition().let { if (it in 0 until pinnedHead) pinnedHead else it }
         val anchor = requestedMessages.getOrNull(position) ?: requestedMessages.firstOrNull()
         restoreAnchorId = anchor?.message?.id
         restoreAnchorTop = timelineLayoutManager.findViewByPosition(position)?.top ?: paddingTop

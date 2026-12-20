@@ -18,6 +18,9 @@ struct PersonAvatar: View {
     let name: String
     var source: NSDictionary?
     let size: CGFloat
+    /// The Inbox's face: initials in secondary ink on a deeper gray, as the desktop's Inbox draws them, rather than
+    /// on a tint.
+    var quiet = false
     @State private var image: UIImage?
 
     private var cacheKey: String? {
@@ -31,12 +34,14 @@ struct PersonAvatar: View {
             if let image {
                 Image(uiImage: image).resizable().scaledToFill().transition(.opacity)
             } else {
-                tint
+                quiet ? CommaTheme.avatarQuiet : tint
                 if let initials {
                     // The initials fill a fixed circle, so they scale with it rather than with Dynamic Type.
-                    Text(initials).font(.system(size: size * 0.4, weight: .semibold)).foregroundStyle(.white)
+                    Text(initials).font(.system(size: size * 0.4, weight: quiet ? .medium : .semibold))
+                        .foregroundStyle(quiet ? CommaTheme.textSecondary : .white)
                 } else {
-                    CentralIcon("central-people", size: size * 0.55).foregroundStyle(.white.opacity(0.9))
+                    CentralIcon("central-people", size: size * 0.55)
+                        .foregroundStyle(quiet ? CommaTheme.textSecondary : .white.opacity(0.9))
                 }
             }
         }

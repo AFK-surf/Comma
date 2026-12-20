@@ -56,6 +56,8 @@ function setup(
     onOpen?: () => void;
     ensurePermissions?: () => boolean;
     dictationTicket?: PointToAskDeps["dictationTicket"];
+    routerThreadsEnabled?: PointToAskDeps["routerThreadsEnabled"];
+    subscribeThread?: PointToAskDeps["subscribeThread"];
   }
 ) {
   const clock = new ManualMainClock(100);
@@ -134,6 +136,10 @@ function setup(
     ...(extra?.onOpen ? { onOpen: extra.onOpen } : {}),
     ...(extra?.ensurePermissions ? { ensurePermissions: extra.ensurePermissions } : {}),
     ...(extra?.dictationTicket ? { dictationTicket: extra.dictationTicket } : {}),
+    ...(extra?.routerThreadsEnabled
+      ? { routerThreadsEnabled: extra.routerThreadsEnabled }
+      : {}),
+    ...(extra?.subscribeThread ? { subscribeThread: extra.subscribeThread } : {}),
   };
   const controller = new PointToAskController(deps);
   if (enabled) controller.setEnabled(true);
@@ -1805,4 +1811,160 @@ it("aborts user-initiated picking when ensurePermissions returns false, and skip
   t.controller.startPicking("bridge");
   expect(ensurePermissions).toHaveBeenCalledTimes(1);
   expect(t.pointer.beginSession).toHaveBeenCalledTimes(1);
+});
+
+it("streams and resolves folded Router thread replies via subscribeThread, reuses the root on follow-ups, and cleans up on close", async () => {
+  let emitThread!: Parameters<NonNullable<PointToAskDeps["subscribeThread"]>>[2];
+  const stopThread = vi.fn();
+  const subscribeThread = vi.fn<NonNullable<PointToAskDeps["subscribeThread"]>>(
+    async (_workspace, _rootMessageId, update) => {
+      emitThread = update;
+      return stopThread;
+    }
+  );
+  const t = setup(true, { subscribeThread, routerThreadsEnabled: () => true });
+  t.sendMessage
+    .mockResolvedValueOnce(receipt("q1"))
+    .mockResolvedValueOnce(receipt("q2"));
+
+  await t.start();
+  await t.act(select);
+  // Folded Home (`scope="main"`) only contains the root user question, never the folded thread replies.
+  t.push([{ messageId: "q1", role: "user", text: "Explain this" }]);
+
+  await t.act(submit);
+  expect(subscribeThread).toHaveBeenCalledTimes(1);
+  expect(subscribeThread).toHaveBeenCalledWith(
+    "w",
+    "q1",
+    expect.any(Function),
+    expect.any(Function)
+  );
+  expect(t.state.status).toBe("sending");
+
+  // Streaming draft arrives on routerThreadMessages while Home stays folded.
+  emitThread({
+    messages: [],
+    assistantDraft: {
+      conversationId: "home",
+      draftId: "draft_1",
+      responseKey: "rsp:q1",
+      status: "streaming",
+      sourceMessageIds: ["q1"],
+      text: "Working on it",
+    },
+  });
+  expect(t.state.status).toBe("streaming");
+  expect(t.state.draftText).toBe("Working on it");
+
+  // Committed reply arrives on routerThreadMessages.
+  emitThread({
+    messages: [message("a1", ["q1"])],
+  } as Parameters<typeof emitThread>[0]);
+  expect(t.state.status).toBe("answered");
+  expect(t.state.messages).toContainEqual({
+    role: "assistant",
+    id: "a1",
+    text: "a1",
+  });
+
+  // Follow-up in the same Point-to-Ask session reuses the thread root subscription.
+  await t.act({ action: "submit", text: "More details" });
+  expect(t.sendMessage).toHaveBeenLastCalledWith(
+    expect.objectContaining({ reply_to_message_id: "a1" })
+  );
+  expect(subscribeThread).toHaveBeenCalledTimes(1);
+
+  emitThread({
+    messages: [message("a1", ["q1"]), message("a2", ["q2"])],
+  } as Parameters<typeof emitThread>[0]);
+  expect(t.state.status).toBe("answered");
+  expect(t.state.messages).toContainEqual({
+    role: "assistant",
+    id: "a2",
+    text: "a2",
+  });
+
+  // Closing Point-to-Ask cleans up the thread subscription.
+  t.controller.cancel();
+  expect(stopThread).toHaveBeenCalledTimes(1);
+});
+
+it("unsubscribes a late-resolving thread subscription if Point to Ask closes first", async () => {
+  let resolveSub!: (stop: () => void) => void;
+  const stopThread = vi.fn();
+  const subscribeThread = vi.fn<NonNullable<PointToAskDeps["subscribeThread"]>>(
+    () =>
+      new Promise<() => void>((resolve) => {
+        resolveSub = resolve;
+      })
+  );
+  const t = setup(true, { subscribeThread, routerThreadsEnabled: () => true });
+  t.sendMessage.mockResolvedValueOnce(receipt("q_late"));
+
+  await t.start();
+  await t.act(select);
+  await t.act(submit);
+  expect(subscribeThread).toHaveBeenCalledWith(
+    "w",
+    "q_late",
+    expect.any(Function),
+    expect.any(Function)
+  );
+
+  t.controller.cancel();
+  resolveSub(stopThread);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(stopThread).toHaveBeenCalledTimes(1);
+});
+
+it("skips routerThreadMessages subscription when routerThreadsEnabled is false or omitted, and subscribes when enabled", async () => {
+  const subscribeThreadOff = vi.fn<NonNullable<PointToAskDeps["subscribeThread"]>>(
+    async () => () => {}
+  );
+  // Default (omitted routerThreadsEnabled) does not subscribe to routerThreadMessages.
+  const tDefault = setup(true, { subscribeThread: subscribeThreadOff });
+  tDefault.sendMessage.mockResolvedValueOnce(receipt("q_default"));
+  await tDefault.start();
+  await tDefault.act(select);
+  await tDefault.act(submit);
+  expect(subscribeThreadOff).not.toHaveBeenCalled();
+  tDefault.push([message("flat answer", ["q_default"])]);
+  expect(tDefault.state.status).toBe("answered");
+
+  // Explicit false also skips subscribeThread and resolves from Home.
+  let threadsEnabled = false;
+  const stopThread = vi.fn<() => void>();
+  const subscribeThread = vi.fn<NonNullable<PointToAskDeps["subscribeThread"]>>(
+    async () => stopThread
+  );
+  const t = setup(true, {
+    subscribeThread,
+    routerThreadsEnabled: () => threadsEnabled,
+  });
+  t.sendMessage.mockResolvedValueOnce(receipt("q_off"));
+  await t.start();
+  await t.act(select);
+  await t.act(submit);
+  expect(subscribeThread).not.toHaveBeenCalled();
+  t.push([message("home answer", ["q_off"])]);
+  expect(t.state.status).toBe("answered");
+  t.controller.cancel();
+
+  // Turning routerThreadsEnabled on subscribes to routerThreadMessages on the next session.
+  threadsEnabled = true;
+  t.sendMessage.mockResolvedValueOnce(receipt("q_on"));
+  await t.start();
+  await t.act(select);
+  await t.act(submit);
+  expect(subscribeThread).toHaveBeenCalledTimes(1);
+  expect(subscribeThread).toHaveBeenCalledWith(
+    "w",
+    "q_on",
+    expect.any(Function),
+    expect.any(Function)
+  );
+  t.controller.cancel();
+  expect(stopThread).toHaveBeenCalledTimes(1);
 });

@@ -324,6 +324,68 @@ defmodule CommaWeb.ProactiveQuietHoursEgressTest do
     refute dirty_text =~ "<https://"
     refute dirty_text =~ "\uE005"
     refute dirty_text =~ "U12345678"
+
+    # When a valid HTTPS URL is provided, inline the link directly into the sentence with no trailing reference line.
+    inlined_closure =
+      ProactiveDeferredDelivery.closure_message_text(
+        %{
+          "subject" => "PR #871 Windows updater",
+          "closure_text" => "Merged into main",
+          "url" => "https://github.com/AFK-surf/zan/pull/871"
+        },
+        "en"
+      )
+
+    assert inlined_closure =~
+             "[PR #871 Windows updater](https://github.com/AFK-surf/zan/pull/871)"
+
+    refute inlined_closure =~ "\n\n["
+
+    # URLs containing `)` encode to `%29` in Markdown links and must still appear exactly once
+    # across both deferred closures and due reminders; blank subjects retain the fallback link.
+    paren_closure =
+      ProactiveDeferredDelivery.closure_message_text(
+        %{
+          "subject" => "Build",
+          "closure_text" => "Fixed",
+          "url" => "https://e.test/a)b"
+        },
+        "en"
+      )
+
+    assert paren_closure =~ "[Build](https://e.test/a%29b)"
+    refute paren_closure =~ "\n\n["
+    assert length(String.split(paren_closure, "https://e.test/a%29b")) == 2
+
+    blank_subject_closure =
+      ProactiveDeferredDelivery.closure_message_text(
+        %{"subject" => "", "closure_text" => "Fixed", "url" => "https://e.test/a)b"},
+        "en"
+      )
+
+    assert blank_subject_closure =~ "\n\n[Source](https://e.test/a%29b)"
+    assert length(String.split(blank_subject_closure, "https://e.test/a%29b")) == 2
+
+    paren_due =
+      CommaWeb.HomeMail.due_text(
+        %{"subject" => "Build", "source_url" => "https://e.test/a)b"},
+        "en",
+        true
+      )
+
+    assert paren_due =~ "[Build](https://e.test/a%29b)"
+    refute paren_due =~ "\n\n["
+    assert length(String.split(paren_due, "https://e.test/a%29b")) == 2
+
+    blank_due =
+      CommaWeb.HomeMail.due_text(
+        %{"subject" => "", "source_url" => "https://e.test/a)b"},
+        "en",
+        false
+      )
+
+    assert blank_due =~ "\n\n[Source](https://e.test/a%29b)"
+    assert length(String.split(blank_due, "https://e.test/a%29b")) == 2
   end
 
   test "ProactiveUnreadFallback excludes task accounts and ProactiveTask snoozes overnight", f do

@@ -2288,9 +2288,23 @@ defmodule Comma.Conversations do
         end
 
       message =
-        if is_map(thread_summary),
-          do: Map.put(message, "thread_summary", thread_summary),
-          else: message
+        cond do
+          is_map(thread_summary) ->
+            Map.put(message, "thread_summary", thread_summary)
+
+          is_binary(user_id) and is_binary(message["thread_root_message_id"]) and
+            message["thread_root_message_id"] != "" and
+              Comma.RouterThreads.thread_muted?(
+                user_id,
+                workspace["id"],
+                salix_id,
+                message["thread_root_message_id"]
+              ) ->
+            Map.put(message, "thread_muted", true)
+
+          true ->
+            message
+        end
 
       %{
         "type" => "message",
@@ -2994,7 +3008,25 @@ defmodule Comma.Conversations do
        |> Map.put("status", salix_conversation["status"] || "active")
        |> Map.put("message_count", salix_conversation["message_count"] || length(messages))
        |> Map.put("messages", messages)
-       |> Map.put("final_message_id", result["final_message_id"] || final_message_id(messages))}
+       |> Map.put("final_message_id", result["final_message_id"] || final_message_id(messages))
+       |> then(fn map ->
+         map =
+           case Map.get(result, "applied_scope") do
+             scope when is_binary(scope) -> Map.put(map, "applied_scope", scope)
+             _ -> map
+           end
+
+         map =
+           case Map.get(result, "threads_indexed") do
+             indexed when is_boolean(indexed) -> Map.put(map, "threads_indexed", indexed)
+             _ -> map
+           end
+
+         case Map.get(result, "question_answers") do
+           [_ | _] = deciders -> Map.put(map, "question_answers", deciders)
+           _ -> map
+         end
+       end)}
     else
       false -> {:error, :not_found}
       {:error, _} = error -> error
@@ -3220,8 +3252,14 @@ defmodule Comma.Conversations do
         base ++ [reply_previews: true]
       end
 
-    case Keyword.get(opts, :scope) do
-      scope when scope in ["main", "all"] -> base ++ [scope: scope]
+    base =
+      case Keyword.get(opts, :scope) do
+        scope when scope in ["main", "all"] -> base ++ [scope: scope]
+        _ -> base
+      end
+
+    case Keyword.get(opts, :open_question_ids) do
+      ids when is_list(ids) and ids != [] -> base ++ [open_question_ids: ids]
       _ -> base
     end
   end

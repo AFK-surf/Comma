@@ -10,6 +10,12 @@ extension ChatTranscriptView {
         let text = row.text
         if row.isMine {
             VStack(alignment: .trailing, spacing: 6) {
+                // In the Router chat, a reply whose line another thread would cross quotes what it answers instead.
+                if let reply = row.reply, reply.presentation == .preview {
+                    ReplyPreview(quote: reply.targetText) { followReply(reply, proxy: proxy) }
+                        .padding(.leading, 42)
+                        .anchorPreference(key: ChatAnchorKey.self, value: .bounds) { [ChatAnchorID(row: row.id, part: .preview): $0] }
+                }
                 VStack(alignment: .trailing, spacing: 6) {
                     if let message = row.message {
                         extras(message, taskPresentation: row.taskPresentation, availableWidth: contentWidth, includeAttachments: false)
@@ -40,6 +46,10 @@ extension ChatTranscriptView {
                 .transformAnchorPreference(key: ChatAnchorKey.self, value: .bounds) { value, anchor in
                     let id = ChatAnchorID(row: row.id, part: .content)
                     if value[id] == nil { value[id] = anchor }
+                }
+                if let bar = row.threadBar {
+                    ThreadReplyBar(store: store, state: bar) { store.router.openThread(bar.rootID) }
+                        .padding(.leading, 42)
                 }
                 if case .pending(let pending) = row.content {
                     if pending.failed {
@@ -75,7 +85,7 @@ extension ChatTranscriptView {
                 VStack(alignment: .leading, spacing: 6) {
                     if let reply = row.reply, reply.presentation == .preview {
                         ReplyPreview(quote: reply.targetText) {
-                            reveal(reply.targetID, proxy: proxy)
+                            followReply(reply, proxy: proxy)
                         }
                         .padding(.trailing, 42)
                         .anchorPreference(key: ChatAnchorKey.self, value: .bounds) { [ChatAnchorID(row: row.id, part: .preview): $0] }
@@ -185,10 +195,23 @@ extension ChatTranscriptView {
                         }
                     }
                     .anchorPreference(key: ChatAnchorKey.self, value: .bounds) { [ChatAnchorID(row: row.id, part: .content): $0] }
+                    if let bar = row.threadBar {
+                        ThreadReplyBar(store: store, state: bar) { store.router.openThread(bar.rootID) }
+                            .padding(.trailing, 42)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(highlight(row))
+        }
+    }
+
+    /// A reply's quote: in the Router chat it opens the thread the reply belongs to; in a Task it goes to the message.
+    func followReply(_ reply: ChatReply, proxy: ScrollViewProxy) {
+        if !isTask, !pane.isTask, store.router.routerThreadsEnabled, let root = reply.threadRootID {
+            store.router.openThread(root)
+        } else {
+            reveal(reply.targetID, proxy: proxy)
         }
     }
 
@@ -304,8 +327,14 @@ extension ChatTranscriptView {
 
     /// Same sender 6pt, a reply under its prompt 12pt, a new turn 20pt.
     func spacing(before row: ChatRow, after previous: ChatRow) -> CGFloat {
-        if row.isMine == previous.isMine { return row.groupFirst && !row.isMine && isTask ? 12 : 6 }
-        return row.isMine ? 20 : 12
+        Self.spacing(before: row, after: previous, isTask: isTask)
+    }
+
+    static func spacing(before row: ChatRow, after previous: ChatRow, isTask: Bool) -> CGFloat {
+        let spacing: CGFloat = if row.isMine == previous.isMine { row.groupFirst && !row.isMine && isTask ? 12 : 6 }
+            else { row.isMine ? 20 : 12 }
+        // A thread bar's tap area reaches below its line; the next row starts past it.
+        return previous.threadBar == nil ? spacing : max(spacing, ThreadReplyBar.spacingAfter)
     }
 
     func isNew(_ row: ChatRow) -> Bool {

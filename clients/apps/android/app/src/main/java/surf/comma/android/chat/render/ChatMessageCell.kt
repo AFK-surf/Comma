@@ -375,7 +375,7 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
     private fun replyPreviewAt(x: Float, y: Float): PreparedReplyPreview? {
         val item = prepared ?: return null
         val preview = item.replyPreview ?: return null
-        val left = columnLeftOf(item)
+        val left = previewLeftOf(item, preview)
         val top = preview.topPx.toFloat()
         return preview.takeIf { x in left..(left + it.widthPx) && y in top..(top + it.heightPx) }
     }
@@ -591,16 +591,17 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
             rulePaint.style = Paint.Style.STROKE
             rulePaint.strokeWidth = stroke
             val inset = stroke / 2f
+            val previewLeft = previewLeftOf(item, preview)
             bubbleBounds.set(
-                columnLeft + inset,
+                previewLeft + inset,
                 preview.topPx.toFloat() + inset,
-                columnLeft + preview.widthPx - inset,
+                previewLeft + preview.widthPx - inset,
                 (preview.topPx + preview.heightPx).toFloat() - inset,
             )
             canvas.drawRoundRect(bubbleBounds, preview.cornerRadiusPx, preview.cornerRadiusPx, rulePaint)
             rulePaint.style = Paint.Style.FILL
             rulePaint.alpha = 255
-            canvas.withTranslation(columnLeft + preview.padHPx, (preview.topPx + preview.padVPx).toFloat()) {
+            canvas.withTranslation(previewLeft + preview.padHPx, (preview.topPx + preview.padVPx).toFloat()) {
                 preview.layout.draw(this)
             }
         }
@@ -1035,6 +1036,10 @@ class ChatMessageCell(context: Context) : FrameLayout(context), TimelineMediaCel
 
     /** Where this row's content column starts, for tests. */
     internal fun columnLeft(): Int = prepared?.let { columnLeftOf(it).toInt() } ?: 0
+
+    /** A quote sits on its message's side: over a person's bubble it ends at the bubble's right edge. */
+    private fun previewLeftOf(item: PreparedChatMessage, preview: PreparedReplyPreview): Float =
+        if (item.message.role == ChatRole.USER) (width - item.sideMarginPx - preview.widthPx).toFloat() else columnLeftOf(item)
 
     private fun columnLeftOf(item: PreparedChatMessage): Float = when (item.message.role) {
         ChatRole.USER -> (width - item.sideMarginPx - contentWidth(item)).toFloat()

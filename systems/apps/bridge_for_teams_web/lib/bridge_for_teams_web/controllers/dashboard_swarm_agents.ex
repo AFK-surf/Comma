@@ -17,7 +17,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmAgents do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Agents, Memberships, Models}
+  alias BridgeForTeams.{Agents, Cmft, Memberships, Models}
   alias BridgeForTeams.Salix.Client
   alias BridgeForTeams.Schema.Agent
   alias BridgeForTeamsWeb.Dashboard.CoreComponents
@@ -62,6 +62,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmAgents do
   def show(org, project, role, agent_id) do
     with {:ok, agent} <- project_agent(project, agent_id) do
       current = current_model(agent)
+      cmft = cmft_ctx(project, agent)
 
       {:ok,
        %{
@@ -72,8 +73,8 @@ defmodule BridgeForTeamsWeb.DashboardSwarmAgents do
            |> Map.merge(%{
              "created_at" => agent.created_at,
              "runtime_id" => agent.salix_agent_id,
-             "model" => model(agent, org),
-             "model_platform_provided" => platform_provided?(current, org),
+             "model" => if(cmft, do: cmft_model(cmft, agent), else: model(agent, org)),
+             "model_platform_provided" => !cmft and platform_provided?(current, org),
              "system_prompt" => Agent.instructions(agent),
              "read_only" => agent.role != "router"
            }),
@@ -402,6 +403,49 @@ defmodule BridgeForTeamsWeb.DashboardSwarmAgents do
     do: Models.normalize(choice)
 
   defp current_model(_agent), do: nil
+
+  # The CMFT context of an agent the CMFT machine runs, or nil: the canonical
+  # Router (not on a `workers_only` workspace) or a live Worker made before
+  # without its own binding, as `CommaWeb.ChannelBridge` routes them.
+  defp cmft_ctx(project, agent) do
+    with {:ok, {:cmft, ctx}} <- Cmft.resolve_cmft_project(project.salix_group_id),
+         true <- ctx.project_id == project.id and cmft_agent?(ctx, agent),
+         do: ctx,
+         else: (_ -> nil)
+  end
+
+  defp cmft_agent?(%{router_agent_id: id} = ctx, %Agent{salix_agent_id: id}) when is_binary(id),
+    do: ctx.cmft_workspace_mode != "workers_only"
+
+  defp cmft_agent?(_ctx, %Agent{salix: %{"station_binding" => %{"runs_on" => %{}}}}), do: false
+
+  defp cmft_agent?(_ctx, agent),
+    do: agent.salix["role"] == "worker" and Agent.lifecycle(agent) == "active"
+
+  # The runtime and model as `CommaWeb.CmftContextBundle.runtime_model/3`
+  # picks them; a bound workspace may hand a thread to a managed station.
+  defp cmft_model(ctx, agent) do
+    workspace? = text(ctx.cmft_workspace_device_id) != nil
+    {config, binding} = {ctx.cmft_config, binding_model(agent)}
+    configured = Enum.find([config["runtime"], binding["provider"]], &(&1 in ~w(claude codex)))
+    runtime = configured || if(not workspace?, do: "claude")
+
+    case {runtime, text(config["model"]) || text(binding["model"])} do
+      {nil, nil} -> gettext("Workspace or station default")
+      {nil, model} -> model
+      {runtime, nil} -> default_model(runtime, workspace?)
+      {runtime, model} -> "#{runtime} / #{model}"
+    end
+  end
+
+  defp default_model(runtime, true),
+    do: gettext("%{runtime} (workspace or station default)", runtime: runtime)
+
+  defp default_model(runtime, false),
+    do: gettext("%{runtime} (station default)", runtime: runtime)
+
+  defp binding_model(%Agent{salix: %{"station_binding" => %{"model" => %{} = model}}}), do: model
+  defp binding_model(_agent), do: %{}
 
   # Salix is asked only for a marked choice.
   defp platform_provided?(choice, org) do

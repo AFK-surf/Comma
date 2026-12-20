@@ -291,6 +291,130 @@ defmodule Comma.RouterNotificationsTest do
     refute Map.has_key?(guarded_snap, "latest_thread_root_message_id")
   end
 
+  test "scope=main preserves unread thread positions, muted/pre-read threads are skipped in projection, and clear_thread_unread/scope=all zero the badge",
+       ctx do
+    alias Comma.RouterThreads.ThreadState
+    salix_id = Process.get(:router_id)
+    now = DateTime.from_unix!(SystemsClock.system_time(:microsecond), :microsecond)
+
+    # Enroll at seq 1
+    Process.put(:router_messages, [reply(ctx, 1)])
+    assert {:ok, %{"unread_count" => 0}} = snapshot(ctx)
+
+    # Pre-mute thread_muted and pre-read thread_preread up to seq 5 (simulating SSE read before projection)
+    Repo.insert!(%ThreadState{
+      user_id: ctx.user["id"],
+      workspace_id: ctx.row.id,
+      conversation_id: salix_id,
+      root_message_id: "msg_root_muted",
+      read_seq: 0,
+      muted: true,
+      marked_unread: false,
+      updated_at: now
+    })
+
+    Repo.insert!(%ThreadState{
+      user_id: ctx.user["id"],
+      workspace_id: ctx.row.id,
+      conversation_id: salix_id,
+      root_message_id: "msg_root_preread",
+      read_seq: 5,
+      muted: false,
+      marked_unread: false,
+      updated_at: now
+    })
+
+    main_2 = reply(ctx, 2)
+    thread_a_3 = reply(ctx, 3) |> Map.put("thread_root_message_id", "msg_root_a")
+    muted_4 = reply(ctx, 4) |> Map.put("thread_root_message_id", "msg_root_muted")
+    preread_5 = reply(ctx, 5) |> Map.put("thread_root_message_id", "msg_root_preread")
+    thread_b_6 = reply(ctx, 6) |> Map.put("thread_root_message_id", "msg_root_b")
+    main_7 = reply(ctx, 7)
+
+    Process.put(:router_messages, [
+      reply(ctx, 1),
+      main_2,
+      thread_a_3,
+      muted_4,
+      preread_5,
+      thread_b_6,
+      main_7
+    ])
+
+    # Only main_2, thread_a_3, thread_b_6, main_7 count (muted_4 & preread_5 skipped)
+    assert {:ok, %{"unread_count" => 4, "latest_message_id" => "msg_7"}} = snapshot(ctx)
+    assert Repo.aggregate(MessagePosition, :count) == 4
+
+    # Muted thread reply arriving after main_7 must not overwrite latest_message_id / latest_preview
+    muted_8 =
+      reply(ctx, 8)
+      |> Map.put("thread_root_message_id", "msg_root_muted")
+      |> Map.put("content", "Should not appear in preview")
+
+    Process.put(:router_messages, [
+      reply(ctx, 1),
+      main_2,
+      thread_a_3,
+      muted_4,
+      preread_5,
+      thread_b_6,
+      main_7,
+      muted_8
+    ])
+
+    assert {:ok,
+            %{
+              "unread_count" => 4,
+              "latest_message_id" => "msg_7",
+              "latest_preview" => "Reply 7"
+            }} = RouterNotifications.delivery_snapshot(ctx.user, ctx.session, ctx.group)
+
+    # scope="main" read at seq 7 clears only main_2 and main_7; thread_a_3 and thread_b_6 remain
+    assert {:ok, %{"unread_count" => 2}} =
+             RouterNotifications.read(ctx.user, ctx.session, ctx.group, "msg_7", scope: "main")
+
+    assert Repo.aggregate(MessagePosition, :count) == 2
+
+    # clear_thread_unread for thread_a up to seq 3 decrements badge to 1
+    {:ok, ws_map} = Comma.Workspaces.get(ctx.row.id)
+
+    assert {:ok, :changed} =
+             RouterNotifications.clear_thread_unread(ws_map, salix_id, "msg_root_a", 3)
+
+    assert RouterNotifications.stored(ctx.row.id)["unread_count"] == 1
+
+    assert {:ok, :unchanged} =
+             RouterNotifications.clear_thread_unread(ws_map, salix_id, "msg_root_a", 3)
+
+    # Switching to scope="all" at seq 7 (even though seq <= read_seq!) clears remaining thread_b_6
+    assert {:ok, %{"unread_count" => 0}} =
+             RouterNotifications.read(ctx.user, ctx.session, ctx.group, "msg_7", scope: "all")
+
+    assert Repo.aggregate(MessagePosition, :count) == 0
+
+    # Verify clear_all_thread_unread clears thread positions while keeping main-timeline positions
+    thread_c_9 = reply(ctx, 9) |> Map.put("thread_root_message_id", "msg_root_c")
+    main_10 = reply(ctx, 10)
+
+    Process.put(:router_messages, [
+      reply(ctx, 1),
+      main_2,
+      thread_a_3,
+      muted_4,
+      preread_5,
+      thread_b_6,
+      main_7,
+      muted_8,
+      thread_c_9,
+      main_10
+    ])
+
+    assert {:ok, %{"unread_count" => 2}} = snapshot(ctx)
+    assert {:ok, :changed} = RouterNotifications.clear_all_thread_unread(ws_map, salix_id, 10)
+    assert RouterNotifications.stored(ctx.row.id)["unread_count"] == 1
+    assert Repo.aggregate(MessagePosition, :count) == 1
+  end
+
   defp reply(ctx, seq),
     do: %{
       "message_id" => "msg_#{seq}",

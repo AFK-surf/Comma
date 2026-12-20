@@ -137,20 +137,30 @@ defmodule Salix.Bindings.IMUserAccounts do
   """
   @spec acts_for_owner?(map(), map()) :: boolean()
   def acts_for_owner?(binding, acting) do
-    person = acting_person(acting)
+    {person, origin} = acting_person_and_origin(acting)
 
     present?(binding["owner"]) and is_binary(person) and
-      (OAuthCredentials.usable_by?(binding, person) or own_bot_user?(person, binding, acting))
+      (OAuthCredentials.usable_by?(binding, person, field(acting, "group_id"),
+         acting_origin: origin
+       ) or
+         own_bot_user?(person, binding, acting))
   end
 
-  defp acting_person(acting) do
+  defp acting_person_and_origin(acting) do
     case field(acting, "tool_context") do
       ctx when is_map(ctx) ->
-        OAuthCredentials.acting_for(ctx) ||
-          OAuthCredentials.origin_person(field(acting, "trusted_origin"))
+        case OAuthCredentials.acting_context(ctx) do
+          {person, origin} when is_binary(person) ->
+            {person, origin}
+
+          _ ->
+            origin = field(acting, "trusted_origin")
+            {OAuthCredentials.origin_person(origin), origin}
+        end
 
       _ ->
-        OAuthCredentials.origin_person(field(acting, "trusted_origin"))
+        origin = field(acting, "trusted_origin")
+        {OAuthCredentials.origin_person(origin), origin}
     end
   end
 
@@ -375,7 +385,17 @@ defmodule Salix.Bindings.IMUserAccounts do
 
       provider == "slack" and is_binary(sole_owner.workspace_id) and
           sole_owner.workspace_id != "" ->
-        acting_person(acting) == sole_owner.principal and
+        {person, origin} = acting_person_and_origin(acting)
+        group_id = field(acting, "group_id")
+
+        (person == sole_owner.principal or
+           (SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(group_id) and
+              OAuthCredentials.personal_owner_provider_user?(
+                person,
+                group_id,
+                sole_owner.user_id,
+                origin
+              ))) and
           slack_comma_member_verified?(
             binding["connection_id"],
             sole_owner.user_id,

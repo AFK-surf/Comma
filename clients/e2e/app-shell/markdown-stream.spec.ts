@@ -1,7 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import react from "@vitejs/plugin-react";
-import tailwindcss from "@tailwindcss/vite";
-import localGroupSelectors from "../../vite/comma-tailwind";
+import { createMarkdownStreamFixtureConfig } from "./markdown-stream-fixture";
 import { resolve } from "node:path";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
@@ -12,35 +10,15 @@ import {
 
 const currentDir = fileURLToPath(new URL(".", import.meta.url));
 const clientsRoot = resolve(currentDir, "../..");
-const fixtureRoot = resolve(currentDir, "fixtures/markdown-stream");
 
 let fixtureServer: BuiltFixtureServer | undefined;
 let fixtureUrl = "";
 
 test.beforeAll(async () => {
-  fixtureServer = await createBuiltFixtureServer({
-    cacheDir: resolve(clientsRoot, "node_modules/.vite/markdown-stream-e2e-test"),
-    configFile: false,
-    define: {
-      "process.env.NODE_ENV": JSON.stringify("test"),
-    },
-    plugins: [react(), tailwindcss({ optimize: false }), localGroupSelectors()],
-    optimizeDeps: {
-      include: ["shiki"],
-    },
-    resolve: {
-      alias: {
-        "@comma/ui/styles.css": resolve(clientsRoot, "packages/ui/src/styles.css"),
-        "@comma/ui": resolve(clientsRoot, "packages/ui/src"),
-      },
-    },
-    root: fixtureRoot,
-    server: {
-      hmr: false,
-      host: "127.0.0.1",
-      port: 0,
-    },
-  });
+  fixtureServer = await createBuiltFixtureServer(
+    createMarkdownStreamFixtureConfig(clientsRoot),
+    { prebuiltDir: process.env.COMMA_MARKDOWN_STREAM_FIXTURE_DIR?.trim() || undefined }
+  );
 
   const address = fixtureServer.httpServer?.address();
   if (!address || typeof address === "string") {

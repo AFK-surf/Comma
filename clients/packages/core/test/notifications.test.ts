@@ -1,5 +1,6 @@
 import { CoreClient } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
+import type { RouterUnread } from "../src/contract.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -324,5 +325,142 @@ describe("the iPhone's push registrations", () => {
         },
       ],
     });
+  });
+
+  it("passes through latest_thread_root_message_id on routerUnread and readRouter when present and omits it when absent or null", async () => {
+    const t = setup();
+    t.api.on(
+      "GET",
+      "/v1/comma/groups/g1/router-notifications",
+      json(200, {
+        conversation_id: "cnv_1",
+        unread_count: 2,
+        latest_message_id: "msg_reply_2",
+        latest_seq: 42,
+        latest_thread_root_message_id: "msg_root_1",
+      })
+    );
+    t.api.on(
+      "POST",
+      "/v1/comma/groups/g1/router-notifications/read",
+      json(200, {
+        conversation_id: "cnv_1",
+        unread_count: 1,
+        latest_message_id: "msg_reply_3",
+        latest_seq: 43,
+        latest_thread_root_message_id: "msg_root_2",
+      })
+    );
+    const unreadWithThread = t.client.call("notifications.routerUnread", {
+      group: "g1",
+    });
+    const readWithThread = t.client.call("notifications.readRouter", {
+      group: "g1",
+      messageId: "msg_reply_2",
+    });
+    await t.time.pass(100);
+    await expect(unreadWithThread).resolves.toEqual({
+      conversationId: "cnv_1",
+      unreadCount: 2,
+      latestMessageId: "msg_reply_2",
+      latestSeq: 42,
+      latestThreadRootMessageId: "msg_root_1",
+    });
+    await expect(readWithThread).resolves.toEqual({
+      conversationId: "cnv_1",
+      unreadCount: 1,
+      latestMessageId: "msg_reply_3",
+      latestSeq: 43,
+      latestThreadRootMessageId: "msg_root_2",
+    });
+
+    t.api.on(
+      "GET",
+      "/v1/comma/groups/g2/router-notifications",
+      json(200, {
+        conversation_id: "cnv_2",
+        unread_count: 1,
+        latest_message_id: "msg_main_1",
+        latest_seq: 10,
+      })
+    );
+    t.api.on(
+      "POST",
+      "/v1/comma/groups/g2/router-notifications/read",
+      json(200, {
+        conversation_id: "cnv_2",
+        unread_count: 0,
+        latest_message_id: null,
+        latest_seq: 10,
+        latest_thread_root_message_id: null,
+      })
+    );
+    const unreadOmitted = t.client.call("notifications.routerUnread", { group: "g2" });
+    const readNull = t.client.call("notifications.readRouter", {
+      group: "g2",
+      messageId: "msg_main_1",
+    });
+    await t.time.pass(100);
+    const omittedResult = (await unreadOmitted) as RouterUnread;
+    const nullResult = (await readNull) as RouterUnread;
+    expect(omittedResult).toEqual({
+      conversationId: "cnv_2",
+      unreadCount: 1,
+      latestMessageId: "msg_main_1",
+      latestSeq: 10,
+    });
+    expect("latestThreadRootMessageId" in omittedResult).toBe(false);
+    expect(nullResult).toEqual({
+      conversationId: "cnv_2",
+      unreadCount: 0,
+      latestMessageId: null,
+      latestSeq: 10,
+    });
+    expect("latestThreadRootMessageId" in nullResult).toBe(false);
+
+    t.api.on(
+      "GET",
+      "/v1/comma/groups/g3/router-notifications",
+      json(200, {
+        conversation_id: "cnv_3",
+        unread_count: 1,
+        latest_message_id: "msg_self",
+        latest_seq: 11,
+        latest_thread_root_message_id: "msg_self",
+      })
+    );
+    t.api.on(
+      "POST",
+      "/v1/comma/groups/g3/router-notifications/read",
+      json(200, {
+        conversation_id: "cnv_3",
+        unread_count: 1,
+        latest_message_id: "msg_blank",
+        latest_seq: 12,
+        latest_thread_root_message_id: "   ",
+      })
+    );
+    const unreadSelf = t.client.call("notifications.routerUnread", { group: "g3" });
+    const readBlank = t.client.call("notifications.readRouter", {
+      group: "g3",
+      messageId: "msg_self",
+    });
+    await t.time.pass(100);
+    const selfResult = (await unreadSelf) as RouterUnread;
+    const blankResult = (await readBlank) as RouterUnread;
+    expect(selfResult).toEqual({
+      conversationId: "cnv_3",
+      unreadCount: 1,
+      latestMessageId: "msg_self",
+      latestSeq: 11,
+    });
+    expect("latestThreadRootMessageId" in selfResult).toBe(false);
+    expect(blankResult).toEqual({
+      conversationId: "cnv_3",
+      unreadCount: 1,
+      latestMessageId: "msg_blank",
+      latestSeq: 12,
+    });
+    expect("latestThreadRootMessageId" in blankResult).toBe(false);
   });
 });

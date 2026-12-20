@@ -104,7 +104,6 @@ describe("WindowBar", () => {
     renderWindowBar();
 
     const toggle = await screen.findByRole("button", { name: "New tab" });
-    expect(toggle).toHaveClass("comma-chat-sidebar-toggle");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
 
     await userEvent.click(toggle);

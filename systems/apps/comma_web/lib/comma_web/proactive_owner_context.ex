@@ -34,6 +34,13 @@ defmodule CommaWeb.ProactiveOwnerContext do
   }
 
   @github_resource_path_re ~r/^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(pull|issues|actions\/runs)\/(\d+)(?:\/|$)/i
+  @alert_subject_re ~r/^\s*\[\s*alert(?:\s*[-:：][^\]\r\n]*)?\s*\]\s*(.+?)\s*$/iu
+  @resolved_alert_subject_re ~r/^\s*\[\s*resolved(?:\s*[-:：][^\]\r\n]*)?\s*\]\s*(.+?)\s*$/iu
+  @alert_angle_sender_re ~r/^([^<>]*?)<([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>\s*$/u
+  @alert_bare_email_re ~r/^\s*([A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*$/
+  @alert_via_split_re ~r/^(.+)\s+via\s+(.+)$/iu
+  @alert_via_word_re ~r/\bvia\b/iu
+  @alert_monitoring_origin_re ~r/(?:^|[^a-z0-9])(?:alerts?|alerting|monitor(?:ing)?|pagerduty|opsgenie|datadog|grafana|sentry|cloudwatch|no-?reply|notifications?|status|incident|bot|system)(?:$|[^a-z0-9])/iu
 
   defstruct personal?: false,
             timezone: "Etc/UTC",
@@ -45,6 +52,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
             worker_anchors: MapSet.new(),
             github_anchors: MapSet.new(),
             healthy_github_source_ids: MapSet.new(),
+            resolved_alert_anchors: %{},
             recent_consents: [],
             research_snapshot: %{},
             status: %{}
@@ -61,6 +69,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
           worker_anchors: MapSet.t(),
           github_anchors: MapSet.t(),
           healthy_github_source_ids: MapSet.t(),
+          resolved_alert_anchors: map(),
           recent_consents: [map()],
           research_snapshot: map(),
           status: %{
@@ -97,6 +106,8 @@ defmodule CommaWeb.ProactiveOwnerContext do
     {github_anchors, healthy_github_source_ids} =
       load_github_anchors(profile, research_snapshot, at)
 
+    resolved_alert_anchors = load_resolved_alert_anchors(research_snapshot)
+
     identity =
       profile
       |> ProactiveCheck.member_identity()
@@ -130,6 +141,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       worker_anchors: worker_anchors,
       github_anchors: github_anchors,
       healthy_github_source_ids: healthy_github_source_ids,
+      resolved_alert_anchors: resolved_alert_anchors,
       recent_consents: recent_consents,
       research_snapshot: research_snapshot,
       status: status
@@ -150,6 +162,7 @@ defmodule CommaWeb.ProactiveOwnerContext do
       worker_anchors: owner_ctx.worker_anchors,
       github_anchors: owner_ctx.github_anchors,
       healthy_github_source_ids: owner_ctx.healthy_github_source_ids,
+      resolved_alert_anchors: owner_ctx.resolved_alert_anchors,
       recent_consents: owner_ctx.recent_consents
     }
   end
@@ -175,6 +188,119 @@ defmodule CommaWeb.ProactiveOwnerContext do
   end
 
   def canonical_github_anchor(_), do: nil
+
+  @doc false
+  def normalized_alert_subject(title) when is_binary(title) do
+    extract_normalized_prefixed_subject(title, @alert_subject_re)
+  end
+
+  def normalized_alert_subject(_), do: nil
+
+  @doc false
+  def normalized_resolved_alert_subject(title) when is_binary(title) do
+    extract_normalized_prefixed_subject(title, @resolved_alert_subject_re)
+  end
+
+  def normalized_resolved_alert_subject(_), do: nil
+
+  defp extract_normalized_prefixed_subject(title, regex) do
+    case Regex.run(regex, title) do
+      [_, body] ->
+        norm =
+          body
+          |> String.downcase()
+          |> String.replace(~r/\s+/u, " ")
+          |> String.trim()
+
+        if String.length(norm) >= 6, do: norm, else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  @doc false
+  def automated_alert_sender_identity(raw) when is_binary(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      trimmed == "" or byte_size(raw) >= 240 ->
+        nil
+
+      match = Regex.run(@alert_angle_sender_re, trimmed) ->
+        [_, display, email] = match
+        mailbox = String.downcase(email)
+        unquoted_display = strip_outer_quotes(display)
+
+        case Regex.run(@alert_via_split_re, unquoted_display) do
+          [_, origin, _group] ->
+            norm_origin =
+              origin
+              |> strip_outer_quotes()
+              |> String.downcase()
+              |> String.replace(~r/\s+/u, " ")
+              |> String.trim()
+
+            if norm_origin != "" and Regex.match?(@alert_monitoring_origin_re, norm_origin),
+              do: {:via, norm_origin, mailbox},
+              else: nil
+
+          _ ->
+            if not Regex.match?(@alert_via_word_re, unquoted_display) and
+                 Regex.match?(@alert_monitoring_origin_re, trimmed),
+               do: {:direct, mailbox},
+               else: nil
+        end
+
+      match = Regex.run(@alert_bare_email_re, trimmed) ->
+        mailbox = match |> Enum.at(1) |> String.downcase()
+
+        if Regex.match?(@alert_monitoring_origin_re, mailbox),
+          do: {:direct, mailbox},
+          else: nil
+
+      true ->
+        nil
+    end
+  end
+
+  def automated_alert_sender_identity(_), do: nil
+
+  defp strip_outer_quotes(str) do
+    trimmed = String.trim(str)
+
+    cond do
+      byte_size(trimmed) >= 2 and String.starts_with?(trimmed, "\"") and
+          String.ends_with?(trimmed, "\"") ->
+        trimmed |> String.slice(1..-2//1) |> strip_outer_quotes()
+
+      byte_size(trimmed) >= 2 and String.starts_with?(trimmed, "'") and
+          String.ends_with?(trimmed, "'") ->
+        trimmed |> String.slice(1..-2//1) |> strip_outer_quotes()
+
+      true ->
+        trimmed
+    end
+  end
+
+  @doc false
+  def load_resolved_alert_anchors(research_snapshot) do
+    research_snapshot
+    |> Map.get(:pool_docs, [])
+    |> Enum.reduce(%{}, fn doc, acc ->
+      with true <- is_map(doc) and doc["toolkit"] in ~w(gmail outlook),
+           source_id when is_binary(source_id) and source_id != "" <- doc["source_id"],
+           sender when is_tuple(sender) <- automated_alert_sender_identity(doc["sender"]),
+           subject when is_binary(subject) <- normalized_resolved_alert_subject(doc["title"]),
+           iso when is_binary(iso) and iso != "" <- doc["message_timestamp"],
+           {:ok, dt, _offset} <- DateTime.from_iso8601(iso) do
+        ts_ms = DateTime.to_unix(dt, :millisecond)
+        Map.update(acc, {source_id, sender, subject}, ts_ms, &max(&1, ts_ms))
+      else
+        _ -> acc
+      end
+    end)
+  end
 
   @github_fresh_max_s 6 * 3_600
 

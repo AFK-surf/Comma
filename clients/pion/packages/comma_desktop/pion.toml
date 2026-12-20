@@ -39,6 +39,8 @@ uuid = { workspace = true }
 proc = { workspace = true }
 # Pion's std/fs: a remote device's recording written into Downloads as it comes (remote_screen_debug.pion)
 fs = { workspace = true }
+# (Settings › Voice's samples on Windows: the system's player through Invar's player::Media, voice_sample_host.pion)
+player = { workspace = true }
 signals = { workspace = true }
 view = { workspace = true }
 ui = { workspace = true }

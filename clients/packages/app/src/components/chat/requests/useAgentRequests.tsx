@@ -31,13 +31,31 @@ export function useAgentRequests({
   conversationId,
   workspaceId,
   messages,
+  ownTurnsOnly = false,
+  threadsFolded = false,
 }: {
   live: boolean;
   groupId: string;
   conversationId: string | undefined;
   workspaceId?: string | undefined;
-  messages: readonly { messageId: string; role: string }[];
+  messages: readonly {
+    messageId: string;
+    role: string;
+    threadSummary?: { replyCount: number } | undefined;
+  }[];
+  /**
+   * Only the requests of turns among `messages` (a Router thread's): a pending one of another turn is the chat's
+   * newest turn's, not this view's.
+   */
+  ownTurnsOnly?: boolean;
+  /**
+   * The Router chat folds thread replies behind their roots: a request raised in a thread (by its root or one of its
+   * replies, which the chat does not hold) is the thread's, shown there, not under a later reply of the chat's.
+   */
+  threadsFolded?: boolean;
 }): {
+  /** Unfiltered conversation requests (including folded threads), for the bottom attention dock. */
+  allRequests: readonly AgentRequest[];
   cards: AgentRequestCards | undefined;
   requests: readonly AgentRequest[];
   tails: AnchoredTail[];
@@ -50,10 +68,27 @@ export function useAgentRequests({
       : null,
     { lingerMs: 0 }
   );
-  const requests = value?.requests;
+  const rawRequests = value?.requests;
   return useMemo(() => {
+    const allRequests =
+      conversationId && rawRequests?.length ? rawRequests : NO_REQUESTS;
+    let requests = rawRequests;
+    if (ownTurnsOnly && requests?.length) {
+      const own = new Set(messages.map((message) => message.messageId));
+      requests = requests.filter(
+        (request) =>
+          request.sourceMessageId !== null && own.has(request.sourceMessageId)
+      );
+    } else if (threadsFolded && requests?.length) {
+      const shown = new Map(messages.map((message) => [message.messageId, message]));
+      requests = requests.filter((request) => {
+        if (request.sourceMessageId === null) return true;
+        const source = shown.get(request.sourceMessageId);
+        return source !== undefined && !((source.threadSummary?.replyCount ?? 0) > 0);
+      });
+    }
     if (!requests?.length || !conversationId)
-      return { cards: undefined, requests: NO_REQUESTS, tails: [] };
+      return { allRequests, cards: undefined, requests: NO_REQUESTS, tails: [] };
     const byReply = new Map<string, readonly AgentRequest[]>();
     const tails: AnchoredTail[] = [];
     for (const group of groupAgentRequestsByAnchor(requests, messages)) {
@@ -75,11 +110,20 @@ export function useAgentRequests({
       });
     }
     return {
+      allRequests,
       cards: { groupId, conversationId, workspaceId, byReply },
       requests,
       tails,
     };
-  }, [requests, messages, conversationId, groupId, workspaceId]);
+  }, [
+    rawRequests,
+    messages,
+    conversationId,
+    groupId,
+    ownTurnsOnly,
+    threadsFolded,
+    workspaceId,
+  ]);
 }
 
 /** The request cards a reply owns, after its text. */

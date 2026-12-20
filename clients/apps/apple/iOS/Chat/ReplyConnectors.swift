@@ -42,7 +42,8 @@ extension ChatTranscriptView {
         }
         var lines: [ReplyConnector] = []
         for row in rows {
-            guard let reply = row.reply else { continue }
+            // A member's quoted reply stands on its own pill: no line runs to it.
+            guard let reply = row.reply, !(row.isMine && reply.presentation == .preview) else { continue }
             let sourceID = showsIdentity(row) ? reply.sourceAnchorID : row.id
             guard let source = anchor(sourceID, start: true) else { continue }
             let target: Point?

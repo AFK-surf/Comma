@@ -33,11 +33,15 @@ extension PhoneAppDelegate {
             guard revision == badgeRevision, sceneActive, !authenticationSuspended,
                   fence.matches(store: store), store.workspace?.id == workspace.id else { return }
             if store.router.isVisible, store.router.pane?.conversationID == snapshot.conversationID,
-               let messageID = store.router.displayedReplyID, messageID != acknowledgedMessageID {
-                snapshot = try await store.readRouter(group: workspace.groupID, messageID: messageID)
-                guard revision == badgeRevision, sceneActive, !authenticationSuspended,
-                      fence.matches(store: store), store.workspace?.id == workspace.id else { return }
-                acknowledgedMessageID = messageID
+               let messageID = store.router.displayedReplyID {
+                // Read under the scope the chat shows now; the same reply read under another scope reads again.
+                let mark = RouterReadMark(messageID: messageID, scope: store.router.threadScope)
+                if mark != acknowledgedRouterRead {
+                    snapshot = try await store.readRouter(group: workspace.groupID, messageID: messageID, scope: mark.scope)
+                    guard revision == badgeRevision, sceneActive, !authenticationSuspended,
+                          fence.matches(store: store), store.workspace?.id == workspace.id else { return }
+                    acknowledgedRouterRead = mark
+                }
             }
             store.router.reportUnread(snapshot.unreadCount)
             let badgeAllowed = await badgePermission()

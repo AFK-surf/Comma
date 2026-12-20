@@ -313,7 +313,8 @@ internal class AgentRequestStrings(private val context: Context) {
  */
 internal class AgentRequestCardLayout(
     context: Context,
-    private val now: () -> Long = System::currentTimeMillis,
+    /** The clock [AgentRequestCardView] reads, so a card is measured in the state it is drawn in. */
+    private val now: () -> Long = { surf.comma.android.ui.WallClock.now() },
 ) : ChatCardHeights {
     private val style = QuestionCardStyle(context)
     private val strings = AgentRequestStrings(context)
@@ -373,7 +374,8 @@ internal class AgentRequestCardRenderer(override val viewType: Int) : ChatCardRe
 @SuppressLint("ViewConstructor")
 internal class AgentRequestCardView(
     context: Context,
-    private val now: () -> Long = System::currentTimeMillis,
+    /** The app's clock, which a test fixes, so a card's deadline reads the same as every age on the screen. */
+    private val now: () -> Long = { surf.comma.android.ui.WallClock.now() },
 ) : FrameLayout(context) {
     private val style = QuestionCardStyle(context)
     private val strings = AgentRequestStrings(context)

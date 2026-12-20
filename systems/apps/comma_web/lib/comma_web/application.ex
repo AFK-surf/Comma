@@ -83,7 +83,6 @@ defmodule CommaWeb.Application do
 
     SystemsRuntime.put_env(:salix_im, :task_status_observer, CommaWeb.TaskStatusObserver)
     SalixEnv.Registry.observe_device_connects(CommaWeb.DeviceSetupOffers)
-    SystemsRuntime.put_env(:salix_agent, :loop_authorization_adapter, CommaWeb.ProactiveWatch)
     SystemsRuntime.put_env(:salix_agent, :stations, CommaWeb.Stations)
     SystemsRuntime.put_env(:salix_agent, :cmft_inbound_dispatcher, CommaWeb.ChannelBridge)
     # A bound Monoid workspace reports CMFT usage and drafts over /v1/connect.
@@ -176,10 +175,19 @@ defmodule CommaWeb.Application do
            thousand_island_options: [supervisor_options: [name: CommaWeb.HTTPServer]]}
         ]
 
-    SystemsRuntime.Supervisor.start_link(children,
-      strategy: :one_for_one,
-      name: CommaWeb.Supervisor
-    )
+    case SystemsRuntime.Supervisor.start_link(children,
+           strategy: :one_for_one,
+           name: CommaWeb.Supervisor
+         ) do
+      {:ok, pid} ->
+        Code.ensure_loaded?(CommaWeb.ProactiveWatch)
+        SystemsRuntime.put_env(:salix_agent, :loop_authorization_adapter, CommaWeb.ProactiveWatch)
+        SalixAgent.Loops.Reconciler.adopt_local()
+        {:ok, pid}
+
+      error ->
+        error
+    end
   end
 
   @impl true

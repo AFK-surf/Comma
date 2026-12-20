@@ -54,6 +54,11 @@ defmodule SalixStore.StatementListTest do
 
     assert StatementList.contains_credential?("key AKIAIOSFODNN7EXAMPLE")
     assert StatementList.contains_credential?("glpat-1234567890abcdef")
+    assert StatementList.contains_credential?("access_token=abcd1234efgh5678")
+    assert StatementList.contains_credential?("auth_token: zzzz9999yyyy")
+    assert StatementList.contains_credential?("refresh_token=rrrr8888ssss")
+    assert StatementList.contains_credential?("bot_token=bbbb7777cccc")
+    assert StatementList.contains_credential?("sk-abc123456789")
 
     refute StatementList.contains_credential?(
              "blob=0123456789abcdef0123456789abcdef uuid=550e8400-e29b-41d4-a716-446655440000"
@@ -61,5 +66,7 @@ defmodule SalixStore.StatementListTest do
 
     refute StatementList.contains_credential?(~s(private_key: "~/.ssh/id_ed25519"))
     refute StatementList.contains_credential?("api_key: ${STRIPE_KEY}")
+    refute StatementList.contains_credential?("Prefer Bearer authentication")
+    refute StatementList.contains_credential?("Use token: false for local dev")
   end
 end

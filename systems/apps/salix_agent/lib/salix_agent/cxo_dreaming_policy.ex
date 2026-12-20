@@ -75,23 +75,7 @@ defmodule SalixAgent.CxoDreamingPolicy do
   def authorize_call(ctx, name, _args),
     do: if(allowed_tool?(ctx, name), do: :ok, else: {:error, :blocked})
 
-  defp policy(ctx) when is_map(ctx) do
-    case value(ctx, :cxo_dreaming_policy) ||
-           nested_value(ctx, :tool_disclosure, :cxo_dreaming_policy) do
-      value when value in [:ordinary, "ordinary", nil] -> :ordinary
-      value when value in [:read_only, "read_only"] -> :read_only
-      _ -> :unresolved
-    end
-  end
-
-  defp policy(_ctx), do: :ordinary
-
-  defp value(map, key), do: Map.get(map, key) || Map.get(map, to_string(key))
-
-  defp nested_value(map, parent_key, child_key) do
-    case value(map, parent_key) do
-      nested when is_map(nested) -> value(nested, child_key)
-      _ -> nil
-    end
+  defp policy(ctx) do
+    SalixAgent.PolicyDecoder.decode(ctx, :cxo_dreaming_policy, [:ordinary, :read_only])
   end
 end

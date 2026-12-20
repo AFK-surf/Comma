@@ -1,17 +1,15 @@
 defmodule SalixVerifiedKernel.Provider do
   @moduledoc false
 
+  alias SalixVerifiedKernel.Provider.Dispatch
+
   def call(operation, payload) do
-    case SalixVerifiedKernel.invoke(:provider, operation, payload) do
-      {:ok, {:value, value}} ->
-        value
-
-      {:ok, {:raised, reason}} ->
-        raise ArgumentError, "invalid provider input: #{inspect(reason)}"
-
-      {:error, domain, code} ->
-        raise "provider kernel failed: #{domain}/#{code}"
-    end
+    Dispatch.run(operation, payload)
+  rescue
+    e in ArgumentError ->
+      reraise ArgumentError,
+              "invalid provider input: #{inspect(Exception.message(e))}",
+              __STACKTRACE__
   end
 
   def body(protocol, _cfg, {:encoded_provider_request, protocol, body}, _tools, _mode)
@@ -33,9 +31,6 @@ defmodule SalixVerifiedKernel.Provider do
       )
 
   def stream(resident, operation, payload) do
-    case SalixVerifiedKernel.invoke_provider_stream(resident, operation, payload) do
-      {next, {:ok, {:value, value}}} -> {next, value}
-      {_next, error} -> raise "provider stream kernel failed: #{inspect(error)}"
-    end
+    Dispatch.resident(resident, operation, payload)
   end
 end

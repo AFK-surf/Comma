@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } 
 import { join } from "node:path";
 import type { Env, MachineToken } from "../agents/machine-logins.ts";
 import { linkCodexAuth } from "../agents/machine-logins.ts";
-import { type AccessKind, accessKind, accessOf, isMachine, keyOf, profileVia, type Runtime, storedAccess, type Via } from "../agents/profiles.ts";
+import { type AccessKind, accessKind, accessOf, dangerousEnvName, endpointEnvName, isMachine, keyOf, profileVia, type Runtime, storedAccess, type Via } from "../agents/profiles.ts";
 import { cleanEndpoint, endpoints, find, groupOf, LEGACY, runtimesOf as runtimesOfEndpoints, SOURCES } from "../agents/providers.ts";
 import type { Viewer } from "../mesh/credential.ts";
 import type { ConfigFile } from "../ops/config.ts";
@@ -358,8 +358,18 @@ export class Accounts {
       if (isObject(givenEnv)) {
         for (const [key, value] of Object.entries(givenEnv)) {
           if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`invalid environment variable name ${key}`);
-          if (value === null) delete env[key];
-          else if (typeof value === "string") env[key] = value;
+          // Removing is always allowed: a variable stored before this gate
+          // can still be cleaned out.
+          if (value === null) {
+            delete env[key];
+            continue;
+          }
+          // Loader inserts, interpreter configuration, proxy and CA picks
+          // run or redirect code, and env is shared verbatim to other
+          // stations (share/index.ts portable): none of those is the
+          // workspace manager's to set.
+          if (dangerousEnvName(key)) throw new Refusal(400, `environment variable ${key} is not a profile's to set`);
+          if (typeof value === "string") env[key] = value;
         }
       }
       const access = get("access");
@@ -374,7 +384,21 @@ export class Accounts {
       if (isObject(access) && typeof access.endpoint === "string") {
         endpoint = cleanEndpoint(access.endpoint);
         if (endpoint === undefined) throw new Refusal(400, tr(lang, "station.profile.addressNeeded"));
+        // The stored key rides the address it was made for. A new address
+        // without the key given again would hand the masked, stored key to
+        // whatever address the caller names (the check right after this edit
+        // would send it there).
+        if (givenKey === undefined && endpoint !== keep?.endpoint && key !== undefined)
+          throw new Refusal(400, "changing a profile's address needs its key again");
       }
+
+      // The env can say where a stored key is spent no more than the access
+      // can: an endpoint-shaped env variable on a key-storing profile sends
+      // the masked key wherever a caller names, so it needs the key again
+      // too.
+      const endpointEnv = Object.keys(env).find(endpointEnvName);
+      if (givenKey === undefined && key !== undefined && endpointEnv !== undefined)
+        throw new Refusal(400, `setting ${endpointEnv} needs the profile's key again`);
       const protocol: string | undefined = typeof keep?.protocol === "string" ? keep.protocol : undefined;
       const givenName = get("name");
       const name = typeof givenName === "string" ? givenName.trim() : typeof existing?.name === "string" ? existing.name : undefined;
@@ -409,6 +433,11 @@ export class Accounts {
       const background = typeof givenBackground === "boolean" ? givenBackground : typeof existing?.background_on_message === "boolean" ? existing.background_on_message : undefined;
       const givenHome = get("home");
       const home = typeof givenHome === "string" && givenHome.trim() !== "" ? givenHome.trim() : typeof existing?.home === "string" ? existing.home : `homes/${id}`;
+      // A profile's home is its own, exactly: any other path — a subpath of
+      // another profile's, or a `..` that walks out of it — would point it
+      // at files that are not its, like the machine owner's logins.
+      if (!machine && givenHome !== undefined && home !== `homes/${id}`)
+        throw new Refusal(400, `a profile's home is homes/${id}`);
       const api = kind === "api-provider";
       const next: Json = { id };
       if (name !== undefined && name !== "") next.name = name;

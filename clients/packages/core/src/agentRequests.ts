@@ -21,7 +21,6 @@ import type {
   AgentRequestsValue,
 } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
-import { computePersonalImContentSha256 } from "./personalImDigest.ts";
 import { readEvents } from "./sse.ts";
 
 const eventsPath = (group: string, conversation: string) =>
@@ -354,17 +353,6 @@ function decode(raw: unknown): AgentRequest | undefined {
   if (personalImSend.success) {
     const r = personalImSend.data;
     const spec = r.personal_im_send;
-    const computedSha256 = computePersonalImContentSha256({
-      provider: spec.provider,
-      senderOpenId: spec.sender_open_id ?? null,
-      targetType: spec.target_type,
-      targetId: spec.target_id,
-      replyToMessageId: spec.reply_to_message_id ?? null,
-      replyInThread: spec.reply_in_thread,
-      text: spec.text,
-      attributionApplied: spec.attribution_applied,
-      attributionText: spec.attribution_text ?? null,
-    });
     return {
       id: r.id,
       type: r.type,
@@ -386,7 +374,6 @@ function decode(raw: unknown): AgentRequest | undefined {
         text: spec.text,
         textPreview: spec.text_preview ?? null,
         contentSha256: spec.content_sha256,
-        digestMatches: computedSha256 === spec.content_sha256,
         attributionApplied: spec.attribution_applied,
         attributionText: spec.attribution_text ?? null,
         ...(spec.message_id ? { messageId: spec.message_id } : {}),

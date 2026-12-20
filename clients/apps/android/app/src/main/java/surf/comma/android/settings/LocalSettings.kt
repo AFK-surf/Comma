@@ -45,6 +45,14 @@ data class LocalSettingsState(
     val language: Language,
     val glass: Boolean = false,
     val personalMeetingBot: Boolean = false,
+    /** The Router Chat shows its thread replies in the main chat; off folds them behind their root's thread bar. */
+    val showThreadRepliesInMain: Boolean = false,
+    /**
+     * Debug feature flag for the Router Chat's threads, off by default. Off, the Router Chat shows every reply in place
+     * (no thread bars, quotes or pages), the Inbox has no Threads and reads no thread list, and a notification opens
+     * the chat itself.
+     */
+    val routerThreads: Boolean = false,
 )
 
 /** Where the device-only preferences live and how they take effect. */
@@ -55,6 +63,8 @@ interface LocalSettingsBackend {
     fun applyLanguage(value: Language)
     fun applyGlass(value: Boolean)
     fun applyPersonalMeetingBot(value: Boolean) {}
+    fun applyShowThreadRepliesInMain(value: Boolean) {}
+    fun applyRouterThreads(value: Boolean) {}
 }
 
 /**
@@ -91,6 +101,22 @@ class LocalSettings(private val backend: LocalSettingsBackend) {
         backend.applyPersonalMeetingBot(value)
     }
 
+    fun setShowThreadRepliesInMain(value: Boolean) = change(
+        SettingsAction.THREAD_REPLIES,
+        { it.showThreadRepliesInMain == value },
+        { it.copy(showThreadRepliesInMain = value) },
+    ) {
+        backend.applyShowThreadRepliesInMain(value)
+    }
+
+    fun setRouterThreads(value: Boolean) = change(
+        SettingsAction.ROUTER_THREADS,
+        { it.routerThreads == value },
+        { it.copy(routerThreads = value) },
+    ) {
+        backend.applyRouterThreads(value)
+    }
+
     private fun change(
         action: SettingsAction,
         unchanged: (LocalSettingsState) -> Boolean,
@@ -125,6 +151,8 @@ class AndroidLocalSettings(context: Context) : LocalSettingsBackend {
         readLanguage(),
         GlassStore.get(app),
         PersonalMeetingBotStore.get(app),
+        ThreadRepliesStore.get(app),
+        RouterThreadsStore.get(app),
     )
 
     override fun applyTheme(value: Appearance) = AppearanceStore.set(app, value)
@@ -140,6 +168,10 @@ class AndroidLocalSettings(context: Context) : LocalSettingsBackend {
     }
 
     override fun applyPersonalMeetingBot(value: Boolean) = PersonalMeetingBotStore.set(app, value)
+
+    override fun applyShowThreadRepliesInMain(value: Boolean) = ThreadRepliesStore.set(app, value)
+
+    override fun applyRouterThreads(value: Boolean) = RouterThreadsStore.set(app, value)
 
     override fun applyLanguage(value: Language) {
         app.getSystemService(LocaleManager::class.java).applicationLocales =
@@ -201,6 +233,34 @@ object PersonalMeetingBotStore {
     fun set(context: Context, value: Boolean) {
         check(context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY, value).commit()) { "Personal meeting bot flag not saved" }
+    }
+}
+
+/** Whether the Router Chat shows its thread replies in the main chat; off (folded) by default. */
+object ThreadRepliesStore {
+    private const val PREFS = "chat"
+    private const val KEY = "show_thread_replies_in_main"
+
+    fun get(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
+
+    fun set(context: Context, value: Boolean) {
+        check(context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY, value).commit()) { "Thread replies setting not saved" }
+    }
+}
+
+/** Debug feature flag for the Router Chat's threads, off by default. */
+object RouterThreadsStore {
+    private const val PREFS = "debug"
+    private const val KEY = "router_threads"
+
+    fun get(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY, false)
+
+    fun set(context: Context, value: Boolean) {
+        check(context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY, value).commit()) { "Router threads flag not saved" }
     }
 }
 

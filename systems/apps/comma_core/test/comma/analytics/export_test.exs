@@ -131,10 +131,10 @@ defmodule Comma.Analytics.ExportTest do
     start_supervised!({Worker, flush_ms: 60_000})
     Process.put(:comma_analytics_suppressed, true)
     Comma.Analytics.task_created("group", "conversation", SystemsClock.system_time(:millisecond))
-    assert :ets.info(Worker, :size) == 2
+    assert Worker.pending_count() == 0
     Process.delete(:comma_analytics_suppressed)
     Comma.Analytics.task_created("group", "conversation", SystemsClock.system_time(:millisecond))
-    assert :ets.info(Worker, :size) == 3
+    assert Worker.pending_count() == 1
   end
 
   test "ProfileSweep skips deleted users while one-shot identify follows person_deletion_configured?" do

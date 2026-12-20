@@ -8,7 +8,7 @@ extension PhoneAppDelegate {
         authenticationSuspended = true
         if store?.session != nil { pendingRoute = nil }
         store?.taskNotifications?.suspendIdentity()
-        acknowledgedMessageID = nil
+        acknowledgedRouterRead = nil
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
         synchronizeBadge()
@@ -37,7 +37,7 @@ extension PhoneAppDelegate {
 
     func workspaceChanged() {
         guard !authenticationSuspended else { return }
-        acknowledgedMessageID = nil
+        acknowledgedRouterRead = nil
         synchronize()
         synchronizeBadge()
         if sceneActive, let pending = pendingRoute, let store, store.session != nil, !store.workspaces.isEmpty {
@@ -180,7 +180,7 @@ extension PhoneAppDelegate {
         case .task(let id):
             await store.openTask(id: id, group: route.groupID)
             guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
-        case .router(let conversationID, _):
+        case .router(let conversationID, let messageID):
             guard workspace.groupID == route.groupID,
                   let snapshot = try? await store.routerUnread(group: workspace.groupID),
                   !authenticationSuspended, fence.matches(store: store), snapshot.conversationID == conversationID else { return }
@@ -190,6 +190,13 @@ extension PhoneAppDelegate {
             guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
             store.router.pane?.refresh()
             guard sceneActive else { deferRoute(route, fence: fence); store.suspend(); return }
+            // A reply in a thread opens that thread over the chat, with threads on.
+            if store.router.routerThreadsEnabled,
+               let root = await store.routerThreadRoot(of: messageID, hint: route.threadRootID),
+               !authenticationSuspended, fence.matches(store: store), store.workspace?.id == workspace.id,
+               store.router.pane?.conversationID == conversationID {
+                store.router.openThread(root)
+            }
             synchronizeBadge()
         case .taskRequest(let requestID):
             store.revealInbox(.taskRequest(id: requestID))
@@ -244,6 +251,8 @@ struct NativeNotificationRoute: Sendable, Equatable {
     let workspaceID: String
     let groupID: String
     let destination: Destination
+    /// The Router chat thread a `router_message` is a reply in, when the payload names it.
+    var threadRootID: String? = nil
     init?(_ info: [AnyHashable: Any]) {
         func identifier(_ key: String) -> String? {
             guard let value = info[key] as? String, !value.isEmpty, value.utf8.count <= 256 else { return nil }
@@ -255,6 +264,7 @@ struct NativeNotificationRoute: Sendable, Equatable {
         case "router_message":
             guard let conversationID = identifier("conversation_id"), let messageID = identifier("message_id") else { return nil }
             destination = .router(conversationID: conversationID, messageID: messageID)
+            threadRootID = identifier("thread_root_message_id").flatMap { $0 == messageID ? nil : $0 }
         case "task_request":
             guard let requestID = identifier("request_id") else { return nil }
             destination = .taskRequest(requestID)

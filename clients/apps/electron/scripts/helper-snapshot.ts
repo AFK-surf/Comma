@@ -48,7 +48,7 @@ function run(tool: string, ...args: string[]) {
 
 const electron = "clients/apps/electron";
 const station = "systems/station";
-export const helperInputs = [
+const commonInputs = [
   "package.json",
   "pnpm-lock.yaml",
   "pnpm-workspace.yaml",
@@ -67,11 +67,6 @@ export const helperInputs = [
     "ProactiveFileCardHost",
     "SleepGuard",
   ].map((p) => join(electron, "native/macos", p)),
-  join(electron, "native/skydive-rtc"),
-  "clients/pion/pion.toml",
-  "clients/pion/pion.lock",
-  "clients/pion/packages/comma_skydive",
-  "clients/pion/packages/comma_skydive_host",
   ...[
     "vendor/serve-sim",
     "computer-use/native/macos",
@@ -80,8 +75,22 @@ export const helperInputs = [
   ].map((p) => join(station, p)),
 ];
 
-function toolchain() {
+const skydiveInputs = [
+  join(electron, "native/skydive-rtc"),
+  "clients/pion/pion.toml",
+  "clients/pion/pion.lock",
+  "clients/pion/packages/comma_skydive",
+  "clients/pion/packages/comma_skydive_host",
+  "clients/pion/packages/comma_tls",
+];
+
+export function helperInputs(includeSkydive: boolean) {
+  return includeSkydive ? [...commonInputs, ...skydiveInputs] : commonInputs;
+}
+
+function toolchain(pionc: string | undefined) {
   return [
+    ...(pionc ? [run("rustc", "-vV"), run("cargo", "--version")] : []),
     run("sw_vers", "-buildVersion"),
     run("xcode-select", "-p"),
     run("xcodebuild", "-version"),
@@ -98,15 +107,21 @@ function toolchain() {
 
 // Hash the files the compiler reads, including generated Swift and file modes.
 // Ignore build products only at package roots, never inside a source tree.
-export function helperKey(repo: string, tools = toolchain()) {
+export function helperKey(
+  repo: string,
+  pionc: string | undefined,
+  tools = toolchain(pionc)
+) {
+  const includeSkydive = pionc !== undefined;
+  const inputs = helperInputs(includeSkydive);
   const hash = createHash("sha256");
   const entries = new Map<string, string>();
   const environment = [
     "NODE_ENV",
     "COMMA_BUILD_FLAVOR",
-    "COMMA_REQUIRE_SKYDIVE_HOST",
-    // SkydiveHost is built with this Pion toolchain.
-    "PION_SHA",
+    ...(includeSkydive
+      ? ["COMMA_REQUIRE_SKYDIVE_HOST", "PION_SHA", "RUSTFLAGS", "RUSTUP_TOOLCHAIN"]
+      : []),
     "COMMA_TARGET_ARCH",
     "COMMA_TARGET_PLATFORM",
     "COMMA_MACOS_DEV_SIGN_IDENTITY",
@@ -138,6 +153,14 @@ export function helperKey(repo: string, tools = toolchain()) {
       tools,
     ])
   );
+  entries.set("includeSkydive", String(includeSkydive));
+  if (pionc) {
+    // An explicit or PATH compiler can change independently of the CI pin.
+    entries.set(
+      "pionc",
+      createHash("sha256").update(readFileSync(pionc)).digest("hex")
+    );
+  }
   for (const name of environment) {
     entries.set("env:" + name, JSON.stringify(process.env[name] ?? null));
   }
@@ -162,7 +185,7 @@ export function helperKey(repo: string, tools = toolchain()) {
         if (name === "node_modules" || name === "xcuserdata") continue;
         if (
           [".build", ".derived", "build", "target"].includes(name) &&
-          (helperInputs.includes(path) ||
+          (inputs.includes(path) ||
             path === "systems/station/computer-use/native/macos/ComputerUseHost")
         )
           continue;
@@ -170,9 +193,9 @@ export function helperKey(repo: string, tools = toolchain()) {
       }
     }
   }
-  for (const path of helperInputs) add(path);
+  for (const path of inputs) add(path);
   hash.update(JSON.stringify([...entries]));
-  return { key: hash.digest("hex"), entries };
+  return { key: hash.digest("hex"), includeSkydive, entries };
 }
 
 export function assertUnchanged(
@@ -231,9 +254,10 @@ const programs = [
   sleepGuardDistPath,
 ].map((path) => distPath(path(electron)));
 const macHelpers = [...programs, menu].map((path) => basename(path));
-const paths = [...programs, menu, computer, skydiveHost, skydiveRtc];
+const skydiveFiles = [skydiveHost, skydiveRtc];
+type Snapshot = Pick<ReturnType<typeof helperKey>, "key" | "includeSkydive">;
 
-function verifyHelpers(native: string) {
+function verifyLayout(native: string, includeSkydive: boolean) {
   // Only these roots may enter the package. Check intermediate
   // directories too so the archive cannot add a station or an addon.
   function checkDirectory(path: string, names: string[]) {
@@ -246,13 +270,18 @@ function verifyHelpers(native: string) {
   checkDirectory("darwin", ["arm64"]);
   checkDirectory("darwin/arm64", [
     "native",
-    basename(skydiveHost),
-    basename(skydiveRtc),
+    ...(includeSkydive ? skydiveFiles.map((path) => basename(path)) : []),
   ]);
   checkDirectory("darwin/arm64/native", ["macos"]);
   checkDirectory("darwin/arm64/native/macos", [basename(computer)]);
-  for (const file of [...programs, skydiveHost]) executable(join(native, file));
-  assert(lstatSync(join(native, skydiveRtc)).isFile(), skydiveRtc);
+}
+
+function verifyHelpers(native: string, { includeSkydive }: Snapshot) {
+  for (const file of programs) executable(join(native, file));
+  if (includeSkydive) {
+    executable(join(native, skydiveHost));
+    assert(lstatSync(join(native, skydiveRtc)).isFile(), skydiveRtc);
+  }
   verifyApp(join(native, menu), menuBarAppName, "surf.comma.desktop.staging.side-chat");
   verifyApp(
     join(native, computer),
@@ -286,7 +315,8 @@ function verifyHelpers(native: string) {
 
 // Detect storage damage within the host's existing trust boundary. Include all
 // descendants, not just the executable that launches each app.
-export function helperDigest(native: string, key: string) {
+export function helperDigest(native: string, { key, includeSkydive }: Snapshot) {
+  verifyLayout(native, includeSkydive);
   const hash = createHash("sha256").update(key);
   const root = realpathSync(native);
   function visit(path: string) {
@@ -305,12 +335,16 @@ export function helperDigest(native: string, key: string) {
       hash.update(createHash("sha256").update(readFileSync(file)).digest());
     }
   }
-  assert(lstatSync(native).isDirectory());
   visit("");
   return hash.digest("hex");
 }
 
-export function stageHelpers(dist: string, root: string, key: string) {
+export function stageHelpers(
+  dist: string,
+  root: string,
+  snapshot: Snapshot,
+  output: string
+) {
   const native = join(root, "native");
   // Node addons and their Bluetooth library are rebuilt on every hit.
   const addons = [
@@ -328,22 +362,29 @@ export function stageHelpers(dist: string, root: string, key: string) {
     if (entry.isFile() && addons.includes(entry.name)) continue;
     assert(macHelpers.includes(entry.name), "Unknown macOS helper: " + entry.name);
   }
+  const paths = [...programs, menu, computer];
+  if (snapshot.includeSkydive) paths.push(...skydiveFiles);
+  else {
+    const files = readdirSync(join(dist, "darwin/arm64"));
+    for (const path of skydiveFiles) assert(!files.includes(basename(path)), path);
+  }
   for (const path of paths) {
     const dest = join(native, path);
     mkdirSync(dirname(dest), { recursive: true });
     cpSync(join(dist, path), dest, { recursive: true, verbatimSymlinks: true });
   }
-  const digest = helperDigest(native, key);
-  verifyHelpers(native);
+  const digest = helperDigest(native, snapshot);
+  verifyHelpers(native, snapshot);
   writeFileSync(join(root, "digest"), digest);
+  appendFileSync(output, `helper-root=${root}\nhelper-key=${snapshot.key}\n`);
 }
 
-export function installHelpers(root: string, dist: string, key: string) {
+export function installHelpers(root: string, dist: string, snapshot: Snapshot) {
   const native = join(root, "native");
   const receipt = join(root, "digest");
   assert(lstatSync(receipt).isFile() && lstatSync(receipt).size === 64);
-  assert.equal(helperDigest(native, key), readFileSync(receipt, "utf8"));
-  verifyHelpers(native);
+  assert.equal(helperDigest(native, snapshot), readFileSync(receipt, "utf8"));
+  verifyHelpers(native, snapshot);
   renameSync(native, dist);
 }
 
@@ -370,13 +411,13 @@ export function snapshotPolicy(env: NodeJS.ProcessEnv) {
     : "read";
 }
 
-export function restoreHelpers(repo: string, dist: string) {
+export function restoreHelpers(repo: string, dist: string, pionc: string | undefined) {
   const policy = snapshotPolicy(process.env);
   if (!policy || process.platform !== "darwin" || process.arch !== "arm64") return;
   let root: string | undefined;
   try {
-    const tools = toolchain();
-    const before = helperKey(repo, tools);
+    const tools = toolchain(pionc);
+    const before = helperKey(repo, pionc, tools);
     const { key } = before;
     mkdirSync(dirname(dist), { recursive: true });
     root = mkdtempSync(join(dirname(dist), "electron-helpers-"));
@@ -401,7 +442,7 @@ export function restoreHelpers(repo: string, dist: string) {
     );
     if (readFileSync(output, "utf8").includes("cache-hit=true")) {
       try {
-        installHelpers(root, dist, key);
+        installHelpers(root, dist, before);
         console.log("Restored the macOS helpers.");
         return { hit: true };
       } catch (error) {
@@ -413,15 +454,11 @@ export function restoreHelpers(repo: string, dist: string) {
         hit: false,
         stage() {
           try {
-            assertUnchanged(before, helperKey(repo, tools));
+            assertUnchanged(before, helperKey(repo, pionc, tools));
             const dir = mkdtempSync(
               join(process.env.RUNNER_TEMP!, "electron-helpers-")
             );
-            stageHelpers(dist, dir, key);
-            appendFileSync(
-              process.env.GITHUB_OUTPUT!,
-              `helper-root=${dir}\nhelper-key=${key}\n`
-            );
+            stageHelpers(dist, dir, before, process.env.GITHUB_OUTPUT!);
           } catch (error) {
             console.warn("Could not stage macOS helpers", error);
           }

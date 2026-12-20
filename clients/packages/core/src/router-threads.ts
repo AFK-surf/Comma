@@ -14,24 +14,29 @@ import {
   type ChatAssistantDraft,
   type ChatMessage,
   type ChatPendingSend,
+  type ChatQuestionPart,
   type ChatRetainInput,
+  type ChatRuntimeSnapshot,
   type ChatTarget,
   type ChatThreadSummary,
 } from "@comma/chat-contract";
 import { CoreError, share, type Topic, type Value } from "@comma/core-kernel";
 import { Effect, Fiber, Option, Result } from "effect";
 import { z } from "zod";
+import type { SalixMessage } from "./comma/api-schemas.ts";
 import { CommaApiError } from "./chat/api.ts";
 import { coreChatEnv } from "./chat/clock.ts";
 import { createChatApi } from "./chat/http.ts";
 import type { Chat } from "./chat/index.ts";
 import {
+  combineMessages,
   normalizeServerMessages,
   normalizeThreadSummary,
   sameThreadSummary,
   type ConversationThreadEvent,
 } from "./chat/model/conversationChannel.ts";
 import { transcriptMessages } from "./chat/model/taskActivity.ts";
+import { createQuestionStates } from "./chat/model/questionStates.ts";
 import type {
   RouterThreadMessagesValue,
   RouterThreadStateMutation,
@@ -83,13 +88,25 @@ type ThreadDetailEntry = {
   summary: ChatThreadSummary | null;
   messages: ChatMessage[];
   pending: ChatPendingSend[];
+  qd: ChatMessage[];
   oldestSeq: number | undefined;
   hasOlder: boolean;
   loadingOlder: boolean;
   syncedEpoch: number;
   syncedWhileLive: boolean;
   loadSeq: number;
+  retry503?: boolean;
   error?: string | undefined;
+  qStates: ReturnType<typeof createQuestionStates>;
+  qCache?: [
+    ChatMessage | null,
+    ChatMessage[],
+    ChatPendingSend[],
+    ChatMessage[],
+    readonly ChatPendingSend[] | undefined,
+    ChatMessage | null,
+    ChatMessage[],
+  ];
 };
 
 type FeedRef = {
@@ -245,10 +262,81 @@ function compareBySeq(a: ChatMessage, b: ChatMessage): number {
   return (a.createdAt ?? 0) - (b.createdAt ?? 0);
 }
 
-function isNotFoundError(error: unknown): boolean {
-  if (error instanceof CommaApiError) return error.status === 404;
-  if (error instanceof CoreError) return error.status === 404;
-  return false;
+const apiErr = (e: unknown) =>
+  e instanceof CommaApiError || e instanceof CoreError ? e : undefined;
+
+const isNotFoundError = (e: unknown): boolean => apiErr(e)?.status === 404;
+
+const isIndexing503 = (e: unknown): boolean => {
+  const err = apiErr(e);
+  return (
+    err?.status === 503 &&
+    (("code" in err && err.code === "question_state_indexing") ||
+      err.message.includes("question_state_indexing"))
+  );
+};
+
+function mergeQd(
+  entry: ThreadDetailEntry,
+  answers: SalixMessage[] | undefined,
+  conversationId: string,
+  replace: boolean
+): void {
+  if (answers?.length)
+    entry.qd = normalizeServerMessages(
+      answers,
+      replace ? [] : entry.qd,
+      "user_chat",
+      conversationId
+    );
+  else if (replace) entry.qd = [];
+}
+
+function resolveThreadQuestionStates(
+  entry: ThreadDetailEntry,
+  mp: readonly ChatPendingSend[] | undefined
+): [ChatMessage | null, ChatMessage[]] {
+  const c = entry.qCache;
+  if (
+    c &&
+    c[0] === entry.root &&
+    c[1] === entry.messages &&
+    c[2] === entry.pending &&
+    c[3] === entry.qd &&
+    c[4] === mp
+  ) {
+    return [c[5], c[6]];
+  }
+
+  let extra: ChatMessage[] | undefined = entry.qd.length > 0 ? entry.qd : undefined;
+  if (entry.pending.length > 0 || mp?.length) {
+    const matched: ChatPendingSend[] = [...entry.pending];
+    if (mp?.length) {
+      const ids = new Set(entry.messages.map((m) => m.messageId));
+      if (entry.root) ids.add(entry.root.messageId);
+      for (const item of mp)
+        if (item.questionAnswer && ids.has(item.questionAnswer.questionMessageId))
+          matched.push(item);
+    }
+    if (matched.length > 0) {
+      const pm = combineMessages([], matched);
+      extra = extra ? [...extra, ...pm] : pm;
+    }
+  }
+  const combined = entry.root ? [entry.root, ...entry.messages] : entry.messages;
+  const evaluated = entry.qStates.inTranscript(combined, extra);
+
+  let rr = entry.root;
+  let rm = entry.messages;
+  if (evaluated !== combined) {
+    const keepRoot =
+      entry.root !== null && evaluated[0]?.messageId === entry.root.messageId;
+    rr = keepRoot ? evaluated[0]! : entry.root;
+    rm = keepRoot ? evaluated.slice(1) : evaluated;
+  }
+
+  entry.qCache = [entry.root, entry.messages, entry.pending, entry.qd, mp, rr, rm];
+  return [rr, rm];
 }
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
@@ -266,6 +354,8 @@ export class RouterThreads {
   readonly #env;
   readonly #listLive: Live;
   readonly #detailLive: Live;
+  /** Main channel pending `questionAnswer` sends by conversation key, for thread QuestionCard status. */
+  readonly #qPending = new Map<string, readonly ChatPendingSend[]>();
   /** Thread lists by filter key. */
   readonly #lists = new Map<string, ThreadListEntry>();
   /** Bounded LRU cache (max 16) of thread detail transcripts by thread key. */
@@ -394,6 +484,74 @@ export class RouterThreads {
     });
   }
 
+  /** Looks up a `QuestionCard` part from loaded thread entries so `chatView.answerQuestion` works inside threads. */
+  findQuestion(target: ChatTarget, messageId: string): ChatQuestionPart | undefined {
+    const cKey = convKeyOf({
+      workspace: target.workspaceId,
+      group: target.groupId,
+      conversation: target.conversationId,
+    });
+    for (const e of this.#threads.values()) {
+      if (e.convKey !== cKey) continue;
+      const msg =
+        e.root?.messageId === messageId
+          ? e.root
+          : e.messages.find((m) => m.messageId === messageId);
+      const part = msg?.parts?.find((p) => p.kind === "question");
+      if (part?.kind === "question") return part;
+    }
+    return undefined;
+  }
+
+  /** Syncs pending `questionAnswer` sends from the main `ConversationChannel` into loaded thread details. */
+  observeChatSnapshot(snapshot: ChatRuntimeSnapshot): void {
+    const seen = new Set<string>();
+    const inv = (cKey: string, aff?: Set<string>) => {
+      for (const e of this.#threads.values())
+        if (
+          e.convKey === cKey &&
+          (!aff ||
+            (e.root && aff.has(e.root.messageId)) ||
+            e.messages.some((m) => aff.has(m.messageId)))
+        )
+          this.#invalidateThread(e.target, e.rootMessageId);
+    };
+    for (const s of snapshot.sessions) {
+      const cKey = convKeyOf({
+        workspace: s.workspaceId,
+        group: s.groupId,
+        conversation: s.conversationId,
+      });
+      seen.add(cKey);
+      const next = s.state.pending.filter((i) => i.questionAnswer);
+      const prev = this.#qPending.get(cKey);
+      if (
+        (prev?.length ?? 0) === next.length &&
+        (!prev ||
+          prev.every(
+            (p, i) =>
+              p.clientRequestId === next[i]!.clientRequestId &&
+              p.status === next[i]!.status &&
+              p.error === next[i]!.error
+          ))
+      )
+        continue;
+      if (next.length) this.#qPending.set(cKey, next);
+      else this.#qPending.delete(cKey);
+      inv(
+        cKey,
+        new Set(
+          [...(prev ?? []), ...next].map((i) => i.questionAnswer!.questionMessageId)
+        )
+      );
+    }
+    for (const cKey of this.#qPending.keys())
+      if (!seen.has(cKey)) {
+        this.#qPending.delete(cKey);
+        inv(cKey);
+      }
+  }
+
   /** Receives live SSE message, summary, snapshot, and draft events from `Chat`. */
   observeThreadEvent(input: {
     target: ChatTarget;
@@ -449,7 +607,16 @@ export class RouterThreads {
           if (tConv !== cKey) continue;
           const rootId = String(topic.rootMessageId);
           const detail = this.#threads.get(`${cKey}\0${rootId}`);
-          if (detail?.status === "ready" && detail.syncedEpoch < nextEpoch) {
+          if (
+            detail?.status === "error" &&
+            detail.retry503 &&
+            event.threadsIndexed === true
+          ) {
+            this.#detailLive.run(
+              topic,
+              this.#loadThread(target, rootId, { replace: true, background: false })
+            );
+          } else if (detail?.status === "ready" && detail.syncedEpoch < nextEpoch) {
             this.#detailLive.run(topic, this.#catchUpThread(target, rootId));
           }
         }
@@ -678,12 +845,14 @@ export class RouterThreads {
         summary: null,
         messages: [],
         pending: [],
+        qd: [],
         oldestSeq: undefined,
         hasOlder: false,
         loadingOlder: false,
         syncedEpoch: -1,
         syncedWhileLive: false,
         loadSeq: 0,
+        qStates: createQuestionStates(),
       };
       this.#threads.set(key, entry);
       this.#evictThreads();
@@ -837,11 +1006,15 @@ export class RouterThreads {
         draft,
       };
     }
+    const [root, messages] = resolveThreadQuestionStates(
+      entry,
+      this.#qPending.get(cKey)
+    );
     return {
       status: entry.status,
-      root: entry.root,
+      root,
       summary: entry.summary,
-      messages: entry.messages,
+      messages,
       pending: entry.pending,
       ...(matchingDraft ? { assistantDraft: matchingDraft } : {}),
       hasOlder: entry.hasOlder,
@@ -1004,6 +1177,7 @@ export class RouterThreads {
       ).pipe(Effect.result);
       if (generation !== this.#generation || entry.loadSeq !== reqSeq) return;
       if (Result.isFailure(answer)) {
+        entry.retry503 = isIndexing503(answer.failure);
         if (isNotFoundError(answer.failure)) {
           entry.status = "not-found";
         } else {
@@ -1013,6 +1187,7 @@ export class RouterThreads {
         this.#invalidateThread(target, rootMessageId);
         return;
       }
+      entry.retry503 = false;
       const page = answer.success;
       const normalizedRoot =
         transcriptMessages(
@@ -1033,6 +1208,7 @@ export class RouterThreads {
       );
       entry.root = normalizedRoot;
       entry.messages = normalizedReplies;
+      mergeQd(entry, page.question_answers, target.conversationId, opts.replace);
       entry.summary = page.thread_summary
         ? normalizeThreadSummary(page.thread_summary, entry.summary ?? undefined)
         : entry.summary;
@@ -1131,6 +1307,7 @@ export class RouterThreads {
         )
       );
       entry.messages = normalizedReplies;
+      mergeQd(entry, page.question_answers, target.conversationId, false);
       if (page.thread_summary) {
         entry.summary = normalizeThreadSummary(
           page.thread_summary,
@@ -1211,6 +1388,7 @@ export class RouterThreads {
         )
       );
       entry.messages = replies;
+      mergeQd(entry, page.question_answers, target.conversationId, false);
       entry.hasOlder = page.has_older;
       const nextOldest = page.covered?.first ?? replies[0]?.seq;
       if (nextOldest !== undefined && nextOldest < before) {
@@ -1341,6 +1519,7 @@ export class RouterThreads {
     this.#feedRefs.clear();
     this.#lists.clear();
     this.#threads.clear();
+    this.#qPending.clear();
     this.#drafts.clear();
     this.#lastReadSeqSent.clear();
     this.#unreadCountByConv.clear();

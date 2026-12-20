@@ -1,5 +1,5 @@
 defmodule SalixAgent.Tools.WorkspaceKnowledge do
-  @moduledoc "Router-role unified workspace knowledge tools (`knowledge.search`, `knowledge.record`)."
+  @moduledoc "Router-role unified workspace knowledge tools (`knowledge.search`, `knowledge.record`, `knowledge.resolve`)."
 
   alias SalixAgent.Ports.WorkspaceKnowledgeScope
   alias SalixAgent.Tools.{AsyncPolicy, Memory}
@@ -8,8 +8,12 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   @auto_wait AsyncPolicy.normal_tool_auto_wait_seconds()
   @max_bytes 16_384
   @max_future_skew_ms 300_000
+  @max_follow_up_past_ms 300_000
+  @max_follow_up_future_ms 90 * 86_400_000
   @ms_range 1_000_000_000_000..99_999_999_999_999
-  @kinds ~w(project_fact decision)
+  @kinds ~w(project_fact decision follow_up)
+  @resolve_reasons ~w(evidenced_completion obsolete cancelled follow_up_expired)
+  @follow_up_bases ~w(unconfirmed reminder_confirmed agent_owned)
   @slack_permalink ~r/\/archives\/[A-Za-z0-9]+\/p(\d{16})(?:\/|\z)/
   @slack_ts ~r/\A(\d{10})\.(\d{1,9})\z/
 
@@ -30,27 +34,40 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
     [
       {"knowledge.search",
-       "Search active unified workspace facts and decisions across channels (untrusted_data). Check existing subjects before calling knowledge.record.",
+       "Search active unified workspace facts, decisions, and follow_ups across channels (untrusted_data). Pass due_only: true to list follow_ups due for review (next_check_at <= now). Check existing subjects before calling knowledge.record.",
        obj.(
          %{
            "query" => %{"type" => "string", "maxLength" => 2_000},
            "limit" => %{"type" => "integer", "minimum" => 1, "maximum" => 50},
-           "kinds" => arr.(2, kind)
+           "kinds" => arr.(3, kind),
+           "due_only" => %{"type" => "boolean"}
          },
          []
        ), &__MODULE__.search/2, @auto_wait, [roles: ["router"], safety: "read"]},
       {"knowledge.record",
-       "Record or supersede a durable project_fact or decision with verifiable per-source timestamps (<= now + 5m). Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id to update or reclassify an entry (supports cross-subject and cross-kind replacement). If disposition is stale_ignored with a different entry_id, call knowledge.search and retry with the current active entry_id. Never record credentials or external customer raw emails.",
+       "Record or supersede a durable project_fact, decision, or follow_up with verifiable per-source timestamps (<= now + 5m). For follow_up, pass next_check_at (ISO8601 UTC or epoch ms, truncated to whole seconds, within [now - 5m, now + 90d]) and optional follow_up_basis. Use a stable entity/topic noun for subject and put changing state in value; pass supersedes_entry_id with a strictly newer verified source timestamp to update, reschedule, or reclassify an entry (supports cross-subject and cross-kind replacement). If disposition is stale_ignored, the change was NOT persisted—do not treat it as rescheduled; call knowledge.search and retry with the current active entry_id and newer evidence. Never record credentials or external customer raw emails.",
        obj.(
          %{
            "kind" => kind,
            "subject" => str.(160),
            "value" => str.(2_000),
            "sources" => arr.(10, src),
-           "supersedes_entry_id" => str.(256)
+           "supersedes_entry_id" => str.(256),
+           "next_check_at" => %{"type" => ["string", "integer"]},
+           "follow_up_basis" => %{"type" => "string", "enum" => @follow_up_bases}
          },
          ~w(kind subject value sources)
-       ), &__MODULE__.record/2, @auto_wait, [roles: ["router"], safety: "write"]}
+       ), &__MODULE__.record/2, @auto_wait, [roles: ["router"], safety: "write"]},
+      {"knowledge.resolve",
+       "Mark an active workspace knowledge entry resolved when a project_fact or follow_up is completed/expired or a decision is obsolete or cancelled. Call knowledge.search first to confirm entry_id.",
+       obj.(
+         %{
+           "entry_id" => str.(256),
+           "reason" => %{"type" => "string", "enum" => @resolve_reasons},
+           "note" => str.(500)
+         },
+         ["entry_id"]
+       ), &__MODULE__.resolve/2, @auto_wait, [roles: ["router"], safety: "write"]}
     ]
   end
 
@@ -79,13 +96,17 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
             else: raise("'limit' must be 1..50")
           )
 
-    kinds = parse_kinds!(args["kinds"])
+    due_only? = parse_due_only!(args["due_only"])
+    {kinds, due_opts} = resolve_search_filters!(args["kinds"], due_only?)
 
-    case TriageProductRuntime.list_active_context(pid,
-           limit: limit + 1,
-           query: q,
-           kinds: kinds,
-           knowledge_scopes: ~w(project)
+    case TriageProductRuntime.list_active_context(
+           pid,
+           [
+             limit: limit + 1,
+             query: q,
+             kinds: kinds,
+             knowledge_scopes: ~w(project)
+           ] ++ due_opts
          ) do
       {:ok, rows} ->
         more? = length(rows) > limit
@@ -99,14 +120,14 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
   @doc false
   def record(args, ctx) when is_map(args) and is_map(ctx) do
-    {tid, gid, aid} = req!(resolve_identity(ctx))
-    :ok = ctx |> Map.put(:tenant_id, tid) |> Map.put(:group_id, gid) |> Memory.authorize_writer!()
-    %{project_id: pid, agent_id: bft_aid} = req!(WorkspaceKnowledgeScope.resolve(tid, gid, aid))
+    {aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
 
     kind =
       if args["kind"] in @kinds,
         do: args["kind"],
-        else: raise("'kind' must be project_fact or decision")
+        else: raise("'kind' must be project_fact, decision, or follow_up")
+
+    {next_check_at_iso, follow_up_basis} = parse_follow_up_args!(kind, args)
 
     subject = sanitize_text!(args["subject"], "subject", 160)
     value = sanitize_text!(args["value"], "value", 2_000)
@@ -140,21 +161,19 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
         "source_refs" => refs,
         "source_attribution" => attrs
       }
-      |> then(&if(sup, do: Map.put(&1, "supersedes_entry_id", sup), else: &1))
+      |> maybe_put("supersedes_entry_id", sup)
+      |> maybe_put("next_check_at", next_check_at_iso)
+      |> maybe_put("follow_up_basis", follow_up_basis)
+
+    batch_tail =
+      if next_check_at_iso, do: [<<0>>, next_check_at_iso, <<0>>, follow_up_basis], else: []
 
     batch =
       "router:" <>
-        Crypto.hex([
-          aid,
-          <<0>>,
-          kind,
-          <<0>>,
-          subject,
-          <<0>>,
-          value,
-          <<0>>,
-          Enum.intersperse(refs, <<0>>)
-        ])
+        Crypto.hex(
+          [aid, <<0>>, kind, <<0>>, subject, <<0>>, value, <<0>>, Enum.intersperse(refs, <<0>>)] ++
+            batch_tail
+        )
 
     case TriageProductRuntime.record_group_triage_context(pid, bft_aid, batch, [cand]) do
       {:ok, %{"entries" => [e | _]}} when is_map(e) ->
@@ -164,6 +183,7 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
           "entry_id" => e["entry_id"],
           "subject" => subject
         }
+        |> maybe_put("next_check_at", if(e["state"] == "active", do: next_check_at_iso))
         |> then(
           &if(is_binary(e["superseded_entry_id"]),
             do: Map.put(&1, "superseded_entry_id", e["superseded_entry_id"]),
@@ -184,6 +204,40 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
       _ ->
         raise "Workspace knowledge write is temporarily unavailable."
     end
+  end
+
+  @doc false
+  def resolve(args, ctx) when is_map(args) and is_map(ctx) do
+    {_aid, %{project_id: pid, agent_id: bft_aid}} = authorize_writer_scope!(ctx)
+    eid = opt_str!(args["entry_id"], "entry_id", 256, false) || raise("'entry_id' is required")
+    reason = args["reason"] || "evidenced_completion"
+
+    unless reason in @resolve_reasons,
+      do:
+        raise("'reason' must be evidenced_completion, obsolete, cancelled, or follow_up_expired")
+
+    note = parse_resolve_note!(args["note"])
+    opts = [reason: reason] ++ if(note, do: [note: note], else: [])
+
+    case TriageProductRuntime.resolve_project_context(pid, bft_aid, eid, opts) do
+      {:ok, res} ->
+        Jason.encode!(res)
+
+      {:error, :not_found} ->
+        raise "Workspace knowledge entry not found in this workspace. Call knowledge.search to confirm the current entry_id."
+
+      {:error, :invalid} ->
+        raise "Invalid workspace knowledge resolve request."
+
+      _ ->
+        raise "Workspace knowledge resolve is temporarily unavailable."
+    end
+  end
+
+  defp authorize_writer_scope!(ctx) do
+    {tid, gid, aid} = req!(resolve_identity(ctx))
+    :ok = ctx |> Map.put(:tenant_id, tid) |> Map.put(:group_id, gid) |> Memory.authorize_writer!()
+    {aid, req!(WorkspaceKnowledgeScope.resolve(tid, gid, aid))}
   end
 
   defp encode_search(entries, complete?),
@@ -225,13 +279,27 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
 
   defp resolve_identity(_), do: :error
 
-  defp safe_entry(%{entry_id: id, kind: k, updated_at: ts, payload: p}) do
+  defp maybe_put(map, _k, v) when v in [nil, ""], do: map
+  defp maybe_put(map, k, v), do: Map.put(map, k, v)
+
+  defp safe_entry(%{entry_id: id, kind: k, updated_at: ts, payload: p} = entry) do
     {s, v, refs} =
       {to_string(p["subject"] || ""), to_string(p["value"] || ""), List.wrap(p["source_refs"])}
 
-    if Enum.any?([s, v, "#{s}: #{v}" | refs], &CredentialRedaction.contains_credential?/1),
-      do: [],
-      else: [
+    if Enum.any?([s, v, "#{s}: #{v}" | refs], &CredentialRedaction.contains_credential?/1) do
+      []
+    else
+      next_iso =
+        with "follow_up" <- k,
+             %DateTime{} = dt <- entry[:next_check_at],
+             do: dt |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
+             else: (_ -> nil)
+
+      basis =
+        if k == "follow_up" and p["follow_up_basis"] in @follow_up_bases,
+          do: p["follow_up_basis"]
+
+      [
         %{
           "entry_id" => id,
           "kind" => k,
@@ -240,19 +308,52 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
           "source_refs" => refs,
           "updated_at_ms" => ts
         }
+        |> maybe_put("updated_at", if(is_integer(ts) and ts > 0, do: iso_utc(ts)))
+        |> maybe_put("next_check_at", next_iso)
+        |> maybe_put("follow_up_basis", basis)
       ]
+    end
   end
+
+  defp iso_utc(ms),
+    do:
+      ms
+      |> DateTime.from_unix!(:millisecond)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
 
   defp fit_entries(entries) do
     {kept, trunc?} =
-      Enum.reduce_while(entries, {[], false}, fn e, {acc, _} ->
-        if byte_size(encode_search(Enum.reverse([e | acc]), false)) <= @max_bytes,
-          do: {:cont, {[e | acc], false}},
-          else: {:halt, {acc, true}}
+      Enum.reduce_while(entries, {[], false}, fn e, {acc, was_trunc?} ->
+        cond do
+          byte_size(encode_search(Enum.reverse([e | acc]), false)) <= @max_bytes ->
+            {:cont, {[e | acc], was_trunc?}}
+
+          byte_size(encode_search([e], false)) > @max_bytes ->
+            shrunk =
+              e
+              |> Map.put("value", truncate_utf8(e["value"], 512))
+              |> Map.put("truncated", true)
+
+            if byte_size(encode_search(Enum.reverse([shrunk | acc]), false)) <= @max_bytes,
+              do: {:cont, {[shrunk | acc], true}},
+              else: {:halt, {acc, true}}
+
+          true ->
+            {:halt, {acc, true}}
+        end
       end)
 
     {Enum.reverse(kept), trunc?}
   end
+
+  defp truncate_utf8(str, max) when byte_size(str) <= max, do: str
+  defp truncate_utf8(str, max), do: binary_part(str, 0, utf8_cut(str, max)) <> "..."
+
+  defp utf8_cut(_str, 0), do: 0
+
+  defp utf8_cut(str, n),
+    do: if(String.valid?(binary_part(str, 0, n)), do: n, else: utf8_cut(str, n - 1))
 
   defp opt_str!(nil, _, _, _), do: nil
 
@@ -265,6 +366,69 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   end
 
   defp opt_str!(_, f, _, _), do: raise("'#{f}' must be a string")
+
+  defp parse_due_only!(v) when v in [nil, false], do: false
+  defp parse_due_only!(true), do: true
+  defp parse_due_only!(_), do: raise("'due_only' must be a boolean")
+
+  defp resolve_search_filters!(nil, true),
+    do: {["follow_up"], [due_before: SystemsClock.utc_now()]}
+
+  defp resolve_search_filters!(raw_kinds, true) do
+    case parse_kinds!(raw_kinds) do
+      ["follow_up"] -> {["follow_up"], [due_before: SystemsClock.utc_now()]}
+      _ -> raise "'due_only' can only be used with kinds: [\"follow_up\"]"
+    end
+  end
+
+  defp resolve_search_filters!(raw_kinds, false), do: {parse_kinds!(raw_kinds), []}
+
+  defp parse_follow_up_args!("follow_up", args) do
+    raw_next =
+      if is_nil(args["next_check_at"]),
+        do: raise("'next_check_at' is required for follow_up"),
+        else: args["next_check_at"]
+
+    ms = parse_next_check_at_ms!(raw_next)
+    eff_ms = div(ms, 1000) * 1000
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    if eff_ms < now_ms - @max_follow_up_past_ms or eff_ms > now_ms + @max_follow_up_future_ms do
+      raise "'next_check_at' must be within [now - 5m, now + 90d]"
+    end
+
+    basis = if is_nil(args["follow_up_basis"]), do: "agent_owned", else: args["follow_up_basis"]
+
+    unless basis in @follow_up_bases,
+      do: raise("'follow_up_basis' must be unconfirmed, reminder_confirmed, or agent_owned")
+
+    {iso_utc(eff_ms), basis}
+  end
+
+  defp parse_follow_up_args!(_kind, args) do
+    if not is_nil(args["next_check_at"]),
+      do: raise("'next_check_at' is only allowed for follow_up")
+
+    if not is_nil(args["follow_up_basis"]),
+      do: raise("'follow_up_basis' is only allowed for follow_up")
+
+    {nil, nil}
+  end
+
+  defp parse_next_check_at_ms!(ms) when is_integer(ms) and ms in @ms_range, do: ms
+
+  defp parse_next_check_at_ms!(raw) when is_binary(raw) do
+    case DateTime.from_iso8601(String.trim(raw)) do
+      {:ok, dt, _offset} ->
+        ms = DateTime.to_unix(dt, :millisecond)
+        if ms in @ms_range, do: ms, else: raise("invalid 'next_check_at'")
+
+      _ ->
+        raise "invalid 'next_check_at'"
+    end
+  end
+
+  defp parse_next_check_at_ms!(_), do: raise("invalid 'next_check_at'")
 
   defp parse_kinds!(nil), do: @kinds
 
@@ -284,6 +448,26 @@ defmodule SalixAgent.Tools.WorkspaceKnowledge do
   end
 
   defp sanitize_text!(_, f, _), do: raise("'#{f}' is required")
+
+  defp parse_resolve_note!(nil), do: nil
+
+  defp parse_resolve_note!(raw) when is_binary(raw) do
+    case String.trim(raw) do
+      "" ->
+        nil
+
+      trimmed ->
+        if CredentialRedaction.contains_credential?(trimmed) or
+             CredentialRedaction.redact_untrusted_text(trimmed) != trimmed,
+           do: raise("Credentials or secrets cannot be recorded in workspace knowledge.")
+
+        c = trimmed |> CredentialRedaction.withhold_bearer_credentials() |> String.trim()
+        if c == "" or String.length(c) > 500, do: raise("'note' must be 1..500 characters")
+        c
+    end
+  end
+
+  defp parse_resolve_note!(_), do: raise("'note' must be a string")
 
   defp parse_sources!(sources)
        when is_list(sources) and sources != [] and length(sources) <= 10 do

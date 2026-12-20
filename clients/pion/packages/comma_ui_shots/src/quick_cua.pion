@@ -11,11 +11,11 @@ import "signals"
 import "view"
 import "ui"
 
-fn quick_cua_shot(o : comma_app_state::QuickCuaOverlay) -> (view::View) -> Unit {
+fn quick_cua_shot(o : comma_app_state::QuickCuaOverlay, composer : Bool) -> (view::View) -> Unit {
   fn(root : view::View) {
     let s = signals::signal(o)
     let _ = root.over(view::Live::Is(true))
-    comma_app::quick_cua_node(root, fn() { s.get() }, comma_app_state::quick_cua_ui_noop())
+    comma_app::quick_cua_node(root, fn() { s.get() }, comma_app_state::quick_cua_ui_noop(), composer_open=composer)
   }
 }
 
@@ -26,7 +26,11 @@ fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
   let open = comma_app_state::QuickCuaOverlay::{ ..comma_app_state::quick_cua_closed, phase: comma_app_state::QuickCuaPhase::CuaComposing }
   let run = comma_app_state::QuickCuaOverlay::{ ..open, phase: comma_app_state::QuickCuaPhase::CuaRunning }
   let title = comma_app_state::QuickCuaOverlay::{ ..run, title: "Dinner reservation", steps: [step("Opening the booking site", comma_app_state::QuickCuaStepState::CuaWorking)] }
+  let controls = comma_app_state::QuickCuaOverlay::{ ..run, skydive: true, annotations_count: 2, mic_on: true, words: "quick_control_computer_listening_computer" }
   let cases = [
+    ("skydive-controls", controls, 1200.0),
+    ("skydive-paused", comma_app_state::QuickCuaOverlay::{ ..controls, paused: true, mic_on: false }, 1200.0),
+    ("skydive-composer", controls, 1200.0),
     ("listening", open, 1200.0),
     ("title", title, 1200.0),
     ("title-early", title, 1800.0),
@@ -55,12 +59,12 @@ fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
       ],
     }, 1200.0),
     ("confirm", comma_app_state::QuickCuaOverlay::{
-      ..run,
+      ..controls,
       level: 0.35,
       steps: [step("Preparing action", comma_app_state::QuickCuaStepState::CuaWorking)],
       confirm: Some(comma_app_state::QuickCuaConfirm::{
         id: "cmd_1",
-        action: "Click Delete to remove the draft message from Inbox",
+        action: "Move the selected drafts from Inbox to Archive, including drafts with attachments and scheduled replies. This will change where they appear on your other devices. You can move individual messages back from Archive later.",
         remaining_ms: 4200,
         total_ms: 8000,
       }),
@@ -78,7 +82,7 @@ fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
       }
       let path = "\{dir}/\{name}.png"
       ui::set_reduced_motion(Some(c.0.starts_with("still-")))
-      let ok = film::picture(quick_cua_shot(c.1), path=path, w=w, h=h, scale=2.0, dark=dark, at=c.2, theme=comma_ui::ui_theme)
+      let ok = film::picture(quick_cua_shot(c.1, c.0 == "skydive-composer"), path=path, w=w, h=h, scale=2.0, dark=dark, at=c.2, theme=comma_ui::ui_theme)
       ui::set_reduced_motion(None)
       film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
       if !ok {

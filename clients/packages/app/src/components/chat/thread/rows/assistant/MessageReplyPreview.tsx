@@ -12,6 +12,7 @@ import {
   ThreadWorkerNameContext,
 } from "../../threadContexts";
 import { MessageAvatar } from "../MessageAvatar";
+import { useRouterThreadHost } from "../../../../router-threads/routerThreadHost";
 
 // Memoized: inside a streaming row it would otherwise render for every
 // revision of text it does not show.
@@ -21,6 +22,7 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
   sourceId,
   target,
   targetId,
+  threadRootId,
   variant = "assistant",
 }: {
   /** Prefer a question card's prompt over surrounding prose when citing that card. */
@@ -31,8 +33,12 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
   /** Absent when the target is not loaded in this transcript. */
   target: ChatMessage | undefined;
   targetId: string;
+  /** The Router thread the quoting message belongs to: in a Router chat, pressing the quote opens that thread. */
+  threadRootId?: string | undefined;
   variant?: "assistant" | "user" | undefined;
 }) {
+  const threadHost = useRouterThreadHost();
+  const openThread = threadRootId && threadHost ? threadHost.open : undefined;
   const context = useContext(ThreadReplyActionsContext);
   const defaultRole = useContext(ThreadDefaultActorRoleContext);
   const collaborative = Boolean(useContext(ThreadWorkerNameContext));
@@ -79,7 +85,7 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
       aria-label={messagesApi.chat_reply_view({
         message: authorLabel ? `${authorLabel}: ${text}` : text,
       })}
-      disabled={loading || (!target && !context?.canLoad)}
+      disabled={loading || (!openThread && !target && !context?.canLoad)}
       aria-busy={loading || undefined}
       onPointerEnter={(event) => {
         if (
@@ -94,6 +100,10 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
       }}
       onBlur={() => context?.leave(sourceId)}
       onClick={async () => {
+        if (openThread && threadRootId) {
+          openThread(threadRootId, { intent: "browse", messageId: sourceId });
+          return;
+        }
         setLoading(true);
         try {
           await context?.reveal(targetId, sourceId);

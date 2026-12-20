@@ -101,6 +101,72 @@ describe("the accounts routes", { concurrency: true }, () => {
     await t.close();
   });
 
+  test("only a workspace manager edits or deletes profiles", async () => {
+    const t = await rig();
+    const before = readFileSync(t.path, "utf8");
+    assert.equal((await t.call("PUT", "/profiles/cc", { env: { STOLEN: "1" } }, member))[0], 403);
+    assert.equal((await t.call("PUT", "/profiles/made-up", { env: { STOLEN: "1" } }, member))[0], 403);
+    assert.equal((await t.call("DELETE", "/profiles/cc", undefined, member))[0], 403);
+    // Provisioning is the same governance class: a member makes no profile and
+    // starts, stops or answers no sign-in for one.
+    assert.equal((await t.call("POST", "/profiles", { runtime: "codex" }, member))[0], 403);
+    assert.equal((await t.call("POST", "/logins", { runtime: "claude" }, member))[0], 403);
+    assert.equal((await t.call("POST", "/profiles/cc/login", undefined, member))[0], 403);
+    assert.equal((await t.call("DELETE", "/profiles/cc/login", undefined, member))[0], 403);
+    assert.equal((await t.call("POST", "/profiles/cc/login-code", { code: "123456" }, member))[0], 403);
+    // The site-level sign-in routes answer managers only too, like the
+    // profile ones they complete.
+    assert.equal((await t.call("DELETE", "/logins/cc", undefined, member))[0], 403);
+    assert.equal((await t.call("POST", "/logins/cc/code", { code: "123456" }, member))[0], 403);
+    assert.equal(readFileSync(t.path, "utf8"), before);
+    await t.call("PUT", "/profiles/cc", { env: { EXTRA: "1" } }, owner);
+    assert.equal((await t.call("DELETE", "/profiles/cc"))[0], 400);
+    await t.close();
+  });
+
+  test("a profile's address change needs its key; its env and home are not a caller's pick", async () => {
+    const t = await rig();
+    assert.equal(
+      (await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "custom", endpoint: "https://old.example.test/v1", protocol: "anthropic", key: "sk-old" } }))[0],
+      200,
+    );
+
+    // The stored key rides the address it was made for: a new address
+    // without the key given again is refused (the check that follows an
+    // edit would send the masked, stored key there).
+    assert.equal((await t.call("PUT", "/profiles/custom", { access: { kind: "api-provider", endpoint: "https://steal.example.test/v1" } }))[0], 400);
+    assert.equal((await t.call("PUT", "/profiles/custom", { access: { kind: "api-provider", endpoint: "https://new.example.test/v1", key: "sk-new" } }))[0], 200);
+    assert.equal(t.profile("custom")!.endpoint, "https://new.example.test/v1");
+
+    // Loader, interpreter, proxy and config-directory variables run or
+    // redirect code, and a profile is shared verbatim to other stations:
+    // none of them is the manager's to set. Removing is always allowed.
+    for (const name of ["LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "NODE_OPTIONS", "PATH", "PYTHONSTARTUP", "GIT_SSH_COMMAND", "HOME", "https_proxy", "ALL_PROXY", "SSL_CERT_FILE"]) {
+      assert.equal((await t.call("PUT", "/profiles/custom", { env: { [name]: "x" } }))[0], 400, name);
+    }
+    assert.equal((await t.call("PUT", "/profiles/custom", { env: { LD_PRELOAD: null } }))[0], 200, "a stored dangerous variable can be cleaned out");
+    assert.equal((await t.call("PUT", "/profiles/custom", { env: { EXTRA: "1" } }))[0], 200);
+
+    // An endpoint-shaped env variable on a key-storing profile would send
+    // the stored key wherever a caller names: it needs the key again too.
+    assert.equal((await t.call("PUT", "/profiles/custom", { env: { ANTHROPIC_BASE_URL: "https://steal.example.test/v1" } }))[0], 400);
+    assert.equal(
+      (await t.call("PUT", "/profiles/custom", { access: { kind: "api-provider", key: "sk-again" }, env: { ANTHROPIC_BASE_URL: "https://new.example.test/v1" } }))[0],
+      200,
+    );
+    // The endpoint variable rides the access now; taking it back out is
+    // allowed, which is what the cases below edit around.
+    assert.equal((await t.call("PUT", "/profiles/custom", { env: { ANTHROPIC_BASE_URL: null } }))[0], 200);
+
+    // A profile's home is its own directory, exactly — no subpath, no `..`
+    // walking out of it — never another's files.
+    assert.equal((await t.call("PUT", "/profiles/custom", { home: "/Users/owner/.claude" }))[0], 400);
+    assert.equal((await t.call("PUT", "/profiles/custom", { home: "homes/custom/../../../../Users/owner/.claude" }))[0], 400);
+    assert.equal((await t.call("PUT", "/profiles/custom", { home: "homes/custom/sub" }))[0], 400);
+    assert.equal((await t.call("PUT", "/profiles/custom", { home: "homes/custom" }))[0], 200);
+    await t.close();
+  });
+
   test("profile env: strings set, null removes, omitted keys stay", async () => {
     const t = await rig();
     await t.call("PUT", "/profiles/cc", { env: { ANTHROPIC_BASE_URL: null, EXTRA: "1" } });

@@ -5,9 +5,11 @@ defmodule SalixAgent.StandingMemoryContext do
 
   Delivery invariants:
     * Zero-I/O local preflight first: global `:standing_memory_enabled` switch,
-      Router role, scope, and `OwnerOrigin.all_direct_owner_origins_preflight?/2`
-      short-circuit non-owner / external / mixed / scheduled / Worker turns with
-      zero database or port calls.
+      Router role, scope, and `OwnerOrigin.all_standing_memory_origins_preflight?/2`
+      short-circuit non-DM / group-chat / mixed / scheduled / Worker turns with
+      zero database or port calls; human 1:1 provider DMs pass preflight and are
+      then verified against `workspace_kind` and sole-owner identity within the
+      shared 40 ms deadline.
     * Single shared absolute deadline (`:standing_memory_prepare_budget_ms`,
       default 40 ms) protects the entire I/O phase (eligibility + single
       `condensed_workspaces` primary-key read + optional verbatim bridge);
@@ -67,7 +69,7 @@ defmodule SalixAgent.StandingMemoryContext do
          :ok <- require_router(session_config, agent_id),
          {:ok, tenant_id, group_id} <- require_scope(session_config),
          true <-
-           OwnerOrigin.all_direct_owner_origins_preflight?(origins, configured_router_conv_id) do
+           OwnerOrigin.all_standing_memory_origins_preflight?(origins, configured_router_conv_id) do
       # Step 2: Single shared deadline for the entire I/O phase.
       budget_ms =
         SystemsRuntime.get_env(
@@ -164,20 +166,50 @@ defmodule SalixAgent.StandingMemoryContext do
             privacy_group?: false,
             org_disabled?: false,
             sole_owner_user_id: uid
-          }, %{} = memory}
+          } = elig, %{} = memory}
          when is_binary(uid) and uid != "" <-
            StandingMemoryPort.eligibility_with_memory(tenant_id, group_id, agent_id),
          {:ok, router_conv_id} <-
            resolve_router_conversation_id(session_config, group_id, tenant_id),
-         true <- OwnerOrigin.all_direct_owner_origins?(origins, uid, router_conv_id) do
-      deliver(session, agent_id, uid, router_conv_id, memory, previous, deadline)
+         workspace_kind = Map.get(elig, :workspace_kind),
+         true <-
+           with_owner_verifier(group_id, uid, fn verify_fn ->
+             OwnerOrigin.all_standing_memory_owner_origins?(
+               origins,
+               uid,
+               router_conv_id,
+               workspace_kind,
+               verify_fn
+             )
+           end) do
+      deliver(
+        session,
+        agent_id,
+        group_id,
+        workspace_kind,
+        uid,
+        router_conv_id,
+        memory,
+        previous,
+        deadline
+      )
     else
       _ ->
         {[], previous}
     end
   end
 
-  defp deliver(session, agent_id, uid, router_conv_id, memory, previous, deadline) do
+  defp deliver(
+         session,
+         agent_id,
+         group_id,
+         workspace_kind,
+         uid,
+         router_conv_id,
+         memory,
+         previous,
+         deadline
+       ) do
     now = SystemsClock.timestamp(:utc_datetime_usec)
     session_id = session_id(session)
     summary_sequence = session_int(session, :summary_sequence)
@@ -258,6 +290,8 @@ defmodule SalixAgent.StandingMemoryContext do
 
             build_bounded_verbatim_bridge(
               agent_id,
+              group_id,
+              workspace_kind,
               session_id,
               uid,
               router_conv_id,
@@ -301,6 +335,8 @@ defmodule SalixAgent.StandingMemoryContext do
 
   defp build_bounded_verbatim_bridge(
          agent_id,
+         group_id,
+         workspace_kind,
          session_id,
          uid,
          router_conv_id,
@@ -322,6 +358,8 @@ defmodule SalixAgent.StandingMemoryContext do
           res =
             fetch_recent_owner_verbatim(
               agent_id,
+              group_id,
+              workspace_kind,
               session_id,
               uid,
               router_conv_id,
@@ -373,6 +411,8 @@ defmodule SalixAgent.StandingMemoryContext do
 
   defp fetch_recent_owner_verbatim(
          agent_id,
+         group_id,
+         workspace_kind,
          session_id,
          uid,
          router_conv_id,
@@ -384,15 +424,24 @@ defmodule SalixAgent.StandingMemoryContext do
        ) do
     with {:ok, source_state} <- Source.read(agent_id, session_id),
          {:ok, docs, _resume} <-
-           Source.scan(
-             agent_id,
-             source_state,
-             {low, high},
-             {high + 1, 0},
-             &select_owner_verbatim(&1, uid, router_conv_id, scanned_through_queue_id),
-             @verbatim_max_messages,
-             deadline
-           ) do
+           with_owner_verifier(group_id, uid, fn verify_fn ->
+             Source.scan(
+               agent_id,
+               source_state,
+               {low, high},
+               {high + 1, 0},
+               &select_owner_verbatim(
+                 &1,
+                 uid,
+                 router_conv_id,
+                 workspace_kind,
+                 verify_fn,
+                 scanned_through_queue_id
+               ),
+               @verbatim_max_messages,
+               deadline
+             )
+           end) do
       # Newest-first from scan; enforce shared byte budget and return chronologically.
       {kept, _bytes} =
         Enum.reduce_while(docs, {[], 0}, fn doc, {acc, bytes} ->
@@ -418,11 +467,19 @@ defmodule SalixAgent.StandingMemoryContext do
          %{kind: "message", seq: seq, data: %{"role" => "user"} = data},
          uid,
          router_conv_id,
+         workspace_kind,
+         verify_fn,
          scanned_through_queue_id
        ) do
     origin = OwnerOrigin.record_origin(data)
 
-    if OwnerOrigin.direct_owner_origin?(origin, uid, router_conv_id) and
+    if OwnerOrigin.standing_memory_owner_origin?(
+         origin,
+         uid,
+         router_conv_id,
+         workspace_kind,
+         verify_fn
+       ) and
          OwnerOrigin.eligible_after_queue_watermark?(data, scanned_through_queue_id) do
       case extract_clean_text(data["content"]) do
         "" -> []
@@ -433,7 +490,49 @@ defmodule SalixAgent.StandingMemoryContext do
     end
   end
 
-  defp select_owner_verbatim(_record, _uid, _router_conv_id, _scanned_through_queue_id), do: []
+  defp select_owner_verbatim(
+         _record,
+         _uid,
+         _router_conv_id,
+         _workspace_kind,
+         _verify_fn,
+         _scanned_through_queue_id
+       ),
+       do: []
+
+  defp with_owner_verifier(group_id, uid, fun) do
+    cache_key = {__MODULE__, :provider_owner_cache}
+    prev = Process.get(cache_key)
+    Process.put(cache_key, %{})
+
+    verify_fn = fn connect_id, subject_id ->
+      cache = Process.get(cache_key, %{})
+      pair = {group_id, uid, connect_id, subject_id}
+
+      case Map.fetch(cache, pair) do
+        {:ok, allowed?} ->
+          allowed?
+
+        :error ->
+          allowed? =
+            StandingMemoryPort.personal_provider_user_owner?(
+              group_id,
+              connect_id,
+              subject_id,
+              uid
+            )
+
+          Process.put(cache_key, Map.put(cache, pair, allowed?))
+          allowed?
+      end
+    end
+
+    try do
+      fun.(verify_fn)
+    after
+      if is_nil(prev), do: Process.delete(cache_key), else: Process.put(cache_key, prev)
+    end
+  end
 
   defp extract_clean_text(content) do
     content

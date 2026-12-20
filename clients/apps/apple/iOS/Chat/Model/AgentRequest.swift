@@ -189,10 +189,19 @@ struct AgentRequestPlacement: Equatable {
     /// the request's turn served. A pending request whose reply has not come (the Agent waits on it) goes on the newest
     /// turn. A finished one with no reply among the messages shown (its turn is not loaded) shows nowhere: its receipt
     /// belongs to that turn. Oldest request first within a reply.
-    init(requests: [AgentRequest], messages: [ChatItem]) {
+    ///
+    /// With threads folded (`foldsThreads`), a request a thread asked for is the thread page's: one from a reply, which
+    /// the chat does not show, or from a root whose replies are folded under it, whose answer is in the thread. Neither
+    /// shows here, under an unrelated later reply or as the newest turn's.
+    init(requests: [AgentRequest], messages: [ChatItem], foldsThreads: Bool = false) {
         guard !requests.isEmpty else { return }
         var index: [String: Int] = [:]
         for (at, message) in messages.enumerated() { index[message.id] = at }
+        let requests = !foldsThreads ? requests : requests.filter { request in
+            guard let source = request.sourceMessageID else { return true }
+            guard let at = index[source] else { return false }
+            return messages[at].threadSummary == nil
+        }
         func replyAfter(_ source: String?) -> String? {
             guard let source, let start = index[source] else { return nil }
             return messages[(start + 1)...].first { !$0.isUser && $0.actorType != "system" }?.id
@@ -204,6 +213,13 @@ struct AgentRequestPlacement: Equatable {
                 waiting.append(request)
             }
         }
+    }
+
+    /// The cards of one thread: only the requests a message of the thread asked for, placed among its messages (the
+    /// root, then the replies). A pending one whose reply has not come waits at the thread's end.
+    init(thread requests: [AgentRequest], messages: [ChatItem]) {
+        let ids = Set(messages.map(\.id))
+        self.init(requests: requests.filter { $0.sourceMessageID.map(ids.contains) ?? false }, messages: messages)
     }
 
     init() {}

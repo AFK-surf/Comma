@@ -315,31 +315,33 @@ defmodule SalixAgent.VisibleReplyPolicyTest do
     test "external provider public failure contract survives dispatch structurally" do
       SystemsRuntime.put_env(:salix_agent, :im_provider_mod, PublicFailureIMProvider)
 
-      ctx = %{
-        agent_id: "agt1_0000000000000000001",
-        session_id: "ses1_0000000000000000001",
-        runtime_kind: :internal,
-        visible_reply_phase: :clean,
-        llm_tool_envelope: true,
-        tool_disclosure: %{
-          "tools" => [
-            %{
-              "name" => "im_api.slack.get_thread_replies",
-              "callable" => true,
-              "safety" => "read",
-              "input_schema" => %{
-                "type" => "object",
-                "properties" => %{
-                  "connect_id" => %{"type" => "string"},
-                  "channel" => %{"type" => "string"},
-                  "ts" => %{"type" => "string"}
-                },
-                "required" => ["connect_id", "channel", "ts"]
+      ctx =
+        %{
+          agent_id: "agt1_0000000000000000001",
+          session_id: "ses1_0000000000000000001",
+          runtime_kind: :internal,
+          visible_reply_phase: :clean,
+          llm_tool_envelope: true,
+          tool_disclosure: %{
+            "tools" => [
+              %{
+                "name" => "im_api.slack.get_thread_replies",
+                "callable" => true,
+                "safety" => "read",
+                "input_schema" => %{
+                  "type" => "object",
+                  "properties" => %{
+                    "connect_id" => %{"type" => "string"},
+                    "channel" => %{"type" => "string"},
+                    "ts" => %{"type" => "string"}
+                  },
+                  "required" => ["connect_id", "channel", "ts"]
+                }
               }
-            }
-          ]
+            ]
+          }
         }
-      }
+        |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
 
       [result] =
         SessionToolDispatch.execute(
@@ -718,6 +720,7 @@ defmodule SalixAgent.VisibleReplyPolicyTest do
       llm_tool_envelope: true,
       tool_disclosure: %{"tools" => tools}
     }
+    |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
   end
 
   defp call_tool(id, tool, params) do

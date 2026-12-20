@@ -10,8 +10,13 @@ defmodule CommaWeb.ProactiveTr.Home do
   alias SalixIM.{ConversationServer, Conversations, MailInteraction, ProactiveScope}
   alias CommaProduct.Telemetry
 
-  def scope_suppressed?(scope, anchor) do
-    with [_ | _] = keys <- ProactiveScope.keys_from_anchor(anchor),
+  def scope_suppressed?(scope, anchor, entry \\ nil) do
+    keys =
+      (ProactiveScope.keys_from_anchor(anchor) ++
+         List.wrap(entry && ProactiveScope.key_from_entry(entry)))
+      |> Enum.uniq()
+
+    with [_ | _] <- keys,
          {:ok, conv} <- Conversations.get_group_conversation_record(scope.group, scope.home) do
       Enum.any?(keys, &MailInteraction.scope_muted_or_brief_only?(conv, scope.owner_id, &1))
     else

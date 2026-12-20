@@ -390,7 +390,7 @@ function resolvePionCompiler(): string | undefined {
  * Skips gracefully in local Electron dev when `pionc` is not installed unless `--skydive-host-only`
  * or `COMMA_REQUIRE_SKYDIVE_HOST=1` is set.
  */
-async function buildSkydiveHost() {
+function skydiveCompiler() {
   const pionc = resolvePionCompiler();
   if (!pionc) {
     const msg =
@@ -404,8 +404,12 @@ async function buildSkydiveHost() {
       throw new Error(msg);
     }
     say(`Skipping SkydiveHost build: ${msg}`);
-    return;
   }
+  return pionc;
+}
+
+async function buildSkydiveHost(pionc: string | undefined) {
+  if (!pionc) return;
 
   const cache = installCache(
     "skydive-host",
@@ -1119,14 +1123,16 @@ async function buildNative() {
 
   if (skydiveHostOnly) {
     mkdirSync(platformOutputDir, { recursive: true });
-    await buildSkydiveHost();
+    await buildSkydiveHost(skydiveCompiler());
     return;
   }
 
   if (!incremental) rmSync(nativeDistRoot(appDir), { force: true, recursive: true });
+  // Resolve once before a cache hit can bypass a required Skydive build.
+  const pionc = platform === "darwin" ? skydiveCompiler() : undefined;
   const snapshot =
     platform === "darwin" && !incremental && !process.argv.includes("--force")
-      ? restoreHelpers(repoRoot, nativeDistRoot(appDir))
+      ? restoreHelpers(repoRoot, nativeDistRoot(appDir), pionc)
       : undefined;
   mkdirSync(platformOutputDir, { recursive: true });
   if (platform !== "darwin") {
@@ -1135,14 +1141,14 @@ async function buildNative() {
     if (platform === "win32") await fetchWindowsComputerUse();
 
     if (platform === "win32") await buildWindowsQuickChat();
-    if (platform === "win32") await buildSkydiveHost();
+    if (platform === "win32") await buildSkydiveHost(skydiveCompiler());
 
     say("Skipping macOS native build on non-macOS host.");
     return;
   }
 
   mkdirSync(outputDir, { recursive: true });
-  await buildMacOSNative(snapshot?.hit === true);
+  await buildMacOSNative(snapshot?.hit === true, pionc);
   verifyNativeOutputs();
   snapshot?.stage?.();
 }
@@ -1180,7 +1186,7 @@ async function buildMacOSNodeAddons() {
  * build at the same time (native-build-pool.ts). The expected times are from
  * a 4-core CI Mac and only set the order.
  */
-async function buildMacOSNative(restored: boolean) {
+async function buildMacOSNative(restored: boolean, pionc: string | undefined) {
   const jobs = nativeBuildJobs();
   const task = (
     name: string,
@@ -1203,7 +1209,7 @@ async function buildMacOSNative(restored: boolean) {
         task("QuickChatHost", 13, buildQuickChatHost),
         task("MicCaptureHost", 11, buildMicCaptureHost),
         task("SleepGuard", 6, buildSleepGuard),
-        task("SkydiveHost", 15, buildSkydiveHost),
+        task("SkydiveHost", 15, () => buildSkydiveHost(pionc)),
       ];
   const finished = await runNativeBuildPool(
     [

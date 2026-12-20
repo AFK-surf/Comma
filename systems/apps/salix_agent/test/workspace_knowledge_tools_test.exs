@@ -225,7 +225,9 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     assert found["untrusted_data"] == true
     assert found["complete"] == true
     refute Enum.any?(found["entries"], &(&1["entry_id"] == "secret-row"))
-    assert Enum.any?(found["entries"], &(&1["value"] == "Ship every Thursday"))
+    assert entry = Enum.find(found["entries"], &(&1["value"] == "Ship every Thursday"))
+    assert is_integer(entry["updated_at_ms"]) and entry["updated_at_ms"] > 0
+    assert {:ok, %DateTime{}, 0} = DateTime.from_iso8601(entry["updated_at"])
 
     # 7. Output byte cap <= 16_384 sets complete: false when truncated
     big_val = String.duplicate("a", 1_800)
@@ -435,7 +437,13 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
          project_id: project_id,
          bft_agent_uuid: bft_agent_uuid
        } do
-    cft_router_ctx = %{agent_id: router_id, tenant_id: tenant_id, group_id: group_id}
+    cft_router_ctx =
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+        agent_id: router_id,
+        tenant_id: tenant_id,
+        group_id: group_id
+      })
+
     router_disc = ToolDisclosure.materialize_static("router", :internal, cft_router_ctx)
 
     knowledge_tools =
@@ -443,6 +451,7 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
 
     assert Enum.map(knowledge_tools, & &1["name"]) |> Enum.sort() == [
              "knowledge.record",
+             "knowledge.resolve",
              "knowledge.search"
            ]
 
@@ -498,10 +507,428 @@ defmodule SalixAgent.WorkspaceKnowledgeToolsTest do
     end)
 
     # Verify Tools.registry() + Schemas contract stays valid for knowledge.*
-    for name <- ~w(knowledge.search knowledge.record) do
+    for name <- ~w(knowledge.search knowledge.record knowledge.resolve) do
       entry = Tools.find_entry(name)
       assert entry != nil
       assert is_map(Tools.entry_schema(entry))
     end
+  end
+
+  test "knowledge.resolve resolves active entries, is idempotent, enforces writer auth, redacts credentials, and rejects unknown/cross-project entries",
+       %{tenant_id: tenant_id, group_id: group_id, ctx: ctx} do
+    recent_ms = SystemsClock.system_time(:millisecond) - 60_000
+
+    created =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "PR #99",
+          "value" => "In review",
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_99", "timestamp" => recent_ms}]
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    entry_id = created["entry_id"]
+
+    # Credential in note (including standalone Bearer token) is rejected.
+    for bad_note <- ["api_key=secret123", "Bearer eyJhbGciOiJIUzI1NiJ9.secret.token"] do
+      assert_raise RuntimeError, ~r/Credential/i, fn ->
+        WorkspaceKnowledge.resolve(
+          %{"entry_id" => entry_id, "reason" => "obsolete", "note" => bad_note},
+          ctx
+        )
+      end
+    end
+
+    # Unauthorized writer is rejected under memory_writers.
+    allowed_key = SalixAgent.Principal.encode!({:provider_user, "imc1_c", "u_allowed"})
+
+    SystemsRuntime.put_env(:salix_agent, :wk_test_groups, %{
+      {tenant_id, group_id} => %{
+        "group_id" => group_id,
+        "tenant_id" => tenant_id,
+        "memory_writers" => %{"restricted" => true, "writers" => [allowed_key]}
+      }
+    })
+
+    unauth_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person, %{"principal_ref" => %{"connect_id" => "imc1_c", "subject_id" => "u_other"}},
+         "src_1"}
+      )
+
+    assert_raise RuntimeError, ~r/Memory in this workspace can be changed only/, fn ->
+      WorkspaceKnowledge.resolve(%{"entry_id" => entry_id}, unauth_ctx)
+    end
+
+    # Authorized writer resolves cleanly, then repeat is idempotent.
+    writer_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person, %{"principal_ref" => %{"connect_id" => "imc1_c", "subject_id" => "u_allowed"}},
+         "src_2"}
+      )
+
+    resolved =
+      WorkspaceKnowledge.resolve(
+        %{"entry_id" => entry_id, "reason" => "evidenced_completion", "note" => "Merged PR #99"},
+        writer_ctx
+      )
+      |> Jason.decode!()
+
+    assert resolved == %{
+             "entry_id" => entry_id,
+             "state" => "resolved",
+             "disposition" => "resolved",
+             "resolved_reason" => "evidenced_completion"
+           }
+
+    again =
+      WorkspaceKnowledge.resolve(%{"entry_id" => entry_id}, writer_ctx) |> Jason.decode!()
+
+    assert again == %{
+             "entry_id" => entry_id,
+             "state" => "resolved",
+             "disposition" => "already_resolved"
+           }
+
+    # Resolved entry no longer returned by search.
+    found = WorkspaceKnowledge.search(%{"query" => "PR #99"}, writer_ctx) |> Jason.decode!()
+    assert found["entries"] == []
+
+    # Nonexistent / cross-project entry returns helpful error mentioning knowledge.search.
+    assert_raise RuntimeError, ~r/knowledge\.search/, fn ->
+      WorkspaceKnowledge.resolve(%{"entry_id" => "does-not-exist"}, writer_ctx)
+    end
+  end
+
+  test "follow_up record, window bounds, reschedule, due_only search, and follow_up_expired resolve",
+       %{ctx: ctx, project_id: project_id, bft_agent_uuid: bft_agent_uuid} do
+    :ok = SystemsClock.manual(epoch: ~U[2026-12-20 12:00:00.500Z])
+    on_exit(&SystemsClock.reset/0)
+
+    now_ms = SystemsClock.system_time(:millisecond)
+    src_ms = now_ms - 60_000
+    due_past_ms = now_ms - 60_000
+
+    # Lower boundary at truncated whole-second precision: 11:55:00Z is 500ms before (now - 5m) -> rejected;
+    # 11:55:01Z is 500ms after (now - 5m) -> accepted.
+    due_boundary_min_ok_ms = DateTime.to_unix(~U[2026-12-20 11:55:01Z], :millisecond)
+    due_boundary_min_trunc_bad_ms = DateTime.to_unix(~U[2026-12-20 11:55:00.900Z], :millisecond)
+    future_ms = now_ms + 3_600_000
+    future_boundary_max_ms = DateTime.to_unix(~U[2027-03-20 12:00:00Z], :millisecond)
+    too_old_ms = now_ms - 301_000
+    too_far_ms = now_ms + 90 * 86_400_000 + 1_000
+
+    src = fn tag, ts -> [%{"ref" => "feishu://imc1/oc_1/om_fu_#{tag}", "timestamp" => ts}] end
+
+    # Reject missing next_check_at, out-of-window (including sub-second truncation), follow_up_basis: false,
+    # and follow_up fields on non-follow_up
+    for bad <- [
+          %{
+            "kind" => "follow_up",
+            "subject" => "Missing check",
+            "value" => "v",
+            "sources" => src.("m", src_ms)
+          },
+          %{
+            "kind" => "follow_up",
+            "subject" => "Sub-second truncated below window",
+            "value" => "v",
+            "next_check_at" => due_boundary_min_trunc_bad_ms,
+            "sources" => src.("trunc", src_ms)
+          },
+          %{
+            "kind" => "follow_up",
+            "subject" => "Boolean basis",
+            "value" => "v",
+            "next_check_at" => future_ms,
+            "follow_up_basis" => false,
+            "sources" => src.("bool", src_ms)
+          },
+          %{
+            "kind" => "follow_up",
+            "subject" => "Too old",
+            "value" => "v",
+            "next_check_at" => too_old_ms,
+            "sources" => src.("old", src_ms)
+          },
+          %{
+            "kind" => "follow_up",
+            "subject" => "Too far",
+            "value" => "v",
+            "next_check_at" => too_far_ms,
+            "sources" => src.("far", src_ms)
+          },
+          %{
+            "kind" => "project_fact",
+            "subject" => "Fact with next_check",
+            "value" => "v",
+            "next_check_at" => future_ms,
+            "sources" => src.("pf", src_ms)
+          },
+          %{
+            "kind" => "decision",
+            "subject" => "Dec with basis",
+            "value" => "v",
+            "follow_up_basis" => "agent_owned",
+            "sources" => src.("dec", src_ms)
+          }
+        ] do
+      assert_raise RuntimeError, fn -> WorkspaceKnowledge.record(bad, ctx) end
+    end
+
+    # Create due follow_up at lower window boundary and a slightly newer due follow_up
+    fu_early =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Billing escalation",
+          "value" => "Check Stripe ticket",
+          "next_check_at" => due_boundary_min_ok_ms,
+          "sources" => src.("e1", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert fu_early["disposition"] == "created"
+    assert fu_early["next_check_at"] == "2026-12-20T11:55:01Z"
+
+    fu_due =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Deploy signoff",
+          "value" => "Check staging health",
+          "next_check_at" =>
+            due_past_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601(),
+          "follow_up_basis" => "reminder_confirmed",
+          "sources" => src.("d1", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert fu_due["disposition"] == "created"
+
+    # Future follow_up at upper window boundary (now + 90d)
+    fu_future =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Quarterly audit",
+          "value" => "Review access logs",
+          "next_check_at" => future_boundary_max_ms,
+          "sources" => src.("f1", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert fu_future["disposition"] == "created"
+
+    # due_only: true defaults kinds to ["follow_up"], orders by next_check_at ASC, excludes future
+    due_res = WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    assert Enum.map(due_res["entries"], & &1["entry_id"]) == [
+             fu_early["entry_id"],
+             fu_due["entry_id"]
+           ]
+
+    [first_due, second_due] = due_res["entries"]
+    assert first_due["next_check_at"] == fu_early["next_check_at"]
+    assert first_due["follow_up_basis"] == "agent_owned"
+    assert second_due["follow_up_basis"] == "reminder_confirmed"
+
+    # due_only: true with non-follow_up kinds raises
+    for bad_kinds <- [["project_fact"], ["follow_up", "decision"]] do
+      assert_raise RuntimeError, ~r/due_only/, fn ->
+        WorkspaceKnowledge.search(%{"due_only" => true, "kinds" => bad_kinds}, ctx)
+      end
+    end
+
+    # Stale reschedule (same source timestamp) returns stale_ignored, omits next_check_at, and keeps entry due
+    stale_resched =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Deploy signoff",
+          "value" => "Check staging health",
+          "next_check_at" => future_ms,
+          "supersedes_entry_id" => fu_due["entry_id"],
+          "sources" => src.("d_stale", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert stale_resched["disposition"] == "stale_ignored"
+    assert stale_resched["state"] == "ignored"
+    refute Map.has_key?(stale_resched, "next_check_at")
+
+    due_still = WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    assert Enum.map(due_still["entries"], & &1["entry_id"]) == [
+             fu_early["entry_id"],
+             fu_due["entry_id"]
+           ]
+
+    # Reschedule fu_due to future_ms with newer timestamp -> supersedes and disappears from due_only
+    rescheduled =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Deploy signoff",
+          "value" => "Check staging health",
+          "next_check_at" => future_ms,
+          "supersedes_entry_id" => fu_due["entry_id"],
+          "sources" => src.("d2", src_ms + 5_000)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert rescheduled["disposition"] == "superseded"
+    assert rescheduled["superseded_entry_id"] == fu_due["entry_id"]
+    assert is_binary(rescheduled["next_check_at"])
+
+    due_after = WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+    assert Enum.map(due_after["entries"], & &1["entry_id"]) == [fu_early["entry_id"]]
+
+    # Resolve follow_up with reason "follow_up_expired"
+    resolved =
+      WorkspaceKnowledge.resolve(
+        %{"entry_id" => fu_early["entry_id"], "reason" => "follow_up_expired"},
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert resolved == %{
+             "entry_id" => fu_early["entry_id"],
+             "state" => "resolved",
+             "disposition" => "resolved",
+             "resolved_reason" => "follow_up_expired"
+           }
+
+    assert %{"entries" => []} =
+             WorkspaceKnowledge.search(%{"due_only" => true}, ctx) |> Jason.decode!()
+
+    # Resolve non-follow_up with "follow_up_expired" raises and keeps entry active
+    fact =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "project_fact",
+          "subject" => "API version",
+          "value" => "v2",
+          "sources" => src.("pf_res", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    assert_raise RuntimeError, ~r/Invalid workspace knowledge resolve request/, fn ->
+      WorkspaceKnowledge.resolve(
+        %{"entry_id" => fact["entry_id"], "reason" => "follow_up_expired"},
+        ctx
+      )
+    end
+
+    assert %{"entries" => [%{"entry_id" => id}]} =
+             WorkspaceKnowledge.search(%{"query" => "API version"}, ctx) |> Jason.decode!()
+
+    assert id == fact["entry_id"]
+
+    # Oversized single multi-byte follow_up (>16 KiB) must NOT starve subsequent due follow_ups
+    huge_emoji = String.duplicate("👩‍💻", 1_900)
+
+    huge_fu =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Oversized due follow-up",
+          "value" => huge_emoji,
+          "next_check_at" => due_boundary_min_ok_ms,
+          "sources" => src.("huge", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    small_fu =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Normal due follow-up",
+          "value" => "Still visible after oversized entry",
+          "next_check_at" => due_past_ms,
+          "sources" => src.("small", src_ms)
+        },
+        ctx
+      )
+      |> Jason.decode!()
+
+    raw_due_huge = WorkspaceKnowledge.search(%{"due_only" => true}, ctx)
+    assert byte_size(raw_due_huge) <= 16_384
+    dec_due_huge = Jason.decode!(raw_due_huge)
+    assert dec_due_huge["complete"] == false
+
+    assert [
+             %{
+               "entry_id" => huge_id,
+               "kind" => "follow_up",
+               "subject" => "Oversized due follow-up",
+               "truncated" => true,
+               "next_check_at" => "2026-12-20T11:55:01Z",
+               "value" => trunc_val
+             },
+             %{
+               "entry_id" => small_id,
+               "kind" => "follow_up",
+               "subject" => "Normal due follow-up",
+               "value" => "Still visible after oversized entry"
+             }
+           ] = dec_due_huge["entries"]
+
+    assert huge_id == huge_fu["entry_id"]
+    assert small_id == small_fu["entry_id"]
+    assert String.valid?(trunc_val) and String.ends_with?(trunc_val, "...")
+
+    # Read-side symmetry: invalid follow_up_basis in raw DB payload is stripped on search
+    Repo.query!(
+      """
+      INSERT INTO triage_context_entries
+        (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key, state, payload, next_check_at, inserted_at, updated_at)
+      VALUES ($1, $2, $3, 'follow_up', $4, $5, $6, 'active', $7, $8, now(), now())
+      """,
+      [
+        "bad-basis-row",
+        project_id,
+        bft_agent_uuid,
+        Crypto.hex("bad-basis-sub"),
+        Crypto.hex("bad-basis-val"),
+        Crypto.hex("bad-basis-ev"),
+        %{
+          "subject" => "Bogus basis entry",
+          "value" => "Check payload filter",
+          "confidence" => "explicit",
+          "knowledge_scope" => "project",
+          "follow_up_basis" => "bogus_value",
+          "source_refs" => ["feishu://imc1/oc_1/om_bogus"]
+        },
+        ~U[2026-12-20 11:59:00Z]
+      ]
+    )
+
+    bogus_res =
+      WorkspaceKnowledge.search(%{"query" => "Bogus basis entry"}, ctx) |> Jason.decode!()
+
+    assert [%{"entry_id" => "bad-basis-row"} = bogus_entry] = bogus_res["entries"]
+    refute Map.has_key?(bogus_entry, "follow_up_basis")
   end
 end

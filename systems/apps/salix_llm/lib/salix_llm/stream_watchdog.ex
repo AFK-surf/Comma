@@ -46,11 +46,9 @@ defmodule SalixLlm.StreamWatchdog do
   the same path.
 
   Retries are forced off: a transparent Req retry would re-fire deltas.
-  Redirects stay on; each response Req delivers (a body-bearing 307 included)
-  starts a fresh accumulator, so only the final response's body reaches the
-  caller's state, and a redirect's body does not spend the first-event
-  allowance: the clock stays in the first-event phase until the final
-  response's first chunk arrives.
+  Redirects are off (SalixLlm.Http.post pins them off): the answer that
+  arrives — a 307 included — is the stream's answer, and its body reaches the
+  caller's state without spending the first-event allowance.
   """
 
   require Logger

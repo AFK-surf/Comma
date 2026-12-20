@@ -102,4 +102,38 @@ class ReplyPreviewLayoutTest {
         }
         assertTrue("preceding assistant bubble before a reply preview must get its tail", pair[0].tailPx > 0)
     }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun `over a person's short reply the quote ends at the bubble's right edge and stays on screen`() {
+        val precomputer = MessageLayoutPrecomputer(bubbles = true)
+        val widthPx = (411 * density).toInt()
+        val reply = ChatMessage(
+            id = 11L, conversationId = "cnv_home", turnId = "t2", role = ChatRole.USER, text = "Yes",
+            createdAt = 2_000L, replyPreviewText = "Can you move Thursday's design review to Friday afternoon?",
+            replyPreviewTargetMessageId = "msg_1",
+        )
+        val prepared = runBlocking { precomputer.prepareChanged(emptyList(), listOf(reply), widthPx, density, 1f, darkTheme = false) }.single()
+        val preview = prepared.replyPreview!!
+        val cell = ChatMessageCell(activity)
+        val taps = ArrayList<String>()
+        cell.onReplyPreviewClick = { _, id -> taps += id }
+        cell.bind(prepared)
+        cell.measure(View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(prepared.cellHeightPx, View.MeasureSpec.EXACTLY))
+        cell.layout(0, 0, widthPx, prepared.cellHeightPx)
+        // The quote is wider than the bubble: anchored at the bubble's right edge, it ends inside the cell.
+        val right = widthPx - prepared.sideMarginPx
+        assertTrue("the quote (${preview.widthPx}) is wider than its bubble (${prepared.bubbleWidthPx}) here", preview.widthPx > prepared.bubbleWidthPx)
+        // Near its left edge, left of the bubble: where the quote is drawn, so where it takes the tap.
+        val x = right - preview.widthPx + 6 * density
+        val y = preview.topPx + preview.heightPx / 2f
+        val down = MotionEvent.obtain(0L, 0L, MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = MotionEvent.obtain(0L, 20L, MotionEvent.ACTION_UP, x, y, 0)
+        cell.onTouchEvent(down)
+        cell.onTouchEvent(up)
+        down.recycle()
+        up.recycle()
+        assertEquals(listOf("msg_1"), taps)
+    }
 }

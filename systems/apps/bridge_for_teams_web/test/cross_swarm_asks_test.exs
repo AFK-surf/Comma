@@ -794,11 +794,15 @@ defmodule BridgeForTeamsWeb.CrossSwarmAsksTest do
     org = BridgeForTeams.Repo.get!(BridgeForTeams.Schema.Organization, project.org_id)
     {:ok, group} = Salix.Control.Groups.get(project.salix_group_id)
 
-    SalixAgent.ToolDisclosure.materialize(role, :internal, %{
-      tenant_id: org.salix_tenant_id,
-      group_id: project.salix_group_id,
-      cross_swarm_ask: role == "router" and Tool.standard_swarm?(group)
-    })
+    SalixAgent.ToolDisclosure.materialize(
+      role,
+      :internal,
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+        tenant_id: org.salix_tenant_id,
+        group_id: project.salix_group_id,
+        cross_swarm_ask: role == "router" and Tool.standard_swarm?(group)
+      })
+    )
     |> Map.fetch!("tools")
     |> Enum.map(& &1["name"])
   end

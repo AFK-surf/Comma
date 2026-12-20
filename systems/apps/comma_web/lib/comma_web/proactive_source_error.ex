@@ -56,6 +56,8 @@ defmodule CommaWeb.ProactiveSourceError do
     http_403
     http_404
     provider_quota_exhausted
+    subscription_quota_exhausted
+    platform_model_unavailable
     subscription_authentication_required
     quota_exhausted
   )
@@ -80,6 +82,8 @@ defmodule CommaWeb.ProactiveSourceError do
     http_403
     http_404
     provider_quota_exhausted
+    subscription_quota_exhausted
+    platform_model_unavailable
     subscription_authentication_required
     quota_exhausted
   )

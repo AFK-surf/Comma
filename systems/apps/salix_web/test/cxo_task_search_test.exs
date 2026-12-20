@@ -484,7 +484,10 @@ defmodule SalixWeb.CxoTaskSearchTest do
 
   defp disclosed(ctx) do
     "router"
-    |> ToolDisclosure.materialize_static(:internal, ctx)
+    |> ToolDisclosure.materialize_static(
+      :internal,
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+    )
     |> Map.fetch!("tools")
     |> Enum.map(& &1["name"])
   end

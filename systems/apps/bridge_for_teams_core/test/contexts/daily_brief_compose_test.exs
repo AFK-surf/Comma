@@ -522,4 +522,210 @@ defmodule BridgeForTeams.DailyBriefComposeTest do
     assert_received {:mine_me, ^expected_me}
     assert_received {:brief_me, ^expected_me}
   end
+
+  test "omits team_knowledge for anonymous team briefs, labels mentions, preserves older decisions across 26+ facts, and enforces scope/credential/byte caps",
+       ctx do
+    defmodule KnowledgeCaptureModel do
+      def compose(%{input: input, view: :team}) do
+        owner = SystemsRuntime.get_env(:bridge_for_teams_core, :daily_brief_test_owner)
+        SystemsRuntime.Proc.send(owner, {:team_input, input})
+        {:ok, %{text: "团队平静", usage: %{input_tokens: 1, output_tokens: 1}}}
+      end
+
+      def compose(%{input: input, view: :mine}) do
+        owner = SystemsRuntime.get_env(:bridge_for_teams_core, :daily_brief_test_owner)
+        SystemsRuntime.Proc.send(owner, {:mine_input, input})
+
+        {:ok,
+         %{text: Jason.encode!(%{"items" => []}), usage: %{input_tokens: 1, output_tokens: 1}}}
+      end
+
+      def compose(%{input: input}) do
+        owner = SystemsRuntime.get_env(:bridge_for_teams_core, :daily_brief_test_owner)
+        SystemsRuntime.Proc.send(owner, {:personal_input, input})
+        {:ok, %{text: "个人平静", usage: %{input_tokens: 1, output_tokens: 1}}}
+      end
+    end
+
+    {:ok, _} = DailyBrief.put_aliases(ctx.member, [%{term: "Alice", kind: "name"}])
+    member = Repo.preload(ctx.member, :aliases, force: true)
+
+    msg = message("C1", "1792720800.000100", nil, "早会同步")
+
+    shared = %{
+      messages: [msg],
+      relevant: %{member.id => [%{message: msg, reasons: [:channel], tier: :p1}]},
+      channel_names: %{"C1" => "engineering"},
+      window: %{after: @window_after, before: @now}
+    }
+
+    shown_settings = %{ctx.settings | team_names: "shown"}
+    hidden_settings = %{ctx.settings | team_names: "hidden"}
+
+    # 1. Empty knowledge: "team_knowledge" key is omitted even when team_names is "shown".
+    assert {:ok, _} =
+             Compose.write_team(
+               %{settings: shown_settings, shared: shared, now: @now},
+               model: KnowledgeCaptureModel,
+               agent_id: "agt",
+               members: [member]
+             )
+
+    assert_received {:team_input, empty_team_input}
+    refute Map.has_key?(empty_team_input, "team_knowledge")
+
+    # 2. Seed an older decision (with <@UALICE1> mention), 26 newer project_facts,
+    #    a credential-bearing entry, plus out-of-scope / resolved / cross-project entries.
+    insert_knowledge!(
+      ctx.settings.project_id,
+      "k-dec-old",
+      "decision",
+      "Release owner <@UALICE1>",
+      "<@UALICE1> ships every Tuesday",
+      ~U[2026-10-01 08:00:00Z]
+    )
+
+    insert_knowledge!(
+      ctx.settings.project_id,
+      "k-secret",
+      "decision",
+      "Creds",
+      "api_key=sk-live-secret1234567890",
+      ~U[2026-10-22 08:00:00Z]
+    )
+
+    insert_knowledge!(
+      "other-project",
+      "k-other-proj",
+      "decision",
+      "Other project",
+      "Must not leak",
+      ~U[2026-10-22 08:00:00Z]
+    )
+
+    insert_knowledge!(
+      ctx.settings.project_id,
+      "k-person-scope",
+      "project_fact",
+      "Person note",
+      "Must not leak",
+      ~U[2026-10-22 08:00:00Z],
+      scope: "person"
+    )
+
+    insert_knowledge!(
+      ctx.settings.project_id,
+      "k-resolved",
+      "project_fact",
+      "Resolved fact",
+      "Must not leak",
+      ~U[2026-10-22 08:00:00Z],
+      state: "resolved",
+      resolved_at: ~U[2026-10-22 09:00:00Z]
+    )
+
+    for i <- 1..26 do
+      insert_knowledge!(
+        ctx.settings.project_id,
+        "k-fact-#{i}",
+        "project_fact",
+        "Fact #{i}",
+        "Detail #{i} " <> String.duplicate("x", 180),
+        DateTime.add(~U[2026-10-21 08:00:00Z], i, :second)
+      )
+    end
+
+    # 3. Anonymous team brief (team_names: "hidden") omits team_knowledge completely.
+    assert {:ok, %{text: anon_text, posted: anon_posted}} =
+             Compose.write_team(
+               %{settings: hidden_settings, shared: shared, now: @now},
+               model: KnowledgeCaptureModel,
+               agent_id: "agt",
+               members: [member]
+             )
+
+    assert_received {:team_input, hidden_team_input}
+    refute Map.has_key?(hidden_team_input, "team_knowledge")
+    refute anon_text =~ "UALICE1"
+    refute anon_posted =~ "UALICE1"
+
+    # 4. Named team brief (team_names: "shown") injects labeled decision + surviving facts within 6,000 bytes.
+    assert {:ok, _} =
+             Compose.write_team(
+               %{settings: shown_settings, shared: shared, now: @now},
+               model: KnowledgeCaptureModel,
+               agent_id: "agt",
+               members: [member]
+             )
+
+    assert_received {:team_input, %{"team_knowledge" => team_k}}
+
+    assert hd(team_k) == %{
+             "kind" => "decision",
+             "subject" => "Release owner @Alice",
+             "value" => "@Alice ships every Tuesday",
+             "updated_at" => "2026-10-01T08:00:00Z"
+           }
+
+    assert Enum.any?(team_k, &(&1["kind"] == "project_fact"))
+
+    refute Enum.any?(
+             team_k,
+             &(&1["subject"] in ["Creds", "Other project", "Person note", "Resolved fact"])
+           )
+
+    refute Enum.any?(team_k, &(&1["value"] =~ "UALICE1"))
+    assert byte_size(Jason.encode!(team_k)) <= 6_000
+
+    # 5. Personal brief also receives the same sanitized, decision-preserving team_knowledge.
+    assert {:ok, _} =
+             Compose.write(
+               %{settings: hidden_settings, member: member, shared: shared, now: @now},
+               model: KnowledgeCaptureModel,
+               agent_id: "agt",
+               members: [member]
+             )
+
+    assert_received {:mine_input, %{"team_knowledge" => mine_k}}
+    assert_received {:personal_input, %{"team_knowledge" => personal_k}}
+    assert mine_k == team_k
+    assert personal_k == team_k
+  end
+
+  defp insert_knowledge!(project_id, entry_id, kind, subject, value, updated_at, opts \\ []) do
+    scope = Keyword.get(opts, :scope, "project")
+    state = Keyword.get(opts, :state, "active")
+    resolved_at = Keyword.get(opts, :resolved_at)
+    subject_key = SalixStore.Crypto.hex(["test-subj", project_id, kind, subject])
+    value_key = SalixStore.Crypto.hex(["test-val", value])
+    evidence_key = SalixStore.Crypto.hex(["test-ev", entry_id])
+
+    payload = %{
+      "subject" => subject,
+      "value" => value,
+      "knowledge_scope" => scope,
+      "confidence" => "explicit",
+      "source_refs" => ["slack://T1/C1/1/1"]
+    }
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO triage_context_entries
+        (entry_id, project_id, agent_id, kind, subject_key, value_key, evidence_key, state, payload, resolved_at, inserted_at, updated_at)
+      VALUES ($1, $2, 'agt', $3, $4, $5, $6, $7, $8, $9, $10, $10)
+      """,
+      [
+        entry_id,
+        project_id,
+        kind,
+        subject_key,
+        value_key,
+        evidence_key,
+        state,
+        payload,
+        resolved_at,
+        updated_at
+      ]
+    )
+  end
 end

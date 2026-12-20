@@ -98,7 +98,11 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
     end
 
     names =
-      ToolDisclosure.materialize_static("worker", :internal, internal)
+      ToolDisclosure.materialize_static(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(internal)
+      )
       |> Map.fetch!("tools")
       |> Enum.map(& &1["name"])
 
@@ -154,8 +158,16 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
       )
 
     assert Enum.any?(internal_scopes, &(&1["layer"] == "group"))
-    assert PrivacyCftPolicy.organization_write?(%{})
-    assert :ok = PrivacyCftPolicy.authorize_call(%{}, "memory.write", %{})
+    refute PrivacyCftPolicy.organization_write?(%{})
+    assert {:error, :blocked} = PrivacyCftPolicy.authorize_call(%{}, "memory.write", %{})
+    assert PrivacyCftPolicy.organization_write?(%{privacy_cft_policy: :ordinary})
+
+    assert :ok =
+             PrivacyCftPolicy.authorize_call(
+               %{privacy_cft_policy: :ordinary},
+               "memory.write",
+               %{}
+             )
 
     # A policy value that cannot be read allows nothing.
     refute PrivacyCftPolicy.allowed_tool?(%{privacy_cft_policy: "bogus"}, "web.search")
@@ -169,7 +181,11 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
                PrivacyCftPolicy.authorize_call(ctx, "privacy_im.sign_in", %{"action" => "start"})
 
       names =
-        ToolDisclosure.materialize_static("worker", :internal, ctx)
+        ToolDisclosure.materialize_static(
+          "worker",
+          :internal,
+          SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+        )
         |> Map.fetch!("tools")
         |> Enum.map(& &1["name"])
 
@@ -195,7 +211,11 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
                PrivacyCftPolicy.authorize_call(ctx, "privacy_im.sign_in", %{"action" => "start"})
 
       names =
-        ToolDisclosure.materialize_static("worker", :internal, ctx)
+        ToolDisclosure.materialize_static(
+          "worker",
+          :internal,
+          SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+        )
         |> Map.fetch!("tools")
         |> Enum.map(& &1["name"])
 
@@ -259,7 +279,11 @@ defmodule SalixAgent.PrivacyCftPolicyTest do
       assert :ok = PrivacyCftPolicy.authorize_call(ctx, "web.search", %{"query" => "q"})
 
       names =
-        ToolDisclosure.materialize_static("worker", :internal, ctx)
+        ToolDisclosure.materialize_static(
+          "worker",
+          :internal,
+          SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+        )
         |> Map.fetch!("tools")
         |> Enum.map(& &1["name"])
 

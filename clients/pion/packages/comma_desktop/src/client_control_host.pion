@@ -267,7 +267,7 @@ fn cc_permission(p : comma_app_state::PermStatus, notifications : Bool) -> Strin
 // (a global shortcut's registration: `unset` where this app cannot hold one, it is off, none is kept or it is a double
 // tap; else as the shell said it (`unavailable` refused, `""` held))
 fn cc_shortcut_status(said : String, kept : String, supported~ : Bool = true, enabled~ : Bool = true) -> String {
-  if !supported || !enabled || kept == "" || kept.starts_with("tap:") { "unset" } else if said == "unavailable" { "unavailable" } else { "registered" }
+  if said == "unset" || !supported || !enabled || kept == "" || kept.starts_with("tap:") { "unset" } else if said == "unavailable" { "unavailable" } else { "registered" }
 }
 
 /// The global settings (`appPreferences.state()` without `clientSettings`, `with_client`: with it, as `update` gives
@@ -308,7 +308,10 @@ fn cc_global_pairs(b : comma_bridge::Bridge, with_client : Bool) -> Array[(Strin
     let quick = m.pref(comma_app_state::quick_chat_pref, "")
     pairs.push(("openCommaShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)))))
     pairs.push(("pointToAskShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("pointToAskShortcutStatus", ""), m.point_to_ask_shortcut()))))
-    pairs.push(("quickControlComputerShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("quickControlComputerShortcutStatus", ""), m.quick_cua_shortcut(), supported=m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows, enabled=m.pref_on(comma_app_state::quick_cua_pref, false)))))
+    // QCC reports success explicitly. A saved chord alone says nothing about the running engine.
+    let qcc = m.pref("quickControlComputerShortcutStatus", "")
+    let status = if qcc == "registered" || qcc == "unavailable" { qcc } else { "unset" }
+    pairs.push(("quickControlComputerShortcutStatus", json::Json::str(cc_shortcut_status(status, m.quick_cua_shortcut()))))
     pairs.push(("quickChatShortcutStatus", json::Json::str(cc_shortcut_status(m.pref("quickChatShortcutStatus", ""), quick, supported=m.can("quick_chat"), enabled=m.pref_on("quickChatEnabled", true)))))
     let perms = m.host_permissions.get()
     if perms.available {
@@ -431,8 +434,8 @@ fn cc_client_body(b : comma_bridge::Bridge) -> json::Json {
     for k in ["meetingSmartSummary", "requestSound", comma_app_state::usage_analytics_pref] {
       pairs.push((k, flag(k, true)))
     }
-    let qcc_engine = m.pref(comma_app_state::quick_cua_engine_pref, "live_control")
-    pairs.push(("quickControlComputerEngine", json::Json::str(if qcc_engine == "skydive" { "skydive" } else { "live_control" })))
+    pairs.push(("quickControlComputerReasoning", json::Json::str(m.quick_cua_reasoning())))
+    pairs.push(("quickControlComputerEngine", json::Json::str(m.quick_cua_engine())))
     pairs.push(("computerMesh", json::Json::str(m.pref("computerMesh", "on"))))
     pairs.push(("meetingStartRecording", json::Json::str(m.pref("meetingStartRecording", "reminder"))))
     pairs.push(("openCommaShortcut", cc_shortcut_json(m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default))))
@@ -498,7 +501,7 @@ pub fn cc_apply_client(b : comma_bridge::Bridge, p : json::Json) -> Unit {
     flags.push((k, k))
   }
   cc_set_flags(b, p, flags)
-  for k in ["defaultHomeView", "quickControlComputerEngine", "computerMesh", "meetingStartRecording"] {
+  for k in ["defaultHomeView", "quickControlComputerEngine", "quickControlComputerReasoning", "computerMesh", "meetingStartRecording"] {
     match p.get_str(k) { Some(v) => cc_set(b, k, v); None => () }
   }
   // (the language: one of the app's told to the profile as Settings tells it, shown at once; the system's this device's

@@ -28,7 +28,7 @@ defmodule Comma.RouterThreads do
 
   import Ecto.Query
 
-  alias Comma.{Conversations, Repo}
+  alias Comma.{Conversations, Repo, RouterNotifications}
   alias Comma.Data.Workspace
   alias Comma.RouterThreads.ThreadState
 
@@ -69,7 +69,9 @@ defmodule Comma.RouterThreads do
 
   @doc """
   Batch-attaches `thread_summary` (with per-user `unread`, `muted`, `read_seq`)
-  onto root messages of a `user_chat` message list in 1 Salix query + 1 Comma query.
+  onto root messages of a `user_chat` message list in at most 1 Salix query + 1 Comma query,
+  and marks non-root replies of muted threads with `"thread_muted" => true` (including
+  off-window replies whose root is not in `messages`).
   """
   def attach_thread_summaries(user_id, workspace, conversation_id, messages)
       when is_binary(user_id) and is_map(workspace) and is_binary(conversation_id) and
@@ -83,38 +85,77 @@ defmodule Comma.RouterThreads do
       |> Enum.filter(&(is_binary(&1) and &1 != ""))
       |> Enum.uniq()
 
-    if root_ids == [] or
-         not callback_exported?(client, :get_group_conversation_thread_summaries, 3) do
+    reply_root_ids =
+      messages
+      |> Enum.reject(&root_message?/1)
+      |> Enum.map(& &1["thread_root_message_id"])
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    summaries =
+      if root_ids != [] and
+           callback_exported?(client, :get_group_conversation_thread_summaries, 3) do
+        case client.get_group_conversation_thread_summaries(workspace, conversation_id, root_ids) do
+          {:ok, map} when is_map(map) -> map
+          _ -> %{}
+        end
+      else
+        %{}
+      end
+
+    state_keys = Enum.uniq(Map.keys(summaries) ++ reply_root_ids)
+
+    if state_keys == [] do
       messages
     else
-      case client.get_group_conversation_thread_summaries(workspace, conversation_id, root_ids) do
-        {:ok, summaries} when map_size(summaries) > 0 ->
-          keys = Map.keys(summaries)
-          baseline_seq = baseline_read_seq(workspace["id"])
-          states = load_states_by_roots(user_id, workspace["id"], conversation_id, keys)
+      baseline_seq = if map_size(summaries) > 0, do: baseline_read_seq(workspace["id"]), else: 0
+      states = load_states_by_roots(user_id, workspace["id"], conversation_id, state_keys)
 
-          Enum.map(messages, fn msg ->
-            case Map.get(summaries, msg["message_id"]) do
-              nil ->
-                msg
+      Enum.map(messages, fn msg ->
+        if root_message?(msg) do
+          case Map.get(summaries, msg["message_id"]) do
+            nil ->
+              msg
 
-              summary ->
-                enriched =
-                  summary
-                  |> Map.delete("root_preview")
-                  |> enrich_summary(Map.get(states, msg["message_id"]), baseline_seq)
+            summary ->
+              enriched =
+                summary
+                |> Map.delete("root_preview")
+                |> enrich_summary(Map.get(states, msg["message_id"]), baseline_seq)
 
-                Map.put(msg, "thread_summary", enriched)
-            end
-          end)
-
-        _ ->
-          messages
-      end
+              Map.put(msg, "thread_summary", enriched)
+          end
+        else
+          case Map.get(states, msg["thread_root_message_id"]) do
+            %ThreadState{muted: true} -> Map.put(msg, "thread_muted", true)
+            _ -> msg
+          end
+        end
+      end)
     end
   end
 
   def attach_thread_summaries(_user_id, _workspace, _conversation_id, messages), do: messages
+
+  @doc """
+  Returns `true` if `user_id` has muted the thread identified by `root_message_id`.
+  """
+  def thread_muted?(user_id, workspace_id, conversation_id, root_message_id)
+      when is_binary(user_id) and is_binary(workspace_id) and is_binary(conversation_id) and
+             is_binary(root_message_id) and root_message_id != "" do
+    Repo.exists?(
+      from(s in ThreadState,
+        where:
+          s.user_id == ^user_id and
+            s.workspace_id == ^workspace_id and
+            s.conversation_id == ^conversation_id and
+            s.root_message_id == ^root_message_id and
+            s.muted == true
+      )
+    )
+  end
+
+  def thread_muted?(_user_id, _workspace_id, _conversation_id, _root_message_id), do: false
 
   @doc """
   Enriches a single thread summary (if `reply_count > 0`) for a live SSE `message` event.
@@ -224,7 +265,11 @@ defmodule Comma.RouterThreads do
             end)
 
           unread_count =
-            compute_unread_count(client, workspace, salix_id, baseline_seq, states)
+            if page["threads_indexed"] == true do
+              compute_unread_count(client, workspace, salix_id, baseline_seq, states)
+            else
+              0
+            end
 
           {:ok,
            %{
@@ -279,7 +324,13 @@ defmodule Comma.RouterThreads do
              "covered" => sequence_span(page["covered"]),
              "has_older" => page["has_older"],
              "has_newer" => page["has_newer"]
-           }}
+           }
+           |> then(fn map ->
+             case Map.get(page, "question_answers") do
+               [_ | _] = deciders -> Map.put(map, "question_answers", deciders)
+               _ -> map
+             end
+           end)}
         end
       else
         {:error, :salix_conversation_read_not_supported}
@@ -304,45 +355,75 @@ defmodule Comma.RouterThreads do
            verify_thread_or_root_exists(client, workspace, salix_id, root_message_id) do
       now = DateTime.from_unix!(SystemsClock.system_time(:microsecond), :microsecond)
 
-      state =
-        case mode do
-          {:read_seq, seq} ->
-            clamped_seq = min(seq, max_seq)
+      with {:ok, {state, notif_status}} <-
+             Repo.transaction(fn ->
+               row = RouterNotifications.lock_workspace_for_update(workspace)
 
-            upsert_read_seq!(
-              user["id"],
-              workspace["id"],
-              salix_id,
-              root_message_id,
-              clamped_seq,
-              now
-            )
+               case mode do
+                 {:read_seq, seq} ->
+                   clamped_seq = min(seq, max_seq)
 
-          :mark_unread ->
-            upsert_marked_unread!(user["id"], workspace["id"], salix_id, root_message_id, now)
-        end
+                   updated =
+                     upsert_read_seq!(
+                       user["id"],
+                       workspace["id"],
+                       salix_id,
+                       root_message_id,
+                       clamped_seq,
+                       now
+                     )
 
-      baseline_seq = baseline_read_seq(workspace["id"])
-      active_states = load_active_states(user["id"], workspace["id"], salix_id, baseline_seq)
+                   status =
+                     if user["id"] == workspace["owner_user_id"] do
+                       RouterNotifications.clear_thread_unread_in_tx(
+                         row,
+                         salix_id,
+                         root_message_id,
+                         clamped_seq
+                       )
+                     else
+                       :unchanged
+                     end
 
-      unread_count =
-        compute_unread_count(client, workspace, salix_id, baseline_seq, active_states)
+                   {updated, status}
 
-      unread =
-        if is_map(summary) do
-          thread_unread?(summary["last_reply_seq"] || 0, state, baseline_seq)
-        else
-          not state.muted and state.marked_unread
-        end
+                 :mark_unread ->
+                   updated =
+                     upsert_marked_unread!(
+                       user["id"],
+                       workspace["id"],
+                       salix_id,
+                       root_message_id,
+                       now
+                     )
 
-      {:ok,
-       %{
-         "root_message_id" => root_message_id,
-         "read_seq" => state.read_seq,
-         "unread" => unread,
-         "muted" => state.muted,
-         "unread_thread_count" => unread_count
-       }}
+                   {updated, :unchanged}
+               end
+             end) do
+        if notif_status == :changed, do: Comma.Notifications.enqueue_router(group_id)
+
+        baseline_seq = baseline_read_seq(workspace["id"])
+        active_states = load_active_states(user["id"], workspace["id"], salix_id, baseline_seq)
+
+        unread_count =
+          compute_unread_count(client, workspace, salix_id, baseline_seq, active_states)
+
+        unread =
+          if is_map(summary) do
+            thread_unread?(summary["last_reply_seq"] || 0, state, baseline_seq)
+          else
+            not state.muted and state.marked_unread
+          end
+
+        {:ok,
+         %{
+           "root_message_id" => root_message_id,
+           "read_seq" => state.read_seq,
+           "unread" => unread,
+           "muted" => state.muted,
+           "unread_thread_count" => unread_count
+         }}
+      end
     end
   end
 
@@ -365,29 +446,58 @@ defmodule Comma.RouterThreads do
            verify_thread_or_root_exists(client, workspace, salix_id, root_message_id) do
       now = DateTime.from_unix!(SystemsClock.system_time(:microsecond), :microsecond)
 
-      state = upsert_muted!(user["id"], workspace["id"], salix_id, root_message_id, muted, now)
+      with {:ok, {state, notif_status}} <-
+             Repo.transaction(fn ->
+               row = RouterNotifications.lock_workspace_for_update(workspace)
 
-      baseline_seq = baseline_read_seq(workspace["id"])
-      active_states = load_active_states(user["id"], workspace["id"], salix_id, baseline_seq)
+               updated =
+                 upsert_muted!(
+                   user["id"],
+                   workspace["id"],
+                   salix_id,
+                   root_message_id,
+                   muted,
+                   now
+                 )
 
-      unread_count =
-        compute_unread_count(client, workspace, salix_id, baseline_seq, active_states)
+               status =
+                 if muted and user["id"] == workspace["owner_user_id"] do
+                   RouterNotifications.clear_thread_unread_in_tx(
+                     row,
+                     salix_id,
+                     root_message_id,
+                     :all
+                   )
+                 else
+                   :unchanged
+                 end
 
-      unread =
-        if is_map(summary) do
-          thread_unread?(summary["last_reply_seq"] || 0, state, baseline_seq)
-        else
-          not state.muted and state.marked_unread
-        end
+               {updated, status}
+             end) do
+        if notif_status == :changed, do: Comma.Notifications.enqueue_router(group_id)
 
-      {:ok,
-       %{
-         "root_message_id" => root_message_id,
-         "read_seq" => state.read_seq,
-         "unread" => unread,
-         "muted" => state.muted,
-         "unread_thread_count" => unread_count
-       }}
+        baseline_seq = baseline_read_seq(workspace["id"])
+        active_states = load_active_states(user["id"], workspace["id"], salix_id, baseline_seq)
+
+        unread_count =
+          compute_unread_count(client, workspace, salix_id, baseline_seq, active_states)
+
+        unread =
+          if is_map(summary) do
+            thread_unread?(summary["last_reply_seq"] || 0, state, baseline_seq)
+          else
+            not state.muted and state.marked_unread
+          end
+
+        {:ok,
+         %{
+           "root_message_id" => root_message_id,
+           "read_seq" => state.read_seq,
+           "unread" => unread,
+           "muted" => state.muted,
+           "unread_thread_count" => unread_count
+         }}
+      end
     end
   end
 
@@ -401,37 +511,21 @@ defmodule Comma.RouterThreads do
          {:ok, requested_seq} <- parse_optional_non_neg_int(params["up_to_seq"], "up_to_seq"),
          {:ok, workspace, binding} <-
            Conversations.authorize_conversation_read(user, session, group_id, conversation_id),
-         :ok <- require_user_chat_binding(binding) do
-      client = Comma.Salix.Client.impl()
-      salix_id = salix_conversation_id(binding)
-
-      tail_seq =
-        case client.get_group_conversation(workspace, salix_id) do
-          {:ok, conv} -> conv["message_tail_seq"] || conv["message_count"] || 0
-          _ -> 0
-        end
+         :ok <- require_user_chat_binding(binding),
+         client = Comma.Salix.Client.impl(),
+         salix_id = salix_conversation_id(binding),
+         {:ok, conv} <- client.get_group_conversation(workspace, salix_id) do
+      tail_seq = conv["message_tail_seq"] || conv["message_count"] || 0
 
       up_to_seq = if is_integer(requested_seq), do: min(requested_seq, tail_seq), else: tail_seq
       now = DateTime.from_unix!(SystemsClock.system_time(:microsecond), :microsecond)
 
       case Repo.transaction(fn ->
-             row =
-               Repo.one(
-                 from(w in Workspace,
-                   where: w.id == ^workspace["id"] and w.status == "active",
-                   lock: "FOR UPDATE"
-                 )
-               )
-
-             if is_nil(row), do: Repo.rollback(:not_found)
+             row = RouterNotifications.lock_workspace_for_update(workspace)
 
              state = row.router_notification_state || %{}
              next_baseline = max(baseline_from_state(state), up_to_seq)
              next_state = Map.put(state, "threads_read_all_seq", next_baseline)
-
-             Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
-               set: [router_notification_state: next_state]
-             )
 
              # Physically compact superseded non-muted rows so state stays bounded.
              Repo.query!(
@@ -453,9 +547,27 @@ defmodule Comma.RouterThreads do
                [user["id"], workspace["id"], salix_id, now]
              )
 
-             next_baseline
+             {notif_status, next_state} =
+               if user["id"] == workspace["owner_user_id"] do
+                 RouterNotifications.clear_all_thread_unread_in_tx(
+                   row.id,
+                   next_state,
+                   salix_id,
+                   next_baseline
+                 )
+               else
+                 {:unchanged, next_state}
+               end
+
+             Repo.update_all(from(w in Workspace, where: w.id == ^row.id),
+               set: [router_notification_state: next_state]
+             )
+
+             {next_baseline, notif_status}
            end) do
-        {:ok, next_baseline} ->
+        {:ok, {next_baseline, notif_status}} ->
+          if notif_status == :changed, do: Comma.Notifications.enqueue_router(group_id)
+
           active_states = load_active_states(user["id"], workspace["id"], salix_id, next_baseline)
 
           unread_count =
@@ -637,7 +749,8 @@ defmodule Comma.RouterThreads do
           (user_id, workspace_id, conversation_id, root_message_id, read_seq, muted, marked_unread, updated_at)
         VALUES ($1, $2, $3, $4, 0, false, true, $5)
         ON CONFLICT (user_id, workspace_id, conversation_id, root_message_id) DO UPDATE
-        SET marked_unread = true,
+        SET muted = false,
+            marked_unread = true,
             updated_at = EXCLUDED.updated_at
         RETURNING read_seq, muted, marked_unread
         """,

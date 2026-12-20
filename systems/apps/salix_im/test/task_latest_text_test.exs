@@ -128,7 +128,7 @@ defmodule SalixIM.TaskLatestTextTest do
              "seq" => 7
            }
 
-    # Hidden user message must not overwrite latest_message.
+    # Hidden and private user messages must not overwrite latest_message.
     hidden_user =
       agent_message("Hidden user prompt", %{
         "actor_type" => "user",
@@ -139,6 +139,20 @@ defmodule SalixIM.TaskLatestTextTest do
       })
 
     assert TaskLatestText.project(after_agent, hidden_user)["latest_message"] == %{
+             "actor_type" => "agent",
+             "seq" => 7
+           }
+
+    private_user =
+      agent_message("Private user note", %{
+        "actor_type" => "user",
+        "visibility" => "private",
+        "seq" => 8,
+        "user_id" => "usr_lin",
+        "user_name" => "Lin"
+      })
+
+    assert TaskLatestText.project(after_agent, private_user)["latest_message"] == %{
              "actor_type" => "agent",
              "seq" => 7
            }

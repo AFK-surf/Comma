@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Central Icons (commercially licensed): IconInfinity, round-filled-radius-2-stroke-2.
+    Not for redistribution; see ui/icons/IconSources.kt. Tinted in code.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="24" android:viewportHeight="24">
+    <path android:pathData="M1.63183 8.10653C3.80069 5.96449 7.31201 5.96449 9.48087 8.10653L12 10.5945L14.5191 8.10653C16.688 5.96449 20.1993 5.96449 22.3682 8.10653C24.5439 10.2554 24.5439 13.7446 22.3682 15.8935C20.1993 18.0355 16.688 18.0355 14.5191 15.8935L12 13.4055L9.48087 15.8935C7.31201 18.0355 3.80069 18.0355 1.63183 15.8935C-0.543943 13.7446 -0.543943 10.2554 1.63183 8.10653ZM10.5769 12L8.07548 9.52951C6.68561 8.15683 4.42709 8.15683 3.03722 9.52951C1.65426 10.8954 1.65426 13.1046 3.03722 14.4705C4.42709 15.8432 6.68561 15.8432 8.07548 14.4705L10.5769 12ZM13.4231 12L15.9245 14.4705C17.3144 15.8432 19.5729 15.8432 20.9628 14.4705C22.3457 13.1046 22.3457 10.8954 20.9628 9.52951C19.5729 8.15683 17.3144 8.15683 15.9245 9.52951L13.4231 12Z"
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd" />
+</vector>

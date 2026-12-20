@@ -24,3 +24,17 @@ test("a preview's request reaches its service and the answer comes back", async 
   assert.equal(Buffer.concat(chunks).toString(), "hello");
   service.close();
 });
+
+test("a read-only member and a privileged port reach no service", async () => {
+  const admin = new Admin({ names: new Map(), read: async () => "{}" } as any);
+  const viewer = { sub: "u", email: "a@x", name: "", role: "member", workspace: "w", device: "d" };
+  const readonly = { ...viewer, role: "viewer" };
+
+  const refused = await admin.handle({ method: "GET", path: "/preview/8080/", query: [], search: "", headers: {}, body: Buffer.alloc(0), viewer: readonly, lang: "en" });
+  assert.equal(refused.status, 403);
+  assert.match(refused.body.toString(), /read-only members cannot reach this machine/);
+
+  const low = await admin.handle({ method: "GET", path: "/preview/80/", query: [], search: "", headers: {}, body: Buffer.alloc(0), viewer, lang: "en" });
+  assert.equal(low.status, 403);
+  assert.match(low.body.toString(), /unprivileged ports/);
+});

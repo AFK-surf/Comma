@@ -40,7 +40,11 @@ import {
   type ConversationChannelState,
   type PendingSend,
 } from "./model/conversationChannel.ts";
-import { createQuestionStates } from "./model/questionStates.ts";
+import {
+  createQuestionStates,
+  preferDecider,
+  questionDeciderTargetId,
+} from "./model/questionStates.ts";
 import { transcriptMessages } from "./model/taskActivity.ts";
 
 const MAX_KEPT = 64;
@@ -66,6 +70,10 @@ type Kept = {
   canonical?: true;
   /** Effective message scope (`"main"` | `"all"`) under which `serverMessages` and `ranges` were persisted. */
   scope?: ChatThreadScope;
+  /** Winning folded user deciders for persisted `scope="main"` question roots. */
+  questionDeciders?: ChatMessage[];
+  /** Target question IDs whose persisted decider has not yet been confirmed by an authoritative server sidecar. */
+  unverifiedQuestionIds?: string[];
 };
 
 /**
@@ -84,6 +92,55 @@ function hasQuestionCard(kept: Kept | undefined): boolean {
   return kept.serverMessages.some((message) =>
     message.parts?.some((part) => part.kind === "question")
   );
+}
+
+function isMissingMainDeciders(kept: Kept | undefined): boolean {
+  return Boolean(
+    kept?.canonical === true &&
+    kept.scope === "main" &&
+    kept.questionDeciders === undefined &&
+    hasQuestionCard(kept)
+  );
+}
+
+function isReplyMsg(m: {
+  thread_root_message_id?: string | null | undefined;
+  message_id: string;
+}) {
+  return Boolean(m.thread_root_message_id && m.thread_root_message_id !== m.message_id);
+}
+
+const qdFields = (
+  q: ChatMessage[] | undefined,
+  u: string[] | undefined,
+  keepEmpty = false
+): Pick<Kept, "questionDeciders" | "unverifiedQuestionIds"> => ({
+  ...(q && (keepEmpty || q.length > 0) ? { questionDeciders: q } : {}),
+  ...(u?.length ? { unverifiedQuestionIds: u } : {}),
+});
+
+function pruneUnverified(
+  ids: readonly string[] | undefined,
+  deciders: readonly ChatMessage[]
+): string[] {
+  if (!ids?.length || !deciders.length) return [];
+  const kept = new Set(deciders.map(questionDeciderTargetId));
+  return ids.filter((id) => kept.has(id));
+}
+
+function pruneDeciders(
+  deciders: readonly ChatMessage[],
+  serverMessages: readonly ChatMessage[]
+): ChatMessage[] {
+  if (deciders.length === 0) return [];
+  const keptIds = new Set(serverMessages.map((m) => m.messageId));
+  const byTarget = new Map<string, ChatMessage>();
+  for (const m of deciders) {
+    if (m.role !== "user") continue;
+    const tid = questionDeciderTargetId(m);
+    if (tid && keptIds.has(tid)) byTarget.set(tid, preferDecider(byTarget.get(tid), m));
+  }
+  return [...byTarget.values()];
 }
 
 /**
@@ -121,11 +178,15 @@ export function readKeptPreparedConversation(
   limit: number
 ): { conversation: CommaConversation; messages: ChatMessage[] } | undefined {
   const kept = keptOf(account, target);
-  if (!kept?.conversation || isUnupgradedCache(kept)) return undefined;
-  if (!kept.serverMessages.every((m) => chatMessageSchema.safeParse(m).success))
+  if (!kept?.conversation || isUnupgradedCache(kept) || isMissingMainDeciders(kept))
+    return undefined;
+  if (
+    !kept.serverMessages.every((m) => chatMessageSchema.safeParse(m).success) ||
+    !(kept.questionDeciders ?? []).every((m) => chatMessageSchema.safeParse(m).success)
+  )
     return undefined;
   const messages = transcriptMessages(
-    createQuestionStates().inTranscript(kept.serverMessages)
+    createQuestionStates().inTranscript(kept.serverMessages, kept.questionDeciders)
   ).slice(-limit);
   if (messages.length === 0) return undefined;
   return { conversation: withoutMessages(kept.conversation), messages };
@@ -206,11 +267,13 @@ export class ChatStore implements ChatConversationStore {
   readonly #dirty = new Map<
     string,
     {
-      target: ChatTarget;
-      state: ConversationChannelState;
-      canonicalServerMessages: ChatMessage[];
-      receivedCanonicalSnapshot: boolean;
-      scope: ChatThreadScope | undefined;
+      t: ChatTarget;
+      s: ConversationChannelState;
+      c: ChatMessage[];
+      r: boolean;
+      m: ChatThreadScope | undefined;
+      q: ChatMessage[];
+      u: string[];
     }
   >();
   #timer: TimerHandle | undefined;
@@ -250,7 +313,14 @@ export class ChatStore implements ChatConversationStore {
   seed(
     target: ChatTarget,
     scope?: ChatThreadScope
-  ): { state: ConversationChannelState; resend: string[] } | undefined {
+  ):
+    | {
+        state: ConversationChannelState;
+        resend: string[];
+        questionDeciders?: ChatMessage[];
+        unverifiedQuestionIds?: string[];
+      }
+    | undefined {
     const account = this.#ctx.session.current();
     if (!account) return undefined;
     const kept = keptOf(account, target);
@@ -258,21 +328,35 @@ export class ChatStore implements ChatConversationStore {
     const keptDraft = account.doc<string>(draftName(target))?.value;
     if (!kept && !keptPending && keptDraft === undefined) return undefined;
     const unupgraded = isUnupgradedCache(kept);
-    const staleQuestions = unupgraded && hasQuestionCard(kept);
+    const missingMainDeciders = isMissingMainDeciders(kept);
+    const staleQuestions = (unupgraded && hasQuestionCard(kept)) || missingMainDeciders;
     const scopeMatches = (kept?.scope ?? "all") === (scope ?? "all");
     const rawPending = keptPending ?? kept?.pending ?? [];
     const serverMessages =
       staleQuestions || !scopeMatches ? [] : (kept?.serverMessages ?? []);
-    const ranges = unupgraded || !scopeMatches ? undefined : kept?.ranges;
+    const questionDeciders =
+      staleQuestions || !scopeMatches ? [] : (kept?.questionDeciders ?? []);
+    const unverifiedQuestionIds =
+      staleQuestions || !scopeMatches
+        ? []
+        : (kept?.unverifiedQuestionIds ?? []).filter((id) => typeof id === "string");
+    const ranges =
+      unupgraded || missingMainDeciders || !scopeMatches ? undefined : kept?.ranges;
     // What an earlier core kept is checked as it comes back in, once: a conversation the chat contract no longer
     // takes is not shown, and is read from the server as one never kept.
     if (
       !serverMessages.every((m) => chatMessageSchema.safeParse(m).success) ||
+      !questionDeciders.every((m) => chatMessageSchema.safeParse(m).success) ||
       !rawPending.every((p) => chatPendingSendSchema.safeParse(p).success)
     )
       return undefined;
     const draft = keptDraft ?? kept?.draft ?? "";
-    const pending = reconcilePending(rawPending, serverMessages);
+    const pending = reconcilePending(
+      rawPending,
+      questionDeciders.length > 0
+        ? [...serverMessages, ...questionDeciders]
+        : serverMessages
+    );
     if ((staleQuestions || !scopeMatches) && pending.length === 0 && draft === "")
       return undefined;
     const conversation = staleQuestions ? undefined : kept?.conversation;
@@ -293,6 +377,7 @@ export class ChatStore implements ChatConversationStore {
       resend: pending
         .filter((item) => item.status === "sending")
         .map((item) => item.clientRequestId),
+      ...qdFields(questionDeciders, unverifiedQuestionIds),
     };
   }
 
@@ -301,20 +386,29 @@ export class ChatStore implements ChatConversationStore {
     state: ConversationChannelState,
     canonicalServerMessages: ChatMessage[],
     receivedCanonicalSnapshot: boolean,
-    scope?: ChatThreadScope
+    scope?: ChatThreadScope,
+    questionDeciders: ChatMessage[] = [],
+    unverifiedQuestionIds: string[] = []
   ): void {
     // A conversation the server refused (gone, forbidden) is not kept.
     if (state.errorKind && state.errorKind !== "network") return;
     // A reply streaming in changes the conversation many times a second and none of what is kept.
-    const next: KeptSource = { state, canonicalServerMessages };
+    const next: KeptSource = {
+      s: state,
+      c: canonicalServerMessages,
+      q: questionDeciders,
+      u: unverifiedQuestionIds,
+    };
     const written = this.#written.get(docName(target));
     if (!this.#dirty.has(docName(target)) && written && sameKept(written, next)) return;
     this.#dirty.set(docName(target), {
-      target,
-      state,
-      canonicalServerMessages,
-      receivedCanonicalSnapshot,
-      scope,
+      t: target,
+      s: state,
+      c: canonicalServerMessages,
+      r: receivedCanonicalSnapshot,
+      m: scope,
+      q: questionDeciders,
+      u: unverifiedQuestionIds,
     });
     // An unsent send is written at once, alone: a device that stops right after sends it again (same request id), and
     // a send that ended is not sent again. The rest waits to rest like any change.
@@ -342,13 +436,20 @@ export class ChatStore implements ChatConversationStore {
     this.#dirty.clear();
     if (!account || account.closed) return;
     for (const {
-      target,
-      state,
-      canonicalServerMessages,
-      receivedCanonicalSnapshot,
-      scope,
+      t: target,
+      s: state,
+      c: canonicalServerMessages,
+      r: receivedCanonicalSnapshot,
+      m: scope,
+      q: questionDeciders,
+      u: unverifiedQuestionIds,
     } of dirty) {
-      const next: KeptSource = { state, canonicalServerMessages };
+      const next: KeptSource = {
+        s: state,
+        c: canonicalServerMessages,
+        q: questionDeciders,
+        u: unverifiedQuestionIds,
+      };
       const wrote = this.#written.get(docName(target));
       const pending = state.pending;
       if (
@@ -382,22 +483,20 @@ export class ChatStore implements ChatConversationStore {
       if (
         was?.canonical === true &&
         wrote &&
-        sameKept(
-          {
-            state: { ...wrote.state, draft: state.draft },
-            canonicalServerMessages: wrote.canonicalServerMessages,
-          },
-          next
-        )
+        sameKept({ ...wrote, s: { ...wrote.s, draft: state.draft } }, next)
       )
         continue;
+      const hist = keptHistory(canonicalServerMessages, state.history?.ranges);
+      const keptDeciders = pruneDeciders(questionDeciders, hist.serverMessages);
+      const keptUnv = pruneUnverified(unverifiedQuestionIds, keptDeciders);
       this.#keep(account, target, {
         conversation: state.conversation
           ? withoutMessages(state.conversation)
           : was?.conversation,
-        ...keptHistory(canonicalServerMessages, state.history?.ranges),
+        ...hist,
         canonical: true,
         ...(scope ? { scope } : {}),
+        ...qdFields(keptDeciders, keptUnv, scope === "main"),
         ...(was?.canonical === true && was.etag ? { etag: was.etag } : {}),
       });
     }
@@ -557,7 +656,7 @@ export class ChatStore implements ChatConversationStore {
     const read = Effect.gen({ self: this }, function* () {
       const was = keptOf(account, target);
       if (!was) return;
-      const resync = isUnupgradedCache(was);
+      const resync = isUnupgradedCache(was) || isMissingMainDeciders(was);
       // Only the messages after the newest one kept: those kept are not read again.
       const heldThrough = resync
         ? undefined
@@ -580,27 +679,79 @@ export class ChatStore implements ChatConversationStore {
       }
       if (answer.success.notModified) return;
       const conversation = answer.success.value;
+      const rawMessages = conversation.messages ?? [];
+      const foldMain = was.scope === "main" && conversation.kind === "user_chat";
       const serverMessages = normalizeServerMessages(
-        conversation.messages ?? [],
+        foldMain ? rawMessages.filter((m) => !isReplyMsg(m)) : rawMessages,
         resync ? [] : was.serverMessages,
         conversation.kind,
         target.conversationId
       );
+      const seqs = messageSeqs(rawMessages);
+      const minSeq = seqs[0];
+      const continuous =
+        minSeq !== undefined &&
+        (resync
+          ? minSeq <= 1
+          : (was.ranges?.length ?? 0) === 1 &&
+            heldThrough !== undefined &&
+            minSeq <= heldThrough + 1);
+      const hist = keptHistory(
+        serverMessages,
+        SeqCoverage.of(resync ? [] : (was.ranges ?? []))
+          .addRuns(seqs)
+          .ranges.map(([first, last]): [number, number] => [first, last])
+      );
+      const prevDeciders = resync ? [] : (was.questionDeciders ?? []);
+      const nextQuestionDeciders = foldMain
+        ? continuous
+          ? pruneDeciders(
+              [
+                ...prevDeciders,
+                ...normalizeServerMessages(
+                  rawMessages.filter((m) => m.actor_type === "user" && isReplyMsg(m)),
+                  [],
+                  conversation.kind,
+                  target.conversationId
+                ),
+              ],
+              hist.serverMessages
+            )
+          : resync
+            ? undefined
+            : pruneDeciders(prevDeciders, hist.serverMessages)
+        : undefined;
+      const nextUnv: string[] = [];
+      if (nextQuestionDeciders?.length) {
+        if (continuous) {
+          const prevUnv = new Set(resync ? [] : (was.unverifiedQuestionIds ?? []));
+          const prevByTarget = new Map<string, string>();
+          for (const d of prevDeciders) {
+            const tid = questionDeciderTargetId(d);
+            if (tid) prevByTarget.set(tid, d.messageId);
+          }
+          for (const d of nextQuestionDeciders) {
+            const tid = questionDeciderTargetId(d);
+            if (tid && (prevUnv.has(tid) || prevByTarget.get(tid) !== d.messageId))
+              nextUnv.push(tid);
+          }
+        } else {
+          nextUnv.push(
+            ...pruneUnverified(was.unverifiedQuestionIds, nextQuestionDeciders)
+          );
+        }
+      }
       // Kept anew from the server: a later change of the conversation writes what it shows over it.
       this.#written.delete(docName(target));
-      const { etag: prevEtag, ...wasRest } = was;
+      const { etag: prevEtag, unverifiedQuestionIds: _prevUnv, ...wasRest } = was;
       putKept(
         account,
         target,
         {
           ...wasRest,
           conversation: withoutMessages(conversation),
-          ...keptHistory(
-            serverMessages,
-            SeqCoverage.of(resync ? [] : (was.ranges ?? []))
-              .addRuns(messageSeqs(conversation.messages ?? []))
-              .ranges.map(([first, last]): [number, number] => [first, last])
-          ),
+          ...hist,
+          ...qdFields(nextQuestionDeciders, nextUnv, true),
           canonical: true,
           ...(answer.success.etag
             ? { etag: answer.success.etag }
@@ -633,23 +784,26 @@ function pendingKey(pending: readonly PendingSend[]): string {
 }
 
 type KeptSource = {
-  state: ConversationChannelState;
-  canonicalServerMessages: ChatMessage[];
+  s: ConversationChannelState;
+  c: ChatMessage[];
+  q: ChatMessage[];
+  u: string[];
 };
+
+const sameList = <T>(a: readonly T[], b: readonly T[]) =>
+  a === b || (a.length === b.length && a.every((v, i) => v === b[i]));
 
 /** Whether `a` and `b` keep the same: the conversation, its messages and read ranges, the draft and unsent sends. */
 function sameKept(a: KeptSource, b: KeptSource): boolean {
-  const ra = a.state.history?.ranges ?? [];
-  const rb = b.state.history?.ranges ?? [];
+  const ra = a.s.history?.ranges ?? [];
+  const rb = b.s.history?.ranges ?? [];
   return (
-    a.state.conversation === b.state.conversation &&
-    a.state.draft === b.state.draft &&
-    a.state.pending === b.state.pending &&
-    (a.canonicalServerMessages === b.canonicalServerMessages ||
-      (a.canonicalServerMessages.length === b.canonicalServerMessages.length &&
-        a.canonicalServerMessages.every(
-          (message, i) => message === b.canonicalServerMessages[i]
-        ))) &&
+    a.s.conversation === b.s.conversation &&
+    a.s.draft === b.s.draft &&
+    a.s.pending === b.s.pending &&
+    sameList(a.c, b.c) &&
+    sameList(a.q, b.q) &&
+    sameList(a.u, b.u) &&
     ra.length === rb.length &&
     ra.every(([from, to], i) => from === rb[i]![0] && to === rb[i]![1])
   );

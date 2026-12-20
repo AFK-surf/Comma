@@ -5,7 +5,16 @@
 // A scan returns the unit's mac and cipher, a bind returns its key, then the status or command. Older modules use
 // AES-128-ECB, newer ones AES-128-GCM with a fixed nonce and associated data (a reply with a `tag` is GCM). The scan
 // and bind use a key that is the same for every unit; the bind hands out the unit's own key.
-var PORT = args.port || 7000;
+var portCheck = function (port) {
+  if (port === undefined) return undefined;
+  if (typeof port !== "number" && typeof port !== "string") fail("bad_args", "port must be an integer from 1 to 65535");
+  var text = String(port).trim();
+  if (!/^[0-9]+$/.test(text)) fail("bad_args", "port must be an integer from 1 to 65535");
+  var n = Number(text);
+  if (n < 1 || n > 65535) fail("bad_args", "port must be an integer from 1 to 65535");
+  return n;
+};
+var PORT = portCheck(args.port) || 7000;
 var KEYS = { ecb: bytes.fromText("a3K8Bx%2r8Y7#xDh"), gcm: bytes.fromText("{yxAHAY_Lm6pbC/<") };
 var NONCE = bytes.fromArray([0x54, 0x40, 0x78, 0x44, 0x49, 0x67, 0x5a, 0x51, 0x6c, 0x5e, 0x63, 0x13]);
 var AAD = bytes.fromText("qualcomm-test");

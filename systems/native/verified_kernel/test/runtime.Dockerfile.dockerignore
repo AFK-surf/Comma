@@ -1,6 +1,4 @@
-# The image takes only the host-built NIF, its licenses and compiled modules.
+# The image takes only the compiled modules and smoke script.
 *
-!priv/verified_kernel.so
-!priv/licenses
 !_build/test/lib/salix_verified_kernel/ebin
 !test/runtime_smoke.escript

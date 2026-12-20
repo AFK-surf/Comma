@@ -242,11 +242,18 @@ defmodule Salix.Bindings.MCPCredentials do
          true
        )
        when provider in ["feishu", "lark"] and credential != "client_id" do
-    if binding["alias"] == "#{provider}-member" do
-      if SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?(provider, conn) do
+    cond do
+      binding["alias"] != "#{provider}-member" ->
+        :ok
+
+      SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(group_id) ->
+        :ok
+
+      SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?(provider, conn) ->
         {:error,
          "#{provider}-member credential with IM send scopes cannot be injected into MCP servers; use im.call_api for reads, personal_im.send_message for owner-confirmed sends, or compute.exec/env.exec controlled egress proxy for scripts"}
-      else
+
+      true ->
         case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
           {:ok, {:team, %{disabled_personal_im_capabilities: [_ | _]}}} ->
             {:error,
@@ -259,14 +266,11 @@ defmodule Salix.Bindings.MCPCredentials do
           {:ok, _other} ->
             :ok
         end
-      end
-    else
-      :ok
     end
   end
 
   defp ensure_mcp_im_send_policy(
-         _group_id,
+         group_id,
          "slack",
          _binding,
          credential,
@@ -275,7 +279,8 @@ defmodule Salix.Bindings.MCPCredentials do
          true
        )
        when credential != "client_id" do
-    if SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?("slack", conn) and
+    if not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(group_id) and
+         SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?("slack", conn) and
          not official_slack_mcp_binding?(mcp_binding) do
       {:error,
        "slack credential with write scopes cannot be injected into custom MCP servers; use personal_im.send_message for owner-confirmed sends, the built-in official Slack MCP, or compute.exec/env.exec controlled egress proxy for scripts"}

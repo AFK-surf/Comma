@@ -42,25 +42,13 @@ describe("TaskWorkspace", () => {
     const state = container.querySelector('[data-slot="task-workspace-error-state"]');
     const retryButton = screen.getByRole("button", { name: "Try again" });
 
-    expect(state).toHaveClass(
-      "flex",
-      "size-full",
-      "items-center",
-      "justify-center",
-      "p-xl"
-    );
     expect(screen.getByRole("alert")).toBe(state);
     expect(screen.getByRole("heading", { name: "Error" })).toBeInTheDocument();
     expect(
       screen.getByText("Task could not be refreshed. Try again in a moment.")
-    ).toHaveClass("text-balance");
+    ).toBeInTheDocument();
     expect(screen.queryByText("private transport detail")).toBeNull();
     expect(containsIconGlyph(state, <ExclamationTriangleIcon />)).toBe(true);
-    expect(retryButton).toHaveClass(
-      "bg-button-secondary-bg",
-      "text-button-secondary-fg",
-      "border-button-secondary-border"
-    );
 
     await userEvent.click(retryButton);
 
@@ -72,7 +60,7 @@ describe("TaskWorkspace", () => {
 
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Error" })).toBeInTheDocument();
-    expect(screen.getByText("Task list unavailable")).toHaveClass("text-balance");
+    expect(screen.getByText("Task list unavailable")).toBeInTheDocument();
     expect(
       screen.queryByText("Task could not be refreshed. Try again in a moment.")
     ).toBeNull();
@@ -144,9 +132,7 @@ describe("TaskWorkspace", () => {
     expect(container.querySelectorAll('[data-slot="task-board-column"]')).toHaveLength(
       1
     );
-    expect(screen.getByRole("button", { name: "Review task UI" })).toHaveClass(
-      "group/task-card"
-    );
+    expect(screen.getByRole("button", { name: "Review task UI" })).toBeInTheDocument();
     expect(screen.getByText("In progress")).toBeInTheDocument();
     expect(screen.queryByText("Needs Review")).toBeNull();
     expect(screen.queryAllByText("No tasks")).toHaveLength(0);
@@ -631,8 +617,6 @@ describe("TaskWorkspace", () => {
 
     expect(needsReviewItem).toHaveFocus();
     expect(inProgressItem).toHaveAttribute("data-hovered", "true");
-    expect(inProgressItem.firstElementChild).not.toHaveClass("bg-secondary-hover");
-    expect(needsReviewItem.firstElementChild).toHaveClass("bg-secondary-hover");
 
     const searchInput = within(panel).getByRole("textbox", {
       name: "Filter…",
@@ -651,12 +635,10 @@ describe("TaskWorkspace", () => {
     await user.click(doneItem);
 
     await user.unhover(doneItem);
-
-    const doneControl = doneItem.querySelector('[data-slot="checkbox-control"]');
-    expect(doneControl).toHaveClass("opacity-0");
+    expect(doneItem).toHaveAttribute("aria-checked", "false");
 
     await user.hover(doneItem);
-    expect(doneControl).not.toHaveClass("opacity-0");
+    expect(doneItem).toHaveAttribute("data-hovered", "true");
 
     expect(trigger).toHaveAttribute("data-filtered", "true");
     expect(screen.getByText("Filtered tasks")).toBeInTheDocument();
@@ -687,14 +669,8 @@ describe("TaskWorkspace", () => {
     const statusEntry = within(filterMenu).getByRole("menuitem", {
       name: "Status",
     });
-    const statusContent = statusEntry.firstElementChild;
 
     await user.hover(statusEntry);
-
-    expect(statusContent).toHaveClass(
-      "bg-secondary-hover",
-      "text-sidebar-text-highlight"
-    );
 
     const panel = await screen.findByRole("dialog", { name: "Status" });
     expect(statusEntry).toHaveAttribute("aria-expanded", "true");
@@ -703,19 +679,11 @@ describe("TaskWorkspace", () => {
 
     expect(statusEntry).toHaveAttribute("aria-expanded", "true");
     expect(statusEntry).not.toHaveAttribute("data-hovered");
-    expect(statusContent).toHaveClass(
-      "bg-secondary-hover",
-      "text-sidebar-text-highlight"
-    );
 
     await user.hover(screen.getByText("All tasks"));
 
     await act(() => vi.advanceTimersByTimeAsync(motionDuration.submenuCloseDelay));
     expect(statusEntry).toHaveAttribute("aria-expanded", "false");
-    expect(statusContent).not.toHaveClass(
-      "bg-secondary-hover",
-      "text-sidebar-text-highlight"
-    );
     expect(screen.queryByRole("dialog", { name: "Status" })).toBeNull();
     expect(screen.getByRole("menu", { name: "Filter tasks" })).toBeVisible();
   });

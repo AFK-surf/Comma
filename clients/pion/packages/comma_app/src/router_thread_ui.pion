@@ -1,0 +1,851 @@
+// Router Chat threads on Home (bc46b027b2 `ThreadReplyBar.tsx`, `ThreadParticipants.tsx`, `RouterThreadPane.tsx`,
+// `RouterThreadSidebar.tsx`, `router-threads.css`): the bar under a root whose replies the chat folds away, the faces
+// of who took part, and the thread pane Home shows beside its chat (in the trailing rail, or in a drawer over the chat
+// where the route cannot hold it): its header (title, the stepper, its menu, Close), its root, a hairline with the reply
+// count, its replies with the one being written, its cards, and its own composer. Neutral ink throughout: the attention
+// orange appears only as the unread mark.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+// (`--comma-thread-unread`: orange-600, orange-400 in the dark)
+fn thread_unread_ink() -> Int64 {
+  if comma_ui::is_dark() { comma_tokens::palette_orange_400 } else { comma_tokens::palette_orange_600 }
+}
+
+// (a list in the reader's words: `Intl.ListFormat(locale, { style: "short", type: "unit" })`)
+fn thread_list_words(parts : Array[String]) -> String {
+  match locale() {
+    comma_i18n::Locale::ZhCn => parts.join(" ")
+    _ => parts.join(", ")
+  }
+}
+
+///|
+/// "N replies" (`router_thread_replies`, plural).
+pub fn thread_replies_words(n : Int) -> String {
+  match comma_i18n::key_named("router_thread_replies") {
+    Some(k) => comma_i18n::plural(locale(), k, n, [("count", "\{n}"), ("formattedCount", "\{n}")])
+    None => "\{n}"
+  }
+}
+
+///|
+/// What a thread bar says of itself (ThreadReplyBar.tsx's `aria-label`): its replies and when (the time only where the
+/// bar shows it), then its states, once each.
+pub fn thread_bar_label(bar : Option[comma_app_state::ThreadBar], streaming : Bool, now_ms : Int64) -> String {
+  let has = match bar {
+    Some(b) => b.replies > 0
+    None => false
+  }
+  let unread = match bar {
+    Some(b) => has && b.unread && !b.muted && !streaming
+    None => false
+  }
+  let parts : Array[String] = []
+  match bar {
+    Some(b) if has => {
+      let replies = thread_replies_words(b.replies)
+      if !unread && !streaming {
+        parts.push(msg("router_thread_bar_label", args=[("replies", replies), ("time", relative_words(b.last_reply_at_ms, now_ms))]))
+      } else {
+        parts.push(msg("router_thread_bar_label_count", args=[("replies", replies)]))
+      }
+    }
+    _ => parts.push(msg("router_thread_open"))
+  }
+  if streaming {
+    parts.push(msg("router_thread_streaming"))
+  } else {
+    match bar {
+      Some(b) if b.pending_card => parts.push(msg("router_thread_pending_card"))
+      _ => ()
+    }
+  }
+  if unread {
+    parts.push(msg("router_thread_unread"))
+  }
+  thread_list_words(parts)
+}
+
+///|
+/// Who took part in a thread, newest first: up to four faces (20 across, `compact` 16), each over the next by 5 (4),
+/// ringed in the ground under them (ThreadParticipants.tsx, `.comma-thread-participant`): the Router wears Comma's mark,
+/// a person their initial.
+pub fn thread_participants_node(parent : view::View, faces : Array[comma_app_state::ThreadFace], compact~ : Bool = false, ring~ : () -> Int64 = fn() { comma_ui::colors().main_panel_bg }) -> Unit {
+  if faces.length() == 0 {
+    return
+  }
+  let side = if compact { 16.0 } else { 20.0 } // (`width: 20px` / `.comma-thread-participants-compact` 16px)
+  let lap = if compact { 4.0 } else { 5.0 } // (`margin-inline-start: -5px` / -4px)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    for i, face in faces {
+      if i >= comma_app_state::thread_faces_max {
+        break
+      }
+      let _ = row.box(fn(f : view::View) -> Unit {
+        let agent = face.kind != "user"
+        let _ = f
+        .width(view::Live::Is(Some(side)))
+        .height(view::Live::Is(Some(side)))
+        .shrink(view::Live::Is(0.0))
+        .margin(view::Live::Is((if i > 0 { -lap } else { 0.0 }, 0.0, 0.0, 0.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        // (`box-shadow: 0 0 0 1.5px var(--comma-thread-avatar-ring)`: a ring in the ground under the faces)
+        comma_ui::face(f, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if agent { c.fg_primary } else { c.utility_gray_300 } }, edge=fn() { (1.5, ring()) })
+        if agent {
+          let _ = comma_ui::icon_node(f, comma_icons::brand_comma_mark, if compact { 10.0 } else { 12.0 }, fn() { comma_ui::colors().main_panel_bg })
+        } else {
+          let _ = words_node(f, fn() { face.initial }, comma_tokens::TypeRole::{ size: if compact { 9.0 } else { 10.0 }, line: if compact { 9.0 } else { 10.0 }, tracking: 0.0 }, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_semibold)
+        }
+      })
+    }
+  })
+}
+
+///|
+/// The thread bar under the root `id` of Home's Router chat (TranscriptThreadReplyBar): there while the chat folds
+/// replies and the root has some, or while the Router writes its first reply into it; at the bubble's side (`end` the
+/// reader's), 18 in from its tail (`calc(xl + xxs)`), 4 under it. How many replies and when, or that one is being written,
+/// that a card waits on the reader, or that one is unread; lit while the pointer is on it or its thread is open; pressed
+/// it opens the thread, and the pointer on it reads the thread ahead.
+pub fn thread_reply_bar_node(parent : view::View, m : comma_app_state::AppModel, id : String, end : Bool, show_faces~ : Bool = false) -> Unit {
+  let streaming = fn() { m.rt.streaming.get() == id }
+  let bar = fn() { m.rt_bar(id) }
+  let shown = fn() {
+    m.rt_folded() &&
+    (streaming() ||
+      (match bar() {
+        Some(b) => b.replies > 0
+        None => false
+      }))
+  }
+  parent.show(shown, fn(slot : view::View) -> Unit {
+    let _ = slot
+    .row(view::Live::Is(true))
+    .lies_along(view::Live::Is(if end { view::Lies::End } else { view::Lies::Start }))
+    .min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::Is(
+      if end {
+        (0.0, comma_tokens::space_xs, comma_tokens::space_xl + comma_tokens::space_xxs, 0.0)
+      } else {
+        (comma_tokens::space_xl + comma_tokens::space_xxs, comma_tokens::space_xs, 0.0, 0.0)
+      }
+    ))
+    // (Home's open thread: its bars are Home's)
+    let active = fn() { match m.rt.open.get() { Some(o) => o.root == id; None => false } }
+    let label = fn() { thread_bar_label(bar(), streaming(), m.clock.get()) }
+    let b = plain_button(slot, label, fn() {
+      m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open(id, comma_app_state::ThreadIntent::ThreadBrowse, "")))
+    }, fn(btn : view::View) {
+      let hand = comma_ui::eased_by(btn, fn() { comma_ui::lit(btn, fn() { true }) || active() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = btn
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_sm))
+      .min_width(view::Live::Is(Some(0.0)))
+      .max_width(view::Live::Is(Some(480.0)), within=true) // (`max-width: min(480px, 100%)`)
+      .shrink(view::Live::Is(1.0))
+      .clips(view::Live::Is(true))
+      .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xxs, comma_tokens::space_sm, comma_tokens::space_xxs)))
+      comma_ui::face(btn, fn() { comma_tokens::radius_lg }, fn() { comma_ui::alpha(comma_ui::colors().bg_tertiary, hand.shown(btn)) })
+      btn.switch_by(fn() { (bar(), streaming()) }, fn(line : view::View, k : (Option[comma_app_state::ThreadBar], Bool)) -> Unit {
+        let (b, writing) = k
+        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+        let has = match b {
+          Some(x) => x.replies > 0
+          None => false
+        }
+        let unread = match b {
+          Some(x) => has && x.unread && !x.muted && !writing
+          None => false
+        }
+        match b {
+          Some(x) if has => {
+            if show_faces {
+              thread_participants_node(line, x.faces, compact=true, ring=fn() { comma_ui::mix(comma_ui::colors().main_panel_bg, hand.shown(btn), comma_ui::colors().bg_tertiary) })
+            }
+            let _ = words_node(line, fn() { thread_replies_words(x.replies) }, comma_tokens::type_scale_text_xs, fn() { let c = comma_ui::colors(); if unread { c.text_primary } else { c.text_secondary } }, weight=comma_tokens::weight_medium, max_lines=1)
+            // (unread says so in words instead of when; a reply being written says that)
+            if !unread && !writing {
+              let _ = words_node(line, fn() { relative_words(x.last_reply_at_ms, m.clock.get()) }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+            }
+          }
+          _ => ()
+        }
+        let status = if writing {
+          msg("router_thread_streaming")
+        } else {
+          match b {
+            Some(x) if x.pending_card => msg("router_thread_pending_card")
+            _ => ""
+          }
+        }
+        if status != "" {
+          let _ = words_node(line, fn() { status }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+        }
+        if unread {
+          let _ = line.box(fn(mark : view::View) -> Unit {
+            let _ = mark.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+            let _ = mark.box(fn(dot : view::View) -> Unit {
+              let _ = dot.width(view::Live::Is(Some(6.0))).height(view::Live::Is(Some(6.0))).shrink(view::Live::Is(0.0)) // (`.comma-thread-reply-bar-unread`: 6px)
+              comma_ui::face(dot, fn() { comma_tokens::radius_full }, thread_unread_ink)
+            })
+            let _ = words_node(mark, fn() { msg("router_thread_unread") }, comma_tokens::type_scale_text_xs, thread_unread_ink, max_lines=1)
+          })
+        }
+      })
+    }, hover_ground=false)
+    // (the pointer on it: its thread read ahead, so it opens at once)
+    b.reacts(fn() { comma_ui::lit(b, fn() { true }) }, fn(on : Bool) -> Unit {
+      if on {
+        m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Prefetch([id])))
+      }
+    }, at_start=false)
+  })
+}
+
+// (a message the pane shows: its row, the bubble's tail on the last of a sender's run (RouterThreadPane.tsx `rowPlaces`))
+fn thread_row(parent : view::View, m : comma_app_state::AppModel, msg_ : comma_app_state::Message, tail : Bool, highlighted : () -> Bool, rows? : Map[String, view::View]) -> Unit {
+  let made = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xl))
+    // (`.comma-router-thread-row[data-highlighted]`: bg-tertiary, a 4px ring of it)
+    let _ = row.ground(view::Live::By(fn() { if highlighted() { comma_ui::colors().bg_tertiary } else { 0L } }))
+    let _ = message_node(row, msg_, m.tasks.untracked(), tail~, model=m)
+  })
+  match rows {
+    Some(map) if msg_.id != "" => map.set(msg_.id, made)
+    _ => ()
+  }
+}
+
+fn rt_same_sender(a : comma_app_state::Message, b : comma_app_state::Message) -> Bool {
+  mine(a) == mine(b) && a.from == b.from
+}
+
+///|
+/// The open Router thread in `parent` (RouterThreadPane.tsx): its header (`h-11`, `px-xl`, a 0.5px border-primary foot):
+/// the title, the stepper through the chat's threads (M and K), its menu (Mute, Mark as read or unread) and Close (Esc);
+/// its content in one column (`p-xl pb-lg`): the root, the hairline with the reply count, older replies loading, the
+/// replies with the one being written and those being sent, or where its read is (loading, gone, failed); and its own
+/// composer, its bottom edge level with the chat's beside it. `active`: the reader is on Home now (the pane takes the
+/// keys and marks the thread read as they look). `shown`: the thread the pane shows (Home's: the open one or the one
+/// leaving); `opened`: the open one, how it opened (a message to scroll to, its intent); `head`: what goes first among
+/// the header's actions (the Inbox's Open in Home, InboxThreads.tsx `headerActions`).
+pub fn router_thread_pane(
+  parent : view::View,
+  f : Frame,
+  active : () -> Bool,
+  shown? : () -> Option[comma_app_state::ThreadOpen],
+  opened? : () -> Option[comma_app_state::ThreadOpen],
+  head? : (view::View) -> Unit,
+) -> Unit {
+  let m = f.model
+  let shown_now = match shown { Some(x) => x; None => fn() { m.rt_shown() } }
+  let opened_now = match opened { Some(x) => x; None => fn() { m.rt.open.get() } }
+  let head_first = head
+  let _ = parent.box(fn(pane : view::View) -> Unit {
+    let _ = pane.fill().min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("router_thread_region")))))
+    // (browsing a thread the keyboard is the pane's, out of the chat's composer, so M, K and R reach it; Tab passes it by)
+    let _ = pane.focusable(view::Live::Is(true), keys=0, tab=false)
+    let shown_root = fn() {
+      match shown_now() {
+        Some(o) => o.root
+        None => ""
+      }
+    }
+    // (the reader acted inside the thread: it is read, and a card run in it may move on)
+    let touched = fn() {
+      m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Touched))
+      m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Seen))
+    }
+    pane.reacts(fn() { pane.pressed() }, fn(on : Bool) -> Unit {
+      if on {
+        touched()
+      }
+    }, at_start=false)
+    // (looked at: the window shown and focused, Home in front, the thread read: marked read up to its latest reply)
+    pane.reacts(fn() {
+      let ready = match m.rt.pane.get() {
+        Some(p) => p.status == "ready"
+        None => false
+      }
+      (active() && ui::this_window_focused() && ready, m.rt_pane_bar())
+    }, fn(k : (Bool, Option[comma_app_state::ThreadBar])) -> Unit {
+      if k.0 {
+        m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Seen))
+      }
+    })
+    // --- Header ---
+    let _ = content_header(pane, fn(head : view::View) {
+      let _ = head.lies_along(view::Live::Is(view::Lies::Between))
+      let _ = head.box(fn(t : view::View) -> Unit {
+        let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Heading, label=msg("router_thread_title")))))
+        let _ = words_node(t, fn() { msg("router_thread_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+      })
+      let _ = head.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+        match head_first {
+          Some(h) => h(acts)
+          None => ()
+        }
+        let _ = sequence_stepper(acts, fn() { let (i, total) = m.rt_position(); (i + 1, total) }, fn(by : Int) {
+          m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Step(by)))
+        }, labels=("router_thread_position", "router_thread_next", "router_thread_previous"))
+        let more_open : signals::Signal[Bool] = signals::signal(false)
+        let more = toolbar_icon_button(acts, "MoreHorizontalIcon", fn() { msg("router_thread_more") }, fn() {
+          comma_ui::cause(fn() { more_open.set(!more_open.untracked()) })
+        }, on=fn() { more_open.get() })
+        comma_ui::menu_node(f.layer, more, more_open, fn() {
+          let b = m.rt_pane_bar()
+          let muted = match b {
+            Some(x) => x.muted
+            None => false
+          }
+          let unread = match b {
+            Some(x) => x.unread
+            None => false
+          }
+          [
+            comma_ui::menu_item(msg(if muted { "router_thread_unmute" } else { "router_thread_mute" }), fn() {
+              m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::SetMuted(!muted)))
+            }, icon=ic("BellIcon"), key=if muted { "unmute" } else { "mute" }),
+            comma_ui::menu_item(msg(if unread { "router_thread_mark_read" } else { "router_thread_mark_unread" }), fn() {
+              m.act(comma_app_state::AppAction::RouterThreads(if unread { comma_app_state::RtAct::MarkRead } else { comma_app_state::RtAct::MarkUnread }))
+            }, icon=ic("InboxMarkUnreadIcon"), key=if unread { "read" } else { "unread" }),
+          ]
+        }, label=msg("router_thread_more"), width=comma_ui::tw(44.0), side=view::Side::Bottom, along=view::Along::End, live=true)
+        let close = toolbar_icon_button(acts, "XIcon", fn() { msg("router_thread_close") }, fn() {
+          m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+        })
+        comma_ui::tooltip_node(f.layer, close, fn() { msg("router_thread_close") }, side=view::Side::Bottom, shortcut=["Esc"])
+      })
+    })
+    // --- Content ---
+    let sc = view::Scroll::new()
+    let highlight : signals::Signal[String] = signals::signal("")
+    let row_views : Map[String, view::View] = Map::new()
+    let body_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
+    let follow = signals::ref_new(true)
+    let reach_was = signals::ref_new(0.0)
+    let _ = pane.box(fn(body : view::View) -> Unit {
+      let _ = body.fill().min_height(view::Live::Is(Some(0.0)))
+      body_ref.v = Some(body)
+      body.reacts(fn() { sc.reach() }, fn(r : Double) {
+        // (opens at its latest reply with no motion; keeps its place as older replies load above; follows new replies
+        // while the reader is at the end)
+        if follow.v || reach_was.v - sc.at(body.tree) <= 24.0 {
+          sc.put(r)
+        } else {
+          sc.grew_above(r - reach_was.v)
+        }
+        reach_was.v = r
+      })
+      body.reacts(shown_root, fn(_r : String) {
+        follow.v = true
+      })
+      let _ = comma_ui::scroll_area_node(body, fn(s : view::View) {
+        let _ = s.min_height(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_lg)))
+        s.switch_by(fn() {
+          match m.rt.pane.get() {
+            Some(p) if p.root_id == shown_root() => if p.status == "error" || p.status == "not-found" { p.status } else if p.root is None && p.status == "loading" { "loading" } else { "ready" }
+            _ => "loading"
+          }
+        }, fn(col : view::View, st : String) -> Unit {
+          let _ = col.min_width(view::Live::Is(Some(0.0)))
+          if st != "ready" {
+            let _ = col.box(fn(p : view::View) -> Unit {
+              let _ = p.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_4xl, comma_tokens::space_xl, comma_tokens::space_4xl))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let key = if st == "not-found" { "router_thread_not_found" } else if st == "error" { "router_thread_load_failed" } else { "router_thread_loading" }
+              let _ = words_node(p, fn() { msg(key) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            })
+            return
+          }
+          let _ = col.gap(view::Live::Is(comma_tokens::space_lg)) // (`--comma-chat-message-gap: var(--spacing-lg)`)
+          col.switch_by(fn() {
+            match m.rt.pane.get() {
+              Some(p) => p.root
+              None => None
+            }
+          }, fn(r : view::View, root : Option[comma_app_state::Message]) -> Unit {
+            match root {
+              Some(x) => thread_row(r, m, x, true, fn() { false })
+              None => ()
+            }
+          })
+          // (the hairline with the reply count, clear of the root's tail)
+          col.show(fn() {
+            match m.rt.pane.get() {
+              Some(p) => p.replies.length() > 0 || (match p.bar { Some(b) => b.replies > 0; None => false })
+              None => false
+            }
+          }, fn(d : view::View) -> Unit {
+            let _ = d.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+            let _ = words_node(d, fn() {
+              let n = match m.rt.pane.get() {
+                Some(p) => {
+                  let held = p.replies.length()
+                  match p.bar { Some(b) => if b.replies > held { b.replies } else { held }; None => held }
+                }
+                None => 0
+              }
+              thread_replies_words(n)
+            }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+            let _ = d.box(fn(rule : view::View) -> Unit {
+              let _ = rule.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+            })
+          })
+          // (older replies: read as the reader nears the top, quietly)
+          col.show(fn() {
+            match m.rt.pane.get() {
+              Some(p) => p.has_older
+              None => false
+            }
+          }, fn(o : view::View) -> Unit {
+            let _ = o.lines_up(view::Live::Is(Some(view::Along::Middle)))
+            o.reacts(fn() { sc.at(o.tree) < 240.0 }, fn(near : Bool) -> Unit {
+              if near {
+                m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::LoadOlder))
+              }
+            })
+            let _ = words_node(o, fn() { msg("router_thread_loading") }, comma_tokens::type_scale_text_xs, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+          })
+          col.switch_by(fn() {
+            match m.rt.pane.get() {
+              Some(p) => p.replies
+              None => []
+            }
+          }, fn(list : view::View, replies : Array[comma_app_state::Message]) -> Unit {
+            let _ = list.gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0)))
+            for i, x in replies {
+              let last = i + 1 >= replies.length() || !rt_same_sender(x, replies[i + 1])
+              let id = x.id
+              thread_row(list, m, x, last, fn() { highlight.get() == id }, rows=row_views)
+            }
+          })
+          // (the reply the Router is writing now)
+          col.switch_by(fn() {
+            match m.rt.pane.get() {
+              Some(p) => p.streaming
+              None => None
+            }
+          }, fn(w : view::View, d : Option[comma_app_state::Message]) -> Unit {
+            match d {
+              Some(x) => thread_row(w, m, x, true, fn() { false })
+              None => ()
+            }
+          })
+        })
+      }, label=msg("router_thread_region"), scroll=sc)
+      body.reacts(fn() { sc.at(body.tree) }, fn(at : Double) {
+        follow.v = sc.reach() - at < 24.0
+      }, at_start=false)
+    })
+    // (a message a link named: scrolled to and marked for a moment)
+    pane.reacts(fn() {
+      match (opened_now(), m.rt.pane.get()) {
+        (Some(o), Some(p)) if o.message != "" && p.root_id == o.root => {
+          let mut held = false
+          for r in p.replies {
+            if r.id == o.message {
+              held = true
+            }
+          }
+          if held { (o.seq, o.message) } else { (o.seq, "") }
+        }
+        _ => (0, "")
+      }
+    }, fn(k : (Int, String)) -> Unit {
+      if k.1 != "" {
+        follow.v = false
+        highlight.set(k.1)
+        // (scrolled to it, at the middle of the thread: `scrollIntoView({ block: "center" })`)
+        let target = k.1
+        let _ = ui::after(pane, 0.0, fn() {
+          match (row_views.get(target), body_ref.v) {
+            (Some(row), Some(body)) if row.alive() => {
+              let (_, ry, _, rh) = row.rect()
+              let (_, by, _, bh) = body.rect()
+              sc.put(sc.at(body.tree) + (ry - by) - (bh - rh) / 2.0)
+            }
+            _ => ()
+          }
+        })
+        let at = k.1
+        let _ = ui::after(pane, comma_app_state::router_thread_highlight_ms, fn() {
+          if highlight.untracked() == at {
+            highlight.set("")
+          }
+        })
+      }
+    })
+    // --- Composer ---
+    // (one composer for each thread, made again as another shows: its words, long pastes and staged texts are that
+    // thread's own (`rt:<workspace>/<group>/<conversation>/<root>`), its draft the core's for it)
+    let _ = pane.box(fn(z : view::View) -> Unit {
+      // (`.comma-router-thread-composer`: `pt-md px-xl pb-xl`)
+      let _ = z.shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_xl)))
+      z.switch_by(shown_root, fn(slot : view::View, root : String) -> Unit {
+        if root == "" {
+          return
+        }
+        let thread = "rt:" + m.rt.target.untracked() + "/" + root
+        let draft_now = fn() -> String {
+          match m.rt.pane.untracked() {
+            Some(p) if p.root_id == root => p.draft
+            _ => ""
+          }
+        }
+        let field = ui::Field::new(text=draft_now())
+        let seeded = signals::ref_new(draft_now() != "" || (match m.rt.pane.untracked() { Some(p) => p.root_id == root; None => false }))
+        let _ = compact_composer(slot, field, fn(s : String) {
+          follow.v = true
+          touched()
+          m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send(s)))
+        }, placeholder=msg("router_thread_reply_placeholder"), model=m, thread~, keeps_draft=false, voice=false, attach=false, accepts=fn(s : String) {
+          signals::untracked(fn() { m.rt_open_root() == root && m.rt_can_send(s) })
+        }, pending=fn() { m.rt_sending() })
+        // (its draft as the core reads it, the first time, and a refused send's words back into an empty composer: put
+        // through the composer's own way in, its words and tokens one)
+        slot.reacts(fn() {
+          match m.rt.pane.get() {
+            Some(p) if p.root_id == root => Some(p.draft)
+            _ => None
+          }
+        }, fn(d : Option[String]) -> Unit {
+          match d {
+            Some(words) => {
+              if !seeded.v {
+                seeded.v = true
+                if words != "" && field.text() == "" {
+                  m.rt_fill(thread, words)
+                }
+              } else if words != "" && field.text() == "" {
+                m.rt_fill(thread, words)
+              }
+            }
+            None => ()
+          }
+        })
+        slot.reacts(fn() { field.text() }, fn(words : String) -> Unit {
+          if seeded.v && words != draft_now() {
+            m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::SetDraft(words)))
+          }
+        }, at_start=false)
+        // (Escape in the composer: out of it first, so M and K step again; the next Escape closes the thread)
+        let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
+          if k.code == ui::key_escape && k.mods == 0 && field.focused() && !field.composing() {
+            field.let_go()
+            true
+          } else {
+            false
+          }
+        })
+        // (how the thread opened: replying puts the keyboard in its composer, browsing leaves it on the thread; R too)
+        slot.reacts(fn() {
+          match opened_now() {
+            Some(o) if o.root == root => (o.seq, o.intent == comma_app_state::ThreadIntent::ThreadReply)
+            _ => (0, false)
+          }
+        }, fn(k : (Int, Bool)) -> Unit {
+          if k.0 > 0 {
+            if k.1 { field.focus() } else { let _ = pane.tree.focus_to(Some(pane.id()), visible=false) }
+          }
+        })
+        slot.reacts(fn() { m.rt.compose.get() }, fn(_n : Int) -> Unit { field.focus() }, at_start=false)
+      })
+    })
+  })
+}
+
+///|
+/// The width Home's Router thread is drawn at (HomeFirstPrinciples.tsx `threadWidth`, HomeThreadResizeHandle.tsx's
+/// preview): the reader's on this device (`AppModel::home_thread_width`) or, while a drag on its edge is under way, the
+/// one value it previews (`preview`, never written to the prefs before the drag is let go). The rail and the drawer
+/// share it, each drawn within the room it has in that frame: the rail beside the chat's 393 floor and what Greeting's
+/// column takes there (`greet_taken`, its track as it folds: 0 out of the layout), the drawer leaving `4xl` of the chat
+/// beside it. A drag's and the keys' bounds read Greeting at rest (`greet`: its preferred width, None while it is out
+/// of the layout).
+pub struct HomeThreadSize {
+  model : comma_app_state::AppModel
+  route : () -> Double
+  greet : () -> Option[Double]
+  greet_taken : (view::View) -> Double
+  preview : signals::Signal[Option[Double]]
+}
+
+///|
+/// Home's thread size over `route` (the route's width) and Greeting's column (`greet` at rest, `greet_taken` as
+/// drawn), no drag under way.
+pub fn HomeThreadSize::new(model : comma_app_state::AppModel, route : () -> Double, greet : () -> Option[Double], greet_taken : (view::View) -> Double) -> HomeThreadSize {
+  HomeThreadSize::{ model, route, greet, greet_taken, preview: signals::signal(None) }
+}
+
+///|
+/// The least and the most a drag or the keys may give the rail (`drawer` false) or the drawer, as the route is now
+/// (HomeThreadResizeHandle.tsx `boundsOf`).
+pub fn HomeThreadSize::bounds(self : HomeThreadSize, drawer : Bool) -> (Double, Double) {
+  if drawer {
+    let hi = comma_app_state::home_thread_drawer_max_width((self.route)())
+    (if hi < comma_app_state::home_thread_sidebar_min_width { hi } else { comma_app_state::home_thread_sidebar_min_width }, hi)
+  } else {
+    (comma_app_state::home_thread_sidebar_min_width, comma_app_state::home_thread_dock_max_width((self.route)(), (self.greet)()))
+  }
+}
+
+///|
+/// The width the rail (`drawer` false) or the drawer is drawn at in `v`'s frame: a drag's preview, else the reader's
+/// width, always within the room it has then (a route narrowing under a held drag, Greeting folding away): the rail
+/// keeping the chat's 393 and Greeting's track as `v` draws it (`v` none: Greeting at rest), the drawer
+/// `min(width, 100% - 4xl)`.
+pub fn HomeThreadSize::drawn(self : HomeThreadSize, drawer : Bool, v? : view::View) -> Double {
+  let raw = match self.preview.get() {
+    Some(w) => w
+    None => self.model.home_thread_width()
+  }
+  let route = (self.route)()
+  if drawer {
+    let cap = comma_app_state::home_thread_drawer_drawn_max(route)
+    if raw < cap { raw } else { cap }
+  } else {
+    let room = match v {
+      Some(view) => comma_app_state::clamp_home_thread_width((route - comma_app_state::home_content_min_width - comma_app_state::home_layout_gutter - (self.greet_taken)(view)).floor(), comma_app_state::home_thread_sidebar_max_width)
+      None => comma_app_state::home_thread_dock_max_width(route, (self.greet)())
+    }
+    comma_app_state::clamp_home_thread_width(raw, room)
+  }
+}
+
+///|
+/// Home's thread sidebar beside its Router chat (HomeFirstPrinciples.tsx's trailing rail `comma-home-thread-panel`,
+/// `router-threads.css`): while a thread shows (open, or leaving), at the reader's width (`size`, 380 at first) along
+/// the route's trailing edge, full height, its seam a hairline with a light shadow falling over the chat; it slides in
+/// and out whole on the rail's fold spring (`progress`: 0 out, 1 in). Where the route cannot hold it beside the chat's
+/// floor it is a drawer over the chat instead (`.comma-home-thread-drawer`: `min(width, 100% - 4xl)`, in over
+/// dialog-enter on the drawer's curve, out faster over dialog-exit, taking no press the frame it starts to leave). The
+/// open rail and the open drawer resize from their leading edge (`home_thread_resize_handle`); a leaving one offers no
+/// edge.
+pub fn home_thread_rail(parent : view::View, f : Frame, progress : (view::View) -> Double, drawer_progress : (view::View) -> Double, drawer : () -> Bool, size : HomeThreadSize, active : () -> Bool) -> Unit {
+  let m = f.model
+  let open = fn() { m.rt.open.get() != None }
+  parent.show(fn() { m.rt_enabled() && m.rt_shown() != None }, at_once=true, fn(slot : view::View) -> Unit {
+    let width = fn() { size.drawn(drawer(), v=slot) }
+    let shown = fn() -> Double { if drawer() { drawer_progress(slot) } else { progress(slot) } }
+    let _ = slot
+    .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+    .width(view::Live::By(fn() { Some(width()) }))
+    .clips(view::Live::Is(true))
+    // (takes presses from the frame it starts to open, lets them through from the frame it starts to leave)
+    .points(view::Live::By(open))
+    .offset(view::Live::By(fn() { (width() * (1.0 - shown()), 0.0) }))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("router_thread_region")))))
+    // (the seam: a hairline, and a light shadow falling left over the chat (`--comma-thread-dock-shadow`, the drawer's
+    // `--comma-thread-drawer-shadow`))
+    comma_ui::face(slot, fn() { 0.0 }, fn() { comma_ui::colors().main_panel_bg }, shadow=fn() {
+      let dark = comma_ui::is_dark()
+      let (y, blur, spread, a) = if drawer() { (12.0, 12.0, -4.0, if dark { 0.34 } else { 0.08 }) } else { (8.0, 8.0, -2.0, if dark { 0.24 } else { 0.05 }) }
+      let _ = y
+      [comma_tokens::ShadowLayer::{ x: if drawer() { -4.0 } else { -2.0 }, y: 0.0, blur, spread, color: if dark { comma_ui::alpha(0x000000FFL, a) } else { comma_ui::alpha(0x101828FFL, a) } }]
+    })
+    let _ = slot.box(fn(seam : view::View) -> Unit {
+      let _ = seam.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    // (a floating surface shows its ground before its words (`ground_share`, `words_share`): the drawer's words come in
+    // once its ground is there)
+    router_thread_pane(slot, f, active)
+    // (the drawer's own leading edge, only while it is open: `HomeThreadDrawer`'s `edge="inside"`)
+    slot.show(fn() { open() && drawer() }, at_once=true, fn(edge : view::View) -> Unit {
+      home_thread_resize_handle(edge, f, size, true, fn(_v : view::View) { 0.0 })
+    })
+  })
+  // (the docked rail's seam, only while the thread is docked and open: a closing or folding thread leaves no edge
+  // behind (`threadDocked`); it rides the rail's leading edge as it slides)
+  parent.show(fn() { m.rt_enabled() && open() && !m.folds.get().tasks }, at_once=true, fn(edge : view::View) -> Unit {
+    home_thread_resize_handle(edge, f, size, false, fn(v : view::View) { size.drawn(false, v~) * progress(v) })
+  })
+}
+
+// (HomeThreadResizeHandle.tsx: a press moves this far before it is a drag (HomeRailHandle, railResize), and the keys'
+// steps (`KEY_STEP`, with Shift `KEY_STEP_LARGE`))
+let home_thread_drag_threshold : Double = 3.0
+
+let home_thread_key_step : Double = comma_tokens::space_xl
+
+let home_thread_key_step_large : Double = comma_tokens::space_xl * 3.0
+
+///|
+/// The Router thread's resize edge on Home (HomeThreadResizeHandle.tsx): on the docked rail's seam (`drawer` false, a
+/// child of the route centred on the rail's leading edge, `inset` from the route's trailing edge: `w-xl`), or along
+/// the drawer's own leading edge (`w-lg`). Invisible at rest; its 1px line shows on hover, focus and while dragged
+/// (feedback-in, out over feedback-out), its hint by the pointer after 300 ms (none while dragged). A drag past 3px
+/// widens the thread as the pointer goes left, bounded as the route is at each move; at a bound what it goes from
+/// follows the pointer, so turning back answers at once. It previews in `size.preview` alone and is kept once, as it is
+/// let go (or the window loses focus); Escape, the host calling it off, or the edge going (the thread closing or moving
+/// between the rail and the drawer) put the width back and keep nothing. A double press, Enter or Space restore 380;
+/// ← and → step 16 (48 with Shift), Home and End go to the bounds. Read out as a separator.
+pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSize, drawer : Bool, inset : (view::View) -> Double) -> Unit {
+  let m = f.model
+  let bounds = fn() { size.bounds(drawer) }
+  let within = fn(w : Double) -> Double {
+    let (lo, hi) = bounds()
+    if w < lo { lo } else if w > hi { hi } else { w }
+  }
+  let keep = fn(w : Double) {
+    if w != m.home_thread_width() {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_thread_width_pref, "\{w.round().to_int()}"))))
+    }
+  }
+  // (where the drag goes from: the width and the pointer's x; whether a press is held on it, and whether it moved)
+  let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  let holding : signals::Ref[Bool] = signals::ref_new(false)
+  let moved : signals::Ref[Bool] = signals::ref_new(false)
+  // (the drag ended: `keep`, its last preview kept as the reader's width, once; else the width put back. The preview
+  // is let go in the same change that keeps it, so the release shows no step)
+  let stop = fn(keep_it : Bool) {
+    if !holding.v {
+      return
+    }
+    holding.v = false
+    let last = size.preview.untracked()
+    if keep_it && moved.v {
+      match last {
+        Some(w) => keep(w)
+        None => ()
+      }
+    }
+    moved.v = false
+    if last != None {
+      size.preview.set(None)
+    }
+  }
+  let line_at = if drawer { 0.0 } else { comma_tokens::space_xl * 0.5 }
+  let _ = h
+  .over(view::Live::Is(true), edges=(if drawer { Some(0.0) } else { None }, Some(0.0), if drawer { None } else { Some(0.0) }, Some(0.0)))
+  .width(view::Live::Is(Some(if drawer { comma_tokens::space_lg } else { comma_tokens::space_xl })))
+  .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+  .focusable(view::Live::Is(true))
+  .says(view::Live::By(fn() {
+    let (lo, hi) = bounds()
+    let now = within(size.drawn(drawer, v=h))
+    Some(view::said(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize"), value="\{now.round().to_int()}", range=(lo, now, hi)))
+  }))
+  if !drawer {
+    // (centred on the rail's leading edge as it slides)
+    let _ = h.offset(view::Live::By(fn() { (comma_tokens::space_xl * 0.5 - inset(h), 0.0) }))
+  }
+  let _ = h.on_drag(fn(d : view::Drag) {
+    match d.kind {
+      view::DragIs::Down => {
+        // (from the width the thread shows, which the route may hold below the reader's)
+        from.v = (within(size.drawn(drawer, v=h)), d.wx)
+        holding.v = true
+        moved.v = false
+        // (pressed, it takes the keys as a pressed button does: Escape calls the drag off from here)
+        let _ = h.tree.focus_to(Some(h.id()), visible=false)
+      }
+      view::DragIs::Moved =>
+        if holding.v {
+          let (w0, x0) = from.v
+          // (the thread grows toward the chat: a drag to the left widens it)
+          let want = w0 + (x0 - d.wx)
+          if moved.v || (x0 - d.wx).abs() >= home_thread_drag_threshold {
+            moved.v = true
+            let (lo, hi) = bounds()
+            let r = want.round()
+            let next = if r < lo { lo } else if r > hi { hi } else { r }
+            if want > hi || want < lo {
+              from.v = (next, d.wx)
+            }
+            if size.preview.untracked() != Some(next) {
+              size.preview.set(Some(next))
+            }
+          }
+        }
+      // (let go: what the moves previewed is kept, the release itself moving nothing (`pointerup`))
+      view::DragIs::Up =>
+        if moved.v {
+          h.twice_forgot()
+          stop(true)
+        } else {
+          let held = holding.v
+          stop(false)
+          // (a double press: back to the default)
+          if held && h.twice(d) {
+            keep(comma_app_state::home_thread_sidebar_width)
+          }
+        }
+      view::DragIs::Off => stop(false)
+    }
+  })
+  // (the edge going under a drag (the thread closed, or folded into the drawer): the drag ends where it was begun)
+  let _ = h.on_leaving(fn() { stop(false) })
+  // (the window losing focus under a drag: kept as it is, as a release)
+  h.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if !front {
+      stop(true)
+    }
+  }, at_start=false)
+  // (its keys before the window's (Enter, Escape): it holds the focus from its press on, so Escape under a drag calls
+  // it off, the width as it was)
+  let _ = h.on_focused_key_first(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_escape {
+      if holding.v {
+        stop(false)
+        return true
+      }
+      return false
+    }
+    // (under a drag only Escape is its: the keys never write a width mid-drag)
+    if holding.v {
+      return false
+    }
+    if k.mods != 0 && k.mods != ui::mod_shift_key {
+      return false
+    }
+    let step = if k.mods == ui::mod_shift_key { home_thread_key_step_large } else { home_thread_key_step }
+    let (lo, hi) = bounds()
+    let now = within(m.home_thread_width())
+    if k.code == ui::key_code_enter || k.code == 32 || k.code == ui::key_space {
+      keep(comma_app_state::home_thread_sidebar_width)
+      return true
+    }
+    let want = if k.code == ui::key_code_left {
+      now + step
+    } else if k.code == ui::key_code_right {
+      now - step
+    } else if k.code == ui::key_code_home {
+      lo
+    } else if k.code == ui::key_code_end {
+      hi
+    } else {
+      return false
+    }
+    keep(within(want))
+    true
+  })
+  // (its line: `opacity` over feedback-in as it shows, feedback-out as it goes, CSS's `ease`)
+  let lit = fn() { h.pointed() || h.focus_shown() || size.preview.get() != None }
+  let seen = comma_ui::Eased::new(if signals::untracked(lit) { 1.0 } else { 0.0 })
+  h.reacts(lit, fn(on : Bool) -> Unit {
+    seen.go(h, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_feedback_in } else { comma_tokens::ms_feedback_out }, comma_ui::css_ease)
+  }, at_start=false)
+  let _ = h.box(fn(line : view::View) -> Unit {
+    let _ = line
+    .over(view::Live::Is(true), edges=(Some(line_at - (if drawer { 0.0 } else { 0.5 })), Some(0.0), None, Some(0.0)))
+    .width(view::Live::Is(Some(1.0)))
+    .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() { seen.shown(h) }))
+    comma_ui::edge_hairline(line)
+  })
+  comma_ui::pointer_tip_node(f.layer, h, fn() { msg("shell_sidebar_drag_to_resize") })
+}

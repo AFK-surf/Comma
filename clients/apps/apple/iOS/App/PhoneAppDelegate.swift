@@ -28,7 +28,8 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     private(set) var sceneActive = UIApplication.shared.applicationState == .active
     var badgeWorker: Task<Void, Never>?
     var badgeRevision = 0
-    var acknowledgedMessageID: String?
+    /// The last Router read the server confirmed: the reply shown, under the scope it was read in.
+    var acknowledgedRouterRead: RouterReadMark?
     var badgeRetry: Task<Void, Never>?
     var badgeRetryCount = 0
     let setBadge: @MainActor (Int) async -> Void
@@ -288,4 +289,11 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     func background() { sceneActive = false; badgeRevision += 1; store?.suspend() }
 
     func applicationDidEnterBackground(_ application: UIApplication) { background() }
+}
+
+/// A Router read: the reply shown and the scope it was read in. Showing thread replies in the main chat reads the
+/// same reply again under `all`, which also reads the thread replies before it that `main` left unread.
+struct RouterReadMark: Equatable {
+    let messageID: String
+    let scope: ChatThreadScope
 }

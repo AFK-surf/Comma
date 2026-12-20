@@ -7716,3 +7716,373 @@ describe("normalizeThreadSummary and sameThreadSummary task context", () => {
     });
   });
 });
+
+function threadSummaryFixture(
+  rootId: string,
+  replyId: string,
+  seq: number,
+  muted: boolean
+) {
+  return {
+    root_message_id: rootId,
+    root_seq: 1,
+    reply_count: seq - 1,
+    last_reply_seq: seq,
+    last_reply_message_id: replyId,
+    last_reply_at: 1_700_000_000 + seq,
+    participants: [],
+    has_pending_card: false,
+    unread: true,
+    muted,
+    read_seq: 1,
+  };
+}
+
+describe("ConversationChannel SSE thread notifications and concurrent drafts", () => {
+  it("suppresses notice on muted SSE thread replies across summary, patch cache, and thread_muted while preserving callback payload", () => {
+    const api = createConversationApi();
+    const appended: Array<Array<{ id: string; hasNotice: boolean }>> = [];
+    const channel = createChannel(api, {
+      onCanonicalMessagesAppended: ({ messages }) => {
+        appended.push(
+          messages.map((m) => ({
+            id: m.messageId,
+            hasNotice: Boolean(m.notice?.preview),
+          }))
+        );
+      },
+    });
+
+    channel.start();
+    api.emit(
+      0,
+      {
+        type: "snapshot",
+        messages: [message("root_1", "user", "Root question", undefined, { seq: 1 })],
+      } as CommaConversationEvent,
+      "snapshot"
+    );
+
+    // 1) SSE with thread_summary.muted === true -> callback fires, notice stripped.
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("reply_muted_summary", "assistant", "Muted reply", undefined, {
+          seq: 2,
+          thread_root_message_id: "root_1",
+        }),
+        thread_summary: threadSummaryFixture("root_1", "reply_muted_summary", 2, true),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(appended).toEqual([[{ id: "reply_muted_summary", hasNotice: false }]]);
+
+    // 2) SSE without thread_summary -> falls back to mutedThreadRoots cache (still muted).
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("reply_muted_cached", "assistant", "Cached muted", undefined, {
+          seq: 3,
+          thread_root_message_id: "root_1",
+        }),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(appended).toEqual([
+      [{ id: "reply_muted_summary", hasNotice: false }],
+      [{ id: "reply_muted_cached", hasNotice: false }],
+    ]);
+
+    // 3) Off-window root muted via applyThreadSummaryPatch before findIndex -> suppresses SSE without thread_summary.
+    channel.applyThreadSummaryPatch("root_offwindow", { muted: true });
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message(
+          "reply_offwindow_patched",
+          "assistant",
+          "Off-window muted",
+          undefined,
+          {
+            seq: 4,
+            thread_root_message_id: "root_offwindow",
+          }
+        ),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(appended.at(-1)).toEqual([
+      { id: "reply_offwindow_patched", hasNotice: false },
+    ]);
+
+    // 4) SSE with raw message thread_muted: true (no thread_summary, no prior patch) -> notice stripped.
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message(
+          "reply_thread_muted_flag",
+          "assistant",
+          "Flag muted",
+          undefined,
+          {
+            seq: 5,
+            thread_root_message_id: "root_flag",
+            thread_muted: true,
+          }
+        ),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(appended.at(-1)).toEqual([
+      { id: "reply_thread_muted_flag", hasNotice: false },
+    ]);
+
+    // 5) Unmuted SSE thread reply -> keeps notice.
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("reply_unmuted", "assistant", "Unmuted reply", undefined, {
+          seq: 6,
+          thread_root_message_id: "root_1",
+        }),
+        thread_summary: threadSummaryFixture("root_1", "reply_unmuted", 6, false),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(appended.at(-1)).toEqual([{ id: "reply_unmuted", hasNotice: true }]);
+    channel.stop();
+  });
+
+  it("suppresses notice on reconnect snapshot muted thread replies (in-window, off-window patch, thread_muted) while keeping unmuted notices", () => {
+    const api = createConversationApi();
+    const appended: Array<Array<{ id: string; hasNotice: boolean }>> = [];
+    const channel = createChannel(api, {
+      onCanonicalMessagesAppended: ({ messages }) => {
+        appended.push(
+          messages.map((m) => ({
+            id: m.messageId,
+            hasNotice: Boolean(m.notice?.preview),
+          }))
+        );
+      },
+    });
+
+    channel.start();
+    // Initial snapshot establishes baseline.
+    api.emit(
+      0,
+      {
+        type: "snapshot",
+        messages: [
+          message("root_in_window", "user", "In-window root", undefined, {
+            seq: 1,
+            thread_summary: threadSummaryFixture(
+              "root_in_window",
+              "root_in_window",
+              1,
+              true
+            ),
+          }),
+          message("root_unmuted", "user", "Unmuted root", undefined, {
+            seq: 2,
+            thread_summary: threadSummaryFixture(
+              "root_unmuted",
+              "root_unmuted",
+              2,
+              false
+            ),
+          }),
+        ],
+      } as CommaConversationEvent,
+      "snapshot"
+    );
+    expect(appended).toEqual([]);
+
+    // Patch an off-window root as muted before reconnect snapshot arrives.
+    channel.applyThreadSummaryPatch("root_offwindow_snap", { muted: true });
+
+    // Reconnect snapshot delivers 4 new replies: 3 muted via different paths + 1 unmuted.
+    api.emit(
+      0,
+      {
+        type: "snapshot",
+        messages: [
+          message("root_in_window", "user", "In-window root", undefined, {
+            seq: 1,
+            thread_summary: threadSummaryFixture(
+              "root_in_window",
+              "snap_muted_in_window",
+              3,
+              true
+            ),
+          }),
+          message("root_unmuted", "user", "Unmuted root", undefined, {
+            seq: 2,
+            thread_summary: threadSummaryFixture(
+              "root_unmuted",
+              "snap_unmuted",
+              6,
+              false
+            ),
+          }),
+          message("snap_muted_in_window", "assistant", "Muted in-window", undefined, {
+            seq: 3,
+            thread_root_message_id: "root_in_window",
+          }),
+          message(
+            "snap_muted_offwindow_patch",
+            "assistant",
+            "Muted off-window patch",
+            undefined,
+            {
+              seq: 4,
+              thread_root_message_id: "root_offwindow_snap",
+            }
+          ),
+          message("snap_muted_raw_flag", "assistant", "Muted raw flag", undefined, {
+            seq: 5,
+            thread_root_message_id: "root_raw_flag",
+            thread_muted: true,
+          }),
+          message("snap_unmuted", "assistant", "Unmuted snapshot reply", undefined, {
+            seq: 6,
+            thread_root_message_id: "root_unmuted",
+          }),
+        ],
+      } as CommaConversationEvent,
+      "snapshot"
+    );
+
+    expect(appended).toEqual([
+      [
+        { id: "snap_muted_in_window", hasNotice: false },
+        { id: "snap_muted_offwindow_patch", hasNotice: false },
+        { id: "snap_muted_raw_flag", hasNotice: false },
+        { id: "snap_unmuted", hasNotice: true },
+      ],
+    ]);
+    channel.stop();
+  });
+
+  it("guards concurrent streaming drafts symmetrically across threads and main timeline while allowing sourceMessageIds fallback", () => {
+    const api = createConversationApi();
+    const channel = createChannel(api);
+
+    channel.start();
+    api.emit(
+      0,
+      {
+        type: "snapshot",
+        messages: [
+          message("root_a", "user", "Question A", undefined, { seq: 1 }),
+          message("root_b", "user", "Question B", undefined, { seq: 2 }),
+        ],
+      } as CommaConversationEvent,
+      "snapshot"
+    );
+
+    // 1) Thread A draft is not cleared by Thread B reply or main timeline reply.
+    api.emit(
+      0,
+      draftEvent("message_draft_started", {
+        draft_id: "draft_a",
+        source_message_ids: ["root_a"],
+        thread_root_message_id: "root_a",
+        text: "Drafting A...",
+      }),
+      "message_draft_started"
+    );
+    expect(channel.getSnapshot().assistantDraft?.draftId).toBe("draft_a");
+
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("reply_b", "assistant", "Answer B", undefined, {
+          seq: 3,
+          thread_root_message_id: "root_b",
+        }),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(channel.getSnapshot().assistantDraft?.draftId).toBe("draft_a");
+
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("main_msg", "assistant", "Main broadcast", undefined, {
+          seq: 4,
+        }),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(channel.getSnapshot().assistantDraft?.draftId).toBe("draft_a");
+
+    // Matching Thread A reply retires Draft A.
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("reply_a", "assistant", "Answer A", undefined, {
+          seq: 5,
+          thread_root_message_id: "root_a",
+        }),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(channel.getSnapshot().assistantDraft).toBeUndefined();
+
+    // 2) Main timeline draft (no threadRootMessageId) is not cleared by an unrelated Thread B reply.
+    api.emit(
+      0,
+      draftEvent("message_draft_started", {
+        draft_id: "draft_main",
+        source_message_ids: ["main_q"],
+        text: "Drafting main...",
+      }),
+      "message_draft_started"
+    );
+    expect(channel.getSnapshot().assistantDraft?.draftId).toBe("draft_main");
+
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message("reply_b_2", "assistant", "Another B reply", undefined, {
+          seq: 6,
+          thread_root_message_id: "root_b",
+        }),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(channel.getSnapshot().assistantDraft?.draftId).toBe("draft_main");
+
+    // 3) Fallback: a thread reply whose reply_to_message_id is in draft's sourceMessageIds retires the draft.
+    api.emit(
+      0,
+      {
+        type: "message",
+        message: message(
+          "reply_main_fallback",
+          "assistant",
+          "Fallback answer",
+          undefined,
+          {
+            seq: 7,
+            thread_root_message_id: "main_q",
+            reply_to_message_id: "main_q",
+          }
+        ),
+      } as CommaConversationEvent,
+      "message"
+    );
+    expect(channel.getSnapshot().assistantDraft).toBeUndefined();
+    channel.stop();
+  });
+});

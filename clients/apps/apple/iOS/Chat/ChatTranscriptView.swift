@@ -223,6 +223,12 @@ struct ChatTranscriptView: View {
             }
             // The keyboard follows a finger dragged down into it, as in Messages, and goes down when let go there.
             .scrollDismissesKeyboard(.interactively)
+            // A thread's Show in Chat: its root message, in place and highlighted.
+            .onChange(of: pane.isTask ? nil : store.router.contextRequest?.revision) { _, revision in
+                guard revision != nil, pane === store.router.pane, let id = store.router.contextRequest?.id,
+                      let row = rows.first(where: { $0.message?.id == id }) else { return }
+                reveal(row.id, proxy: proxy)
+            }
             .onChange(of: images.returnMessageID) { _, messageID in
                 guard let messageID, let row = rows.first(where: { $0.message?.id == messageID }) else { return }
                 // Paging in the viewer brings its return thumbnail into the mounted window underneath it.

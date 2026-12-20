@@ -1,8 +1,13 @@
+import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { settle } from "@comma/core-kernel/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { WebSocket } from "ws";
 import type { QuickCuaCommand } from "../../quick-chat-host/messages";
+import { LiveControlClient } from "../live-control-client";
+import { ManualMainClock } from "../test-clock";
 import type { QuickChatCua } from "../quick-chat";
 import { QuickCuaRouter, SkydiveClient } from "../skydive-client";
 import {
@@ -16,8 +21,13 @@ import {
 } from "../skydive-host";
 import {
   SkydiveOverlayWindow,
+  skydivePillLimit,
   type SkydiveOverlayWindowLike,
 } from "../skydive-overlay-win";
+
+vi.mock("electron-log/main", () => ({
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
 
 function makeFakeChild() {
   const written: Record<string, unknown>[] = [];
@@ -54,6 +64,10 @@ function makeFakeChild() {
     },
     get killed() {
       return killed;
+    },
+    emitBytes(msg: Record<string, unknown>) {
+      for (const byte of Buffer.from(JSON.stringify(msg) + "\n"))
+        for (const listener of stdoutListeners) listener(Buffer.from([byte]));
     },
     emitStdout(msg: Record<string, unknown>) {
       const line = `${JSON.stringify(msg)}\n`;
@@ -220,6 +234,8 @@ describe("SkydiveHost", () => {
     expect(pending.status).toBe("pending");
     expect(fake.written[0]?.type).toBe("configure");
     expect(fake.written[1]?.type).toBe("auth_login");
+    host.control("pause", "");
+    expect(fake.written.at(-1)).toEqual({ type: "pause" });
 
     fake.emitStdout({ type: "open_url", url: "https://auth.openai.com/authorize?x=1" });
     fake.emitStdout({ type: "open_url", url: "javascript:alert(1)" });
@@ -285,6 +301,15 @@ describe("SkydiveHost", () => {
       path: "/tmp/auth.json",
     });
 
+    await host.logout();
+    fake.emitStdout({
+      type: "auth_tokens",
+      access_token: "late",
+      refresh_token: "expired",
+    });
+    fake.emitStdout({ type: "auth_state", status: "signed_in", auth_gen: 0 });
+    expect((await host.authState()).status).toBe("signed_out");
+    expect(saved).toHaveLength(1);
     host.close();
     expect(fake.ended).toBe(true);
   });
@@ -434,21 +459,634 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     );
   });
 
+  it.each([false, true])(
+    "stops a running LiveControl command on switch (dismiss first: %s)",
+    async (dismissFirst) => {
+      const clock = new ManualMainClock();
+      const sent: unknown[] = [];
+      const socket = Object.assign(new EventEmitter(), {
+        readyState: 1 as const,
+        send: (data: string) => sent.push(JSON.parse(data)),
+        close: vi.fn(),
+      });
+      const call = vi.fn(async () => ({
+        key: "example",
+        key_id: "key-1",
+        sessions_url: "wss://example.com/v1/agent-groups/wsp/voice/sessions",
+      }));
+      const commands: QuickCuaCommand[] = [];
+      const liveControl = new LiveControlClient({
+        clock,
+        call,
+        connect: () => socket as unknown as WebSocket,
+        workspace: () => "wsp",
+        deviceId: () => "device-1",
+        tell: (command) => commands.push(command),
+        audio: false,
+      });
+      let selected: "live_control" | "skydive" = "live_control";
+      const skydive = makeCua({});
+      const router = new QuickCuaRouter({
+        liveControl,
+        skydive,
+        engine: () => selected,
+      });
+      router.listen(1, "wsp");
+      await clock.advanceTo(clock.now());
+      socket.emit("open");
+      socket.emit(
+        "message",
+        JSON.stringify({ type: "session.started", session_id: "s1" }),
+        false
+      );
+      router.submit("c1", "Click Example", "wsp");
+      expect(sent.at(-1)).toMatchObject({ type: "user.command", command_id: "c1" });
+      expect(commands.at(-1)).toMatchObject({ epoch: 1, running: 1 });
+      if (dismissFirst) router.dismiss();
+      expect(socket.close).not.toHaveBeenCalled();
+      expect(sent.at(-1)).toMatchObject({ type: "user.command" });
+
+      selected = "skydive";
+      router.listen(2, "wsp");
+      expect(sent.at(-1)).toEqual({ type: "session.stop", reason: "user_stop" });
+      expect(socket.close).toHaveBeenCalledOnce();
+      expect(skydive.listen).toHaveBeenCalledWith(2, "wsp");
+
+      selected = "live_control";
+      router.listen(3, "wsp");
+      expect(commands.at(-1)).toMatchObject({ epoch: 3, running: 0 });
+      expect(call).toHaveBeenCalledOnce();
+      router.shutDown();
+    }
+  );
+
+  function listeningClient() {
+    const first = makeFakeChild();
+    const second = makeFakeChild();
+    const host = new SkydiveHost({
+      path: () => "/bin/SkydiveHost",
+      store: {
+        load: async () => ({
+          access_token: "example",
+          refresh_token: "",
+          account_id: "acct_1",
+          expires_at_ms: 0,
+          email: "lin@example.com",
+        }),
+        save: vi.fn(),
+        clear: async () => undefined,
+      },
+      openUrl: vi.fn(),
+      spawn: vi.fn(() => second.child).mockReturnValueOnce(first.child),
+      logger: { info: vi.fn(), warn: vi.fn() },
+    });
+    const commands: QuickCuaCommand[] = [];
+    const client = new SkydiveClient({
+      host,
+      tell: (command) => commands.push(command),
+      dryRun: () => false,
+      workspace: () => "wsp",
+    });
+    return { client, host, commands, first, second };
+  }
+  it("distinguishes rejected writes, accepted messages and lost receipts", async () => {
+    const { client, host, first, commands } = listeningClient();
+    const events: unknown[] = [];
+    host.onTextStatus((event) => events.push(event));
+    client.listen(1);
+    await settle();
+    first.emitStdout({ type: "snapshot", session_gen: 1, rev: 1, phase: "listening" });
+    vi.spyOn(first.child.stdin, "write").mockImplementationOnce(() => {
+      throw new Error("closed");
+    });
+    host.sendText("retry", "one");
+    expect(commands.at(-1)).toMatchObject({ draft: "retry" });
+    host.sendText("confirmed", "two");
+    first.emitStdout({
+      type: "text_status",
+      submission_id: "two",
+      session_gen: 1,
+      status: "accepted",
+    });
+    host.sendText("check", "three");
+    first.emitExit();
+    host.sendText("offline", "four");
+    expect(events).toMatchObject([
+      { status: "failed", text: "retry" },
+      { status: "accepted", submissionId: "two" },
+      { status: "unconfirmed", text: "check" },
+      { status: "failed", text: "offline" },
+    ]);
+    client.shutDown();
+    host.close();
+  });
+
+  it("discards late status and working frames after stop", async () => {
+    const { client, host, first, commands } = listeningClient();
+    const frames: SkydiveSnapshot[] = [];
+    host.onSnapshot((frame) => frames.push(frame));
+    client.listen(1);
+    await settle();
+    const frame = { type: "snapshot", session_gen: 1, rev: 1, phase: "working" };
+    first.emitStdout(frame);
+    host.sendText("old", "id");
+    await client.stop();
+    const n = commands.length;
+    first.emitStdout({ ...frame, rev: 2 });
+    first.emitStdout({
+      type: "text_status",
+      submission_id: "id",
+      session_gen: 1,
+      status: "failed",
+      text: "old",
+    });
+    first.emitExit();
+    expect(frames).toHaveLength(1);
+    expect(commands).toHaveLength(n);
+    client.shutDown();
+    host.close();
+  });
+
+  it.each(["stop", "logout", "follow-up"])(
+    "guards frames before the first snapshot after %s",
+    async (mode) => {
+      const { host, first } = listeningClient();
+      const frames: SkydiveSnapshot[] = [];
+      host.onSnapshot((s) => frames.push(s));
+      await host.start({ dryRun: true });
+      const restart = mode === "follow-up";
+      if (restart) {
+        first.emitStdout({ type: "snapshot", session_gen: 1, phase: "done", rev: 1 });
+        host.sendText("next");
+      }
+      if (mode === "logout") await host.logout();
+      else host.stop();
+      const gen = restart ? 2 : 1;
+      const late = { type: "snapshot", session_gen: gen, phase: "working", rev: 2 };
+      first.emitStdout(late);
+      await host.start({ dryRun: true });
+      first.emitStdout({ ...late, rev: 3 });
+      first.emitStdout({ ...late, phase: "idle", rev: 4 });
+      first.emitStdout({ ...late, session_gen: gen + 1, rev: 5 });
+      expect(
+        frames.filter((s) => s.phase === "working").map((s) => s.sessionGen)
+      ).toEqual([gen + 1]);
+      host.close();
+    }
+  );
+
+  it("keeps local failures and crashes before the first snapshot after reopening", async () => {
+    const { host, client, first, commands } = listeningClient();
+    client.listen(1);
+    await settle();
+    first.emitStdout({ type: "snapshot", session_gen: 1, phase: "working", rev: 1 });
+    await client.stop();
+    first.emitStdout({ type: "snapshot", session_gen: 1, phase: "idle", rev: 2 });
+    client.listen(2);
+    await settle();
+    vi.spyOn(first.child.stdin, "write").mockImplementationOnce(() => {
+      throw new Error("closed");
+    });
+    host.sendText("retry");
+    expect(commands.at(-1)).toMatchObject({ epoch: 2, draft: "retry" });
+    host.sendText("check");
+    first.emitExit();
+    expect(commands.at(-2)).toMatchObject({ epoch: 2, draft: "check" });
+    expect(commands.at(-1)).toMatchObject({
+      epoch: 2,
+      steps: expect.arrayContaining([{ text: "Skydive stopped.", state: "failed" }]),
+    });
+    client.shutDown();
+    host.close();
+  });
+
+  it("accepts the next generation after an online done reuses its channel", async () => {
+    const { host, first } = listeningClient();
+    const frames: SkydiveSnapshot[] = [];
+    host.onSnapshot((s) => frames.push(s));
+    await host.start({ dryRun: true });
+    const frame = { type: "snapshot", session_gen: 2, phase: "done", rev: 1 };
+    first.emitStdout(frame);
+    host.sendText("continue");
+    host.stop();
+    first.emitStdout({ ...frame, phase: "idle", rev: 2 });
+    await host.start({ dryRun: true });
+    first.emitStdout({ ...frame, phase: "working", session_gen: 3, rev: 3 });
+    expect(frames.map((s) => s.sessionGen)).toEqual([2, 3]);
+    host.close();
+  });
+
+  it("keeps receipts when a start reuses the active channel", async () => {
+    const { host, first } = listeningClient();
+    const events: unknown[] = [];
+    host.onTextStatus((e) => events.push(e));
+    await host.start({ dryRun: true });
+    first.emitStdout({ type: "snapshot", session_gen: 1, phase: "working", rev: 1 });
+    host.sendText("next", "id");
+    await host.start({ dryRun: true });
+    first.emitStdout({
+      type: "text_status",
+      session_gen: 1,
+      submission_id: "id",
+      status: "accepted",
+    });
+    first.emitExit();
+    expect(events).toMatchObject([{ submissionId: "id", status: "accepted" }]);
+    host.close();
+  });
+
+  it("waits for each stop acknowledgement across rapid restarts", async () => {
+    const { host, first } = listeningClient();
+    const frames: SkydiveSnapshot[] = [];
+    host.onSnapshot((s) => frames.push(s));
+    await host.start({ dryRun: true });
+    host.stop();
+    await host.start({ dryRun: true });
+    host.stop();
+    await host.start({ dryRun: true });
+    const idle = { type: "snapshot", phase: "idle", session_gen: 1, rev: 1 };
+    first.emitStdout(idle);
+    first.emitStdout({ ...idle, phase: "working", session_gen: 2, rev: 2 });
+    first.emitStdout({ ...idle, session_gen: 2, rev: 3 });
+    first.emitStdout({ ...idle, phase: "working", session_gen: 3, rev: 4 });
+    expect(frames.map((s) => s.sessionGen)).toEqual([3]);
+    host.close();
+  });
+
+  it("clears old submissions on explicit start", async () => {
+    const { host, first } = listeningClient();
+    const events: unknown[] = [];
+    host.onTextStatus((e) => events.push(e));
+    await host.start({ dryRun: true });
+    host.sendText("old");
+    first.emitStdout({ type: "snapshot", session_gen: 1, phase: "done", rev: 1 });
+    await host.start({ dryRun: true });
+    first.emitExit();
+    expect(events).toEqual([]);
+    host.close();
+  });
+
+  it("handles synchronous store exceptions", async () => {
+    const { host, load } = coldHost();
+    load.mockImplementationOnce(() => {
+      throw new Error("unavailable");
+    });
+    expect((await host.authState()).status).toBe("signed_out");
+    expect(await host.start({ dryRun: true })).toBe(true);
+    host.close();
+  });
+
+  function coldHost() {
+    const fake = makeFakeChild();
+    const gate = Promise.withResolvers<void>();
+    const spawn = vi.fn(() => fake.child);
+    const load = vi.fn(async () => {
+      await gate.promise;
+      return {
+        access_token: "example",
+        refresh_token: "",
+        account_id: "acct",
+        expires_at_ms: 0,
+        email: "lin@example.com",
+      };
+    });
+    const host = new SkydiveHost({
+      path: () => "/bin/SkydiveHost",
+      store: { load, save: vi.fn(), clear: async () => undefined },
+      openUrl: vi.fn(),
+      spawn,
+    });
+    return { host, gate, fake, spawn, load };
+  }
+
+  it("discards a cold read and start if logout wins", async () => {
+    const { host, gate, fake } = coldHost();
+    const auth = host.authState();
+    const start = host.start({ dryRun: true });
+    await host.logout();
+    gate.resolve();
+    expect(await start).toBe(false);
+    expect((await auth).status).toBe("signed_out");
+    expect(fake.written.map((frame) => frame.type)).toEqual(["configure"]);
+    host.close();
+  });
+
+  it("shares cold storage reads with concurrent starts", async () => {
+    const { host, gate, fake, spawn, load } = coldHost();
+    const a = host.authState();
+    const b = host.authState();
+    const start = host.start({ dryRun: true });
+    await settle();
+    gate.resolve();
+    await start;
+    expect(fake.written.map((frame) => frame.type)).toEqual([
+      "configure",
+      "auth_set",
+      "start",
+    ]);
+    expect(await a).toEqual(await b);
+    expect((await b).status).toBe("signed_in");
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    host.close();
+  });
+
+  it.each(["done", "error"])(
+    "reports helper exit after a follow-up restarts %s",
+    async (phase) => {
+      const { client, host, first } = listeningClient();
+      const frames: SkydiveSnapshot[] = [];
+      host.onSnapshot((frame) => frames.push(frame));
+      client.listen(1);
+      await settle();
+      first.emitStdout({ type: "snapshot", session_gen: 1, rev: 1, phase });
+      host.control("send_text", "next");
+      first.emitStdout({ type: "snapshot", session_gen: 2, rev: 2, phase: "working" });
+      first.emitExit();
+      expect(frames.at(-1)).toMatchObject({ sessionGen: 2, phase: "error" });
+      client.shutDown();
+      host.close();
+    }
+  );
+
+  it.each(["stop", "logout", "new generation"])(
+    "settles pending originals only on implicit rollover (%s)",
+    async (mode) => {
+      const { client, host, first, commands } = listeningClient();
+      client.listen(1);
+      await settle();
+      first.emitStdout({ type: "snapshot", session_gen: 1, rev: 1, phase: "working" });
+      host.sendText("stale");
+      if (mode === "stop") await client.stop();
+      else if (mode === "logout") await host.logout();
+      else
+        first.emitStdout({
+          type: "snapshot",
+          session_gen: 2,
+          rev: 1,
+          phase: "working",
+        });
+      if (mode === "new generation") {
+        expect(commands.at(-1)).toMatchObject({
+          drafts: ["stale"],
+          steps: [{ copyText: "stale" }],
+        });
+      }
+      const before = commands.length;
+      first.emitExit();
+      for (const command of commands.slice(before))
+        expect(command).not.toHaveProperty("draft");
+      client.shutDown();
+      host.close();
+    }
+  );
+
+  it("decodes split UTF-8 and recovers text before the first snapshot", async () => {
+    const { client, host, first, commands } = listeningClient();
+    client.listen(1);
+    await settle();
+    host.sendText("A", "early");
+    first.emitBytes({
+      type: "text_status",
+      session_gen: 1,
+      submission_id: "early",
+      status: "failed",
+      error: "失败🙂",
+    });
+    expect(commands.at(-1)).toMatchObject({
+      drafts: ["A"],
+      steps: [{ text: "失败🙂" }],
+    });
+    first.emitBytes({
+      type: "snapshot",
+      session_gen: 1,
+      rev: 1,
+      phase: "done",
+      online: true,
+    });
+    host.sendText("B", "late");
+    first.emitStdout({ type: "snapshot", session_gen: 2, rev: 1, phase: "working" });
+    expect(commands.at(-1)).toMatchObject({ drafts: ["A", "B"], draftNonce: 2 });
+    client.shutDown();
+    host.close();
+  });
+
+  it.each([false, true])("accepts a done follow-up with online=%s", async (online) => {
+    const { client, host, first } = listeningClient();
+    const events: { sessionGen: number; status: string }[] = [];
+    host.onTextStatus((e) => events.push(e));
+    client.listen(1);
+    await settle();
+    first.emitStdout({
+      type: "snapshot",
+      session_gen: 1,
+      rev: 1,
+      phase: "done",
+      online,
+    });
+    host.sendText("B", "late");
+    const session_gen = online ? 1 : 2;
+    first.emitStdout({ type: "snapshot", session_gen, rev: 2, phase: "working" });
+    first.emitStdout({
+      type: "text_status",
+      session_gen,
+      submission_id: "late",
+      status: "accepted",
+    });
+    expect(events.map((e) => e.status)).not.toContain("unconfirmed");
+    expect(events.at(-1)).toMatchObject({
+      sessionGen: session_gen,
+      status: "accepted",
+    });
+    client.shutDown();
+    host.close();
+  });
+
+  it("keeps distinct originals for failed and unconfirmed bubbles across generations", async () => {
+    const { client, host, first, commands } = listeningClient();
+    client.listen(1);
+    await settle();
+    first.emitStdout({ type: "snapshot", session_gen: 1, rev: 1, phase: "working" });
+    for (const text of ["A", "B"]) {
+      host.control("send_text", text);
+      first.emitStdout({
+        type: "text_status",
+        session_gen: 1,
+        submission_id: first.written.at(-1)?.submission_id,
+        status: text === "A" ? "failed" : "unconfirmed",
+      });
+    }
+    expect(commands.at(-1)).toMatchObject({
+      drafts: ["A", "B"],
+      steps: [{ copyText: "A" }, { copyText: "B" }],
+    });
+    first.emitStdout({ type: "snapshot", session_gen: 2, rev: 1, phase: "working" });
+    expect(commands.at(-1)).toMatchObject({ steps: [] });
+    expect(commands.at(-1)).not.toHaveProperty("drafts");
+    host.sendText("C", "next");
+    first.emitStdout({
+      type: "text_status",
+      session_gen: 2,
+      submission_id: "next",
+      status: "failed",
+    });
+    expect(commands.at(-1)).toMatchObject({ drafts: ["A", "B", "C"], draftNonce: 3 });
+    client.shutDown();
+    host.close();
+  });
+
+  it.each(["failed", "unconfirmed"])(
+    "restores %s follow-ups while working",
+    async (status) => {
+      const { client, host, first, commands } = listeningClient();
+      client.listen(1);
+      await settle();
+      first.emitStdout({ type: "snapshot", session_gen: 1, rev: 1, phase: "working" });
+      host.control("send_text", "next");
+      first.emitStdout({
+        type: "text_status",
+        session_gen: 1,
+        submission_id: first.written.at(-1)?.submission_id,
+        status,
+        text: "next",
+      });
+      expect(commands.at(-1)).toMatchObject({
+        draft: "next",
+        steps: [{ state: "failed" }],
+      });
+      client.shutDown();
+      host.close();
+    }
+  );
+
+  it("closes only when the current Skydive session returns to idle", async () => {
+    const { client, host, commands, first } = listeningClient();
+    client.listen(1);
+    await settle();
+    const live = { type: "snapshot", session_gen: 2, rev: 1, phase: "listening" };
+    first.emitStdout(live);
+    expect(commands.at(-1)).toMatchObject({ controls: { paused: false } });
+    first.emitStdout({ ...live, rev: 2, paused_by_user: true, activity: "Paused" });
+    expect(commands.at(-1)).toMatchObject({
+      controls: { paused: true },
+      steps: [],
+    });
+    const before = commands.length;
+    first.emitStdout({ ...live, session_gen: 1, rev: 3, phase: "idle" });
+    expect(commands).toHaveLength(before);
+    first.emitStdout({ ...live, rev: 3, phase: "idle" });
+    expect(commands.at(-1)).toEqual({ type: "cuaClose" });
+    first.emitStdout({ ...live, rev: 4 });
+    expect(commands).toHaveLength(before + 1);
+    client.shutDown();
+    host.close();
+  });
+
+  it.each(["stop", "cancel"] as const)(
+    "ignores late confirmation and idle snapshots after %s and reopen",
+    async (end) => {
+      const { client, host, commands, first } = listeningClient();
+      client.listen(1);
+      await settle();
+      const snapshot = { type: "snapshot", session_gen: 1, rev: 1, phase: "listening" };
+      first.emitStdout(snapshot);
+      expect(commands.at(-1)).toMatchObject({ epoch: 1, running: 0 });
+      await client[end]();
+      client.listen(2);
+      await settle();
+      const before = commands.length;
+      first.emitStdout({
+        ...snapshot,
+        rev: 2,
+        phase: "confirming",
+        agent_message: "old reply",
+        confirm_id: "old",
+        confirm_action: "Send",
+      });
+      first.emitStdout({ ...snapshot, rev: 3, phase: "idle" });
+      expect(commands).toHaveLength(before);
+      first.emitStdout({ ...snapshot, session_gen: 2, rev: 4, phase: "connecting" });
+      expect(commands).toHaveLength(before + 1);
+      expect(commands.at(-1)).toMatchObject({
+        epoch: 2,
+        running: 1,
+        speech: "",
+        confirm: null,
+      });
+      client.submit("c2", "Continue");
+      await settle();
+      first.emitStdout({
+        ...snapshot,
+        session_gen: 2,
+        rev: 5,
+        agent_message: "new reply",
+      });
+      expect(commands.at(-1)).toMatchObject({ epoch: 2, speech: "new reply" });
+      client.shutDown();
+      host.close();
+    }
+  );
+
+  it("accepts the first snapshot from a restarted helper after stop", async () => {
+    const { client, host, commands, first, second } = listeningClient();
+    const generations: number[] = [];
+    host.onSnapshot((s) => generations.push(s.sessionGen));
+    client.listen(1);
+    await settle();
+    const snapshot = { type: "snapshot", session_gen: 2, rev: 4, phase: "listening" };
+    first.emitStdout(snapshot);
+    await client.stop();
+    first.emitExit();
+    client.listen(2);
+    await settle();
+    second.emitStdout({ ...snapshot, session_gen: 1, rev: 1, agent_message: "new" });
+    expect(generations).toEqual([2, 3]);
+    expect(commands.at(-1)).toMatchObject({ epoch: 2, speech: "new" });
+    client.shutDown();
+    host.close();
+  });
+
+  it("counts the exit snapshot when the helper dies before its first frame", async () => {
+    const { client, host, commands, first, second } = listeningClient();
+    const generations: number[] = [];
+    host.onSnapshot((s) => generations.push(s.sessionGen));
+    client.listen(1);
+    await settle();
+    first.emitExit();
+    expect(generations).toEqual([1]);
+    await client.stop();
+    client.listen(2);
+    await settle();
+    second.emitStdout({
+      type: "snapshot",
+      session_gen: 1,
+      rev: 1,
+      phase: "listening",
+      agent_message: "restarted",
+    });
+    expect(generations).toEqual([1, 2]);
+    expect(commands.at(-1)).toMatchObject({ epoch: 2, speech: "restarted" });
+    client.shutDown();
+    host.close();
+  });
+
   it("routes listen calls to selected engine and keeps engine stable per listening", () => {
     let selected: "live_control" | "skydive" = "live_control";
     const liveListen = vi.fn();
-    const liveDismiss = vi.fn();
+    const liveStop = vi.fn(async () => undefined);
+    const skyStop = vi.fn(async () => undefined);
     const skyListen = vi.fn();
     const skyConfirm = vi.fn();
     const skyDismiss = vi.fn();
 
     const router = new QuickCuaRouter({
-      liveControl: makeCua({ listen: liveListen, dismiss: liveDismiss }),
+      liveControl: makeCua({ listen: liveListen, stop: liveStop }),
       skydive: makeCua({
         skydive: true,
         liveAudio: true,
         listen: skyListen,
         dismiss: skyDismiss,
+        stop: skyStop,
         confirmReply: skyConfirm,
       }),
       engine: () => selected,
@@ -456,11 +1094,12 @@ describe("SkydiveClient and QuickCuaRouter", () => {
 
     router.listen(1, "wsp");
     expect(liveListen).toHaveBeenCalledWith(1, "wsp");
+    skyStop.mockClear();
     selected = "skydive";
     expect(router.skydive).toBe(true);
     expect(router.liveAudio).toBe(true);
     router.listen(2, "wsp");
-    expect(liveDismiss).toHaveBeenCalledTimes(1);
+    expect(liveStop).toHaveBeenCalledTimes(1);
     expect(skyListen).toHaveBeenCalledWith(2, "wsp");
     router.confirmReply("cmd_1", false);
     expect(skyConfirm).toHaveBeenCalledWith("cmd_1", false);
@@ -470,12 +1109,34 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     expect(router.liveAudio).toBe(false);
     router.dismiss();
     router.listen(3, "wsp");
+    expect(skyStop).toHaveBeenCalledTimes(1);
     expect(skyDismiss).toHaveBeenCalledTimes(1);
     expect(liveListen).toHaveBeenLastCalledWith(3, "wsp");
   });
 });
 
 describe("SkydiveOverlayWindow", () => {
+  it("keeps the capsule inside the overlay margins up to 440 pixels", () => {
+    expect(skydivePillLimit(480)).toBe(440);
+    expect(skydivePillLimit(600)).toBe(440);
+    expect(skydivePillLimit(400)).toBe(360);
+  });
+
+  it("projects takeover and annotation controls independently of Dry Run", () => {
+    expect(
+      parseSkydiveSnapshot({
+        paused_by_user: true,
+        mic_on: true,
+        annotations_count: 2,
+        dry_run: false,
+      })
+    ).toMatchObject({
+      paused: true,
+      micOn: true,
+      annotationsCount: 2,
+      dryRun: false,
+    });
+  });
   it("pushes cuaStatus updates and handles comma-skydive:// navigation actions", () => {
     const scripts: string[] = [];
     const navHandlers: Array<(event: { preventDefault(): void }, url: string) => void> =
@@ -524,7 +1185,11 @@ describe("SkydiveOverlayWindow", () => {
         registered.delete(accel);
       }),
     };
+    const onControl = vi.fn();
+    const writeClipboard = vi.fn();
     const overlay = new SkydiveOverlayWindow({
+      writeClipboard,
+      onControl,
       onCancel,
       onDismiss,
       onConfirmReply,
@@ -571,11 +1236,39 @@ describe("SkydiveOverlayWindow", () => {
       type: "cuaStatus",
       epoch: 3,
       running: 1,
-      steps: [{ text: "Opening settings", state: "working" }],
+      steps: [
+        { text: "Opening settings", state: "working" },
+        {
+          text: "Could not open file",
+          state: "failed",
+          copyText: "Original follow-up",
+        },
+      ],
       speech: "Ready for review",
       level: 0.3,
       confirm: { id: "c1", action: "Click OK", remainingMs: 4000, totalMs: 5000 },
     });
+    for (const epoch of [2, 3]) {
+      navHandlers[0]?.(
+        { preventDefault },
+        `comma-skydive://action?type=control&epoch=${epoch}&action=send_text&value=a%2Bb`
+      );
+    }
+    expect(onControl).toHaveBeenCalledExactlyOnceWith("send_text", "a+b");
+    navHandlers[0]?.(
+      { preventDefault },
+      "comma-skydive://action?type=control&epoch=3&action=resume"
+    );
+    expect(onControl).toHaveBeenLastCalledWith("resume", "");
+    for (const query of [
+      "epoch=2&index=1",
+      "epoch=3&index=0",
+      "epoch=3&index=8",
+      "epoch=3&index=1&text=ignored",
+    ]) {
+      navHandlers[0]?.({ preventDefault }, `comma-skydive://action?type=copy&${query}`);
+    }
+    expect(writeClipboard).toHaveBeenCalledExactlyOnceWith("Original follow-up");
     expect(scripts.at(-1)).toContain("Opening settings");
     expect(scripts.at(-1)).toContain("Click OK");
     expect(scripts.at(-1)).toContain("Ready for review");

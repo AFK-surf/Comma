@@ -212,7 +212,7 @@ pub fn dynamic_ui_admit(pages : DynamicUiPages, slot : view::View, mount : comma
 }
 
 ///|
-/// Localized template chrome for `comma.card` and `partFailed` (DynamicUiWidget.tsx `cardCopy` + `chat_ui_part_failed`),
+/// Localized template chrome for `comma.card`, `partFailed` and the diff legend (DynamicUiWidget.tsx `cardCopy` + `chat_ui_part_failed` + `chat_ui_diff_*`),
 /// placeholders kept intact for the sandboxed runtime to fill.
 pub fn dynamic_ui_copy(locale_tag : String) -> json::Json {
   let loc = comma_i18n::locale_of(locale_tag)
@@ -242,6 +242,8 @@ pub fn dynamic_ui_copy(locale_tag : String) -> json::Json {
     ("offline", t(comma_i18n::require_key("chat_ui_card_offline"))),
     ("upNext", t(comma_i18n::require_key("chat_ui_card_up_next"))),
     ("partFailed", t(comma_i18n::require_key("chat_ui_part_failed"))),
+    ("diffRemoved", t(comma_i18n::require_key("chat_ui_diff_removed"))),
+    ("diffAdded", t(comma_i18n::require_key("chat_ui_diff_added"))),
   ])
 }
 

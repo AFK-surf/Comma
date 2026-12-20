@@ -333,6 +333,9 @@ defmodule SalixAgent.Decide do
       SystemsClock.monotonic_time() - started
     )
 
+    with {:error, reason} <- result,
+         do: Salix.Telemetry.emit_decide_failure(metering[:entrypoint], error_code(reason))
+
     case result do
       {:ok, answer, _meta} -> {:ok, answer}
       {:error, reason} -> {:error, error_code(reason, metering[:profile])}
@@ -395,7 +398,7 @@ defmodule SalixAgent.Decide do
     cfg = SystemsRuntime.get_env(:salix_agent, :decide, [])
     endpoint = Keyword.get(cfg, :endpoint, "https://api.typesafe.ai/v1/systemone")
     key = Keyword.get(cfg, :api_key)
-    model = Keyword.get(cfg, :model, "jev-1.13.0")
+    model = Keyword.get(cfg, :model, "jev-1.16.0")
     provider = Keyword.get(cfg, :provider, "typesafe")
     uri = if is_binary(endpoint), do: URI.parse(endpoint), else: %URI{}
 
@@ -602,6 +605,10 @@ defmodule SalixAgent.Decide do
       a["probabilities"][a["choice"]] == Enum.max(Map.values(a["probabilities"]))
   end
 
+  # The score and each probability arrive rounded to two decimals. Option k
+  # moves the recomputed mean by up to 0.005 * k, so a faithful answer can miss
+  # by 0.005 * n(n-1)/2 plus 0.005 for the score itself. Jev 1.16 misses by up
+  # to 0.02 on three options. The 1.0e-9 only absorbs binary float error.
   defp valid_value?("score", a, criteria) do
     score = a["score"]
 
@@ -609,9 +616,10 @@ defmodule SalixAgent.Decide do
       Enum.reduce(a["probabilities"], 0, fn {k, p}, sum -> sum + String.to_integer(k) * p end)
 
     is_number(score) and score >= 0 and score <= length(criteria) - 1 and
-      abs(mean - score) <= 0.01
+      abs(mean - score) <= rounding_bound(length(criteria))
   end
 
+  defp rounding_bound(n), do: 0.005 * div(n * (n - 1), 2) + 0.005 + 1.0e-9
   defp probability?(v), do: is_number(v) and v >= 0 and v <= 1
   defp scaled(v, scale), do: floor(v * scale)
 end

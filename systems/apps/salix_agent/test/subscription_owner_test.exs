@@ -368,6 +368,84 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     assert {:error, _} = AccountPool.runtime_access(tenant, id, "claude")
   end
 
+  test "a provider account's endpoint must be a public destination", %{tenant: tenant} do
+    # The permissive test destination stands aside (systems/config/test.exs);
+    # these run against the real policy: an endpoint a member names that
+    # rides into loopback, RFC1918, the metadata names or their IP-literal
+    # spellings is no provider account, whatever the api key would reach.
+    previous = SystemsRuntime.get_env(:salix_agent, :egress_destination)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_agent, :egress_destination, previous)
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :egress_destination, SalixAgent.Egress.Destination)
+
+    for endpoint <- [
+          "https://localhost/v1",
+          "https://api.internal/v1",
+          "https://metadata.cluster.local/v1",
+          "https://127.0.0.1:11434/v1",
+          "https://10.1.2.3/v1",
+          "https://[::1]/v1",
+          "https://[::ffff:192.168.0.1]/v1"
+        ] do
+      assert {:error, :invalid_input} =
+               AccountPool.create(tenant, %{
+                 "credential_kind" => "provider_api_key",
+                 "name" => "Team gateway",
+                 "connection" => %{
+                   "endpoint" => endpoint,
+                   "protocol" => "anthropic_messages",
+                   "auth_scheme" => "api_key"
+                 },
+                 "credentials" => %{"api_key" => "secret-value"}
+               }),
+             "expected #{endpoint} to be refused"
+    end
+
+    # A public endpoint still makes the account (the permissive test
+    # destination stands back in: the real policy's own refusals are above,
+    # and this asserts the rest of the validation still passes).
+    SystemsRuntime.put_env(:salix_agent, :egress_destination, SystemsRuntime.Test.OpenDestination)
+
+    assert {:ok, _public} =
+             AccountPool.create(tenant, %{
+               "credential_kind" => "provider_api_key",
+               "name" => "Team gateway",
+               "connection" => %{
+                 "endpoint" => "https://models.example.test/v1",
+                 "protocol" => "anthropic_messages",
+                 "auth_scheme" => "api_key"
+               },
+               "credentials" => %{"api_key" => "secret-value"}
+             })
+  end
+
+  test "a platform-only source's gateway may sit on the cluster's own network" do
+    # An internal gateway (a platform-only source, the platform tenant's
+    # records) is the platform's to name: the public-destination rule is a
+    # member's, so lmhub keeps working against the cluster's own addresses.
+    previous = SystemsRuntime.get_env(:salix_agent, :egress_destination)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_agent, :egress_destination, previous)
+    end)
+
+    SystemsRuntime.put_env(:salix_agent, :egress_destination, SalixAgent.Egress.Destination)
+
+    assert {:ok, account} =
+             AccountPool.create(SalixStore.Ids.platform_tenant_id(), %{
+               "credential_kind" => "provider_api_key",
+               "source" => "lmhub",
+               "api_key" => "lmhub-key",
+               "base_url" => "http://10.1.2.3:8080/v1",
+               "protocol" => "chat_completions"
+             })
+
+    assert is_binary(account["id"])
+  end
+
   test "provider API keys are encrypted and expose only the static account allowlist", %{
     tenant: tenant
   } do

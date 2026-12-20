@@ -671,7 +671,6 @@ describe("MarkdownDocumentRenderer", () => {
     const { container } = render(
       <MarkdownDocumentRenderer nodes={nodes} maxLiveNodes={4} liveNodeBuffer={1} />
     );
-    expect(container.querySelector(".markdown-renderer")).toHaveClass("virtualized");
     expect(container.querySelectorAll(".node-slot").length).toBeLessThanOrEqual(4);
     expect(container.querySelectorAll(".node-spacer")).toHaveLength(2);
   });

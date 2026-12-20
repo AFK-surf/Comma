@@ -218,7 +218,7 @@ test "protocol archive gzip history paging" {
     Ok(v) => v
     Err(_) => panic("bad json")
   }
-  arch.apply(upd)
+  let _ = arch.apply(upd)
   t_eq_i64(arch.revision, 1L)
   let items = arch.page_items(0)
   t_eq_int(items.length(), 5)
@@ -260,6 +260,9 @@ test "protocol command assembler and fifo confirm queue" {
   t_eq_opt_str(ready[0].get_str("text"), Some("hello"))
   let (dup, _, _) = asm.push(m1)
   t_eq_int(dup.length(), 0)
+  let (_, _, cancelled) = asm.push(must_json("{\"updates\":[{\"command_id\":\"c1\",\"commandType\":\"computer.confirm.cancel\"}]}"))
+  t_eq_int(cancelled.length(), 1)
+  t_eq_str(cancelled[0], "c1")
 
   let q = CommandQueue::new()
   let g = Geometry::default()
@@ -298,7 +301,9 @@ test "protocol annotations and ipc codecs" {
   t_ok(!prune_expired_annotations(snap, 900000L), "ink persists without explicit expiry")
   t_eq_str(snap.activity, "hi")
 
+  snap.online = true
   let snap_json = encode_snapshot(snap)
+  t_ok(must_json(snap_json).get_bool("online").unwrap_or(false), "online snapshot")
   let parsed = match json::parse(snap_json) {
     Ok(v) => v
     Err(_) => panic("snapshot json invalid")
@@ -359,13 +364,22 @@ test "input.rs parity: keys, plan_keys, shifted symbols, and release_all" {
     Err(_) => ()
     Ok(_) => panic("expected non-string keys array to fail")
   }
+  match plan_keys(["ctrl", "@", "plus", "/", "1", "^", "`", "?"], false) {
+    Ok((ordered, _)) => {
+      t_eq_int(ordered.length(), 8)
+      t_eq_str(ordered[1], "@")
+      t_eq_str(ordered[2], "+")
+      t_eq_str(ordered[7], "?")
+    }
+    Err(e) => panic(e)
+  }
   match plan_keys(["!", "ctrl", "control", "shift"], false) {
     Ok((ordered, btns)) => {
       t_eq_int(btns.length(), 0)
       t_eq_int(ordered.length(), 3)
-      t_eq_str(ordered[0], "shift")
-      t_eq_str(ordered[1], "ctrl")
-      t_eq_str(ordered[2], "1")
+      t_eq_str(ordered[0], "ctrl")
+      t_eq_str(ordered[1], "shift")
+      t_eq_str(ordered[2], "!")
     }
     Err(e) => panic("plan_keys shifted failed: " + e)
   }
@@ -423,7 +437,7 @@ test "input.rs parity: motion, drag, scroll clamp, button, and click count" {
   }
   match parse_scroll_delta(must_json("{\"delta_x\":2.5,\"delta_y\":-300}")) {
     Ok((dx, dy)) => {
-      t_ok(dx == 2.5 && dy == -100.0, "scroll delta clamp")
+      t_ok(dx == 2.5 && dy == -300.0, "scroll delta clamp")
     }
     Err(e) => panic("scroll delta failed: " + e)
   }
@@ -455,7 +469,7 @@ test "protocol memory.update nested payload and queue pause/unpause" {
   t_eq_opt_str(payload.get_str("update_id"), Some("u9"))
   let arch = Archive::new()
   t_ok(arch.is_empty(), "new archive is empty")
-  arch.apply(payload)
+  let _ = arch.apply(payload)
   t_ok(!arch.is_empty(), "archive non-empty after apply")
   t_eq_i64(arch.revision, 1L)
 
@@ -485,7 +499,7 @@ test "overlay array preserves shape kinds and escaped label text" {
     make_shape("box", 0.1, 0.2, 0.3, 0.4, "red"),
     make_shape("circle", 0.1, 0.2, 0.3, 0.4, "green"),
     make_shape("line", 0.1, 0.2, 0.3, 0.4, "amber"),
-    Annotation::{ id: "", expires_at_ms: 0L, kind: "label", x: 0.2, y: 0.5, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, text, color: "cyan" },
+    Annotation::{ style: "label", points: [], stroke_w: 3.0, opacity: 1.0, id: "", expires_at_ms: 0L, kind: "label", x: 0.2, y: 0.5, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, text, color: "cyan" },
   ]
   t_eq_str(encode_annotations_json([]), "[]")
   match json::parse(encode_annotations_json(anns)) {
@@ -512,9 +526,12 @@ test "persistent drawings use explicit anchors, title, size and drawing IDs" {
   t_ok(a.text == "Here" && a.x == 0.25 && a.y == 0.25 && a.expires_at_ms == 0L, "origin and title")
   draw("{\"type\":\"computer.label\",\"text\":\"There\",\"id\":\"a\",\"points\":[[500,250]],\"at\":[300,300]}")
   t_ok(snap.annotations.length() == 1 && snap.annotations[0].x == 0.5, "point wins, drawing updated")
-  draw("{\"type\":\"computer.rect\",\"from\":[500,250],\"to\":[250,125]}")
+  draw("{\"type\":\"computer.rect\",\"color\":\"#AABBCC\",\"line_width\":0,\"from\":[500,250],\"to\":[250,125]}")
   draw("{\"type\":\"computer.box\",\"origin\":[250,125],\"size\":{\"width\":250,\"height\":125}}")
-  draw("{\"type\":\"computer.fill\",\"origin\":[250,125],\"size\":[250,125]}")
+  draw("{\"type\":\"computer.fill\",\"origin\":[250,125],\"size\":[250,125],\"color\":\"#12345678\",\"stroke_width\":32,\"opacity\":0.5}")
+  t_ok(snap.annotations[3].opacity == 0.5, "fill opacity")
+  t_ok(snap.annotations[3].kind == "fill" && snap.annotations[3].stroke_w == 24.0 && snap.annotations[3].color == "#12345678", "fill preserves rgba and clamps width")
+  t_ok(snap.annotations[1].color == "#AABBCC" && snap.annotations[1].stroke_w == 1.0, "rgb and line width")
   for i in 1..<4 {
     let b = snap.annotations[i]
     t_ok(b.x == 0.25 && b.y == 0.25 && b.w == 0.25 && b.h == 0.25, "same bounds")
@@ -554,13 +571,14 @@ fn mutation_chunk(id : String, index : Int64, count : Int64, data : String) -> j
   ])
 }
 
-test "memory chunks reset on ID change, enforce limits and decode base64 gzip" {
+test "memory chunks preserve pending ID, enforce limits and decode base64 gzip" {
   let a = Archive::new()
   t_ok(a.receive_update(mutation_chunk("x", 0L, 257L, "{}")) is None && a.pending is None, "too many parts")
   t_ok(a.receive_update(mutation_chunk("x", 2L, 2L, "{}")) is None && a.pending is None, "bad index")
   t_ok(a.receive_update(mutation_chunk("x", 0L, 2L, "{")) is None, "incomplete")
   t_ok(a.receive_update(mutation_chunk("y", 1L, 2L, "}")) is None, "do not mix updates")
-  t_ok(a.receive_update(mutation_chunk("y", 0L, 2L, "invalid")) is None && a.is_empty(), "malformed")
+  t_ok(a.conflict == "memory_update_interleaved", "report conflict")
+  t_ok(a.receive_update(mutation_chunk("x", 1L, 2L, "invalid")) is None && a.pending is None, "finish original malformed update")
   let body = "{\"upsert_items\":[{\"id\":\"one\"}]}"
   let encoded = base64::encode(flate::gzip_compress_default(body.to_bytes()))
   t_ok(a.receive_update(mutation_chunk("z", 0L, 2L, encoded.slice(0, 5))) is None, "base64 split within quartet")
@@ -612,4 +630,180 @@ test "memory chunks support independent base64 padding and chunk index aliases" 
   t_ok(first.contains("=") && a.receive_update(part(0L, first)) is None, "padded fragment pending")
   t_ok(a.receive_update(part(1L, rest)) is Some(_), "reassemble before gzip")
   t_ok(a.revision == 1L && a.items.contains("second"), "apply the decoded item")
+}
+
+test "first picture pixel is near the origin, normalized annotations still reach the edge" {
+  let g = Geometry::{ screen_x: 0, screen_y: 0, screen_w: 1000, screen_h: 500, video_w: 1000, video_h: 500 }
+  let (x, y) = g.video_to_screen(1.0, 1.0)
+  t_ok(x == 1 && y == 1, "pixel 1,1")
+  let (nx, ny) = g.to_normalized(1.0, 1.0)
+  t_ok(nx == 1.0 && ny == 1.0, "normalized annotation")
+}
+
+test "stale mutation cannot roll back history" {
+  let a = Archive::new()
+  a.revision = 8L
+  let _ = a.receive_update(must_json("{\"update_id\":\"old\",\"base_revision\":5,\"upsert_items\":[{\"id\":\"bad\"}]}"))
+  t_ok(a.revision == 8L && !a.items.contains("bad"), "reject before mutation")
+}
+
+test "uppercase keypress includes shift" {
+  match plan_keys(["A"], false) {
+    Ok((keys, _)) => t_ok(keys.length() == 2 && keys[0] == "shift" && keys[1] == "a", "shift A")
+    Err(e) => panic(e)
+  }
+}
+
+test "archive replay acknowledges current revision without replaying mutations" {
+  let a = Archive::new()
+  let first = must_json("{\"base_revision\":0,\"update_id\":\"one\",\"upsert_items\":[{\"id\":\"a\"}]}")
+  t_ok(a.apply(first) is Ok(1L), "first mutation")
+  t_ok(a.apply(must_json("{\"base_revision\":1,\"update_id\":\"two\",\"delete_item_ids\":[\"a\"]}")) is Ok(2L), "delete")
+  t_ok(a.apply(first) is Ok(2L) && !a.items.contains("a"), "idempotent")
+  t_ok(a.apply(must_json("{\"base_revision\":0,\"update_id\":\"other\"}")) is Err("memory_revision_conflict"), "explicit conflict")
+}
+
+test "prompt size counts UTF-8 bytes and keyboard capabilities match the host" {
+  let text = StringBuilder::with_capacity(8192)
+  for _i in 0..<2048 { text.write_string("😀") }
+  let limit = text.to_string()
+  t_ok(valid_prompt(limit) && !valid_prompt(limit + "x") && !valid_prompt(" "), "1..8192 bytes")
+  let mac = signaling_body(bootstrap_session("start", "high", "macos", "h", "s"), "offer")
+  let win = signaling_body(bootstrap_session("start", "high", "windows", "h", "s"), "offer")
+  t_ok(mac.contains("\"cmd\"") && mac.contains("\"option\"") && !mac.contains("\"win\""), "Mac keys")
+  t_ok(win.contains("\"win\""), "Windows keys")
+}
+
+test "batch gaps differ from duplicates and queue timers use monotonic time" {
+  let tracker = BatchSeqTracker::new()
+  let batch = fn(n : Int64) { json::Json::obj([("batch_seq", json::Json::Int(n))]) }
+  t_ok(tracker.receive(batch(10L), 1L).length() == 1, "first")
+  t_ok(tracker.receive(batch(12L), 2L).length() == 0, "wait")
+  let ready = tracker.receive(batch(11L), 3L)
+  t_ok(ready.length() == 2 && ready[0].get_i64("batch_seq") == Some(11L) && ready[1].get_i64("batch_seq") == Some(12L) && !tracker.gap, "ordered")
+  t_ok(tracker.receive(batch(12L), 4L).length() == 0, "duplicate")
+  t_ok(tracker.receive(batch(14L), 5L).length() == 0 && tracker.drain(255L).length() == 1 && tracker.gap, "timeout")
+  t_ok(tracker.receive(batch(32L), 256L).length() == 1 && tracker.gap, "window")
+  t_ok(command_delay_ms(must_json("{\"type\":\"computer.wait\",\"timestamp\":2.25}"), 2000L) == 250L, "absolute")
+  t_ok(command_delay_ms(must_json("{\"type\":\"computer.sleep\",\"timestamp\":2.25,\"ms\":42}"), 2000L) == 42L, "relative")
+  let q = CommandQueue::new()
+  q.delay("w", 40L, 100L)
+  t_ok(q.tick_wait(139L, 10000L) is None, "wall clock jump")
+  t_ok(q.tick_wait(140L, 5000L).unwrap_or("").contains("\"timestamp\":5000"), "wire timestamp")
+}
+
+test "memory updates recover from abandoned chunks without mixing revisions" {
+  let a = Archive::new()
+  let _ = a.receive_update(mutation_chunk("lost", 0L, 2L, "{"))
+  t_ok(a.receive_update(mutation_chunk("next", 0L, 2L, "{\"base_revision\":")) is None && a.conflict == "memory_update_interleaved", "report eviction")
+  t_ok(a.receive_update(mutation_chunk("lost", 1L, 2L, "}")) is None, "late part cannot displace next")
+  t_ok(a.receive_update(mutation_chunk("next", 1L, 2L, "0}")) is Some(_) && a.revision == 1L, "recover with chunks")
+  let _ = a.receive_update(mutation_chunk("lost2", 0L, 2L, "{"))
+  t_ok(a.apply(must_json("{\"update_id\":\"old\",\"base_revision\":0}")) is Err("memory_revision_conflict") && a.pending is Some(_), "reject stale full update")
+  t_ok(a.receive_update(must_json("{\"update_id\":\"full\",\"base_revision\":1}")) is Some(_) && a.pending is None && a.conflict == "memory_update_interleaved" && a.revision == 2L, "recover with full update")
+  let _ = a.receive_update(mutation_chunk("lost3", 0L, 2L, "{"))
+  t_ok(a.receive_update(mutation_chunk("single", 0L, 1L, "{}")) is Some(_) && a.conflict == "memory_update_interleaved" && a.revision == 3L, "single chunk keeps eviction diagnostic")
+}
+
+test "marker consumes one drawing and erases along segments only" {
+  let snap = SessionSnapshot::default()
+  let g = Geometry::{ screen_x: 0, screen_y: 0, screen_w: 1000, screen_h: 500, video_w: 1000, video_h: 500 }
+  let draw = fn(raw : String) { apply_annotation(snap, g, must_json(raw)) }
+  draw("{\"type\":\"computer.ink\",\"tool\":\"marker\",\"points\":[[100,100],[500,100],[500,400]]}")
+  t_ok(snap.annotations.length() == 1, "one path")
+  draw("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"points\":[[300,250]]}")
+  t_ok(snap.annotations.length() == 1, "miss inside bounds")
+  draw("{\"type\":\"computer.ink\",\"tool\":\"eraser\",\"points\":[[300,100]]}")
+  t_ok(snap.annotations.length() == 0, "hit between samples")
+}
+
+test "dense ink stays on the overlay channel" {
+  let snap = SessionSnapshot::default()
+  let points : Array[(Double, Double)] = []
+  while points.length() < 2048 {
+    points.push((points.length().to_double() / 2048.0, 0.123456789))
+  }
+  while snap.annotations.length() < 25 {
+    snap.annotations.push(Annotation::{ style: "pen", points, stroke_w: 3.0, opacity: 1.0,
+      id: snap.annotations.length().to_string(), expires_at_ms: 0L, kind: "ink",
+      x: 0.0, y: 0.0, w: 0.0, h: 0.0, x2: 0.0, y2: 0.0, text: "", color: "cyan" })
+  }
+  snap.annotations_count = snap.annotations.length()
+  let line = encode_snapshot(snap)
+  t_ok(line.to_bytes().length() < 16384, "bounded snapshot")
+  t_eq_i64(must_json(line).get_i64("annotations_count").unwrap_or(-1L), 25L)
+  match must_json(encode_annotations_json(snap.annotations)) {
+    json::Json::Array(items) => {
+      t_eq_int(items.length(), 25)
+      for item in items { t_eq_int(item.get_array("points").unwrap_or([]).length(), 2048) }
+    }
+    _ => panic("invalid overlay")
+  }
+}
+
+test "wheel pixels and named keys" {
+  t_ok(clamp_wheel(-5000.0) == -4000.0 && clamp_wheel(5000.0) == 4000.0, "pixel bounds")
+  for name in ["right_shift", "right_option", "right_alt", "right_ctrl", "right_control", "right_cmd", "right_command", "equal", "minus", "left_bracket", "right_bracket", "apostrophe", "semicolon", "backslash", "comma", "slash", "period", "grave"] {
+    t_ok(canonical_key_name(name) is Some(_), name)
+  }
+}
+
+test "right modifiers precede printable keys" {
+  match plan_keys(["comma", "right_option", "right_command", "right_control", "right_shift"], false) {
+    Ok((keys, _)) => t_ok(keys[0] == "right_alt" && keys[1] == "right_cmd" && keys[2] == "right_ctrl" && keys[3] == "right_shift" && keys[4] == ",", "key order")
+    Err(e) => panic(e)
+  }
+}
+
+test "a second batch gap gets its own deadline after progress or timeout" {
+  let batch = fn(n : Int64) { json::Json::obj([("batch_seq", json::Json::Int(n))]) }
+  for late in [false, true] {
+    let tr = BatchSeqTracker::new()
+    let _ = tr.receive(batch(10L), 1L)
+    let _ = tr.receive(batch(12L), 100L)
+    let _ = tr.receive(batch(14L), 340L)
+    if late {
+      t_ok(tr.drain(350L).length() == 1 && tr.gap, "expire only the first gap")
+    } else {
+      t_ok(tr.receive(batch(11L), 345L).length() == 2 && !tr.gap, "fill the first gap")
+    }
+    t_ok(tr.drain(594L).length() == 0, "new deadline")
+    let ready = tr.receive(batch(13L), 594L)
+    t_ok(ready.length() == 2 && ready[0].get_i64("batch_seq") == Some(13L) && ready[1].get_i64("batch_seq") == Some(14L), "second gap filled")
+  }
+}
+
+test "NaN cannot escape a numeric clamp" {
+  t_ok(clamp_f64(0.0 / 0.0, 0.0, 1.0) == 0.0, "NaN")
+}
+
+test "unordered control survives ordered batches" {
+  let tracker = BatchSeqTracker::new()
+  let _ = tracker.receive(must_json("{\"batch_seq\":1}"), 1L)
+  t_ok(tracker.receive(must_json("{\"type\":\"computer.stop\"}"), 2L).length() == 1, "stop")
+}
+
+test "only the end of the receive pass expires a gap" {
+  let tracker = BatchSeqTracker::new()
+  let batch = fn(n : Int64) { json::Json::obj([("batch_seq", json::Json::Int(n))]) }
+  let _ = tracker.receive(batch(1L), 0L)
+  let _ = tracker.receive(batch(3L), 1L)
+  t_ok(tracker.receive(batch(4L), 252L).length() == 0, "wait for channel")
+  t_ok(tracker.receive(batch(2L), 252L).length() == 3 && !tracker.gap, "no false gap")
+}
+
+test "committed mutation ids expire in FIFO order" {
+  let archive = Archive::new()
+  for i in 0..<2049 {
+    let _ = archive.receive_update(json::Json::obj([("update_id", json::Json::Str(i.to_string()))]))
+  }
+  t_ok(archive.committed.length() == 2048 && !archive.committed.contains("0") && archive.committed.contains("1"), "bounded")
+}
+
+test "legacy text commands omit the submission id and only failures return text" {
+  debug_assert(parse_host_cmd("{\"type\":\"send_text\",\"text\":\"hello\"}") is Ok(HostCmd::SendText("hello", "")), "legacy")
+  for status in ["queued", "sent", "accepted", "failed", "unconfirmed"] {
+    let msg = must_json(encode_text_status(2L, "id", status, "body", "reason"))
+    debug_assert(msg.get_str("text").is_some() == (status == "failed" || status == "unconfirmed"), "body")
+  }
 }

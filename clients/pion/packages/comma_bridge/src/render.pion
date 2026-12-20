@@ -178,6 +178,7 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
       let (rs0, k0) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
       let (ro0, rt0) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
       let v0 = signals::untracked(fn() { b.model.sidebar_view() })
+      let t0 = b.model.rt.keyed.untracked()
       // (a field being typed in keeps its letters: the model reads no sequence then)
       let typing = ui::focused_editor_in_node(root)
       b.act(comma_app_state::AppAction::Key(k, hostapi::now(), typing))
@@ -185,7 +186,9 @@ pub fn handle_window_key(root : view::View, b : Bridge, code : Int, mods : Int) 
       let (rs1, k1) = signals::untracked(fn() { (b.model.right_sidebar_open.get(), b.model.keys.get()) })
       let (ro1, rt1) = signals::untracked(fn() { (b.model.ui.router_open.get(), (b.model.reply_target.get(), b.model.reply_thread.get())) })
       let v1 = signals::untracked(fn() { b.model.sidebar_view() })
-      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1
+      // (a key Home's open thread took: M, K and R, and the Escape that closes it, never passed on)
+      let t1 = b.model.rt.keyed.untracked()
+      r0 != r1 || p0 != p1 || n0 != n1 || s0 != s1 || rs0 != rs1 || k0 != k1 || ro0 != ro1 || rt0 != rt1 || v0 != v1 || t0 != t1
     }
   }
 }

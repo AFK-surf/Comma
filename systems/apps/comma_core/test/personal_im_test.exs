@@ -181,8 +181,9 @@ defmodule Comma.PersonalIMTest do
   end
 
   test "immutable audit logging, read-only listing, and sole-owner enforcement" do
-    {user, session, ws} = create_workspace()
-    {other_user, other_session, _other_ws} = create_workspace()
+    org_id = SystemsRuntime.Proc.uuid()
+    {user, session, ws} = create_workspace("team", org_id)
+    {other_user, other_session, _other_ws} = create_workspace("team", SystemsRuntime.Proc.uuid())
 
     spec = %{
       "provider" => "feishu",
@@ -299,7 +300,7 @@ defmodule Comma.PersonalIMTest do
     assert unavailable_view["effective_attribution_suffix"] == true
     assert unavailable_view["org_policy_unavailable"] == true
 
-    # Cross-language SHA-256 vector parity with clients/packages/core/src/personalImDigest.ts.
+    # Deterministic SHA-256 vector for server-side content_sha256/1.
     assert PersonalIM.content_sha256(%{
              "provider" => "feishu",
              "sender_open_id" => "ou_1",
@@ -323,5 +324,54 @@ defmodule Comma.PersonalIMTest do
              "attribution_applied" => true,
              "attribution_text" => "经 Comma 发送"
            }) == "10606b5e5f1dca421c195dcea06ba40d50db346fa027e4b37a2e9ece0e244965"
+  end
+
+  test "personal Workspaces reject settings/audit APIs and allow direct audit" do
+    for kind <- ["standard", "guest"] do
+      {user, session, ws} = create_workspace(kind)
+
+      assert {:ok, %Workspace{id: ws_id}} =
+               PersonalIM.authorize_sole_owner(user, session, ws.salix_group_id)
+
+      assert ws_id == ws.id
+
+      assert {:error, :forbidden} =
+               PersonalIM.get_settings_for_group(user, session, ws.salix_group_id)
+
+      assert {:error, :forbidden} =
+               PersonalIM.update_settings(user, session, ws.salix_group_id, %{
+                 "attribution_locale" => "en"
+               })
+
+      assert {:error, :forbidden} =
+               PersonalIM.remove_trusted_target(user, session, ws.salix_group_id, %{
+                 "provider" => "feishu",
+                 "target_type" => "chat_id",
+                 "target_id" => "oc_1"
+               })
+
+      assert {:error, :forbidden} =
+               PersonalIM.list_send_audits(user, session, ws.salix_group_id)
+
+      assert {:ok, row} =
+               PersonalIM.record_send_audit(%{
+                 tenant_id: ws.salix_tenant_id,
+                 workspace_id: ws.id,
+                 group_id: ws.salix_group_id,
+                 actor_user_id: user["id"],
+                 sender_open_id: "ou_lin",
+                 provider: "feishu",
+                 target_type: "chat_id",
+                 target_id: "oc_direct_#{kind}",
+                 content_sha256: String.duplicate("a", 64),
+                 attribution_applied: false,
+                 approval_mode: "direct",
+                 status: "sent",
+                 provider_message_id: "om_direct_#{kind}"
+               })
+
+      assert row.approval_mode == "direct"
+      assert row.attribution_applied == false
+    end
   end
 end

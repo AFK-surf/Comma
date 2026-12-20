@@ -5,7 +5,6 @@ import { MakerRpm } from "@electron-forge/maker-rpm";
 import { MakerZIP } from "@electron-forge/maker-zip";
 import { AutoUnpackNativesPlugin } from "@electron-forge/plugin-auto-unpack-natives";
 import { FusesPlugin } from "@electron-forge/plugin-fuses";
-import { VitePlugin } from "@electron-forge/plugin-vite";
 import { FuseV1Options, FuseVersion } from "@electron/fuses";
 import { cpSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,6 +21,7 @@ import { ensureDevNativeAddons } from "./scripts/dev-native-addons";
 import { electronDownloadCache } from "./scripts/electron-download-cache";
 import { macosDisplayNameHook } from "./scripts/macos-display-name";
 import { chromiumLocalesHook, trimVelopackNatives } from "./scripts/package-trim";
+import { createVitePlugin } from "./scripts/reuse-vite-plugin";
 import { sleepGuardLaunchdHook } from "./scripts/sleep-guard-launchd";
 import { resolveElectronPackagerVersion } from "./src/app-version";
 import { getCommaReleaseConfig } from "./src/release-config";
@@ -248,7 +248,7 @@ const config: ForgeConfig = {
   ],
   plugins: [
     new AutoUnpackNativesPlugin({}),
-    new VitePlugin({
+    createVitePlugin(import.meta.dirname, {
       build: [
         {
           entry: "src/main.ts",

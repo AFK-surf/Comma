@@ -1,14 +1,18 @@
-// Settings › Voice's samples played on this Mac (useVoicePreview.ts: `new Audio(url).play()`, `pause()`): the sample
-// the server read written to a file and played by the system's player on a thread of its own, its end (or its failure)
-// told to the page; Stop ends the one playing through a second thread, the player's being held while it plays. Only
-// the Mac offers it (`voice_preview_audio`): afplay plays the server's MPEG audio there; Windows' WinMM and Linux's
-// paplay take no MPEG, so their pages show no Preview.
+// Settings › Voice's samples played on this computer (useVoicePreview.ts: `new Audio(url).play()`, `pause()`), the
+// end of one (or its failure) told to the page; Stop ends the one playing, a new one stops the one before.
+// On macOS the sample the server read is written to a file and played by afplay on a thread of its own; Stop ends it
+// through a second thread, the player's being held while it plays. On Windows it is played by the system's player
+// (Media Foundation) through Invar's `player::Media`, its bytes handed from memory to a native view never placed (audio
+// alone: nothing shown), its end and its failure as that view says them. Linux's paplay takes no MPEG and its player
+// is GStreamer's, there or not: its pages show no Preview.
 
 import "base64"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_protocol"
 import "hostapi"
+import "player"
+import "signals"
 import "ui"
 
 ///|
@@ -86,6 +90,23 @@ pub fn sample_ext(content_type : String) -> String {
     ".ogg"
   } else {
     ".audio"
+  }
+}
+
+///|
+/// A sample's media type as the system's player names it (its parameters dropped): `audio/mpeg`, `audio/wav`,
+/// `audio/aac`, `audio/mp4` for M4A and MP4, `audio/ogg`; any other kept as it was said (Media Foundation reads it as MP4).
+pub fn sample_mime(content_type : String) -> String {
+  let base = comma_protocol::ascii_lower(content_type).split(";")[0].to_string().trim().to_string()
+  if base.contains("aac") {
+    return "audio/aac"
+  }
+  match sample_ext(base) {
+    ".mp3" => "audio/mpeg"
+    ".wav" => "audio/wav"
+    ".m4a" => "audio/mp4"
+    ".ogg" => "audio/ogg"
+    _ => base
   }
 }
 
@@ -170,23 +191,54 @@ pub fn sample_stop_step_with(
 
 ///|
 /// The samples' host on the render thread: each Play a new number, the one before stopped; what the player says told
-/// to the page (`MoreFeed::VoiceSample`) for the newest number only.
+/// to the page (`MoreFeed::VoiceSample`) for the newest number only. Its player: afplay's two threads (`player`,
+/// `stopper`: macOS), or the system's player in a native view (`media`: Windows).
 pub struct VoiceSampleHost {
   bridge : comma_bridge::Bridge
-  player : ui::Worker[SampleCmd, SampleEv]
-  stopper : ui::Worker[SampleStopCmd, SampleEv]
+  player : Option[ui::Worker[SampleCmd, SampleEv]]
+  stopper : Option[ui::Worker[SampleStopCmd, SampleEv]]
+  media : Option[player::Media]
   dir : String
-  // (the newest sample's number and its file ("" once it ended), whether it plays, whether a stop was asked for it)
+  // (the newest sample's number and its file ("" once it ended; the native player's: "" once it ended, else its
+  // number), whether it plays, whether a stop was asked for it)
   mut serial : Int
   mut file : String
   mut playing : Bool
   mut stopped : Bool
+  // (the native player's: what follows how it stands (let go of with it), and whether it ended and is to be let go of
+  // as the next frame begins, outside what followed it)
+  mut follow : () -> Unit
+  mut let_go_owed : Bool
 }
 
 pub fn VoiceSampleHost::new(bridge : comma_bridge::Bridge, player : ui::Worker[SampleCmd, SampleEv], stopper : ui::Worker[SampleStopCmd, SampleEv], dir : String) -> VoiceSampleHost {
-  let h = VoiceSampleHost::{ bridge, player, stopper, dir: dir + "/voice-samples", serial: 0, file: "", playing: false, stopped: false }
+  let h = VoiceSampleHost::{ bridge, player: Some(player), stopper: Some(stopper), media: None, dir: dir + "/voice-samples", serial: 0, file: "", playing: false, stopped: false, follow: fn() { () }, let_go_owed: false }
   player.bind(fn(ev : SampleEv) { h.said(ev) })
   h
+}
+
+///|
+/// The host playing the samples with the system's player through Invar's `player::Media` (Windows' Media Foundation):
+/// nothing written to the disk, no process of its own.
+pub fn VoiceSampleHost::native(bridge : comma_bridge::Bridge) -> VoiceSampleHost {
+  let h = VoiceSampleHost::{ bridge, player: None, stopper: None, media: Some(player::Media::new(key="comma-voice-sample")), dir: "", serial: 0, file: "", playing: false, stopped: false, follow: fn() { () }, let_go_owed: false }
+  let _ = ui::on_before_frame(fn() {
+    if h.let_go_owed {
+      h.let_go()
+    }
+  })
+  h
+}
+
+///|
+/// The samples' host this computer has (None: its pages show no Preview): afplay on macOS (`player`, `stopper`, their
+/// files under `dir`), the system's player on Windows, none on Linux.
+pub fn voice_sample_host_for(os : DesktopOs, bridge : comma_bridge::Bridge, player : ui::Worker[SampleCmd, SampleEv], stopper : ui::Worker[SampleStopCmd, SampleEv], dir : String) -> Option[VoiceSampleHost] {
+  match os {
+    DesktopOs::MacOS => Some(VoiceSampleHost::new(bridge, player, stopper, dir))
+    DesktopOs::Windows => Some(VoiceSampleHost::native(bridge))
+    DesktopOs::Linux => None
+  }
 }
 
 // (the file the sample `n` is written to)
@@ -204,21 +256,120 @@ pub fn VoiceSampleHost::play(self : VoiceSampleHost, content_type : String, audi
   self.stop()
   self.serial = self.serial + 1
   self.stopped = false
-  self.file = self.file_of(self.serial, content_type)
-  let _ = self.player.send(SampleCmd::Play(self.serial, self.file, audio))
+  match (self.media, self.player) {
+    (Some(media), _) => self.play_native(media, content_type, audio)
+    (None, Some(player)) => {
+      self.file = self.file_of(self.serial, content_type)
+      let _ = player.send(SampleCmd::Play(self.serial, self.file, audio))
+    }
+    (None, None) => ()
+  }
+}
+
+// (a sample played by the system's player: its bytes from memory, the view never placed; Playing told at once, as the
+// page's <audio> plays as it is asked; its end or its failure as the view says it)
+fn VoiceSampleHost::play_native(self : VoiceSampleHost, media : player::Media, content_type : String, audio : String) -> Unit {
+  let bytes = match base64::decode(audio) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+  if bytes.length() == 0 {
+    hostapi::log("voice sample: its audio could not be read")
+    self.tell(comma_app_state::VoiceSample::SampleFailed)
+    return
+  }
+  let n = self.serial
+  self.file = n.to_string()
+  media.open(sample_track(sample_mime(content_type), bytes), play=true)
+  self.playing = true
+  self.tell(comma_app_state::VoiceSample::SamplePlaying)
+  self.follow = signals::effect(fn() {
+    let st = media.status()
+    signals::untracked(fn() { self.native_stood(n, st) })
+  })
+}
+
+// (how the native player of sample `n` stands: ended, or failed (its bytes refused, its decoder's failure, no player on
+// this host), told once, the player let go of as the next frame begins)
+fn VoiceSampleHost::native_stood(self : VoiceSampleHost, n : Int, st : player::MediaStatus) -> Unit {
+  if n != self.serial || self.file == "" || !(st.state < 0 || st.ended) {
+    return
+  }
+  self.file = ""
+  self.playing = false
+  self.let_go_owed = true
+  hostapi::request_frame()
+  if st.state < 0 {
+    hostapi::log("voice sample: this computer could not play it")
+    self.tell(comma_app_state::VoiceSample::SampleFailed)
+  } else {
+    self.tell(comma_app_state::VoiceSample::SampleIdle)
+  }
+}
+
+// (the native player let go of: what followed it, and its view)
+fn VoiceSampleHost::let_go(self : VoiceSampleHost) -> Unit {
+  self.let_go_owed = false
+  (self.follow)()
+  self.follow = fn() { () }
+  match self.media {
+    Some(m) => m.close()
+    None => ()
+  }
 }
 
 ///|
 /// The sample playing stopped (none: nothing to do).
 pub fn VoiceSampleHost::stop(self : VoiceSampleHost) -> Unit {
+  match self.media {
+    Some(_) => {
+      let was = self.playing
+      self.file = ""
+      self.playing = false
+      self.let_go()
+      if was {
+        self.tell(comma_app_state::VoiceSample::SampleIdle)
+      }
+      return
+    }
+    None => ()
+  }
   if self.file == "" {
     return
   }
   self.stopped = true
-  let _ = self.stopper.send(SampleStopCmd::Stop(self.file))
+  match self.stopper {
+    Some(s) => {
+      let _ = s.send(SampleStopCmd::Stop(self.file))
+    }
+    None => ()
+  }
   if self.playing {
     self.playing = false
     self.tell(comma_app_state::VoiceSample::SampleIdle)
+  }
+}
+
+// (a sample's track: its bytes from memory, given as the player asks: audio alone)
+fn sample_track(mime : String, bytes : Bytes) -> player::MediaTrack {
+  player::MediaTrack::{
+    name: "voice-sample",
+    mime,
+    audio: true,
+    // (each read answered once, whole: what is asked of the bytes there are (none at or past their end), `more` false
+    // so the player takes it as done (@ui.NativeView::video's `read`); their whole length said each time)
+    read: fn(offset : Double, length : Int, answer : (Bytes, Double, Bool) -> Unit) {
+      let total = bytes.length()
+      if length <= 0 || offset >= total.to_double() {
+        answer(Bytes::new(0), total.to_double(), false)
+        return fn() { () }
+      }
+      let from = if offset < 0.0 { 0 } else { offset.to_int() }
+      let to = if length > total - from { total } else { from + length }
+      answer(bytes.slice(from, to), total.to_double(), false)
+      fn() { () }
+    },
+    direct: "",
   }
 }
 

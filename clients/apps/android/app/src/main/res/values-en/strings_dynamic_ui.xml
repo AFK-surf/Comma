@@ -30,4 +30,6 @@
     <string name="dynamic_ui_copy_offline">Offline</string>
     <string name="dynamic_ui_copy_up_next">Up next</string>
     <string name="dynamic_ui_copy_part_failed">This part couldn’t be shown</string>
+    <string name="dynamic_ui_copy_diff_removed">Removed</string>
+    <string name="dynamic_ui_copy_diff_added">Added</string>
 </resources>

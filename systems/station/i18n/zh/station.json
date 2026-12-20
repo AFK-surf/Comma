@@ -188,6 +188,7 @@
   "station.profile.envUnchecked": "自定义环境变量，Comma 无法自动检查",
   "station.profile.keyRefused": "{provider} 拒绝了这个 key（{status}）",
   "station.profile.keyRequired": "要填 key",
+  "station.profile.managersOnly": "只有 workspace 管理员能修改 Profile",
   "station.profile.lastForRuntime": "它是最后一个 {runtime} 的 Profile，{users} 还要用它运行",
   "station.profile.modelOff": "「{profile}」没有启用 {model}",
   "station.profile.modelsStale": "{detail}，模型列表暂时无法刷新",

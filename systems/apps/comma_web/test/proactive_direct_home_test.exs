@@ -318,20 +318,10 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           snapshot_tail_seq: 9
         })
 
-      assert [
-               %{"type" => "text", "text" => text},
-               %{"type" => "question"} = alert_q,
-               %{"type" => "text", "fallback_for" => "question"}
-             ] = alert_payload["content"]
+      assert [%{"type" => "text", "text" => text}] = alert_payload["content"]
 
       refute text =~ "Notebook.md"
-      assert alert_q == ConversationQuestion.question_block(alert_payload["content"])
-      assert alert_q["allow_other"] == false
-      assert alert_q["skip_behavior"] == "dismiss"
-
-      assert [%{"id" => "dismiss", "action" => "close"}] =
-               Enum.map(alert_q["choices"], &Map.take(&1, ["id", "action"]))
-
+      assert is_nil(ConversationQuestion.question_block(alert_payload["content"]))
       assert alert_payload["router_context"]["execution"]["actionable"] == true
 
       # Filtering non-grounded suggestions before taking 2 keeps action_1 recommended.
@@ -414,15 +404,11 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           snapshot_tail_seq: 9
         })
 
-      malformed_q = ConversationQuestion.question_block(malformed_payload["content"])
-      assert is_map(malformed_q)
-      assert malformed_q["allow_other"] == false
+      assert is_nil(ConversationQuestion.question_block(malformed_payload["content"]))
 
-      assert [%{"id" => "dismiss", "action" => "close"}] =
-               Enum.map(malformed_q["choices"], &Map.take(&1, ["id", "action"]))
-
-      # Code, prep, untrusted/junk, mentions_your_work, and someday items remain cardless.
+      # Plain/signal alerts and restricted items (code, prep, untrusted, mentions_your_work, someday) remain cardless.
       for restricted_item <- [
+            Map.put(alert_item, "decision", "signal"),
             Map.put(alert_item, "pool", "code"),
             Map.put(alert_item, "pool", "prep"),
             Map.put(alert_item, "facts", %{"trust" => "untrusted"}),
@@ -444,6 +430,157 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
 
         assert is_nil(ConversationQuestion.question_block(restricted_payload["content"]))
       end
+
+      # shorten_link_label strips Slack angle-bracket links/mentions before slicing (no `<h…` leaks),
+      # Slack direct_home falls back to `#channel` if uninlined, and inlined primary URLs emit zero trailing reference.
+      slack_title =
+        "已定位并修复 Windows 更新卡死 / 更新不上去的 4 个根因，PR #871 (<https://github.com/AFK-surf/zan/pull/871|github.com/AFK-surf/zan/pull/871>)"
+
+      clean_label = ProactiveDirectHome.shorten_link_label(slack_title, "Slack")
+      refute clean_label =~ "<http"
+      refute clean_label =~ "<h"
+      assert clean_label =~ "PR #871"
+
+      slack_url = "https://afk-ai.slack.com/archives/C0FARVIEW/p1797697387000100"
+
+      slack_item = %{
+        "sourceId" => "src_slack",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "pool" => "signal",
+        "decision" => "signal",
+        "title" => slack_title,
+        "url" => slack_url,
+        "facts" => %{"channelName" => "farview"},
+        "assessment" => %{"role" => "reference", "link" => "portrait", "signal" => true}
+      }
+
+      uninlined_slack =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: slack_item,
+          message:
+            "[PR #871](https://github.com/AFK-surf/zan/pull/871) merged a Windows updater fix.",
+          evidence: %{},
+          profile: %{locale: "en", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: "farview",
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      [%{"text" => uninlined_text} | _] = uninlined_slack["content"]
+      assert uninlined_text =~ "\n\n[#farview](#{slack_url})"
+      refute uninlined_text =~ "<h"
+
+      inlined_slack =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: slack_item,
+          message:
+            "[PR #871](https://github.com/AFK-surf/zan/pull/871) merged a fix for the Windows update failures reported in [#farview](#{slack_url}).",
+          evidence: %{},
+          profile: %{locale: "en", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: "farview",
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      [%{"text" => inlined_text} | _] = inlined_slack["content"]
+      refute inlined_text =~ "\n\n["
+      assert inlined_text =~ "[#farview](#{slack_url})"
+      assert is_nil(ConversationQuestion.question_block(inlined_slack["content"]))
+
+      # A Slack title pre-truncated to 120 chars mid-link with no channelName (e.g. DM) strips
+      # the unclosed `<https://…` tag instead of leaking `<h…`.
+      truncated_dm_title =
+        String.slice("PR #871 (<https://e.test/" <> String.duplicate("a", 150) <> ">)", 0, 120)
+
+      dm_item = %{
+        "sourceId" => "src_slack",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "pool" => "signal",
+        "decision" => "signal",
+        "title" => truncated_dm_title,
+        "url" => "https://afk-ai.slack.com/archives/D01234567/p1797697387000200",
+        "facts" => %{},
+        "assessment" => %{"role" => "reference", "link" => "portrait", "signal" => true}
+      }
+
+      dm_payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: dm_item,
+          message: "PR #871 merged a Windows updater fix.",
+          evidence: %{},
+          profile: %{locale: "en", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      [%{"text" => dm_text} | _] = dm_payload["content"]
+
+      assert dm_text =~
+               "\n\n[PR #871](https://afk-ai.slack.com/archives/D01234567/p1797697387000200)"
+
+      refute dm_text =~ "<http"
+      refute dm_text =~ "<h"
+
+      # Truncated mid-label with spaces inside `<url|multi word label…` also strips cleanly.
+      truncated_label_title =
+        String.slice(
+          "PR #871 (<https://e.test/x|Windows update crash " <> String.duplicate("a", 120) <> ">)",
+          0,
+          120
+        )
+
+      clean_truncated_label =
+        ProactiveDirectHome.shorten_link_label(truncated_label_title, "Slack")
+
+      assert clean_truncated_label == "PR #871"
+      refute clean_truncated_label =~ "<http"
+
+      # Proactive.message/3 matches complete URL targets (no prefix/extension collision on
+      # /pull/87 vs /pull/871 or /pull/87.patch, no duplicate on CJK colon prefix `原文：https://…`,
+      # and symmetric encoding of `(` / `)` to `%28` / `%29`).
+      prefix_msg =
+        CommaWeb.Proactive.message(
+          "See [PR #871](https://github.com/AFK-surf/zan/pull/871) for details.",
+          "PR #87",
+          "https://github.com/AFK-surf/zan/pull/87"
+        )
+
+      assert prefix_msg =~ "\n\n[PR #87](https://github.com/AFK-surf/zan/pull/87)"
+
+      patch_msg =
+        CommaWeb.Proactive.message(
+          "See [patch](https://github.com/AFK-surf/zan/pull/87.patch) for details.",
+          "PR #87",
+          "https://github.com/AFK-surf/zan/pull/87"
+        )
+
+      assert patch_msg =~ "\n\n[PR #87](https://github.com/AFK-surf/zan/pull/87)"
+
+      cjk_colon_msg =
+        CommaWeb.Proactive.message("原文：https://e.test/a", "Source", "https://e.test/a")
+
+      assert cjk_colon_msg == "原文：https://e.test/a"
+      refute cjk_colon_msg =~ "\n\n["
+
+      encoded_msg =
+        CommaWeb.Proactive.message(
+          "Update on #{CommaWeb.Proactive.link("Build", "https://e.test/a(b)c")} is done.",
+          "Build",
+          "https://e.test/a(b)c"
+        )
+
+      assert encoded_msg =~ "[Build](https://e.test/a%28b%29c)"
+      refute encoded_msg =~ "\n\n["
+      assert length(String.split(encoded_msg, "https://e.test/a%28b%29c")) == 2
     end
   end
 
@@ -2755,8 +2892,8 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
                &(&1["id"] == "dismiss" and &1["label"] == "Dismiss" and &1["action"] == "close")
              )
 
-      # When no grounded target applies, ignores any legacy model-authored card and attaches
-      # only the compact dismiss-only feedback card (no fabricated actions, allow_other: false).
+      # When no grounded target applies, ignores any legacy model-authored card and emits
+      # plain text without attaching a redundant dismiss-only question card.
       plain =
         build_with.(
           Map.put(base, "card", unsolicited_card),
@@ -2764,15 +2901,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
           "en"
         )
 
-      q_plain = ConversationQuestion.question_block(plain["content"])
-      assert is_map(q_plain)
-      assert q_plain["allow_other"] == false
-      assert q_plain["skip_behavior"] == "dismiss"
-      refute q_plain["prompt"] == unsolicited_card["prompt"]
-
-      assert Enum.map(q_plain["choices"], &{&1["id"], &1["action"]}) == [
-               {"dismiss", "close"}
-             ]
+      assert is_nil(ConversationQuestion.question_block(plain["content"]))
     end
 
     test "decide/5 -> route_screened ignores unsolicited model card, commits grounded card, strips card from Telegram fallback, and dismiss folds without waking",

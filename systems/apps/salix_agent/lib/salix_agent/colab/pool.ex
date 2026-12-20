@@ -22,7 +22,7 @@ defmodule SalixAgent.Colab.Pool do
   require SystemsRuntime.Proc
 
   alias SalixAgent.Colab.{Account, Client, Leases, Reaper}
-  alias SalixAgent.{CollaborationPolicy, GuestPolicy, PluginPolicy, PluginStore}
+  alias SalixAgent.{PluginPolicy, PluginStore}
   alias SalixStore.TenantProfiles
 
   @plugin_id "google-colab"
@@ -86,27 +86,18 @@ defmodule SalixAgent.Colab.Pool do
   end
 
   @doc """
-  Full runtime authorization gate for `colab.*` tools:
-  1. `GuestPolicy.allowed_tool?`
-  2. `CollaborationPolicy.allowed_tool?` (Shared Tasks Phase 2 fail-closed allowlist)
-  3. `not TenantProfiles.router_only?`
-  4. `PluginPolicy.allowed_tool?`
-  5. Live `PluginStore.enabled?(tenant_id, group_id, "google-colab")` (fail-closed)
+  Colab-domain runtime authorization gate for `colab.*` tools (round policies
+  such as `GuestPolicy`, `CollaborationPolicy`, and `PrivacyCftPolicy` are
+  enforced once at the `SessionToolDispatch` boundary):
+  1. `not TenantProfiles.router_only?`
+  2. `PluginPolicy.allowed_tool?`
+  3. Live `PluginStore.enabled?(tenant_id, group_id, "google-colab")` (fail-closed)
   """
   @spec authorize(map(), String.t(), String.t()) ::
           :ok | {:error, :guest_restricted | :plugin_disabled | :invalid_owner_scope}
   def authorize(ctx, tenant_id, tool_name) when is_map(ctx) and is_binary(tenant_id) do
     with {:ok, group_id} <- resolve_group_id(ctx) do
       cond do
-        not GuestPolicy.allowed_tool?(ctx, tool_name) ->
-          {:error, :guest_restricted}
-
-        not CollaborationPolicy.allowed_tool?(ctx, tool_name) ->
-          {:error, :guest_restricted}
-
-        not SalixAgent.PrivacyCftPolicy.allowed_tool?(ctx, tool_name) ->
-          {:error, :guest_restricted}
-
         TenantProfiles.router_only?(tenant_id) ->
           {:error, :guest_restricted}
 

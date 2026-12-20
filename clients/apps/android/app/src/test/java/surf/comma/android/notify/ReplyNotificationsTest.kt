@@ -39,8 +39,14 @@ class ReplyNotificationsTest {
         override fun setBackgroundHold(hold: Boolean) { holds += hold }
     }
 
+    /** Whether a reply is on its way into a thread page on screen. */
+    private var threadComing = false
+    /** The Router Chat's threads are on (their Debug flag). */
+    private var routerThreads = true
+
     private fun TestScope.controller() = ReplyNotifications(chat, notices, scopes, signedOut, appVisible, poster, prefs,
-        startService = { serviceStarts++ }, scope = backgroundScope, clock = { testScheduler.currentTime })
+        startService = { serviceStarts++ }, scope = backgroundScope, clock = { testScheduler.currentTime },
+        threadComing = { threadComing }, routerThreads = { routerThreads })
 
     /** The chat is open on [held] with the user's message sent and the reply on its way. */
     private fun TestScope.waiting(held: ConversationScope = scope()): ReplyNotifications {
@@ -126,6 +132,71 @@ class ReplyNotificationsTest {
         }
         assertEquals(listOf("m2", "m3", "m10"), appendedNotices(core).toList().map { it.messageId })
         assertEquals(AppendedNotice("grp_test_1", CHAT, "m10", "Comma", "said m10"), appendedNotices(core).toList().last())
+    }
+
+    @Test fun `the core's thread root on a notice leads the tap to its thread, though the chat does not show the reply`() = runTest(UnconfinedTestDispatcher()) {
+        waiting().leaveApp()
+        notices.tryEmit(noticeOf(4, "In the thread").copy(threadRootMessageId = "msg_test_1"))
+        assertEquals("msg_test_1", poster.posted.single().threadRootMessageId)
+    }
+
+    @Test fun `the core's notices carry a thread's root, none for the main chat or a root's own message`() = runTest {
+        fun notice(id: String, root: String?) = JSONObject().put("messageId", id).put("title", "Comma").put("body", "said $id")
+            .apply { root?.let { put("threadRootMessageId", it) } }
+        fun value(seq: Long, vararg notices: JSONObject) = JSONObject().put("appended", JSONArray().put(JSONObject().put("seq", seq)
+            .put("target", JSONObject().put("groupId", "grp_test_1").put("conversationId", CHAT))
+            .put("notices", JSONArray(notices.toList()))))
+        val values = listOf(value(1), value(2, notice("m2", "m1"), notice("m3", null), notice("m4", ""), notice("m5", "m5")))
+        val core = object : CoreApi {
+            override suspend fun call(name: String, params: JSONObject): Any? = null
+            override fun <T> subscribe(topic: JSONObject, read: (Any?) -> T): Flow<TopicValue<T>> =
+                kotlinx.coroutines.flow.flowOf(*values.toTypedArray()).map { TopicValue.Value(read(it)) }
+        }
+        assertEquals(listOf("m1", null, null, null), appendedNotices(core).toList().map { it.threadRootMessageId })
+    }
+
+    @Test fun `leaving the app from a thread page whose reply is on its way keeps receiving until the reply lands`() = runTest(UnconfinedTestDispatcher()) {
+        val held = scope()
+        scopes.value = held
+        // The main chat shows nothing on its way: the send went into a thread opened from the Inbox.
+        chatState.value = state(userEntry(1), agentEntry(2), scope = held)
+        val replies = controller().also { it.chatShown() }
+        threadComing = true
+        // While the app is shown, the thread's replies post nothing.
+        notices.tryEmit(noticeOf(3, "In the thread").copy(threadRootMessageId = "msg_test_1"))
+        assertTrue(poster.posted.isEmpty())
+        replies.leaveApp()
+        assertEquals(listOf(true), holds)
+        assertTrue(replies.serviceWanted.value)
+        // The chat's next state, before the reply shows in it, keeps the hold.
+        chatState.value = state(userEntry(1), agentEntry(2), scope = held)
+        assertTrue(replies.serviceWanted.value)
+        // The reply streams, then lands: posted, and the hold ends.
+        chatState.value = state(userEntry(1), agentEntry(2), draftEntry(), scope = held)
+        notices.tryEmit(noticeOf(4, "In the thread").copy(threadRootMessageId = "msg_test_1"))
+        chatState.value = state(userEntry(1), agentEntry(2), agentEntry(4, "In the thread"), scope = held)
+        assertEquals(listOf("In the thread"), poster.posted.map { it.body })
+        assertEquals(listOf(true, false), holds)
+        // A page with nothing on its way holds nothing.
+        replies.chatShown()
+        threadComing = false
+        replies.leaveApp()
+        assertEquals(listOf(true, false), holds)
+    }
+
+    @Test fun `a thread page's reply on its way counts while the page is shown`() {
+        val page = Any()
+        var coming = true
+        OpenThreadPages.shown(page) { coming }
+        try {
+            assertTrue(OpenThreadPages.replyComing())
+            coming = false
+            assertFalse(OpenThreadPages.replyComing())
+            coming = true
+        } finally {
+            OpenThreadPages.hidden(page)
+        }
+        assertFalse(OpenThreadPages.replyComing())
     }
 
     @Test fun `leaving with nothing pending does not receive in the background`() = runTest(UnconfinedTestDispatcher()) {
@@ -259,6 +330,20 @@ class ReplyNotificationsTest {
         assertNull(replies.target(ReplyLink(accountTag(ACCOUNT_B), CHAT, "m:msg_test_4")))
         assertNull(replies.target(ReplyLink(accountTag(ACCOUNT_A), "cnv_test_other", "m:msg_test_4")))
     }
+
+    @Test fun `a thread reply's tap opens its thread only with the threads on, else the chat where it shows in place`() =
+        runTest(UnconfinedTestDispatcher()) {
+            val here = surf.comma.android.auth.ConversationScope(1, ACCOUNT_A, "grp_test_1", CHAT, "wsp_test_1")
+            scopes.value = here
+            val replies = controller()
+            val link = ReplyLink(accountTag(ACCOUNT_A), CHAT, "m:msg_test_9", threadRootMessageId = "msg_test_1",
+                workspaceId = "wsp_test_1")
+            assertEquals(here to "msg_test_1", replies.threadTarget(link))
+            routerThreads = false
+            assertNull(replies.threadTarget(link))
+            // The reply itself is still where the tap scrolls.
+            assertEquals("m:msg_test_9", replies.target(link))
+        }
 
     private class FakePoster : ReplyPoster {
         var granted = true

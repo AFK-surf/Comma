@@ -76,9 +76,14 @@ bucket with `-backend-config="bucket=..."`, and `pnpm smoke` reads
 `GCP_PROJECT_ID_STAGING`. The `projects` query variable is not yet verified against
 the live stack; check that the dashboards resolve after the first Git Sync.
 
-Terraform manages six staging rules by default. After production datasource
-installation and query checks, set `production` with a distinct `gcp_project_id`
-and `gcm_datasource_uid` to add only the production Proactive T/R alert.
+Terraform manages eight staging rules by default (seven lazy failure-counter /
+traffic-gated rules with `no_data_state: "OK"`, plus the scrape liveness probe
+`comma-stg-telemetry-scrape-liveness` with `no_data_state: "NoData"`). Lazy
+failure counters and traffic-gated rules legitimately return empty series when
+healthy or idle, whereas liveness probes must alert on missing telemetry. After
+production datasource installation and query checks, set `production` with a
+distinct `gcp_project_id` and `gcm_datasource_uid` to add only the production
+Proactive T/R alert.
 It fires after 15 minutes below 20% acceptance with at least 200 decisions
 in seven days. Dashboards and the automated smoke check cover staging only. See
 [`grafana-installation.md`](../../docs/observability.md)
@@ -89,4 +94,4 @@ Telemetry Pipeline, BFT Operations, Comma Product Operations, Salix Runtime, and
 Billing Operations. Domain dashboards link to Platform Overview for shared
 runtime/dependency root cause rather than duplicating those panels. The
 [metric consumer inventory](../../docs/observability.md)
-records the owner for all 58 application metrics.
+records the owners for application metrics.

@@ -285,52 +285,25 @@ defmodule SalixWeb.OAuthEgressProxy do
   defp check_org_member_im_policy(_group_id, "slack", _conn_record, _method, _safe_path), do: :ok
 
   defp check_org_member_im_policy(group_id, provider, conn_record, method, safe_path) do
-    case OrgPolicy.for_group(group_id) do
-      {:ok, :not_team} ->
+    case OrgPolicy.check_member_request(group_id, conn_record, method, safe_path) do
+      :ok ->
         :ok
 
+      {:error, :directory_email_verification_required} ->
+        {:error, 403, "directory_email_verification_required",
+         "organization policy requires a directory-email-verified account"}
+
       {:error, :org_policy_unavailable} ->
-        if conn_record["verification_method"] != "device_directory_email" do
-          {:error, 403, "directory_email_verification_required",
-           "organization policy requires a directory-email-verified account"}
-        else
-          {:error, 403, "org_policy_unavailable",
-           "organization member IM policy is currently unavailable"}
-        end
+        {:error, 403, "org_policy_unavailable",
+         "organization member IM policy is currently unavailable"}
 
-      {:ok, {:team, policy}} ->
-        cond do
-          policy.require_directory_email_match == true and
-              conn_record["verification_method"] != "device_directory_email" ->
-            {:error, 403, "directory_email_verification_required",
-             "organization policy requires a directory-email-verified account"}
+      {:error, {:capability_disabled, capability}} ->
+        {:error, 403, "capability_disabled_by_org_policy",
+         "organization policy disables #{capability} for #{provider} member access"}
 
-          policy.disabled_personal_im_capabilities != [] ->
-            capability =
-              case EgressPolicy.decode_and_normalize_path(safe_path) do
-                {:ok, normalized} -> EgressPolicy.path_capability(method, normalized)
-                :invalid -> nil
-              end
-
-            cond do
-              capability == :core ->
-                :ok
-
-              is_binary(capability) and OrgPolicy.capability_disabled?(policy, capability) ->
-                {:error, 403, "capability_disabled_by_org_policy",
-                 "organization policy disables #{capability} for #{provider} member access"}
-
-              is_nil(capability) ->
-                {:error, 403, "capability_disabled_by_org_policy",
-                 "organization policy disables personal IM capabilities; unclassified #{provider} path is blocked fail-closed"}
-
-              true ->
-                :ok
-            end
-
-          true ->
-            :ok
-        end
+      {:error, :unclassified_path_blocked} ->
+        {:error, 403, "capability_disabled_by_org_policy",
+         "organization policy disables personal IM capabilities; unclassified #{provider} path is blocked fail-closed"}
     end
   end
 

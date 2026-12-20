@@ -140,4 +140,48 @@ defmodule SalixAgent.LLMErrorClassificationTest do
       refute Error.provider_quota_exhausted?(meta)
     end
   end
+
+  test "account_provider_error classifies subscription-pool 402/429 quota exhaustion as subscription_quota_exhausted" do
+    {:error, raw} = Error.http("anthropic", 402, %{"error" => %{"message" => "Payment required"}})
+    {:error, stopped} = Error.provider_quota({:error, raw})
+    sub_meta = Map.put(stopped, "funding", %{"source" => "claude"})
+
+    assert {:ok, "subscription_quota_exhausted", nil} = Error.account_provider_error(sub_meta)
+
+    {:error, raw_429} =
+      Error.http("openai_chat", 429, %{
+        "error" => %{"type" => "insufficient_quota", "message" => "insufficient_quota"}
+      })
+
+    assert {:ok, "subscription_quota_exhausted", nil} =
+             Error.account_provider_error(Map.put(raw_429, "funding", %{"source" => "codex"}))
+  end
+
+  test "account_provider_error keeps API key 402/429 quota exhaustion as provider_quota_exhausted" do
+    {:error, raw} = Error.http("anthropic", 402, %{"error" => %{"message" => "Payment required"}})
+    {:error, stopped} = Error.provider_quota({:error, raw})
+
+    key_meta =
+      Map.put(stopped, "funding", %{
+        "source" => "claude",
+        "profile_id" => "sub_key_123",
+        "profile_name" => "My Claude Key"
+      })
+
+    assert {:ok, "provider_quota_exhausted", nil} = Error.account_provider_error(key_meta)
+    assert {:ok, "provider_quota_exhausted", nil} = Error.account_provider_error(stopped)
+  end
+
+  test "account_provider_error classifies platform-funded model_unavailable as platform_model_unavailable" do
+    {:error, raw} =
+      Error.http("openai_chat", 402, %{"error" => %{"message" => "Payment required"}})
+
+    {:error, stopped} = Error.platform_provider_quota({:error, raw})
+    platform_meta = Map.put(stopped, "funding", %{"source" => "platform"})
+
+    assert {:ok, "platform_model_unavailable", nil} = Error.account_provider_error(platform_meta)
+
+    non_platform_meta = Map.put(stopped, "funding", %{"source" => "codex"})
+    assert {:ok, "model_unavailable", nil} = Error.account_provider_error(non_platform_meta)
+  end
 end

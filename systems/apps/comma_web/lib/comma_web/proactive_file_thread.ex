@@ -143,7 +143,7 @@ defmodule CommaWeb.ProactiveFileThread do
 
   defp redact(text) do
     text
-    |> SalixIM.CredentialRedaction.redact_untrusted_text()
+    |> SalixStore.CredentialRedaction.redact_untrusted_text()
     |> String.replace(~r{https?://\S+|(?<!\S)\S+@\S+|<@[\w-]+>}iu, "[redacted]")
     |> String.replace(
       ~r/\+?\d[\d\s-]{8,}\d|\b[0-9a-f]{32,}\b|\b[a-z0-9+\/_-]{40,}={0,2}/i,

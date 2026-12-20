@@ -1,6 +1,6 @@
 // Quick Control Computer's overlay (`QuickCuaViews.swift`): above the Dock, a compact capsule that says it listens, or
 // the running Task's title, with one round stop button; above it the Router's steps as bubbles, newest last and
-// nearest, older ones fainter, at most three. The person's words never show, and the overlay never takes the keyboard.
+// nearest, older ones fainter, at most three. The person's words never show, and only Skydive can request keyboard focus.
 // Solid capsules in the theme's popup surface with a hairline and a shadow, as every desktop surface (never glass). The
 // capsule comes as a bead that unfurls on a spring and draws back into the bead as the overlay goes; it grows and
 // shrinks about its middle to fit a title (`CUA_TITLE_W` at most): a longer one scrolls round with both edges faded,
@@ -91,11 +91,12 @@ fn cua_step_icon(parent : view::View, s : comma_app_state::QuickCuaStep) -> Unit
   }
 }
 
-fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Double, ui_ : comma_app_state::QuickCuaUi, fresh : Bool) -> Unit {
+fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Double, ui_ : comma_app_state::QuickCuaUi, fresh : Bool, hit : (view::View) -> Unit, skydive : () -> Bool, original : () -> String) -> Unit {
   let words = if s.said != "" { msg(s.said) } else { s.text }
   let failed = s.state == comma_app_state::QuickCuaStepState::CuaFailed && words != ""
   let role = if failed { view::Role::Button } else { view::Role::Status }
   let _ = parent.box(fn(b : view::View) -> Unit {
+    hit(b)
     let _ = b
     .min_height(view::Live::Is(Some(CUA_BUBBLE_H)))
     .max_width(view::Live::Is(Some(CUA_BUBBLE_W)))
@@ -114,12 +115,22 @@ fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Dou
     } else {
       let _ = b.alpha(view::Live::Is(fade))
     }
+    let copied = signals::signal(false)
+    let cancel = signals::ref_new(fn() { () })
     if failed || s.task_id != "" {
       let _ = b
       .presses(view::Live::Is(true))
       .cursor(view::Live::Is(Some(view::Cursor::Hand)))
       .on_press(fn() {
-        if failed { (ui_.copy_text)(words) } else { (ui_.open_task)(s.task_id, s.workspace_id) }
+        if failed {
+          let text = original()
+          (ui_.copy_text)(if text != "" { text } else { words })
+          if skydive() {
+            (cancel.v)()
+            copied.set(true)
+            cancel.v = ui::after(b, 1200.0, fn() { copied.set(false) })
+          }
+        } else { (ui_.open_task)(s.task_id, s.workspace_id) }
       })
     }
     let _ = b.box(fn(icon : view::View) -> Unit {
@@ -132,14 +143,15 @@ fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Dou
     })
     let past = s.state == comma_app_state::QuickCuaStepState::CuaPast
     let ink = fn() { if past { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_primary } }
-    let _ = words_node(b, fn() { words }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, wrap=true)
+    let _ = words_node(b, fn() { if copied.get() { msg("skydive_copied") } else { words } }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, wrap=true)
     .shrink(view::Live::Is(1.0))
     .min_width(view::Live::Is(Some(0.0)))
   })
 }
 
-fn cua_speech_card(parent : view::View, speech : () -> String) -> Unit {
+fn cua_speech_card(parent : view::View, speech : () -> String, hit : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(card : view::View) -> Unit {
+    hit(card)
     let _ = card
     .min_width(view::Live::Is(Some(200.0)))
     .max_width(view::Live::Is(Some(CUA_BUBBLE_W)))
@@ -155,17 +167,18 @@ fn cua_speech_card(parent : view::View, speech : () -> String) -> Unit {
   })
 }
 
-fn cua_confirm_card(parent : view::View, c : comma_app_state::QuickCuaConfirm, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+fn cua_confirm_card(parent : view::View, c : comma_app_state::QuickCuaConfirm, remaining : () -> Int, ui_ : comma_app_state::QuickCuaUi, hit : (view::View) -> Unit) -> Unit {
   let card_w = CUA_BUBBLE_W - comma_tokens::space_5xl
-  let secs = if c.remaining_ms <= 0 { 0 } else { (c.remaining_ms + 999) / 1000 }
-  let pct = if c.total_ms > 0 {
-    let raw = c.remaining_ms.to_double() / c.total_ms.to_double()
+  let secs = fn() { if remaining() <= 0 { 0 } else { (remaining() + 999) / 1000 } }
+  let pct = fn() { if c.total_ms > 0 {
+    let raw = remaining().to_double() / c.total_ms.to_double()
     if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
   } else {
     0.0
-  }
+  } }
   let inner_w = card_w - 2.0 * comma_tokens::space_xl
   let _ = parent.box(fn(card : view::View) -> Unit {
+    hit(card)
     let _ = card
     .width(view::Live::Is(Some(card_w)))
     .gap(view::Live::Is(comma_tokens::space_md))
@@ -187,15 +200,20 @@ fn cua_confirm_card(parent : view::View, c : comma_app_state::QuickCuaConfirm, u
         let _ = dot
         .width(view::Live::Is(Some(comma_tokens::space_md)))
         .height(view::Live::Is(Some(comma_tokens::space_md)))
-        comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_warning_primary })
+        comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_tertiary })
       })
       let _ = words_node(head, fn() { msg("quick_control_computer_confirm_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
       .grow(view::Live::Is(1.0))
       .shrink(view::Live::Is(1.0))
       .min_width(view::Live::Is(Some(0.0)))
-      let _ = words_node(head, fn() { msg("quick_control_computer_confirm_remaining", args=[("seconds", secs.to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      let _ = words_node(head, fn() { msg("quick_control_computer_confirm_remaining", args=[("seconds", secs().to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
     })
-    let _ = words_node(card, fn() { c.action }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true, max_lines=2)
+    let _ = card.box(fn(port : view::View) {
+      let _ = port.max_height(view::Live::Is(Some(3.0 * comma_tokens::type_small.line))).clips(view::Live::Is(true))
+      let _ = port.scrolls(view::Scroll::new(), fn(body : view::View) {
+        let _ = words_node(body, fn() { c.action }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+      }, bar=comma_ui::scroll_bar(), slop=ui::touch_slop())
+    })
     let _ = card.box(fn(track : view::View) -> Unit {
       let _ = track
       .width(view::Live::Is(Some(inner_w)))
@@ -204,7 +222,7 @@ fn cua_confirm_card(parent : view::View, c : comma_app_state::QuickCuaConfirm, u
       comma_ui::face(track, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().border_primary })
       let _ = track.box(fn(fill : view::View) -> Unit {
         let _ = fill
-        .width(view::Live::Is(Some((inner_w * pct).round())))
+        .width(view::Live::By(fn() { Some((inner_w * pct()).round()) }))
         .height(view::Live::Is(Some(comma_tokens::space_xs)))
         comma_ui::face(fill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().text_primary })
       })
@@ -213,16 +231,65 @@ fn cua_confirm_card(parent : view::View, c : comma_app_state::QuickCuaConfirm, u
       let _ = acts
       .row(view::Live::Is(true))
       .lies_along(view::Live::Is(view::Lies::End))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_md))
-      let _ = comma_ui::button_node(acts, fn() { msg("quick_control_computer_confirm_cancel") }, fn() { (ui_.confirm_reply)(c.id, false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-      let _ = comma_ui::button_node(acts, fn() { msg("quick_control_computer_confirm_continue") }, fn() { (ui_.confirm_reply)(c.id, true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+      cua_control(acts, "quick_control_computer_confirm_cancel", "", fn() { (ui_.confirm_reply)(c.id, false) }, secondary=true)
+      cua_control(acts, "quick_control_computer_confirm_continue", "", fn() { (ui_.confirm_reply)(c.id, true) })
     })
   })
 }
 
+/// The scroll content is measured without its viewport constraint. Preserve the
+/// original top shadow margin, the gap above the pill and the 440 pt scroll cap.
+pub fn quick_cua_height(stack : Double, confirm : Double) -> Double {
+  let extra = stack - CUA_MARGIN - comma_tokens::space_4xl
+  let h = CUA_PILL_H + 2.0 * CUA_MARGIN + confirm + (if extra > 0.0 { extra + 10.0 } else { 0.0 })
+  if h > quick_cua_size().1 { quick_cua_size().1 } else { h.ceil() }
+}
+
 ///|
 /// The overlay in `parent` (its window's root, `quick_cua_size`): the steps over the capsule, at the bottom.
-pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi,
+  composer_open~ : Bool = false,
+  focused~ : () -> Bool = fn() { false },
+  take_focus~ : () -> Unit = fn() { () },
+  hit_rects~ : (Array[(Double, Double, Double, Double)]) -> Unit = fn(_) { () },
+  fit~ : (Double) -> Unit = fn(_h) { () },
+) -> Unit {
+  let composer = signals::signal(composer_open)
+  let field = ui::Field::new()
+  let composer_h = signals::ref_new(0.0)
+  // on_leaving can run while the outgoing view still reports itself alive.
+  // Withdraw its hit region immediately, even when no other view moves.
+  let mounted : signals::Ref[Array[(view::View, signals::Ref[Bool])]] = signals::ref_new([])
+  let sync_hits = fn() {
+    let alive : Array[(view::View, signals::Ref[Bool])] = []
+    let rects : Array[(Double, Double, Double, Double)] = []
+    for item in mounted.v {
+      if item.1.v && item.0.alive() {
+        alive.push(item)
+        rects.push(item.0.rect())
+      }
+    }
+    mounted.v = alive
+    if signals::untracked(fn() { over().skydive }) { hit_rects(rects) }
+  }
+  let hit = fn(v : view::View) {
+    let active = signals::ref_new(true)
+    mounted.v.push((v, active))
+    let _ = v.on_layout(fn(_, _, _, _) { sync_hits() })
+    let remove = fn() {
+      if active.v {
+        active.v = false
+        sync_hits()
+      }
+    }
+    let _ = v.on_leaving(remove)
+    let _ = v.owns(remove)
+  }
+  let stack_h = signals::ref_new(0.0)
+  let confirm_h = signals::ref_new(0.0)
+  let report = fn() { fit(quick_cua_height(stack_h.v, confirm_h.v + composer_h.v)) }
   let shown_before : signals::Ref[Array[comma_app_state::QuickCuaStep]] = signals::ref_new([])
   let _ = parent.box(fn(stage : view::View) -> Unit {
     let open = fn() { over().phase != comma_app_state::QuickCuaPhase::CuaIdle }
@@ -233,6 +300,7 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::End))
     .padding(view::Live::Is((0.0, 0.0, 0.0, CUA_MARGIN)))
+    let _ = stage.on_layout(fn(_, _, _, _) { sync_hits() })
     // Keep the confirmation controls and capsule on screen even when all three steps wrap.
     let _ = stage.box(fn(port : view::View) -> Unit {
       let _ = port
@@ -246,6 +314,7 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
         let _ = stack
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         .padding(view::Live::Is((CUA_MARGIN, CUA_MARGIN, CUA_MARGIN, comma_tokens::space_4xl)))
+        let _ = stack.on_layout(fn(_x, _y, _w, h) { stack_h.v = h; report() })
         stack.switch_by(fn() { over().steps }, fn(col : view::View, steps : Array[comma_app_state::QuickCuaStep]) -> Unit {
           let _ = col
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -261,43 +330,137 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
                 fresh = false
               }
             }
-            cua_bubble(col, s, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0)
+            cua_bubble(col, s, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0, hit, fn() { over().skydive }, fn() {
+              let copies = over().step_copies
+              if i < copies.length() { copies[i] } else { "" }
+            })
           }
         })
         stack.show(fn() { over().speech != "" }, fn(slot : view::View) -> Unit {
           let _ = slot.alpha(view::Live::By(fn() { steps_in.shown(slot) }))
           .padding(view::Live::By(fn() { (0.0, if over().steps.length() > 0 { 10.0 } else { 0.0 }, 0.0, 0.0) }))
-          cua_speech_card(slot, fn() { over().speech })
+          cua_speech_card(slot, fn() { over().speech }, hit)
         })
       }, slop=ui::touch_slop(), bar=comma_ui::scroll_bar())
     })
-    stage.switch_by(fn() { over().confirm }, fn(slot : view::View, confirm : Option[comma_app_state::QuickCuaConfirm]) -> Unit {
+    stage.switch_by(fn() {
+      match over().confirm {
+        Some(c) => Some(comma_app_state::QuickCuaConfirm::{ ..c, remaining_ms: 0 })
+        None => None
+      }
+    }, fn(slot : view::View, confirm : Option[comma_app_state::QuickCuaConfirm]) -> Unit {
       let _ = slot.alpha(view::Live::By(fn() { steps_in.shown(slot) }))
+      let _ = slot.on_layout(fn(_x, _y, _w, h) { confirm_h.v = h; report() })
       match confirm {
         Some(c) => {
           let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, 10.0)))
-          cua_confirm_card(slot, c, ui_)
+          cua_confirm_card(slot, c, fn() { match over().confirm { Some(now) => now.remaining_ms; None => 0 } }, ui_, hit)
         }
         None => ()
       }
     })
+    let _ = stage.on_key_first(fn(k : view::Key) -> Bool {
+      if !focused() || k.mods != 0 || !over().skydive || field.composing() { return false }
+      if composer.get() {
+        if k.code == ui::key_escape { composer.set(false); return true }
+        return false
+      }
+      if over().confirm is Some(c) {
+        if k.code == ui::key_enter || k.code == ui::key_tab || k.code == ui::key_escape {
+          (ui_.confirm_reply)(c.id, k.code != ui::key_escape)
+          return true
+        }
+      }
+      false
+    })
+    stage.show(fn() { composer.get() && over().skydive }, fn(slot : view::View) {
+      let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+      let _ = slot.on_layout(fn(_, _, _, h) { composer_h.v = h; report() })
+      let _ = slot.box(fn(well : view::View) {
+        hit(well)
+        let _ = well.width(view::Live::By(fn() { Some(skydive_width(over())) }))
+          .height(view::Live::Is(Some(CUA_PILL_H))).row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .padding(view::Live::Is((0.0, 0.0, CUA_BUTTON_IN, 0.0)))
+        cua_dress(well, CUA_PILL_H)
+        let disabled = fn() { field.text().trim() == "" || field.text().to_bytes().length() > 8192 }
+        let send = fn() {
+          if disabled() || field.composing() { return }
+          let text = field.text()
+          composer.set(false)
+          field.set("")
+          (ui_.control)("send_text", text)
+        }
+        let _ = well.box(fn(input : view::View) {
+          let _ = input.width(view::Live::By(fn() { Some(skydive_width(over()) - CUA_BUTTON - CUA_BUTTON_IN) }))
+          let _ = comma_ui::input_node(input, field, flat=true, divider=false, placeholder=msg("skydive_type"),
+            label=msg("skydive_type"), submitted=fn(_) { send() })
+        })
+        let _ = headless::button(well, fn() { msg("quick_chat_send") }, fn(_) { send() }, fn(b, _) {
+          let _ = b.width(view::Live::Is(Some(CUA_BUTTON))).height(view::Live::Is(Some(CUA_BUTTON)))
+            .radius(view::Live::Is(CUA_BUTTON / 2.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .cursor(view::Live::By(fn() { if disabled() { None } else { Some(view::Cursor::Hand) } }))
+            .ground(view::Live::By(fn() { let c = comma_ui::colors(); if disabled() { c.bg_secondary } else { c.fg_primary } }))
+          let _ = comma_ui::icon_node(b, ic("ArrowUpIcon"), comma_tokens::space_xl, fn() {
+            let c = comma_ui::colors()
+            if disabled() { c.fg_tertiary } else { c.bg_primary }
+          })
+        }, disabled=disabled)
+        let _ = ui::after(well, 0.0, fn() { if well.alive() { take_focus(); field.focus() } })
+      })
+    })
+    stage.reacts(fn() { composer.get() && over().skydive }, fn(on) {
+      if !on { composer_h.v = 0.0; report(); sync_hits() }
+    }, at_start=false)
+    // The first helper frame assigns an ID to the already open composer.
+    let consumed = signals::ref_new(0)
+    let generation = signals::ref_new(-1)
+    stage.reacts(fn() { over().session_gen }, fn(gen) {
+      if generation.v >= 0 && generation.v != gen {
+        consumed.v = 0
+        composer.set(false)
+        field.set("")
+      }
+      generation.v = gen
+    })
+    // Snapshots may coalesce several failures. The nonce identifies the tail of the FIFO.
+    stage.reacts(fn() { (over().draft_nonce, field.text() == "", field.composing(), over().session_gen, open()) }, fn(_) {
+      let current = over()
+      if !open() || current.draft_nonce < consumed.v { consumed.v = 0 }
+      if !current.skydive || !open() || field.text() != "" || field.composing() { return }
+      let batch = if current.drafts.length() == 0 && current.draft != "" { [current.draft] } else { current.drafts }
+      let first = current.draft_nonce - batch.length()
+      if consumed.v < first { consumed.v = first }
+      if consumed.v < current.draft_nonce {
+        let text = batch[consumed.v - first]
+        consumed.v = consumed.v + 1
+        field.set(text)
+        composer.set(true)
+      }
+    })
     stage.reacts(open, fn(on : Bool) {
+      if !on {
+        composer.set(false)
+        field.set("")
+      }
       if on { steps_in.go(stage, 1.0, 1.0, comma_tokens::ease_calm_out) } else { steps_in.go(stage, 0.0, 180.0, comma_tokens::ease_calm_out) }
     })
-    cua_pill(stage, over, ui_)
+    cua_pill(stage, over, ui_, fn() { composer.set(!composer.get()) }, hit)
   })
 }
 
 // The capsule: the words' room and the button, as wide as its words ask (a title's at most `CUA_TITLE_W`), changing on
 // the spring about its middle. As it opens it comes as a bead the button's size, which rises and unfurls to the left,
 // the words sliding in after it; as it closes, the words go first, then it draws in to the bead, which sinks and fades.
-fn cua_pill(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+fn cua_pill(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi, toggle : () -> Unit, hit : (view::View) -> Unit) -> Unit {
   let words = fn() {
     let o = over()
-    if o.title != "" { o.title } else { msg(o.words, args=[("productName", "Comma")]) }
+    if o.paused { msg("skydive_paused") } else if o.title != "" { o.title } else { msg(o.words, args=[("productName", "Comma")]) }
   }
   let target = fn() {
     let o = over()
+    if o.skydive { return skydive_width(o) }
     let rest = quick_cua_pill_width(msg(o.words, args=[("productName", "Comma")]))
     if o.title == "" {
       return rest
@@ -312,6 +475,7 @@ fn cua_pill(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, 
   let seen = comma_ui::Eased::new(0.0)
   let room_in = comma_ui::Eased::new(0.0)
   let _ = parent.box(fn(pill : view::View) -> Unit {
+    hit(pill)
     let w = fn() {
       let full = wide.shown(pill)
       CUA_PILL_H + (full - CUA_PILL_H) * bead.shown(pill)
@@ -357,9 +521,20 @@ fn cua_pill(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, 
       .clips(view::Live::Is(true))
       .alpha(view::Live::By(fn() { room_in.shown(room) }))
       .offset(view::Live::By(fn() { (10.0 * (1.0 - room_in.shown(room)), 0.0) }))
-      room.switch_by(fn() { (words(), ui::reduced_motion(), target()) }, fn(slot : view::View, k : (String, Bool, Double)) -> Unit {
-        cua_words(slot, k.0, k.1, k.2 - CUA_LEAD - CUA_TRAIL - CUA_BUTTON - CUA_BUTTON_IN, over)
+      room.switch_by(fn() { (words(), ui::reduced_motion(), target(), controls_width(over())) }, fn(slot : view::View, k : (String, Bool, Double, Double)) -> Unit {
+        cua_words(slot, k.0, k.1, k.2 - k.3 - CUA_LEAD - CUA_TRAIL - CUA_BUTTON - CUA_BUTTON_IN, over)
       })
+    })
+    pill.switch_by(fn() { let o = over(); (o.skydive, o.mic_on, o.paused) }, fn(row : view::View, state : (Bool, Bool, Bool)) {
+      if !state.0 { return }
+      let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        .margin(view::Live::Is((0.0, 0.0, comma_tokens::space_xs, 0.0)))
+        .shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      cua_control(row, if state.1 { "skydive_mute" } else { "skydive_unmute" },
+        if state.1 { "MicrophoneIcon" } else { "MicrophoneOffIcon" },
+        fn() { (ui_.control)("set_mic", if state.1 { "0" } else { "1" }) })
+      cua_control(row, "skydive_type", "EditBigIcon", toggle)
+      if state.2 { cua_control(row, "skydive_resume", "", fn() { (ui_.control)("resume", "") }) }
     })
     cua_button(pill, over, ui_)
   })
@@ -490,4 +665,43 @@ pub fn quick_volume_words(action : comma_app_state::QuickVolume, done : Bool) ->
     .Set(n) => (if zh { "音量已调至 " } else { "Volume " }) + n.to_string() + "%"
     .Step(_) => if zh { "音量已调节" } else { "Volume updated" }
   }
+}
+
+fn skydive_width(o : comma_app_state::QuickCuaOverlay) -> Double {
+  let words = if o.paused { msg("skydive_paused") } else if o.title != "" { o.title } else { msg(o.words, args=[("productName", "Comma")]) }
+  let width = quick_cua_pill_width(words) + controls_width(o)
+  if width > CUA_BUBBLE_W { CUA_BUBBLE_W } else { width }
+}
+
+fn label_width(key : String) -> Double {
+  ui::measure_text_width(msg(key), comma_tokens::type_small.size, weight=comma_tokens::weight_medium).ceil() + 2.0 * comma_tokens::space_lg
+}
+
+fn controls_width(o : comma_app_state::QuickCuaOverlay) -> Double {
+  if !o.skydive { return 0.0 }
+  2.0 * (CUA_BUTTON + comma_tokens::space_xs) +
+    (if o.paused { label_width("skydive_resume") + comma_tokens::space_xs } else { 0.0 })
+}
+
+fn cua_control(row : view::View, key : String, icon : String, click : () -> Unit, secondary~ : Bool = false) -> Unit {
+  headless::button(row, fn() { msg(key) }, fn(_) { click() }, fn(b : view::View, _button : headless::Button) {
+    let _ = b.width(view::Live::Is(Some(if icon == "" { label_width(key) } else { CUA_BUTTON })))
+      .height(view::Live::Is(Some(CUA_BUTTON))).radius(view::Live::Is(CUA_BUTTON / 2.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      .cursor(view::Live::Is(Some(view::Cursor::Hand)))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        if secondary { return if b.pointed_in() { c.bg_secondary } else { c.bg_primary } }
+        if icon == "" { c.fg_primary } else if b.pointed_in() { c.bg_tertiary } else { c.bg_secondary }
+      }))
+    if secondary {
+      let _ = b.edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+    }
+    if icon == "" {
+      let ink = fn() { if secondary { comma_ui::colors().text_primary } else { comma_ui::colors().bg_primary } }
+      let _ = words_node(b, fn() { msg(key) }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    } else {
+      let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { comma_ui::colors().fg_primary })
+    }
+  })
 }

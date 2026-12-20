@@ -1,12 +1,12 @@
 // (#7649: a Router asks to send a Feishu message as the owner's own account: the confirmation card in Home's chat with
-// its target checked (9967), its target unchecked (9968), or its digest refused (9970); Feishu's plugin page with the
-// bound account's identity and the owner's personal IM settings and send log (9969))
+// its target checked (9967) or unchecked (9968); Feishu's plugin page with the bound account's identity and the owner's
+// personal IM settings and send log (9969))
 
 import "comma_app"
 import "comma_app_state"
 import "view"
 
-fn p67_im(verified : Bool, digest : Bool) -> comma_app_state::PersonalImAsk {
+fn p67_im(verified : Bool) -> comma_app_state::PersonalImAsk {
   comma_app_state::PersonalImAsk::{
     provider: "feishu",
     sender_name: "Lin Chen",
@@ -25,7 +25,6 @@ fn p67_im(verified : Bool, digest : Bool) -> comma_app_state::PersonalImAsk {
     attribution_applied: true,
     attribution_text: "",
     content_sha256: "1e5f57a10983ad2bc36cee27a03350b23c508a1af7d6e5b807cc26ead6acaad0",
-    digest_matches: digest,
     message_id: "",
     error: "",
   }
@@ -36,7 +35,7 @@ fn p67_card_shot_page(root : view::View, which : Int, w : Double, h : Double) ->
   let m = comma_app_state::AppModel::new(clock=now, w~, h~)
   let verified = which != 9968
   let card = comma_app_state::Card::Agent(comma_app_state::AgentAsk::{
-    ..comma_app_state::agent_ask("rq:p67", comma_app_state::AskKind::AskPersonalIm(p67_im(verified, which != 9970)), comma_app::msg("agent_request_personal_im_title_feishu")),
+    ..comma_app_state::agent_ask("rq:p67", comma_app_state::AskKind::AskPersonalIm(p67_im(verified)), comma_app::msg("agent_request_personal_im_title_feishu")),
     brand: "feishu",
     icon: "GlobeIcon",
     name: "Feishu",

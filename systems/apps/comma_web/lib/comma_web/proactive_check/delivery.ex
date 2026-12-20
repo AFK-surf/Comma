@@ -1,0 +1,1822 @@
+defmodule CommaWeb.ProactiveCheck.Delivery do
+  @moduledoc """
+  Cross-mailbox handoff deduplication, pool-ordered routing, repeat detection,
+  full-mail merging, bounded live link re-checking, item view construction,
+  and meeting-prep reconciliation for `CommaWeb.ProactiveCheck`.
+  """
+
+  require Logger
+
+  alias Comma.Data.MemberSourceItem
+  alias Comma.MemberSourceItems
+
+  alias CommaWeb.{
+    HomeMail,
+    ProactiveAttentionSource,
+    ProactiveDirectHome,
+    ProactiveOtpFastPath,
+    ProactiveRoutine,
+    ProactiveTrust
+  }
+
+  alias CommaWeb.ProactiveCheck.{Closure, Cooldowns, QuietHours, Screening}
+  alias SalixIM.{ConversationServer, Conversations, MailInteraction}
+
+  @judged_limit 24
+  @handoffs_per_check 3
+  @max_ambient_signals_per_24h 1
+  @ambient_signal_window_ms 24 * 60 * 60 * 1000
+  @ambient_signal_skew_grace_ms 10 * 60 * 1000
+  @recheck_timeout_ms 4_000
+  @retry_after_ms 60 * 60 * 1000
+  @repeat_ms 24 * 60 * 60 * 1000
+  @handled_repeat_ms 7 * 24 * 60 * 60 * 1000
+  @cross_mailbox_dedup_ms 10 * 60 * 1000
+  @levels_by_rank ~w(low normal ask high critical)
+
+  @doc false
+  def settle_routed_earlier(_workspace, _home, _owner, _routed, []), do: []
+
+  def settle_routed_earlier(workspace, home, owner, routed, earlier) do
+    {to_settle_rev, failed_rev} =
+      Enum.reduce(earlier, {[], []}, fn item, {ok_acc, err_acc} ->
+        case ensure_routed_earlier_fallback(workspace, home, owner, routed, item) do
+          :ok ->
+            {[item | ok_acc], err_acc}
+
+          {:error, key, reason} ->
+            {ok_acc, [{key, {:unread_fallback_enqueue_failed, reason}} | err_acc]}
+        end
+      end)
+
+    Closure.settle_if_pending(Enum.reverse(to_settle_rev), "routed_earlier")
+    Enum.reverse(failed_rev)
+  end
+
+  @doc false
+  def ensure_routed_earlier_fallback(workspace, home, owner, routed, item) do
+    {key, expected_obs, entry} = resolve_existing_entry(routed, item, owner)
+
+    case entry do
+      %{
+        "owner_id" => ^owner,
+        "message_id" => ^expected_obs,
+        "home_message_id" => home_msg_id
+      }
+      when is_binary(home_msg_id) and home_msg_id != "" ->
+        case ProactiveDirectHome.enqueue_unread_fallback(
+               workspace,
+               owner,
+               home,
+               key,
+               entry,
+               "direct:" <> home_msg_id,
+               Comma.Accounts.present?(owner)
+             ) do
+          {:error, reason} ->
+            Logger.warning(
+              "proactive_check routed_earlier_fallback_enqueue_failed key=#{key} reason=#{inspect(reason)}"
+            )
+
+            {:error, key, reason}
+
+          _ ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  @doc false
+  def fatal_dispose_error?({:error, reason}), do: reason != :mail_operation_pending
+  def fatal_dispose_error?(_), do: false
+
+  @doc false
+  def finalize_dispose_outcomes(outcomes, screened) do
+    case Enum.find(outcomes, &fatal_dispose_error?/1) do
+      nil ->
+        case Enum.find(outcomes, &match?({:error, :mail_operation_pending}, &1)) do
+          nil -> {:ok, summary(outcomes, screened)}
+          pending -> pending
+        end
+
+      fatal ->
+        fatal
+    end
+  end
+
+  @doc false
+  def with_evidence(workspace, ctx, profile, matter) do
+    matter =
+      case full_mail(ctx, matter) do
+        {:ok, read} -> read
+        :error -> matter
+      end
+
+    # An empty read is kept: the screening saw that no link said anything.
+    Map.put(
+      matter,
+      "linked",
+      CommaWeb.ProactiveEvidence.linked(
+        workspace,
+        profile.user_id,
+        profile.sources,
+        matter
+      )
+    )
+  end
+
+  # Settles each screened matter by its decision and hands over up to
+  # `handoff_limit` (sharing #{@handoffs_per_check} per check with OTP
+  # fast-pass) `interrupt`, `ask`, or `signal` matters, ordered by pool
+  # priority, earliest due time, then oldest arrival. Matters beyond the limit
+  # stay pending for the follow-up check. A single-item `:mail_operation_pending`
+  # conflict retries later without blocking healthy sibling matters.
+  @doc false
+  def route_screened(
+        workspace,
+        ctx,
+        home,
+        profile,
+        conversation,
+        screened,
+        now,
+        handoff_limit \\ @handoffs_per_check,
+        opts \\ []
+      ) do
+    fatal = Cooldowns.pass_batch_fatal(screened)
+
+    cond do
+      fatal != nil ->
+        fatal
+
+      screened != [] and
+          Enum.all?(screened, &match?({_matter, {:error, :dependency_saturated}}, &1)) ->
+        {:error, :dependency_saturated}
+
+      true ->
+        handoffs =
+          Enum.flat_map(screened, fn {matter, result} ->
+            Closure.settle_screened(ctx, home, profile, conversation, matter, result, now)
+          end)
+
+        # Refresh Home conversation after settling batch items so same-batch
+        # `resolved` -> `handled`/`close_advice` transitions are visible to Gate 3.
+        conversation =
+          case ctx do
+            %{group_id: group_id} when is_binary(group_id) ->
+              case Conversations.get_group_conversation_record(group_id, home) do
+                {:ok, %{} = refreshed} -> refreshed
+                _ -> conversation
+              end
+
+            _ ->
+              conversation
+          end
+
+        now_dt = DateTime.from_unix!(now, :millisecond)
+
+        {deduped_handoffs, duplicate_handoffs} =
+          handoffs
+          |> Enum.sort_by(fn {item, _message} ->
+            pool = QuietHours.pool_for(item, now_dt)
+
+            {handoff_pool_rank(pool), signal_link_rank(pool, item), handoff_deadline_ms(item),
+             Screening.arrived(item)}
+          end)
+          |> dedupe_cross_mailbox_handoffs()
+
+        Enum.each(duplicate_handoffs, fn {dup_item, kept_key} ->
+          Closure.settle_if_pending(
+            [dup_item],
+            "duplicate",
+            dup_item["urgency"],
+            dup_item["assessment"],
+            of: kept_key
+          )
+        end)
+
+        meeting_busy =
+          if deduped_handoffs == [],
+            do: :free,
+            else:
+              SalixStore.ProactiveKernel.active_meeting_end_ms(calendar_events(profile.id), now)
+
+        initial_ambient_count =
+          recent_ambient_signal_count(MailInteraction.entries(conversation), profile.user_id, now)
+
+        {outcomes_rev, _latest_conv, _routed_count, _ambient_routed} =
+          Enum.reduce_while(
+            deduped_handoffs,
+            {[], conversation, 0, 0},
+            fn {item, message}, {acc, conv, routed_count, ambient_routed} ->
+              dispose_opts =
+                Keyword.put(opts, :ambient_signal_floor, initial_ambient_count + ambient_routed)
+
+              result =
+                dispose(
+                  workspace,
+                  ctx,
+                  home,
+                  profile,
+                  conv,
+                  item,
+                  message,
+                  now,
+                  meeting_busy,
+                  dispose_opts
+                )
+
+              Logger.info(
+                "proactive_check disposed decision=#{item["decision"]} role=#{item["role"]} " <>
+                  "outcome=#{inspect(elem(result, 1))}"
+              )
+
+              item_pool = QuietHours.pool_for(item, now_dt)
+
+              {next_conv, next_routed, next_ambient} =
+                case result do
+                  {:ok, :routed} ->
+                    refreshed_conv =
+                      case ctx do
+                        %{group_id: group_id} when is_binary(group_id) ->
+                          case Conversations.get_group_conversation_record(group_id, home) do
+                            {:ok, %{} = refreshed} -> refreshed
+                            _ -> conv
+                          end
+
+                        _ ->
+                          conv
+                      end
+
+                    bump = if ambient_signal_item?(item, item_pool), do: 1, else: 0
+                    {refreshed_conv, routed_count + 1, ambient_routed + bump}
+
+                  _ ->
+                    {conv, routed_count, ambient_routed}
+                end
+
+              next_acc = [result | acc]
+
+              cond do
+                fatal_dispose_error?(result) ->
+                  {:halt, {next_acc, next_conv, next_routed, next_ambient}}
+
+                next_routed >= handoff_limit ->
+                  {:halt, {next_acc, next_conv, next_routed, next_ambient}}
+
+                true ->
+                  {:cont, {next_acc, next_conv, next_routed, next_ambient}}
+              end
+            end
+          )
+
+        outcomes = Enum.reverse(outcomes_rev)
+        finalize_dispose_outcomes(outcomes, screened)
+    end
+  end
+
+  defp calendar_events(profile_id) do
+    for %{collected: true, items: items} <- MemberSourceItems.current(profile_id),
+        item <- items,
+        event = ProactiveAttentionSource.calendar_event(item),
+        do: event
+  end
+
+  @handoff_pool_ranks %{
+    "code" => 0,
+    "reserve" => 1,
+    "prep" => 2,
+    "ordinary" => 3,
+    "signal" => 4
+  }
+
+  defp handoff_pool_rank(pool), do: Map.get(@handoff_pool_ranks, pool, 3)
+
+  defp signal_link_rank("signal", item) do
+    if get_in(item, ["assessment", "link"]) == "named", do: 0, else: 1
+  end
+
+  defp signal_link_rank(_pool, _item), do: 0
+
+  defp handoff_deadline_ms(item),
+    do: QuietHours.due_ms(item) || item["prep_start_ms"] || :infinity
+
+  @github_url_scan_re ~r/https:\/\/[^\s<>()\[\]"'）】，。；、]+/iu
+  @github_resource_path_re ~r/^\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(pull|issues|actions\/runs)\/(\d+)(?:\/|$)/i
+
+  @doc false
+  def dedupe_cross_mailbox_handoffs(handoffs) when is_list(handoffs) do
+    {kept_rev, dup_rev, _seen_mails, _seen_gh} =
+      Enum.reduce(handoffs, {[], [], [], %{}}, fn {item, _message} = entry,
+                                                  {kept, dups, seen_mails, seen_gh} ->
+        gh_key = single_github_resource_key(item)
+        item_src = {item["toolkit"], item["sourceId"]}
+
+        gh_dup_key =
+          if is_binary(gh_key) do
+            case Map.get(seen_gh, gh_key) do
+              {kept_src, kept_key} when kept_src != item_src -> kept_key
+              _ -> nil
+            end
+          end
+
+        cond do
+          is_binary(gh_dup_key) ->
+            {kept, [{item, gh_dup_key} | dups], seen_mails, seen_gh}
+
+          true ->
+            case cross_mailbox_signature(item) do
+              nil ->
+                next_gh = register_github_key(seen_gh, gh_key, {item_src, Closure.item_key(item)})
+                {[entry | kept], dups, seen_mails, next_gh}
+
+              {source_id, untrusted?, subject, ts_ms, sender, body_sig} ->
+                match =
+                  Enum.find(seen_mails, fn {kept_source, kept_untrusted?, kept_subject, kept_ts,
+                                            kept_sender, kept_body, _kept_key} ->
+                    same_partition? = kept_untrusted? == untrusted?
+
+                    same_window? =
+                      same_partition? and kept_subject == subject and
+                        abs(kept_ts - ts_ms) <= @cross_mailbox_dedup_ms
+
+                    cross_mailbox? = kept_source != source_id and same_window?
+
+                    same_mailbox_burst? =
+                      kept_source == source_id and same_window? and
+                        is_binary(sender) and sender != "" and kept_sender == sender and
+                        is_binary(body_sig) and body_sig != "" and kept_body == body_sig
+
+                    cross_mailbox? or same_mailbox_burst?
+                  end)
+
+                case match do
+                  {_kept_source, _ku, _kept_subject, _kept_ts, _ks, _kb, kept_key} ->
+                    {kept, [{item, kept_key} | dups], seen_mails, seen_gh}
+
+                  nil ->
+                    k = Closure.item_key(item)
+                    next_gh = register_github_key(seen_gh, gh_key, {item_src, k})
+
+                    {[entry | kept], dups,
+                     [{source_id, untrusted?, subject, ts_ms, sender, body_sig, k} | seen_mails],
+                     next_gh}
+                end
+            end
+        end
+      end)
+
+    {Enum.reverse(kept_rev), Enum.reverse(dup_rev)}
+  end
+
+  defp register_github_key(seen_gh, key, entry) when is_binary(key),
+    do: Map.put_new(seen_gh, key, entry)
+
+  defp register_github_key(seen_gh, _key, _entry), do: seen_gh
+
+  # Only trusted, non-synthetic, non-code items with one unambiguous canonical
+  # GitHub PR/issue/actions-run resource participate in cross-source dedup.
+  defp single_github_resource_key(item) when is_map(item) do
+    if QuietHours.synthetic?(item) or QuietHours.code?(item) or ProactiveTrust.untrusted?(item) do
+      nil
+    else
+      case canonical_github_url_key(item["url"]) do
+        key when is_binary(key) ->
+          key
+
+        nil ->
+          keys =
+            [item["title"], item["excerpt"]]
+            |> Enum.filter(&is_binary/1)
+            |> Enum.flat_map(&scan_canonical_github_keys/1)
+            |> Enum.uniq()
+
+          case keys do
+            [only_key] -> only_key
+            _ -> nil
+          end
+      end
+    end
+  end
+
+  defp single_github_resource_key(_item), do: nil
+
+  defp scan_canonical_github_keys(text) do
+    Regex.scan(@github_url_scan_re, text)
+    |> Enum.map(&hd/1)
+    |> Enum.map(&Comma.ProactiveText.strip_trailing_url_punct/1)
+    |> Enum.map(&canonical_github_url_key/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp canonical_github_url_key(url) when is_binary(url) do
+    case URI.parse(String.trim(url)) do
+      %URI{scheme: "https", host: host, path: path}
+      when is_binary(host) and is_binary(path) ->
+        if String.downcase(host) == "github.com" do
+          case Regex.run(@github_resource_path_re, path) do
+            [_, repo, kind, id] ->
+              "gh:#{String.downcase(repo)}/#{String.downcase(kind)}/#{id}"
+
+            _ ->
+              nil
+          end
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp canonical_github_url_key(_), do: nil
+
+  defp cross_mailbox_signature(%{"toolkit" => toolkit} = item)
+       when toolkit in ~w(gmail outlook) do
+    if QuietHours.synthetic?(item) or QuietHours.code?(item) do
+      nil
+    else
+      subject = normalize_mail_subject(item["title"])
+      source_id = item["sourceId"]
+      ts_ms = mail_dedup_ms(item)
+
+      if is_binary(source_id) and source_id != "" and String.length(subject) >= 8 and
+           is_integer(ts_ms) do
+        untrusted? = ProactiveTrust.untrusted?(item)
+
+        sender =
+          (get_in(item, ["facts", "sender"]) || get_in(item, ["facts", "from"]) || "")
+          |> to_string()
+          |> String.downcase()
+          |> String.trim()
+
+        body_sig = independent_mail_body_signature(item, subject)
+
+        {source_id, untrusted?, subject, ts_ms, sender, body_sig}
+      end
+    end
+  end
+
+  defp cross_mailbox_signature(_item), do: nil
+
+  @mail_meta_header_re ~r/^(?:sender|to|subject):\s*/i
+  @mail_complete_body_label_re ~r/^(?:messageText|body):\s*/
+  @mail_preview_body_label_re ~r/^(?:bodyPreview|snippet):\s*/
+
+  # Same-mailbox bursts require complete, independent substantive body text
+  # beyond leading projected headers (`sender`/`to`/`subject`) and the subject
+  # itself: truncated bodies, unread attachments, preview-only contexts, and
+  # header-only contexts never collapse, and body lines like `Date:` stay intact.
+  defp independent_mail_body_signature(item, subject) do
+    ctx = if is_map(item["context"]), do: item["context"], else: %{}
+    ctx_text = ctx["text"]
+    norm_title = normalize_mail_text(item["title"] || "")
+
+    cond do
+      ctx["truncated"] == true or ctx["attachments"] == "unread" or ctx["scope"] == "snippet" ->
+        nil
+
+      is_binary(ctx_text) and String.trim(ctx_text) != "" ->
+        remaining =
+          ctx_text
+          |> String.split(~r/\r?\n/)
+          |> Enum.drop_while(&Regex.match?(@mail_meta_header_re, String.trim_leading(&1)))
+
+        case remaining do
+          [] ->
+            nil
+
+          [first | rest] ->
+            first_trimmed = String.trim_leading(first)
+
+            if ctx["scope"] == "record_excerpt" and
+                 Regex.match?(@mail_preview_body_label_re, first_trimmed) do
+              nil
+            else
+              first_clean = Regex.replace(@mail_complete_body_label_re, first_trimmed, "")
+
+              body =
+                [first_clean | rest]
+                |> Enum.join(" ")
+                |> normalize_mail_text()
+
+              if body != "" and body != subject and body != norm_title, do: body
+            end
+        end
+
+      is_binary(item["excerpt"]) ->
+        norm_excerpt = normalize_mail_text(item["excerpt"])
+
+        if norm_excerpt != "" and norm_excerpt != subject and norm_excerpt != norm_title do
+          norm_excerpt
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  defp normalize_mail_text(text) when is_binary(text) do
+    text
+    |> String.downcase()
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+  end
+
+  defp normalize_mail_subject(title) when is_binary(title) do
+    title
+    |> String.trim()
+    |> strip_mail_subject_prefixes()
+    |> String.downcase()
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+  end
+
+  defp normalize_mail_subject(_other), do: ""
+
+  defp strip_mail_subject_prefixes(text) do
+    stripped = Regex.replace(~r/^(?:(?:re|fwd?|回复|转发)\s*[:：]\s*)+/iu, text, "")
+    if stripped == text, do: text, else: strip_mail_subject_prefixes(String.trim(stripped))
+  end
+
+  defp mail_dedup_ms(item) do
+    case ProactiveAttentionSource.age_from(item) do
+      %DateTime{} = dt ->
+        DateTime.to_unix(dt, :millisecond)
+
+      _ ->
+        case item["arrivedAt"] do
+          %DateTime{} = dt -> DateTime.to_unix(dt, :millisecond)
+          _ -> nil
+        end
+    end
+  end
+
+  @doc false
+  def summary(outcomes, screened) do
+    results = Enum.map(outcomes, &elem(&1, 1))
+
+    cond do
+      :routed in results -> :routed
+      :off in results -> :off
+      :deferred in results -> :deferred
+      Enum.any?(screened, &match?({_, {:error, _}}, &1)) -> :deferred
+      :withdrawn in results -> :withdrawn
+      true -> :quiet
+    end
+  end
+
+  # The items one check judges. Items a failed judgment returned are judged
+  # apart from new arrivals, so an item the model cannot answer does not hold
+  # back the rest: new arrivals and woken items every time; the returned
+  # items once their backoff passed and nothing new waits, or they waited an
+  # hour longer, fewest failures first, in a batch that halves with each
+  # failure, so an item that keeps failing ends up judged alone.
+  @doc false
+  def batch(views, now) do
+    at = &(get_in(&1, ["record", Access.key(:attention), "at"]) || 0)
+
+    {new, retried} = Enum.split_with(views, &(Cooldowns.failures(&1) == 0))
+
+    ready =
+      Enum.filter(retried, &(at.(&1) + Cooldowns.failure_backoff(Cooldowns.failures(&1)) <= now))
+
+    overdue =
+      Enum.any?(
+        ready,
+        &(at.(&1) + Cooldowns.failure_backoff(Cooldowns.failures(&1)) + @retry_after_ms <= now)
+      )
+
+    retry_slice =
+      if ready != [] and (new == [] or overdue) do
+        ready = Enum.sort_by(ready, &Cooldowns.failures/1)
+        least = Cooldowns.failures(hd(ready))
+        Enum.take(ready, max(div(length(ready), Integer.pow(2, least)), 1))
+      else
+        []
+      end
+
+    fresh_slots = max(@judged_limit - length(retry_slice), 0)
+    Enum.take(new, fresh_slots) ++ retry_slice
+  end
+
+  # What happens to a matter the screening decided to hand over: a handoff
+  # only when it is routable, not a copy of one handed over, and both its
+  # handoff and its notification could be spent now. Otherwise it settles
+  # with why and when it can be judged again.
+  @doc false
+  def dispose(
+        workspace,
+        ctx,
+        home,
+        profile,
+        conversation,
+        item,
+        message,
+        now_ms,
+        meeting_busy,
+        opts \\ []
+      ) do
+    owner = profile.user_id
+    now = DateTime.from_unix!(now_ms, :millisecond)
+    key = Closure.item_key(item)
+
+    pool = QuietHours.pool_for(item, now)
+    item = Map.put(item, "pool", pool)
+
+    busy_until_ms =
+      if pool == "prep" do
+        nil
+      else
+        SalixStore.ProactiveKernel.effective_busy_until(
+          QuietHours.pool_atom(pool),
+          case meeting_busy do
+            {:busy, until_ms} -> until_ms
+            _ -> nil
+          end
+        )
+      end
+
+    timezone = Map.get(profile, :timezone)
+    routed_entries = MailInteraction.entries(conversation)
+
+    cond do
+      not QuietHours.routable?(item) ->
+        # Someone else has the next move, or it only informs the owner. A
+        # matter with a due time is looked at again as it comes near.
+        {_updated, settled_ids} =
+          Closure.settle_if_pending_with_ids(
+            [item],
+            QuietHours.outcome(item["role"]),
+            item["urgency"],
+            item["assessment"],
+            due_at: QuietHours.due_wake_for(item, item["assessment"], now_ms, timezone)
+          )
+
+        if Closure.primary_record_settled?(item, settled_ids) do
+          Closure.maybe_record_assigned_obligation(profile, item, item["assessment"], now_ms)
+        end
+
+        {:ok, :quiet}
+
+      already_routed?(routed_entries, MapSet.new(), item) ->
+        case ensure_routed_earlier_fallback(workspace, home, owner, routed_entries, item) do
+          :ok ->
+            Closure.settle_if_pending([item], "routed_earlier")
+            {:ok, :quiet}
+
+          {:error, _key, reason} ->
+            {:error, {:unread_fallback_enqueue_failed, reason}}
+        end
+
+      repeat = repeated(conversation, owner, key, item, now_ms) ->
+        Closure.settle_if_pending([item], "duplicate", item["urgency"], item["assessment"],
+          of: repeat
+        )
+
+        {:ok, :quiet}
+
+      (pool == "code" or QuietHours.code?(item) or
+         get_in(item, ["assessment", "code_expiry_guard"]) == true) and
+          ProactiveOtpFastPath.freshness(
+            item,
+            max(now_ms, SystemsClock.system_time(:millisecond))
+          ) == :expired ->
+        Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
+          pool: pool,
+          decision: item["decision"],
+          reason: "Verification code expired (> 10 minutes old)"
+        )
+
+        {:ok, :quiet}
+
+      ambient_signal_item?(item, pool) and
+          max(
+            recent_ambient_signal_count(routed_entries, owner, now_ms),
+            Keyword.get(opts, :ambient_signal_floor, 0)
+          ) >= @max_ambient_signals_per_24h ->
+        Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
+          pool: pool,
+          decision: item["decision"],
+          reason: "signal_daily_cap"
+        )
+
+        {:ok, :quiet}
+
+      is_integer(quiet_until_ms = QuietHours.quiet_hours_until_ms(timezone, item, pool, now_ms)) ->
+        defer_and_record_obligation(
+          profile,
+          item,
+          pool,
+          "quiet_hours",
+          quiet_until_ms,
+          busy_until_ms,
+          now_ms,
+          timezone
+        )
+
+      is_integer(busy_until_ms) ->
+        defer_and_record_obligation(
+          profile,
+          item,
+          pool,
+          "in_meeting",
+          now_ms,
+          busy_until_ms,
+          now_ms,
+          timezone
+        )
+
+      true ->
+        result =
+          route_judged(
+            workspace,
+            ctx,
+            home,
+            profile,
+            conversation,
+            item,
+            message,
+            now_ms,
+            opts
+          )
+
+        if result == {:ok, :routed} do
+          Closure.maybe_record_assigned_obligation(profile, item, item["assessment"], now_ms)
+        end
+
+        result
+    end
+  end
+
+  defp defer_and_record_obligation(
+         profile,
+         item,
+         pool,
+         reason,
+         opens_at,
+         busy_until_ms,
+         now_ms,
+         timezone
+       ) do
+    case defer_handoff_with_primary(item, pool, reason, opens_at, busy_until_ms, now_ms, timezone) do
+      {:ok, :deferred, primary_settled?} ->
+        if primary_settled? do
+          Closure.maybe_record_assigned_obligation(profile, item, item["assessment"], now_ms)
+        end
+
+        {:ok, :deferred}
+
+      {:ok, :withdrawn} ->
+        {:ok, :withdrawn}
+    end
+  end
+
+  defp defer_handoff_with_primary(item, pool, reason, opens_at, busy_until_ms, now_ms, timezone) do
+    next_at =
+      if reason == "quiet_hours" do
+        item_due_ms = QuietHours.due_ms(item)
+
+        pierce_at =
+          if is_integer(item_due_ms) and item_due_ms - QuietHours.pierce_due_ms() > now_ms,
+            do: item_due_ms - QuietHours.pierce_due_ms(),
+            else: opens_at
+
+        base = min(opens_at, pierce_at)
+        if is_integer(busy_until_ms) and busy_until_ms > base, do: busy_until_ms, else: base
+      else
+        %{next_at: scheduled} =
+          SalixStore.ProactiveKernel.schedule_deferral(
+            %{
+              opens_at: opens_at,
+              busy_until_ms: busy_until_ms,
+              role: item["role"],
+              due_ms: QuietHours.due_ms(item),
+              reserve_window_at:
+                MailInteraction.reserve_window_at(item["assessment"] || %{}, now_ms)
+            },
+            now_ms
+          )
+
+        scheduled
+      end
+
+    Logger.info(
+      "proactive_check deferred urgency=#{item["urgency"]} pool=#{pool} " <>
+        "reason=#{reason} next_at=#{next_at}"
+    )
+
+    {updated, settled_ids} =
+      Closure.settle_if_pending_with_ids([item], "deferred", item["urgency"], item["assessment"],
+        reason: reason,
+        next_at: next_at,
+        # Keep the matter's own due time as a separate wake alongside `next_at`.
+        due_at: QuietHours.due_wake_for(item, item["assessment"], now_ms, timezone),
+        pool: pool
+      )
+
+    if updated == 0 do
+      Logger.info("proactive_check defer_skipped_settled pool=#{pool} reason=#{reason}")
+      {:ok, :withdrawn}
+    else
+      {:ok, :deferred, Closure.primary_record_settled?(item, settled_ids)}
+    end
+  end
+
+  defp route_judged(
+         workspace,
+         ctx,
+         home,
+         profile,
+         conversation,
+         item,
+         message,
+         now_ms,
+         opts
+       ) do
+    # The judgment read the item before a model call. It is routed only if it
+    # still waits unchanged: revocation, a source turned off or a newer
+    # collection may have withdrawn it meanwhile.
+    # Provider reads happen before the item rows are locked.
+    # The links the screening read travel as `linked`, and GitHub/Slack links
+    # are re-checked once right before handoff so mid-screening merges or
+    # replies attach only changed/new entries as `linked_after_screening`.
+    # A matter whose links were not read before the screening is read now as
+    # `linked_after_screening`, evidence the screening did not have, for which
+    # the Router may withhold the matter.
+    live_now_ms = max(now_ms, SystemsClock.system_time(:millisecond))
+
+    if (QuietHours.code?(item) or get_in(item, ["assessment", "code_expiry_guard"]) == true) and
+         ProactiveOtpFastPath.freshness(item, live_now_ms) == :expired do
+      Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
+        pool: QuietHours.pool_for(item, DateTime.from_unix!(live_now_ms, :millisecond)),
+        decision: item["decision"],
+        reason: "Verification code expired (> 10 minutes old)"
+      )
+
+      {:ok, :quiet}
+    else
+      do_route_judged(
+        workspace,
+        ctx,
+        home,
+        profile,
+        conversation,
+        item,
+        message,
+        live_now_ms,
+        opts
+      )
+    end
+  end
+
+  defp do_route_judged(
+         workspace,
+         ctx,
+         home,
+         profile,
+         conversation,
+         item,
+         message,
+         now_ms,
+         opts
+       ) do
+    direct_code? = QuietHours.direct_code_eligible?(item, message, now_ms)
+
+    evidence =
+      cond do
+        direct_code? ->
+          %{}
+
+        Map.has_key?(item, "linked") ->
+          recheck_linked(workspace, profile, item)
+
+        true ->
+          %{
+            "linked_after_screening" =>
+              CommaWeb.ProactiveEvidence.linked(
+                workspace,
+                profile.user_id,
+                profile.sources,
+                item
+              )
+          }
+      end
+
+    evidence =
+      if not direct_code? and is_list(item["research"]) and item["research"] != [],
+        do: Map.put(evidence, "research", item["research"]),
+        else: evidence
+
+    evidence =
+      if direct_code? do
+        evidence
+      else
+        case CommaWeb.ProactiveExecution.resolve(
+               workspace,
+               ctx.group_id,
+               profile.user_id,
+               item,
+               evidence
+             ) do
+          %{} = execution -> Map.put(evidence, "execution", execution)
+          nil -> evidence
+        end
+      end
+
+    app_active? = if(direct_code?, do: false, else: Comma.Accounts.present?(profile.user_id))
+
+    evidence =
+      if direct_code? do
+        evidence
+      else
+        Map.put(evidence, "delivery", %{
+          "app_active" => app_active?,
+          "personal_targets" =>
+            CommaWeb.ProactiveDelivery.personal_targets(workspace, profile.user_id),
+          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, profile.user_id)
+        })
+      end
+
+    entries = MailInteraction.entries(conversation)
+    {key, _obs, current} = resolve_route_entry(entries, item, profile.user_id)
+    item_continues = continues(item, key)
+    snapshot_tail_seq = Keyword.get(opts, :snapshot_tail_seq)
+
+    delivery_mode =
+      ProactiveDirectHome.delivery_mode(%{
+        direct_code?: direct_code?,
+        item: item,
+        message: message,
+        evidence: evidence,
+        conversation: conversation,
+        current: current,
+        continues: item_continues,
+        group_id: ctx.group_id,
+        home: home,
+        snapshot_tail_seq: snapshot_tail_seq
+      })
+
+    {message, evidence} =
+      if delivery_mode == :direct do
+        CommaWeb.ProactiveBriefing.enrich(
+          workspace,
+          ctx,
+          profile,
+          item,
+          message,
+          evidence,
+          Keyword.put(opts, :direct_code?, direct_code?)
+        )
+      else
+        {message, evidence}
+      end
+
+    route_opts = [
+      delivery_mode: delivery_mode,
+      profile: profile,
+      snapshot_tail_seq: snapshot_tail_seq
+    ]
+
+    _ = CommaWeb.ProactiveUnreadFallback.ensure_read_baseline(workspace)
+
+    routed =
+      case item do
+        %{"meeting_prep" => true, "record" => %MemberSourceItem{} = record} ->
+          MemberSourceItems.while_current(record, fn ->
+            route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
+          end)
+
+        %{"meeting_prep" => true} ->
+          route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
+
+        _ ->
+          MemberSourceItems.while_pending(item["record"], fn ->
+            if (QuietHours.code?(item) or
+                  get_in(item, ["assessment", "code_expiry_guard"]) == true) and
+                 ProactiveOtpFastPath.freshness(
+                   item,
+                   max(now_ms, SystemsClock.system_time(:millisecond))
+                 ) == :expired do
+              {:error, :expired_code}
+            else
+              route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
+            end
+          end)
+      end
+
+    case routed do
+      {:ok, %{mode: mode, entry: committed, key: routed_key, request_id: routed_request_id}} ->
+        fallback_result =
+          if mode == :direct do
+            ProactiveDirectHome.enqueue_unread_fallback(
+              workspace,
+              profile.user_id,
+              home,
+              routed_key,
+              committed,
+              routed_request_id,
+              app_active?
+            )
+          else
+            :skipped
+          end
+
+        case fallback_result do
+          {:error, reason} ->
+            Logger.warning(
+              "proactive_check direct_unread_fallback_enqueue_failed pool=#{item["pool"]} reason=#{inspect(reason)}"
+            )
+
+            {:error, {:unread_fallback_enqueue_failed, reason}}
+
+          _ ->
+            Closure.settle([item], "routed", item["urgency"], item["assessment"],
+              pool: item["pool"],
+              decision: item["decision"],
+              reason: item["reason"]
+            )
+
+            {:ok, :routed}
+        end
+
+      {:ok, _} ->
+        Closure.settle([item], "routed", item["urgency"], item["assessment"],
+          pool: item["pool"],
+          decision: item["decision"],
+          reason: item["reason"]
+        )
+
+        {:ok, :routed}
+
+      {:error, :expired_code} ->
+        live_now_ms = max(now_ms, SystemsClock.system_time(:millisecond))
+
+        Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
+          pool: QuietHours.pool_for(item, DateTime.from_unix!(live_now_ms, :millisecond)),
+          decision: item["decision"],
+          reason: "Verification code expired (> 10 minutes old)"
+        )
+
+        {:ok, :quiet}
+
+      {:error, :withdrawn} ->
+        # Nothing is sent. The other judged items wait for the next check.
+        {:ok, :withdrawn}
+
+      {:error, :proactive_disabled} ->
+        Closure.settle([item], "off")
+        {:ok, :off}
+
+      {:error, reason} when reason in [:mail_source_handled, :mail_source_changed] ->
+        Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
+          decision: item["decision"],
+          reason: "mail_source_race:" <> Atom.to_string(reason)
+        )
+
+        {:ok, :quiet}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  # The Home matter this one only repeats. Either the judgment says so
+  # (`repeats`: a copy, a resend, another alert of the same failure, with no
+  # new cost, deadline, person waiting or change of state), or a non-code
+  # arrival shares the exact same key as an active, unacted automatic Home
+  # notification (`state: "active"`, `decision: "notify"`, no pending command,
+  # task, or schedule). Within a day (a week once handled), the matching key or
+  # earlier handled/quiet `continues` matter absorbs it, unless the new
+  # judgment rates it higher, gives an earlier due time or makes it
+  # reserve-eligible. A later step after the owner handled or quieted it (that
+  # is not a copy) reaches the Router with the earlier matter (`continues`).
+  defp repeated(conversation, owner, key, item, now) do
+    entries = MailInteraction.entries(conversation)
+    earlier = get_in(item, ["assessment", "continues", "key"])
+    code? = item["pool"] == "code" or get_in(item, ["assessment", "code"]) == true
+
+    [{key, :same}, {earlier, :continues}]
+    |> Enum.filter(fn {matter_key, _} -> is_binary(matter_key) end)
+    |> Enum.uniq_by(&elem(&1, 0))
+    |> Enum.find_value(fn {matter_key, relation} ->
+      value = entries[matter_key]
+
+      same_active_unacted? =
+        relation == :same and
+          not code? and
+          is_map(value) and
+          value["state"] == "active" and
+          value["automatic"] == true and
+          get_in(value, ["decision", "decision"]) == "notify" and
+          is_nil(value["pending"]) and
+          is_nil(value["task_id"]) and
+          is_nil(value["schedule_id"])
+
+      with true <- get_in(item, ["assessment", "repeats"]) == true or same_active_unacted?,
+           %{"owner_id" => ^owner, "urgency" => urgency} when is_binary(urgency) <- value,
+           changed when is_integer(changed) <- value["changed_at"],
+           true <-
+             now - changed <
+               if(value["state"] == "handled", do: @handled_repeat_ms, else: @repeat_ms),
+           true <- relation == :same or value["state"] in ~w(handled quiet),
+           false <- escalates?(item, value) do
+        matter_key
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp escalates?(item, value) do
+    rank(item["urgency"]) > rank(value["urgency"]) or
+      (item["pool"] == "reserve" and value["pool"] != "reserve") or
+      earlier?(get_in(item, ["assessment", "due"]), get_in(value, ["assessment", "due"]))
+  end
+
+  defp rank(level), do: Enum.find_index(@levels_by_rank, &(&1 == level)) || -1
+
+  @doc false
+  def ambient_signal_item?(item, pool) when is_map(item) do
+    pool == "signal" and get_in(item, ["assessment", "link"]) != "named"
+  end
+
+  def ambient_signal_item?(_item, _pool), do: false
+
+  @doc false
+  def recent_ambient_signal_count(entries, owner, now_ms)
+      when is_map(entries) and is_binary(owner) and is_integer(now_ms) do
+    Enum.count(entries, fn {_key, entry} ->
+      ambient_signal_entry_in_window?(entry, owner, now_ms)
+    end)
+  end
+
+  def recent_ambient_signal_count(_entries, _owner, _now_ms), do: 0
+
+  defp ambient_signal_entry_in_window?(%{} = entry, owner, now_ms) do
+    entry["owner_id"] == owner and
+      entry["automatic"] == true and
+      entry["pool"] == "signal" and
+      get_in(entry, ["assessment", "link"]) != "named" and
+      case ambient_signal_entry_ts(entry) do
+        ts when is_integer(ts) ->
+          now_ms - ts < @ambient_signal_window_ms and
+            ts - now_ms <= @ambient_signal_skew_grace_ms
+
+        _ ->
+          false
+      end
+  end
+
+  defp ambient_signal_entry_in_window?(_, _, _), do: false
+
+  defp ambient_signal_entry_ts(entry) do
+    cond do
+      get_in(entry, ["decision", "decision"]) == "notify" ->
+        get_in(entry, ["decision", "decided_at"]) || entry["changed_at"]
+
+      entry["state"] == "active" and is_nil(entry["decision"]) and
+          (match?(
+             %{"command" => %{"action" => "present", "automatic" => true}},
+             entry["pending"]
+           ) or
+             match?(%{"action" => "present"}, entry["last_command"]) or
+             is_integer(entry["presented_seq"])) ->
+        entry["changed_at"]
+
+      true ->
+        nil
+    end
+  end
+
+  defp earlier?(due, previous) do
+    with {:ok, due, _} <- DateTime.from_iso8601(due || ""),
+         previous <- DateTime.from_iso8601(previous || "") do
+      case previous do
+        {:ok, previous, _} -> DateTime.compare(due, previous) == :lt
+        _ -> true
+      end
+    else
+      _ -> false
+    end
+  end
+
+  @doc false
+  def with_attachments(ctx, %{"context" => %{"attachments" => "unread"}} = item) do
+    case full_mail(ctx, item) do
+      {:ok, read} -> read
+      :error -> item
+    end
+  end
+
+  def with_attachments(_ctx, item), do: item
+
+  # The full text of a mail item whose pooled excerpt was cut off or whose
+  # attachments were not read, read once through the owner's consented mail
+  # account, with the text of its small text attachments. Other items or a
+  # failed read leave the item as it is.
+  defp full_mail(ctx, %{"toolkit" => toolkit, "messageId" => id, "context" => context} = item)
+       when is_binary(id) and is_map(context) do
+    with true <- ProactiveAttentionSource.full_mail?(toolkit),
+         true <- context["truncated"] == true or context["attachments"] == "unread",
+         {:ok, mail} <-
+           CommaWeb.ProactiveMail.read(
+             %{"message_id" => id, "connection_id" => item["sourceId"]},
+             ctx
+           ) do
+      merge_full_mail(item, mail)
+    else
+      _ -> :error
+    end
+  end
+
+  defp full_mail(_ctx, _item), do: :error
+
+  @doc false
+  def merge_full_mail(%{"messageId" => id, "context" => context} = item, %{} = mail)
+      when is_binary(id) and is_map(context) do
+    with %{"body" => body} = message when is_binary(body) <-
+           Enum.find(mail["messages"] || [], &(&1["message_id"] == id)),
+         parts =
+           [String.trim(body) | attachment_texts(mail["attachments"])]
+           |> Enum.reject(&(&1 == "")),
+         true <- parts != [] do
+      body_text =
+        parts
+        |> Enum.join("\n")
+        |> String.replace(~r/\s+/u, " ")
+
+      header_prefix = preserve_mail_headers(context["text"], get_in(item, ["facts", "sender"]))
+      body_line = "body: " <> body_text
+      text = if header_prefix == "", do: body_line, else: header_prefix <> "\n" <> body_line
+
+      truncated? =
+        message["truncated"] == true or
+          Enum.any?(List.wrap(mail["attachments"]), &(&1["truncated"] == true))
+
+      read =
+        context
+        |> Map.put("scope", "full_message")
+        |> Map.put("text", text)
+        |> Map.put("truncated", truncated?)
+
+      # An attachment list that could not be read stays unread for the judgment.
+      read =
+        if context["attachments"],
+          do:
+            Map.put(
+              read,
+              "attachments",
+              if(mail["attachments_read"], do: "read", else: "unread")
+            ),
+          else: read
+
+      {:ok, Map.put(item, "context", read)}
+    else
+      _ -> :error
+    end
+  end
+
+  def merge_full_mail(_item, _mail), do: :error
+
+  defp preserve_mail_headers(prior_text, fallback_sender) do
+    lines =
+      if is_binary(prior_text) do
+        prior_text
+        |> String.split(~r/\r?\n/)
+        |> Enum.take_while(&Regex.match?(~r/^\s*(?:sender|from|to|subject)\s*:/iu, &1))
+      else
+        []
+      end
+
+    has_sender? = Enum.any?(lines, &Regex.match?(~r/^\s*(?:sender|from)\s*:/iu, &1))
+
+    lines =
+      if not has_sender? and is_binary(fallback_sender) and String.trim(fallback_sender) != "" do
+        ["sender: #{String.trim(fallback_sender)}" | lines]
+      else
+        lines
+      end
+
+    Enum.join(lines, "\n")
+  end
+
+  # Each attachment by name; a file that was not read says so.
+  defp attachment_texts(attachments) do
+    for %{"name" => name} = file <- List.wrap(attachments) do
+      case file["text"] do
+        text when is_binary(text) ->
+          "attachment #{name}" <>
+            if(file["truncated"], do: " (cut off)", else: "") <> ":\n" <> text
+
+        _ ->
+          "attachment #{name} (#{file["content_type"]}, #{file["size"]} bytes): not read"
+      end
+    end
+  end
+
+  @doc "The consumer's view of one pooled item, with a candidate ID for the model."
+  def view(%MemberSourceItem{} = record) do
+    facts =
+      case record.facts do
+        %{} = map ->
+          if get_in(record.attention || %{}, ["assessment", "junk"]) == true and
+               map["trust"] != "untrusted",
+             do: Map.put(map, "trust", "untrusted"),
+             else: map
+
+        other ->
+          if get_in(record.attention || %{}, ["assessment", "junk"]) == true,
+            do: %{"trust" => "untrusted"},
+            else: other
+      end
+
+    %{
+      "record" => record,
+      "sourceVersion" => record.fingerprint,
+      "id" => "i#{record.id}",
+      "sourceId" => record.source_id,
+      "app" => record.app,
+      "title" => record.title,
+      "url" => record.url,
+      "excerpt" => record.excerpt,
+      "context" => record.context,
+      "promptContext" => record.prompt_context,
+      "relationship" => record.relationship,
+      "recipient" => record.recipient,
+      "facts" => facts,
+      "toolkit" => record.toolkit,
+      "threadId" => record.provider_ids["threadId"],
+      "messageId" => record.provider_ids["messageId"],
+      "arrivedAt" => record.first_seen_at
+    }
+    |> then(fn map ->
+      case prior_attention_view(record.attention) do
+        nil -> map
+        prior -> Map.put(map, "priorAttention", prior)
+      end
+    end)
+  end
+
+  @doc false
+  def view_dismissed?(profile, view) do
+    urls =
+      (List.wrap(view["url"]) ++ Comma.MemberSourceItems.item_urls(view["record"]))
+      |> Enum.uniq()
+
+    Comma.Recommendations.dismissed_any?(
+      profile,
+      view["sourceId"],
+      urls,
+      Comma.Recommendations.handled_item_version_ms(view["record"])
+    )
+  end
+
+  defp prior_attention_view(%{} = att) do
+    outcome = att["outcome"]
+    due_at = att["due_at"]
+    next_at = att["next_at"]
+
+    wake_reason =
+      cond do
+        is_integer(due_at) and outcome in ["quiet", "deferred", "waiting"] -> "due_wakeup"
+        is_integer(next_at) and outcome in ["deferred", "waiting"] -> "budget_recheck"
+        true -> nil
+      end
+
+    if is_binary(wake_reason) do
+      %{
+        "wakeReason" => wake_reason,
+        "previousOutcome" => outcome,
+        "due" => get_in(att, ["assessment", "due"]),
+        "reason" => att["reason"]
+      }
+      |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+      |> Map.new()
+    end
+  end
+
+  defp prior_attention_view(_), do: nil
+
+  @doc false
+  def reconcile_fresh_and_prep(fresh, []), do: {fresh, [], []}
+  def reconcile_fresh_and_prep([], prep_items), do: {[], prep_items, []}
+
+  def reconcile_fresh_and_prep(fresh, prep_items) do
+    prep_ids =
+      for %{"record" => %MemberSourceItem{id: id}} <- prep_items,
+          is_binary(id),
+          into: MapSet.new(),
+          do: id
+
+    {covered_by_prep, kept_fresh} =
+      Enum.split_with(fresh, fn
+        %{"record" => %MemberSourceItem{id: id}} = item ->
+          MapSet.member?(prep_ids, id) and
+            ProactiveAttentionSource.confirmed_calendar_matter?(item)
+
+        _ ->
+          false
+      end)
+
+    kept_fresh_ids =
+      for %{"record" => %MemberSourceItem{id: id}} <- kept_fresh,
+          is_binary(id),
+          into: MapSet.new(),
+          do: id
+
+    kept_prep =
+      Enum.reject(prep_items, fn
+        %{"record" => %MemberSourceItem{id: id}} -> MapSet.member?(kept_fresh_ids, id)
+        _ -> false
+      end)
+
+    {kept_fresh, kept_prep, covered_by_prep}
+  end
+
+  @doc false
+  def already_routed?(routed, watched, item) do
+    ref = Closure.reference(item)
+    key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+    {_matched_key, observation, entry} = resolve_existing_entry(routed, item, nil)
+
+    watched? =
+      MapSet.member?(watched, key) or
+        (String.starts_with?(ref["source_ref"], "slack:") and
+           MapSet.member?(
+             watched,
+             MailInteraction.key(
+               item["sourceId"],
+               ProactiveRoutine.legacy_slack_source_ref(item["sourceId"], item["url"])
+             )
+           ))
+
+    # The owner's active watch follows this matter and wakes the Router itself.
+    watched? or
+      (is_map(entry) and entry["message_id"] == observation and is_nil(entry["pending"]))
+  end
+
+  @doc false
+  def resolve_existing_entry(routed, item, owner) do
+    ref = Closure.reference(item)
+    obs = ref["observation_id"]
+    key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+    obs_candidates = Enum.uniq([obs | prior_fingerprints(item)])
+    entry = routed[key]
+
+    cond do
+      exact_entry_match?(entry, item, obs_candidates, obs, owner) ->
+        {key, entry["message_id"], entry}
+
+      legacy_match = find_legacy_slack_entry(routed, ref, item, obs_candidates, owner) ->
+        legacy_match
+
+      is_map(entry) ->
+        {key, obs, entry}
+
+      true ->
+        {key, obs, nil}
+    end
+  end
+
+  defp exact_entry_match?(
+         %{"message_id" => mid} = entry,
+         item,
+         obs_candidates,
+         current_obs,
+         owner
+       )
+       when is_binary(mid) do
+    owner_ok? = is_nil(owner) or entry["owner_id"] == owner
+    account_ok? = is_nil(entry["account_id"]) or entry["account_id"] == item["sourceId"]
+
+    url_ok? =
+      mid == current_obs or is_nil(entry["source_url"]) or entry["source_url"] == item["url"]
+
+    owner_ok? and account_ok? and url_ok? and mid in obs_candidates
+  end
+
+  defp exact_entry_match?(_entry, _item, _obs_candidates, _current_obs, _owner), do: false
+
+  defp find_legacy_slack_entry(routed, ref, item, obs_candidates, owner) do
+    source_id = item["sourceId"]
+    item_url = item["url"]
+
+    if String.starts_with?(ref["source_ref"], "slack:") and is_binary(source_id) and
+         is_binary(item_url) do
+      legacy_key =
+        MailInteraction.key(
+          source_id,
+          ProactiveRoutine.legacy_slack_source_ref(source_id, item_url)
+        )
+
+      case routed[legacy_key] do
+        %{"account_id" => ^source_id, "source_url" => ^item_url, "message_id" => mid} = legacy
+        when is_binary(mid) ->
+          owner_ok? = is_nil(owner) or legacy["owner_id"] == owner
+
+          if owner_ok? and mid in obs_candidates do
+            {legacy_key, mid, legacy}
+          end
+
+        _ ->
+          nil
+      end
+    end
+  end
+
+  defp resolve_route_entry(routed, item, owner) do
+    {key, obs, entry} = resolve_existing_entry(routed, item, owner)
+    {key, obs, entry}
+  end
+
+  defp resolve_route_reference(routed, item, owner) do
+    ref = Closure.reference(item)
+    {key, obs, entry} = resolve_existing_entry(routed, item, owner)
+
+    resolved_ref =
+      if is_map(entry) do
+        ref
+        |> then(fn r ->
+          if is_binary(entry["thread_id"]) and entry["thread_id"] != r["source_ref"],
+            do: Map.put(r, "source_ref", entry["thread_id"]),
+            else: r
+        end)
+        |> Map.put("observation_id", obs)
+      else
+        ref
+      end
+
+    {resolved_ref, key, entry}
+  end
+
+  defp prior_fingerprints(%{"record" => %MemberSourceItem{provider_ids: %{"_prior_fps" => fps}}})
+       when is_list(fps),
+       do: Enum.filter(fps, &is_binary/1)
+
+  defp prior_fingerprints(_item), do: []
+
+  # Matter keys of the owner's active watches (at most 17 rows per agent).
+  @doc false
+  def watched_keys(ctx, owner) do
+    case SalixStore.Loops.proactive_monitors(ctx.agent_id) do
+      {:ok, rows} ->
+        for %{
+              "status" => "active",
+              "config" => %{"comma_proactive" => %{"user_id" => ^owner}} = config
+            } <-
+              rows,
+            is_binary(config["source_ref"]),
+            into: MapSet.new(),
+            do:
+              MailInteraction.key(
+                CommaWeb.Proactive.source_account(config["source"] || %{}),
+                config["source_ref"]
+              )
+
+      _ ->
+        MapSet.new()
+    end
+  end
+
+  defp recheck_linked(workspace, profile, item) do
+    previous = item["linked"]
+
+    fresh =
+      if CommaWeb.ProactiveEvidence.has_provider_targets?(profile.sources, item) do
+        run_bounded_recheck(
+          fn deadline ->
+            CommaWeb.ProactiveEvidence.linked(
+              workspace,
+              profile.user_id,
+              profile.sources,
+              item,
+              web: false,
+              allow_mirror: false,
+              retry: false,
+              strict_channel_after: true,
+              deadline: deadline
+            )
+          end,
+          @recheck_timeout_ms
+        )
+      else
+        []
+      end
+
+    case CommaWeb.ProactiveEvidence.changed_entries(previous, fresh) do
+      [] -> %{"linked" => previous}
+      changed -> %{"linked" => previous, "linked_after_screening" => changed}
+    end
+  end
+
+  @doc false
+  def run_bounded_recheck(fun, timeout_ms)
+      when is_function(fun, 1) and is_integer(timeout_ms) and timeout_ms > 0 do
+    case SystemsRuntime.Proc.whereis(CommaWeb.ProactiveEvidence.Tasks) do
+      nil ->
+        []
+
+      _pid ->
+        deadline = CommaWeb.RecommendationMemberRead.deadline(timeout_ms)
+
+        task =
+          SystemsRuntime.TaskSupervisor.async_nolink(CommaWeb.ProactiveEvidence.Tasks, fn ->
+            fun.(deadline)
+          end)
+
+        case SystemsClock.yield(task, timeout_ms) || SystemsRuntime.Task.ignore(task) do
+          {:ok, result} when is_list(result) -> result
+          _ -> []
+        end
+    end
+  end
+
+  defp route(ctx, home, owner, conversation, item, message, evidence, opts) do
+    entries = MailInteraction.entries(conversation)
+    {ref, key, current} = resolve_route_reference(entries, item, owner)
+    text = CommaWeb.Proactive.message(message, item["title"], item["url"])
+    read_recipe = ref["live_read"] || ref["read"]
+    item_continues = continues(item, key)
+
+    request_id =
+      "check:" <>
+        Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower)
+
+    channel =
+      case Comma.ProviderDisplay.channel_label(
+             item["toolkit"],
+             get_in(item, ["facts", "channelName"])
+           ) do
+        ch when is_binary(ch) -> ch
+        _ -> nil
+      end
+
+    delivery_mode =
+      Keyword.get_lazy(opts, :delivery_mode, fn ->
+        if Keyword.get(opts, :direct_code?, false), do: :direct_code, else: {:router, :default}
+      end)
+
+    scope =
+      if delivery_mode == :direct_code,
+        do: nil,
+        else: SalixIM.ProactiveScope.from_item(item)
+
+    base_command =
+      %{
+        "action" => "present",
+        "automatic" => true,
+        "urgency" => item["urgency"],
+        # The screening's decision: the Router delivers it, and withholds it
+        # only for evidence the screening did not have.
+        "decision" => item["decision"],
+        "reason" => item["reason"],
+        # The pool the handoff and the Router's notification may spend: the
+        # reserve only for a reserve-eligible matter.
+        "pool" => item["pool"],
+        # What happens if the owner does nothing: cost, due time, reversibility.
+        "assessment" => Map.delete(item["assessment"] || %{}, "continues"),
+        # The earlier matter this one continues: the Router sees its decision,
+        # and the notebook shows them together.
+        "continues" => item_continues,
+        # How the item reached the owner, such as through the junk folder.
+        "relationship" => item["relationship"],
+        "key" => key,
+        "request_id" => request_id,
+        "generation" => if(is_map(current), do: current["generation"]),
+        "account_id" => item["sourceId"],
+        "thread_id" => ref["source_ref"],
+        "message_id" => ref["observation_id"],
+        "subject" => item["title"],
+        "source_url" => item["url"],
+        "read" => read_recipe,
+        "text" => text,
+        # What the matter's links said when it was screened, plus any changed or
+        # newly read GitHub/Slack entries from the pre-handoff re-check (or the
+        # full read for a matter whose links were not read before screening).
+        "linked" => evidence["linked"],
+        "linked_after_screening" => evidence["linked_after_screening"],
+        "research" => evidence["research"],
+        "execution" => evidence["execution"],
+        "delivery" => evidence["delivery"]
+      }
+      |> then(fn map ->
+        if is_binary(channel), do: Map.put(map, "channel", channel), else: map
+      end)
+      |> then(fn map ->
+        if is_map(scope), do: Map.put(map, "scope", scope), else: map
+      end)
+
+    command =
+      case delivery_mode do
+        :direct_code ->
+          direct_meta =
+            %{
+              "proactive_direct" => true,
+              "proactive_pool" => "code",
+              "source_url" => item["url"]
+            }
+            |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+            |> Map.new()
+
+          router_ctx =
+            %{
+              "account_id" => item["sourceId"],
+              "toolkit" => item["toolkit"],
+              "url" => item["url"],
+              "read" => read_recipe,
+              "pool" => "code",
+              "text" => text
+            }
+            |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+            |> Map.new()
+
+          Map.put(base_command, "direct_home", %{
+            "content" => [%{"type" => "text", "text" => text}],
+            "metadata" => direct_meta,
+            "kind" => "code",
+            "reason" => "direct_verification_code",
+            "client_request_prefix" => "proactive-code:",
+            "context_key_prefix" => "proactive-code-ctx:",
+            "event_type" => "proactive_code_notified",
+            "advise_router" => false,
+            "router_context" => router_ctx
+          })
+
+        :direct ->
+          profile = Keyword.get(opts, :profile, %{})
+          snapshot_tail_seq = Keyword.get(opts, :snapshot_tail_seq)
+
+          Map.put(
+            base_command,
+            "direct_home",
+            ProactiveDirectHome.build(%{
+              home: home,
+              item: item,
+              message: message,
+              evidence: evidence,
+              profile: profile,
+              locale: Comma.Accounts.locale(owner),
+              read_recipe: read_recipe,
+              channel: channel,
+              continues: item_continues,
+              snapshot_tail_seq: snapshot_tail_seq
+            })
+          )
+
+        {:router, reason} ->
+          Logger.info(
+            "proactive_check route_mode=router reason=#{reason} pool=#{item["pool"] || "ordinary"}"
+          )
+
+          base_command
+      end
+
+    with {:ok, command} <- HomeMail.retire_completed_task(command, ctx, home) do
+      case ConversationServer.mail_interaction(ctx.group_id, home, owner, ctx.agent_id, command) do
+        {:ok, committed} ->
+          mode = if delivery_mode in [:direct, :direct_code], do: delivery_mode, else: :router
+          {:ok, %{entry: committed, mode: mode, key: key, request_id: request_id}}
+
+        {:error, reason}
+        when reason in [
+               :direct_home_owner_activity,
+               :direct_home_precondition_failed,
+               :direct_home_invalid_content
+             ] and delivery_mode == :direct ->
+          Logger.info(
+            "proactive_check direct_home_escalated reason=#{reason} pool=#{item["pool"] || "ordinary"}"
+          )
+
+          router_command = Map.delete(command, "direct_home")
+
+          case ConversationServer.mail_interaction(
+                 ctx.group_id,
+                 home,
+                 owner,
+                 ctx.agent_id,
+                 router_command
+               ) do
+            {:ok, committed} ->
+              {:ok, %{entry: committed, mode: :router, key: key, request_id: request_id}}
+
+            error ->
+              error
+          end
+
+        error ->
+          error
+      end
+    end
+  end
+
+  # The earlier matter the judgment linked, unless it is this matter itself.
+  defp continues(item, key) do
+    case get_in(item, ["assessment", "continues"]) do
+      %{"key" => earlier} = matter when earlier != key -> matter
+      _ -> nil
+    end
+  end
+end

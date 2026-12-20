@@ -59,6 +59,12 @@ defmodule Salix.Telemetry do
   #   its station connected (ok), or to the write that gives up on it
   #   (failed: no connection in 5 minutes, L4ES refused it, no GitHub token).
   #   Emitted at those writes; nothing scans for them.
+  # salix.sandbox.start.timeouts.total: a start given up on at its 5-minute
+  #   budget, by what it last waited for: no sandbox made (not_created), no
+  #   L4ES node had room (no_capacity), L4ES ran it but its station never
+  #   connected (station_not_connected), L4ES still started it
+  #   (l4es_starting), or L4ES could not be read (l4es_unreadable). Counted
+  #   with the failed start, as the Workload is written failed.
   # salix.sandbox.ends.total: a run (a sandbox starting or ready) ended, by
   #   the state recorded: stopped (idle), lost (L4ES no longer ran it),
   #   failed, or ended (its Task did).
@@ -99,6 +105,7 @@ defmodule Salix.Telemetry do
   @sandbox_end_states ~w(stopped lost failed ended)
   @sandbox_start_kinds ~w(create wake other)
   @sandbox_start_outcomes ~w(ok failed other)
+  @sandbox_start_timeout_reasons ~w(not_created no_capacity station_not_connected l4es_starting l4es_unreadable)
   @agent_message_providers ~w(slack feishu lark other)
   @agent_message_invalid_reasons ~w(missing_source_time missing_receipt missing_correlation uncertain_correlation invalid_clock overflow expired other)
   @voice_transports ~w(twilio websocket other)
@@ -504,6 +511,12 @@ defmodule Salix.Telemetry do
           zero_series: zero_series(kind: @sandbox_start_kinds, outcome: @sandbox_start_outcomes)
         ]
       ),
+      counter("salix.sandbox.start.timeouts.total",
+        event_name: [:salix_web, :sandbox, :start_timeout],
+        tags: [:reason],
+        tag_values: &sandbox_start_timeout_tags/1,
+        reporter_options: [zero_series: zero_series(reason: @sandbox_start_timeout_reasons)]
+      ),
       last_value("salix.agent_vmm.worker.connections",
         event_name: [:salix, :agent_vmm, :worker, :sample],
         measurement: :connections
@@ -572,6 +585,13 @@ defmodule Salix.Telemetry do
         event_name: [:salix, :asr, :failure],
         tags: [:operation, :reason],
         tag_values: &asr_failure_tags/1
+      ),
+      # Which `SalixAgent.Decide` caller fails, and why? `operation` is its
+      # metering entrypoint, `reason` the error code the caller gets.
+      counter("salix.decide.failures.total",
+        event_name: [:salix, :decide, :failure],
+        tags: [:operation, :reason],
+        tag_values: &decide_failure_tags/1
       ),
       # Model calls the platform pays for whose provider account refuses
       # them: out of balance or quota, or its key rejected. Every member on
@@ -1222,6 +1242,31 @@ defmodule Salix.Telemetry do
     }
   end
 
+  @decide_entrypoints ~w(decide task_model_selection miniskill condensed_workspace
+    collaboration_wake_gate slack_triage_gate group_triage_gate proactive_file mini_app_ai_decide
+    portrait_feedback_gate proactive_otp_fastpass proactive_pregate proactive_tr_pregate
+    proactive_tr_evaluate proactive_routine_recall bft_daily_brief_jev_recall voice_profile other)
+  @decide_failure_reasons ~w(billing_unavailable invalid_request input_too_large not_configured
+    context_unavailable rate_limited unavailable timeout provider_error invalid_response
+    result_too_large yielded budget_exhausted other)
+
+  @doc "Counts one failed `SalixAgent.Decide` call at `entrypoint` with error code `reason`."
+  def emit_decide_failure(entrypoint, reason) do
+    metadata = %{entrypoint: entrypoint, reason: reason}
+    SystemsRuntime.Telemetry.execute([:salix, :decide, :failure], %{}, metadata)
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp decide_failure_tags(metadata) do
+    %{
+      operation: finite(metadata[:entrypoint], @decide_entrypoints),
+      reason: finite(metadata[:reason], @decide_failure_reasons)
+    }
+  end
+
   @platform_account_providers ~w(anthropic openai gemini deepseek kimi glm xai groq)
   @platform_account_failure_reasons ~w(quota_exhausted credentials_rejected)
 
@@ -1720,6 +1765,9 @@ defmodule Salix.Telemetry do
       outcome: finite(metadata[:outcome], @sandbox_start_outcomes)
     }
   end
+
+  defp sandbox_start_timeout_tags(metadata),
+    do: %{reason: finite(metadata[:reason], @sandbox_start_timeout_reasons)}
 
   defp sandbox_state_tags(metadata),
     do: %{state: finite(metadata[:state], @sandbox_states)}

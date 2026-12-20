@@ -61,7 +61,7 @@ struct ShellTabs: View {
         ShellTabBar(selection: navigation.tab,
                     avatar: AvatarKey(photo: store.avatarData, name: store.memberName,
                                       colorScheme: colorScheme),
-                    inboxUnread: inbox.hasUnread(tasks: store.tasks),
+                    inboxUnread: inbox.tabUnread(tasks: store.tasks),
                     settingsAttention: store.pushRegistrationError != nil
                         || store.taskNotifications?.needsAttention == true,
                     routerUnread: navigation.routerOpen ? 0 : store.router.unreadCount,

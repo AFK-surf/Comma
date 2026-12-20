@@ -1,0 +1,1059 @@
+defmodule CommaWeb.ProactiveCheck.Cooldowns do
+  @moduledoc """
+  Billing and provider cooldown tracking, Oban job metadata updates, batch
+  error ranking, and snooze/retry backoff calculations for
+  `CommaWeb.ProactiveCheck`.
+  """
+
+  require Logger
+  import Ecto.Query, only: [from: 2]
+
+  alias Comma.{MemberSourceItems, Repo}
+  alias Comma.Data.RecommendationProfile
+  alias CommaWeb.{ProactiveSourceError, RecommendationRuntime}
+  alias SalixAgent.AccountPool
+
+  # Worker name stored in `oban_jobs.worker`. Always refers to the Oban worker
+  # `CommaWeb.ProactiveCheck`, never `__MODULE__`.
+  @proactive_check_worker "CommaWeb.ProactiveCheck"
+  @member_portrait_worker "CommaWeb.MemberPortrait"
+
+  @failure_backoff_ms 15 * 60 * 1000
+  @failure_backoff_max_ms 6 * 60 * 60 * 1000
+  @provider_snooze_min_s 15 * 60
+  @provider_snooze_default_s 60 * 60
+  @provider_snooze_max_s 6 * 60 * 60
+  @max_provider_snoozes 6
+  # Stepped cooldown after consecutive billing-denied cancels (`:insufficient_credits`
+  # or denied billing status): 2h -> 6h -> 20h. The cap stays strictly below
+  # Comma.Oban's 86_400s Pruner max_age (4h margin) so the latest cancelled job
+  # carrying `meta["billing_streak"]` survives until the next probe.
+  # Provider/model failure cancels or discards keep a flat 2h cooldown.
+  @billing_cooldown_short_s 2 * 60 * 60
+  @billing_cooldown_medium_s 6 * 60 * 60
+  @billing_cooldown_long_s 20 * 60 * 60
+  @billing_cooldown_lookback_s 24 * 60 * 60
+  @billing_cooldown_scan_limit 50
+  @billing_streak_cap 100
+  @provider_cancel_cooldown_s 2 * 60 * 60
+  @execution_lock_ttl_ms 195_000
+  @subscription_fallback_reasons ~w(
+    subscription_authentication_required
+    subscription_quota_exhausted
+    quota_exhausted
+    subscription_accounts_unavailable
+    model_unavailable
+  )
+  @provider_cancel_resume_clear %{
+    "provider_cancel_reason" => nil,
+    "provider_cancel_model" => nil,
+    "provider_cancel_at_ms" => nil,
+    "provider_primary_reason" => nil
+  }
+
+  @doc false
+  def billing_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id),
+      do: billing_cooldown_remaining_s(profile_id, now) > 0
+
+  @doc false
+  def billing_cooldown_remaining_s(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) and is_struct(now, DateTime) do
+    case billing_cooldown_state(profile_id, now) do
+      %{remaining_s: remaining_s} -> remaining_s
+      :none -> 0
+    end
+  end
+
+  @doc false
+  def billing_cooldown_state(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) and is_struct(now, DateTime) do
+    cutoff = DateTime.add(now, -@billing_cooldown_lookback_s, :second)
+    cutoff_ms = DateTime.to_unix(cutoff, :millisecond)
+
+    rows =
+      from(j in Oban.Job,
+        where:
+          j.worker in [@proactive_check_worker, @member_portrait_worker] and
+            fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}) and
+            ((j.state == "cancelled" and not is_nil(j.cancelled_at) and j.cancelled_at >= ^cutoff and
+                fragment("cardinality(?) > 0", j.errors)) or
+               (j.state == "executing" and
+                  fragment(
+                    "(CASE WHEN (?->>'billing_denied_at_ms') ~ '^[0-9]{1,15}$' THEN (?->>'billing_denied_at_ms')::bigint ELSE 0 END) >= ? AND ((?->>'billing_denied_attempt') IS NULL OR (CASE WHEN (?->>'billing_denied_attempt') ~ '^[0-9]{1,9}$' THEN (?->>'billing_denied_attempt')::int ELSE -1 END) = ?)",
+                    j.meta,
+                    j.meta,
+                    ^cutoff_ms,
+                    j.meta,
+                    j.meta,
+                    j.meta,
+                    j.attempt
+                  )) or
+               (j.state == "completed" and not is_nil(j.completed_at) and
+                  j.completed_at >= ^cutoff and
+                  ((j.worker == @proactive_check_worker and
+                      fragment(
+                        "coalesce(?->>'billing_cooldown_skipped', 'false') != 'true'",
+                        j.meta
+                      )) or
+                     (j.worker == @member_portrait_worker and j.attempt > 0 and
+                        fragment(
+                          "coalesce(?->>'billing_verified', 'false') = 'true' AND (CASE WHEN (?->>'billing_verified_attempt') ~ '^[0-9]{1,9}$' THEN (?->>'billing_verified_attempt')::int ELSE -1 END) = ?",
+                          j.meta,
+                          j.meta,
+                          j.meta,
+                          j.attempt
+                        ))))),
+        order_by: [
+          desc:
+            fragment(
+              "CASE WHEN ? = 'cancelled' THEN ? WHEN ? = 'executing' THEN to_timestamp(((?->>'billing_denied_at_ms')::bigint) / 1000.0) ELSE ? END",
+              j.state,
+              j.cancelled_at,
+              j.state,
+              j.meta,
+              j.completed_at
+            ),
+          desc: j.id
+        ],
+        limit: @billing_cooldown_scan_limit,
+        select: {j.id, j.attempt, j.state, j.cancelled_at, j.errors, j.meta}
+      )
+      |> Repo.all()
+
+    case Enum.reduce_while(rows, nil, fn
+           {_id, _attempt, "completed", _ca, _errors, _meta}, acc ->
+             {:halt, acc}
+
+           {id, attempt, "executing", _ca, _errors, meta}, acc ->
+             case meta_billing_denied_at(meta) do
+               %DateTime{} = denied_at ->
+                 {:cont,
+                  accumulate_billing_cancel(
+                    acc,
+                    id,
+                    attempt,
+                    denied_at,
+                    meta_billing_streak(meta)
+                  )}
+
+               nil ->
+                 {:cont, acc}
+             end
+
+           {id, attempt, "cancelled", cancelled_at, errors, meta}, acc ->
+             if ProactiveSourceError.billing_cancel_errors?(errors) do
+               {:cont,
+                accumulate_billing_cancel(
+                  acc,
+                  id,
+                  attempt,
+                  cancelled_at,
+                  meta_billing_streak(meta)
+                )}
+             else
+               {:cont, acc}
+             end
+         end) do
+      nil ->
+        :none
+
+      {denial_id, latest_at, count, max_meta} ->
+        streak = max(count, max_meta)
+        duration_s = billing_cooldown_duration_s(streak)
+        expires_at = DateTime.add(latest_at, duration_s, :second)
+        remaining_us = DateTime.diff(expires_at, now, :microsecond)
+        remaining_s = if remaining_us > 0, do: div(remaining_us + 999_999, 1_000_000), else: 0
+        %{streak: streak, remaining_s: remaining_s, denial_id: denial_id}
+    end
+  end
+
+  defp accumulate_billing_cancel(nil, id, attempt, at, meta_streak),
+    do: {"#{id}:#{attempt}", at, 1, meta_streak}
+
+  defp accumulate_billing_cancel(
+         {denial_id, latest_at, count, max_meta},
+         _id,
+         _attempt,
+         _at,
+         meta_streak
+       ),
+       do: {denial_id, latest_at, count + 1, max(max_meta, meta_streak)}
+
+  defp meta_billing_denied_at(%{"billing_denied_at_ms" => ms})
+       when is_integer(ms) and ms >= 0 do
+    case DateTime.from_unix(ms, :millisecond) do
+      {:ok, dt} -> dt
+      _ -> nil
+    end
+  end
+
+  defp meta_billing_denied_at(_meta), do: nil
+
+  defp meta_billing_streak(%{"billing_streak" => n}) when is_integer(n) and n > 0, do: n
+  defp meta_billing_streak(_meta), do: 0
+
+  defp billing_cooldown_duration_s(streak) when is_integer(streak) and streak >= 3,
+    do: @billing_cooldown_long_s
+
+  defp billing_cooldown_duration_s(2), do: @billing_cooldown_medium_s
+  defp billing_cooldown_duration_s(_streak), do: @billing_cooldown_short_s
+
+  @doc false
+  def billing_recovered?(workspace) when is_map(workspace),
+    do: tenant_funded_router?(workspace) or platform_billing_recovered?(workspace)
+
+  def billing_recovered?(_workspace), do: false
+
+  defp tenant_funded_router?(workspace) do
+    with agent_id when is_binary(agent_id) and agent_id != "" <- workspace["router_agent_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, model} <- RecommendationRuntime.model(agent_id),
+         {:ok, llm_opts} <- SalixAgent.ModelChoice.resolve_llm(model, tenant_id) do
+      SalixAgent.LLMMetering.tenant_funded_route?(llm_opts)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp platform_billing_recovered?(workspace) do
+    with group_id when is_binary(group_id) and group_id != "" <- workspace["default_group_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id),
+         %{} = billing <- group["billing_owner"],
+         account_id when is_binary(account_id) and account_id != "" <-
+           billing["billing_account_id"] || billing[:billing_account_id] do
+      match?(
+        {:ok, %{allowed?: true}},
+        SalixAgent.LLMMetering.before_llm_call(%{
+          billing_account_id: account_id,
+          billing_context: billing,
+          entrypoint: "proactive_billing_recheck",
+          actor_type: "system",
+          model_purpose: :billing_probe,
+          provider: "runtime",
+          sku: "llm",
+          estimated_credits: 1,
+          salix_agent_id: workspace["router_agent_id"],
+          session_id: workspace["id"]
+        })
+      )
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  @doc false
+  def provider_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id),
+      do: provider_cooldown_state(profile_id, now) != :none
+
+  @doc false
+  def provider_cooldown_state(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) and is_struct(now, DateTime) do
+    cutoff = DateTime.add(now, -@provider_cancel_cooldown_s, :second)
+
+    rows =
+      from(j in Oban.Job,
+        where:
+          j.worker == @proactive_check_worker and
+            fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}) and
+            ((j.state == "cancelled" and not is_nil(j.cancelled_at) and j.cancelled_at >= ^cutoff) or
+               (j.state == "discarded" and not is_nil(j.discarded_at) and
+                  j.discarded_at >= ^cutoff) or
+               (j.state == "scheduled" and not is_nil(j.scheduled_at) and j.scheduled_at > ^now and
+                  fragment("(?->>'provider_cancel_reason') IS NOT NULL", j.meta)) or
+               (j.state == "completed" and not is_nil(j.completed_at) and
+                  j.completed_at >= ^cutoff and
+                  fragment(
+                    "coalesce(?->>'billing_cooldown_skipped', 'false') != 'true' AND coalesce(?->>'provider_cooldown_skipped', 'false') != 'true'",
+                    j.meta,
+                    j.meta
+                  ))),
+        order_by: [
+          desc:
+            fragment(
+              "CASE WHEN ? = 'cancelled' THEN ? WHEN ? = 'discarded' THEN ? WHEN ? = 'scheduled' THEN (CASE WHEN (?->>'provider_cancel_at_ms') ~ '^[0-9]{1,15}$' THEN to_timestamp(((?->>'provider_cancel_at_ms')::bigint) / 1000.0) ELSE ? END) ELSE ? END",
+              j.state,
+              j.cancelled_at,
+              j.state,
+              j.discarded_at,
+              j.state,
+              j.meta,
+              j.meta,
+              j.inserted_at,
+              j.completed_at
+            ),
+          desc: j.id
+        ],
+        limit: 20,
+        select: {j.id, j.state, j.cancelled_at, j.discarded_at, j.inserted_at, j.errors, j.meta}
+      )
+      |> Repo.all()
+
+    Enum.reduce_while(rows, :none, fn
+      {_id, "completed", _ca, _da, _ia, _errors, _meta}, _acc ->
+        {:halt, :none}
+
+      {id, "scheduled", _ca, _da, inserted_at, errors, meta}, _acc ->
+        meta_map = if is_map(meta), do: meta, else: %{}
+
+        if is_binary(meta_map["provider_cancel_reason"]) do
+          at =
+            case meta_map["provider_cancel_at_ms"] do
+              ms when is_integer(ms) -> DateTime.from_unix!(ms, :millisecond)
+              _ -> inserted_at || now
+            end
+
+          {:halt, %{job_id: id, state: "scheduled", at: at, meta: meta_map, errors: errors}}
+        else
+          {:cont, :none}
+        end
+
+      {id, state_name, cancelled_at, discarded_at, _ia, errors, meta}, _acc ->
+        meta_map = if is_map(meta), do: meta, else: %{}
+
+        if ProactiveSourceError.provider_cancel_errors?(errors) or
+             is_binary(meta_map["provider_cancel_reason"]) do
+          {:halt,
+           %{
+             job_id: id,
+             state: state_name,
+             at: cancelled_at || discarded_at,
+             meta: meta_map,
+             errors: errors
+           }}
+        else
+          {:cont, :none}
+        end
+    end)
+  end
+
+  @doc false
+  def provider_recovered?(workspace, state) when is_map(workspace) and is_map(state) do
+    with agent_id when is_binary(agent_id) and agent_id != "" <- workspace["router_agent_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, current_model} <- RecommendationRuntime.model(agent_id) do
+      failed_model = get_in(state, [:meta, "provider_cancel_model"])
+      cancel_reason = get_in(state, [:meta, "provider_cancel_reason"])
+      primary_reason = get_in(state, [:meta, "provider_primary_reason"])
+      failed_fallback_model = get_in(state, [:meta, "provider_failed_fallback_model"])
+      current_id = model_choice_identifier(current_model)
+
+      switched? =
+        is_binary(failed_model) and failed_model != "" and is_binary(current_id) and
+          current_id != failed_model
+
+      is_catalog? =
+        match?(%{"kind" => "catalog", "model" => m} when is_binary(m), current_model)
+
+      pool_connected? = is_catalog? and AccountPool.connection(tenant_id) == :ok
+
+      recoverable_reason? =
+        is_nil(cancel_reason) or
+          recoverable_subscription_reason?(cancel_reason) or
+          recoverable_subscription_reason?(primary_reason)
+
+      cond do
+        switched? and is_catalog? ->
+          if current_model["platform"] == true do
+            true
+          else
+            pool_connected? and catalog_or_fallback_ready?(tenant_id, current_model)
+          end
+
+        switched? ->
+          true
+
+        pool_connected? and recoverable_reason? and
+            not pinned_api_key_choice?(tenant_id, current_model) ->
+          subscription_or_fallback_ready?(tenant_id, current_model, failed_fallback_model)
+
+        true ->
+          false
+      end
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  def provider_recovered?(_workspace, _state), do: false
+
+  @doc false
+  def provider_recovered_for_profile?(profile_id, state) do
+    with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
+         {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
+         {:ok, workspace} <-
+           Comma.Workspaces.authorize_capability(
+             user,
+             %{},
+             profile.workspace_id,
+             :personal_recommendations
+           ),
+         true <- workspace["owner_user_id"] == profile.user_id do
+      provider_recovered?(workspace, state)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp catalog_or_fallback_ready?(tenant_id, current_model) do
+    model_id = current_model["model"]
+
+    AccountPool.choice_dispatchable?(tenant_id, current_model) or
+      (fallback_eligible_choice?(current_model) and
+         AccountPool.fallback_subscription_model(tenant_id, [model_id]) != :none)
+  end
+
+  defp subscription_or_fallback_ready?(tenant_id, current_model, failed_fallback_model) do
+    model_id = current_model["model"]
+
+    exclude =
+      [model_id, failed_fallback_model]
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+
+    AccountPool.choice_dispatchable?(tenant_id, current_model) or
+      (fallback_eligible_choice?(current_model) and
+         AccountPool.fallback_subscription_model(tenant_id, exclude) != :none)
+  end
+
+  defp pinned_api_key_choice?(tenant_id, %{"profile_id" => pin})
+       when is_binary(pin) and pin != "",
+       do: AccountPool.key_profile?(tenant_id, pin)
+
+  defp pinned_api_key_choice?(_tenant_id, _choice), do: false
+
+  defp recoverable_subscription_reason?(reason_code)
+       when reason_code in @subscription_fallback_reasons,
+       do: true
+
+  defp recoverable_subscription_reason?(_reason_code), do: false
+
+  @doc false
+  def fallback_eligible_choice?(%{"kind" => "catalog", "model" => model_id} = choice)
+      when is_binary(model_id) and model_id != "" do
+    is_nil(choice["profile_id"]) and choice["platform"] != true
+  end
+
+  def fallback_eligible_choice?(_choice), do: false
+
+  @doc false
+  def model_choice_identifier(%{"kind" => "catalog", "model" => model_id} = choice)
+      when is_binary(model_id) and model_id != "" do
+    base = "catalog:" <> model_id
+    platform = if choice["platform"] == true, do: ":platform", else: ""
+    paid = if choice["allow_paid"] == true, do: ":paid", else: ""
+
+    case choice["profile_id"] do
+      pin when is_binary(pin) and pin != "" -> base <> platform <> ":pin:" <> pin
+      _ -> base <> platform <> paid
+    end
+  end
+
+  def model_choice_identifier(%{"kind" => "platform", "tier" => tier, "model" => model_id})
+      when is_binary(tier) and is_binary(model_id),
+      do: "platform:" <> tier <> ":" <> model_id
+
+  def model_choice_identifier(%{"kind" => "platform", "tier" => tier}) when is_binary(tier),
+    do: "platform:" <> tier
+
+  def model_choice_identifier(%{"kind" => "runtime", "provider" => p, "model" => m})
+      when is_binary(p) and is_binary(m),
+      do: "runtime:" <> p <> ":" <> m
+
+  def model_choice_identifier(_choice), do: nil
+
+  @doc false
+  def subscription_fallback_reason?({:provider_unavailable, reason, _retry_after_ms})
+      when reason in @subscription_fallback_reasons,
+      do: true
+
+  def subscription_fallback_reason?(_reason), do: false
+
+  @doc false
+  def provider_cooldown_snooze_reason?(reason, primary_reason \\ nil) do
+    subscription_fallback_reason?(reason) or
+      (is_binary(primary_reason) and primary_reason != "")
+  end
+
+  @doc false
+  def resume_provider_snoozed_normal(profile_id, now, target_at) do
+    args = %{"profile_id" => profile_id}
+    next_state = if DateTime.compare(target_at, now) == :gt, do: "scheduled", else: "available"
+
+    case from(j in Oban.Job,
+           where:
+             j.queue == "comma_external" and
+               j.worker == @proactive_check_worker and
+               j.state == "scheduled" and
+               j.args == ^args and
+               j.scheduled_at > ^target_at and
+               fragment("(?->>'provider_cancel_reason') IS NOT NULL", j.meta),
+           select: j,
+           update: [
+             set: [
+               state: ^next_state,
+               scheduled_at: ^target_at,
+               meta:
+                 fragment(
+                   "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                   j.meta,
+                   ^@provider_cancel_resume_clear
+                 )
+             ]
+           ]
+         )
+         |> Repo.update_all([]) do
+      {count, [resumed | _]} when count > 0 ->
+        {:ok, resumed}
+
+      _ ->
+        :none
+    end
+  end
+
+  @doc false
+  def future_scheduled_normal_job?(profile_id, now)
+      when is_binary(profile_id) and is_struct(now, DateTime) do
+    args = %{"profile_id" => profile_id}
+
+    from(j in Oban.Job,
+      where:
+        j.queue == "comma_external" and
+          j.worker == @proactive_check_worker and
+          j.state == "scheduled" and
+          j.args == ^args and
+          j.scheduled_at > ^now
+    )
+    |> Repo.exists?()
+  end
+
+  @doc false
+  def split_choice_info(%{router_choice: r, failing_choice: f, primary_reason: p}),
+    do: {r, f, p}
+
+  def split_choice_info(%{router_choice: r, failing_choice: f}), do: {r, f, nil}
+  def split_choice_info(choice), do: {choice, choice, nil}
+
+  @doc false
+  def reason_code({:provider_unavailable, code, _}) when is_binary(code), do: code
+  def reason_code({:model_error, code}) when is_binary(code), do: code
+  def reason_code(other), do: inspect(other)
+
+  @doc false
+  def record_provider_cancel_meta(
+        job,
+        workspace,
+        router_choice,
+        cancel_reason,
+        primary_reason \\ nil,
+        failing_choice \\ nil
+      ) do
+    model_id =
+      case model_choice_identifier(router_choice) do
+        id when is_binary(id) and id != "" ->
+          id
+
+        _ ->
+          with agent_id when is_binary(agent_id) and agent_id != "" <-
+                 workspace["router_agent_id"],
+               {:ok, model} <- RecommendationRuntime.model(agent_id) do
+            model_choice_identifier(model)
+          else
+            _ -> nil
+          end
+      end
+
+    primary_code =
+      case primary_reason do
+        nil -> nil
+        code when is_binary(code) and code != "" -> code
+        other -> reason_code(other)
+      end
+
+    failed_fallback_model =
+      with %{"model" => failing_id} when is_binary(failing_id) and failing_id != "" <-
+             failing_choice,
+           %{"model" => router_id} when is_binary(router_id) and router_id != failing_id <-
+             router_choice do
+        failing_id
+      else
+        _ -> nil
+      end
+
+    attrs =
+      %{
+        "provider_cancel_reason" => reason_code(cancel_reason),
+        "provider_cancel_at_ms" => SystemsClock.system_time(:millisecond),
+        "provider_primary_reason" => primary_code,
+        "provider_failed_fallback_model" => failed_fallback_model
+      }
+      |> then(
+        &if(is_binary(model_id), do: Map.put(&1, "provider_cancel_model", model_id), else: &1)
+      )
+
+    _ = put_job_meta(job, attrs)
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  @doc false
+  def clear_provider_cancel_meta(job) do
+    if is_map(job.meta) and
+         (not is_nil(job.meta["provider_cancel_reason"]) or
+            not is_nil(job.meta["provider_primary_reason"])) do
+      _ = put_job_meta(job, @provider_cancel_resume_clear)
+    end
+
+    :ok
+  end
+
+  @doc false
+  def lock_snooze_count(%{"proactive_lock_snoozes" => count})
+      when is_integer(count) and count > 0,
+      do: count
+
+  def lock_snooze_count(_meta), do: 0
+
+  # Serializes concurrent `ProactiveCheck` runs for the same profile across pods
+  # (for example, a regular ingest job and a `wakeup: true` job firing together)
+  # without holding a DB connection open across LLM calls.
+  @doc false
+  def claim_profile_execution(
+        %Oban.Job{id: job_id, state: state, attempt: attempt, meta: meta},
+        profile_id
+      )
+      when is_binary(profile_id) do
+    persisted_executing? = state == "executing"
+
+    if persisted_executing? and (not is_integer(job_id) or not is_integer(attempt)) do
+      :claim_lost
+    else
+      now_ms = SystemsClock.system_time(:millisecond)
+      lock_until_ms = now_ms + @execution_lock_ttl_ms
+      legacy_cutoff = DateTime.from_unix!(now_ms - @execution_lock_ttl_ms, :millisecond)
+
+      case Repo.transaction(fn ->
+             Ecto.Adapters.SQL.query!(
+               Repo,
+               "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+               ["proactive_check:" <> profile_id]
+             )
+
+             base_query =
+               from(j in Oban.Job,
+                 where:
+                   j.queue == "comma_external" and
+                     j.worker == @proactive_check_worker and
+                     j.state == "executing" and
+                     fragment("?->>'profile_id' = ?", j.args, ^profile_id) and
+                     (fragment(
+                        "(CASE WHEN (?->>'proactive_lock_until_ms') ~ '^[0-9]+$' THEN (?->>'proactive_lock_until_ms')::bigint ELSE 0 END) > ?",
+                        j.meta,
+                        j.meta,
+                        ^now_ms
+                      ) or
+                        (fragment("(?->>'proactive_lock_until_ms') IS NULL", j.meta) and
+                           not is_nil(j.attempted_at) and
+                           j.attempted_at >= ^legacy_cutoff)),
+                 limit: 1
+               )
+
+             held_query =
+               if is_integer(job_id),
+                 do: from(j in base_query, where: j.id != ^job_id),
+                 else: base_query
+
+             if Repo.exists?(held_query) do
+               if persisted_executing? do
+                 # Mark this executing row explicitly non-holding (`0`) inside the
+                 # advisory-lock transaction before snoozing so a peer fetched in the
+                 # same batch does not mistake it for a legacy pod and mutually snooze.
+                 {updated, _} =
+                   from(j in Oban.Job,
+                     where: j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
+                     update: [
+                       set: [
+                         meta:
+                           fragment(
+                             "jsonb_set(coalesce(?, '{}'::jsonb) || ?::jsonb, '{proactive_lock_snoozes}', to_jsonb((CASE WHEN (?->>'proactive_lock_snoozes') ~ '^[0-9]+$' THEN (?->>'proactive_lock_snoozes')::int ELSE 0 END) + 1), true)",
+                             j.meta,
+                             ^%{"proactive_lock_until_ms" => 0, "proactive_lock_token" => nil},
+                             j.meta,
+                             j.meta
+                           )
+                       ]
+                     ]
+                   )
+                   |> Repo.update_all([])
+
+                 if updated == 1, do: :busy, else: :claim_lost
+               else
+                 :busy
+               end
+             else
+               if persisted_executing? do
+                 claim_token = "#{job_id}:#{attempt}:#{now_ms}"
+
+                 case from(j in Oban.Job,
+                        where:
+                          j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
+                        select:
+                          fragment(
+                            "CASE WHEN (?->>'proactive_lock_snoozes') ~ '^[0-9]+$' THEN (?->>'proactive_lock_snoozes')::int ELSE 0 END",
+                            j.meta,
+                            j.meta
+                          ),
+                        update: [
+                          set: [
+                            meta:
+                              fragment(
+                                "coalesce(?, '{}'::jsonb) || ?::jsonb",
+                                j.meta,
+                                ^%{
+                                  "proactive_lock_until_ms" => lock_until_ms,
+                                  "proactive_lock_token" => claim_token,
+                                  "billing_denied_at_ms" => nil,
+                                  "billing_denied_attempt" => nil
+                                }
+                              )
+                          ]
+                        ]
+                      )
+                      |> Repo.update_all([]) do
+                   {1, [lock_snoozes]} -> {:ok, claim_token, lock_snoozes}
+                   _ -> :claim_lost
+                 end
+               else
+                 {:ok, nil, lock_snooze_count(meta)}
+               end
+             end
+           end) do
+        {:ok, result} -> result
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
+
+  @doc false
+  def release_profile_execution(job_id, attempt, claim_token)
+      when is_integer(job_id) and is_integer(attempt) and is_binary(claim_token) do
+    from(j in Oban.Job,
+      where:
+        j.id == ^job_id and j.attempt == ^attempt and
+          fragment("?->>'proactive_lock_token' = ?", j.meta, ^claim_token),
+      update: [
+        set: [
+          meta:
+            fragment(
+              "coalesce(?, '{}'::jsonb) || ?::jsonb",
+              j.meta,
+              ^%{"proactive_lock_until_ms" => 0, "proactive_lock_token" => nil}
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  def release_profile_execution(_job_id, _attempt, _claim_token), do: :ok
+
+  @doc false
+  def record_billing_cancel_streak(job, profile_id) do
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    prev_streak =
+      case billing_cooldown_state(profile_id, now) do
+        %{streak: streak} -> streak
+        :none -> 0
+      end
+
+    attrs =
+      %{
+        "billing_streak" => min(prev_streak + 1, @billing_streak_cap),
+        "billing_denied_at_ms" => now_ms
+      }
+      |> then(fn map ->
+        case job do
+          %Oban.Job{attempt: attempt} when is_integer(attempt) and attempt > 0 ->
+            Map.put(map, "billing_denied_attempt", attempt)
+
+          _ ->
+            map
+        end
+      end)
+
+    case put_job_meta(job, attrs) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("proactive_check billing_streak_meta_failed reason=#{inspect(reason)}")
+        :ok
+    end
+  end
+
+  @doc false
+  def put_job_meta(%Oban.Job{id: job_id, state: "executing", attempt: attempt}, attrs)
+      when is_integer(job_id) and is_integer(attempt) and is_map(attrs) do
+    case from(j in Oban.Job,
+           where: j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
+           update: [set: [meta: fragment("coalesce(?, '{}'::jsonb) || ?::jsonb", j.meta, ^attrs)]]
+         )
+         |> Repo.update_all([]) do
+      {1, _} -> :ok
+      _ -> {:error, :meta_update_failed}
+    end
+  rescue
+    _ -> {:error, :meta_update_failed}
+  end
+
+  def put_job_meta(_job, _attrs), do: :ok
+
+  @doc false
+  def effective_attempt(attempt, lock_snoozes) do
+    base = if is_integer(attempt) and attempt > 0, do: attempt, else: 1
+    snoozes = if is_integer(lock_snoozes) and lock_snoozes > 0, do: lock_snoozes, else: 0
+    max(base - snoozes, 1)
+  end
+
+  @doc false
+  def failed_judgment?(:model_timed_out), do: true
+  def failed_judgment?({:model_error, "permanent_provider_error"}), do: true
+  def failed_judgment?(_reason), do: false
+
+  @doc false
+  def batch_fatal_error?(reason) do
+    not failed_judgment?(reason) and
+      reason not in [
+        :invalid_attention_decision,
+        :invalid_briefing_content,
+        :dependency_saturated,
+        :batch_aborted
+      ]
+  end
+
+  @doc false
+  def provider_succeeded?({_matter, {:ok, {:handoff, _item, _message}}}), do: true
+  def provider_succeeded?({_matter, {:ok, {:settle, _decision, _assessment}}}), do: true
+  def provider_succeeded?({_matter, {:ok, :unclear}}), do: true
+  def provider_succeeded?(_entry), do: false
+
+  # Order-independent batch fatal selection so concurrent async_stream errors
+  # map deterministically to Oban recovery actions:
+  #   1. Billing denial (cancel)
+  #   2. Account-level provider unavailability (snooze, longest clamped backoff first)
+  #   3. Other batch-fatal errors (fast Oban retry)
+  @doc false
+  def select_batch_fatal(screened, any_provider_succeeded?) do
+    screened
+    |> Enum.flat_map(fn
+      {_matter, {:error, reason} = error} ->
+        case batch_fatal_rank(reason, any_provider_succeeded?) do
+          nil -> []
+          rank -> [{rank, error}]
+        end
+
+      _ ->
+        []
+    end)
+    |> Enum.min_by(&elem(&1, 0), fn -> nil end)
+    |> case do
+      {_rank, error} -> error
+      nil -> nil
+    end
+  end
+
+  defp batch_fatal_rank(reason, any_provider_succeeded?) do
+    cond do
+      not batch_fatal_error?(reason) ->
+        nil
+
+      item_or_account_provider_error?(reason) and any_provider_succeeded? ->
+        nil
+
+      ProactiveSourceError.billing_denied?(reason) ->
+        rank = if reason == :insufficient_credits, do: 0, else: 1
+        {1, rank, inspect(reason)}
+
+      match?({:billing_unavailable, _}, reason) ->
+        {3, 0, inspect(reason)}
+
+      match?({:provider_unavailable, _, _}, reason) ->
+        {:provider_unavailable, provider_reason, retry_after_ms} = reason
+        {2, -provider_snooze_seconds(retry_after_ms), inspect(provider_reason)}
+
+      true ->
+        {3, 1, inspect(reason)}
+    end
+  end
+
+  defp item_or_account_provider_error?({:provider_unavailable, reason, _retry_after_ms})
+       when reason in ["http_403", "http_404"],
+       do: true
+
+  defp item_or_account_provider_error?(_reason), do: false
+
+  @doc false
+  def batch_permanent_provider_outage?(screened) do
+    llm_results =
+      Enum.reject(screened, fn
+        {_m, {:ok, {:settle_local, _, _}}} -> true
+        {_m, {:error, :batch_aborted}} -> true
+        _ -> false
+      end)
+
+    length(llm_results) >= 2 and
+      Enum.all?(
+        llm_results,
+        &match?({_m, {:error, {:model_error, "permanent_provider_error"}}}, &1)
+      )
+  end
+
+  @doc false
+  def pass_batch_fatal([]), do: nil
+
+  def pass_batch_fatal(pairs) do
+    any_ok? = Enum.any?(pairs, &provider_succeeded?/1)
+
+    select_batch_fatal(pairs, any_ok?) ||
+      if(not any_ok? and batch_permanent_provider_outage?(pairs),
+        do: {:error, {:provider_unavailable, "permanent_provider_error", nil}},
+        else: nil
+      )
+  end
+
+  @doc false
+  def retryable_with_fallback?({:error, :batch_aborted}), do: true
+
+  def retryable_with_fallback?({:error, {:model_error, reason}})
+      when reason in ["retryable_provider_error", "transport_error"],
+      do: true
+
+  def retryable_with_fallback?({:error, reason}),
+    do: subscription_fallback_reason?(reason)
+
+  def retryable_with_fallback?(_result), do: false
+
+  @doc false
+  def abort_batch_error?({:error, :insufficient_credits}), do: true
+  def abort_batch_error?({:error, {:billing_unavailable, _}}), do: true
+
+  def abort_batch_error?({:error, {:model_error, reason}})
+      when reason in ["retryable_provider_error", "transport_error"],
+      do: true
+
+  def abort_batch_error?({:error, {:provider_unavailable, reason, _}}),
+    do: reason not in ["http_403", "http_404"]
+
+  def abort_batch_error?(_result), do: false
+
+  @doc false
+  def transient_outage_snooze_seconds(attempt) when is_integer(attempt) and attempt >= 1 do
+    step = min(attempt - 1, 6)
+    min(@provider_snooze_min_s * Integer.pow(2, step), @provider_snooze_max_s)
+  end
+
+  def transient_outage_snooze_seconds(_attempt), do: @provider_snooze_min_s
+
+  @doc false
+  def provider_snooze_seconds(retry_after_ms)
+      when is_integer(retry_after_ms) and retry_after_ms > 0 do
+    retry_after_ms
+    |> div(1000)
+    |> max(@provider_snooze_min_s)
+    |> min(@provider_snooze_max_s)
+  end
+
+  def provider_snooze_seconds(_retry_after_ms), do: @provider_snooze_default_s
+
+  @doc false
+  def job_error_disposition(reason, attempt, fallback_error \\ nil) do
+    attempt = if is_integer(attempt) and attempt > 0, do: attempt, else: 1
+    error = fallback_error || {:error, reason}
+
+    cond do
+      ProactiveSourceError.billing_denied?(reason) ->
+        {:cancel, reason}
+
+      ProactiveSourceError.permanent_provider_error?(reason) ->
+        {:cancel, reason}
+
+      match?({:provider_unavailable, _, _}, reason) ->
+        {:provider_unavailable, _provider_reason, retry_after_ms} = reason
+
+        if attempt <= @max_provider_snoozes,
+          do: {:snooze, provider_snooze_seconds(retry_after_ms)},
+          else: {:cancel, reason}
+
+      match?(
+        {:model_error, model_reason}
+        when model_reason in ["retryable_provider_error", "transport_error"],
+        reason
+      ) ->
+        if attempt <= @max_provider_snoozes,
+          do: {:snooze, transient_outage_snooze_seconds(attempt)},
+          else: {:cancel, reason}
+
+      true ->
+        error
+    end
+  end
+
+  @doc false
+  def next_failure_attention(attention, reason, single_item?, now) do
+    attention = attention || %{}
+    next_failures = (attention["failures"] || 0) + 1
+
+    isolated? =
+      single_item? and
+        (next_failures >= 2 or reason == {:model_error, "permanent_provider_error"})
+
+    %{
+      "outcome" => "retry",
+      "attempts" => attention["attempts"] || 0,
+      "failures" => next_failures,
+      "isolated" => isolated?,
+      "at" => now
+    }
+  end
+
+  @doc false
+  def next_retry_attention(attention, now) do
+    prev = attention || %{}
+    attempts = (prev["attempts"] || 0) + 1
+
+    base =
+      if attempts >= MemberSourceItems.judge_attempts(),
+        do: %{"outcome" => "invalid", "at" => now},
+        else: %{"outcome" => "retry", "attempts" => attempts, "at" => now}
+
+    prev
+    |> Map.take(~w(failures isolated))
+    |> Map.merge(base)
+  end
+
+  @doc false
+  def failures(view), do: get_in(view, ["record", Access.key(:attention), "failures"]) || 0
+
+  # How long items wait after their latest failed judgment: 15 minutes,
+  # doubling with each failure, at most 6 hours.
+  @doc false
+  def failure_backoff(failures),
+    do: min(@failure_backoff_ms * Integer.pow(2, max(failures - 1, 0)), @failure_backoff_max_ms)
+end

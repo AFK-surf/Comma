@@ -30,7 +30,7 @@ public enum HostCommand: Decodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, strings, tap, requestId, ok, message, clipId, text, url, ticket, steps, running, taskTitle, epoch
-        case liveAudio, commandId, final, code, skydive, level, confirm, speech, statusLabel
+        case liveAudio, commandId, final, code, skydive, level, confirm, speech, statusLabel, controls, draft, draftNonce, drafts, draftSession
     }
 
     public init(from decoder: Decoder) throws {
@@ -77,7 +77,12 @@ public enum HostCommand: Decodable, Equatable, Sendable {
                 level: try container.decodeIfPresent(Double.self, forKey: .level),
                 confirm: try container.decodeIfPresent(QuickCuaConfirm.self, forKey: .confirm),
                 speech: try container.decodeIfPresent(String.self, forKey: .speech),
-                statusLabel: try container.decodeIfPresent(String.self, forKey: .statusLabel)
+                statusLabel: try container.decodeIfPresent(String.self, forKey: .statusLabel),
+                controls: try container.decodeIfPresent(SkydiveControls.self, forKey: .controls),
+                draft: try container.decodeIfPresent(String.self, forKey: .draft),
+                drafts: try container.decodeIfPresent([String].self, forKey: .drafts),
+                draftSession: try container.decodeIfPresent(Int.self, forKey: .draftSession),
+                draftNonce: try container.decodeIfPresent(Int.self, forKey: .draftNonce)
             ), epoch: try container.decode(Int.self, forKey: .epoch))
         case "transcript":
             self = .transcript(
@@ -111,6 +116,7 @@ public struct QuickCuaStep: Decodable, Equatable, Sendable {
         case stopped
     }
 
+    public var copyText: String?
     public var text: String
     public var state: State
     /// The Task it belongs to, which a click on it opens.
@@ -129,6 +135,12 @@ public struct QuickCuaStep: Decodable, Equatable, Sendable {
 /// Main's account of a Quick CUA run: its steps, oldest first (the newest
 /// few), how many requests are still being done, and the title of the Task the
 /// newest of them runs as, once the Router named one.
+public struct SkydiveControls: Decodable, Equatable, Sendable {
+    public let paused: Bool
+    public let micOn: Bool
+    public let annotationsCount: Int
+}
+
 public struct QuickCuaStatus: Equatable, Sendable {
     public var steps: [QuickCuaStep]
     public var running: Int
@@ -140,10 +152,16 @@ public struct QuickCuaStatus: Equatable, Sendable {
     public var confirm: QuickCuaConfirm?
     public var speech: String?
     public var statusLabel: String?
+    public var draft: String?
+    public var drafts: [String]?
+    public var draftSession: Int?
+    public var draftNonce: Int?
+    public var controls: SkydiveControls?
 
     public init(
         steps: [QuickCuaStep], running: Int, taskTitle: String? = nil, level: Double? = nil,
-        confirm: QuickCuaConfirm? = nil, speech: String? = nil, statusLabel: String? = nil
+        confirm: QuickCuaConfirm? = nil, speech: String? = nil, statusLabel: String? = nil, controls: SkydiveControls? = nil,
+        draft: String? = nil, drafts: [String]? = nil, draftSession: Int? = nil, draftNonce: Int? = nil
     ) {
         self.steps = steps
         self.running = running
@@ -153,6 +171,11 @@ public struct QuickCuaStatus: Equatable, Sendable {
         }
         self.taskTitle = singleLine(taskTitle)
         self.statusLabel = singleLine(statusLabel)
+        self.draft = draft
+        self.drafts = drafts
+        self.draftSession = draftSession
+        self.draftNonce = draftNonce
+        self.controls = controls
         let reply = speech?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.speech = reply?.isEmpty == false ? reply : nil
         self.level = level.map { min(max($0.isFinite ? $0 : 0, 0), 1) }
@@ -273,6 +296,7 @@ public struct QuickCuaStrings: Codable, Equatable, Sendable {
     public var stopped: String
     /// Skydive's confirmation card: its title and its two buttons; English until Main sends them.
     public var confirmTitle: String
+    public var controls: [String: String]?
     public var confirmContinue: String
     public var confirmCancel: String
 
@@ -291,7 +315,7 @@ public struct QuickCuaStrings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case label, listening, working, stop, stopped, confirmTitle, confirmContinue, confirmCancel
+        case label, listening, working, stop, stopped, confirmTitle, confirmContinue, confirmCancel, controls
     }
 
     public init(from decoder: Decoder) throws {
@@ -307,6 +331,7 @@ public struct QuickCuaStrings: Codable, Equatable, Sendable {
             confirmContinue: try c.decodeIfPresent(String.self, forKey: .confirmContinue) ?? english.confirmContinue,
             confirmCancel: try c.decodeIfPresent(String.self, forKey: .confirmCancel) ?? english.confirmCancel
         )
+        controls = try c.decodeIfPresent([String: String].self, forKey: .controls)
     }
 
     public static let english = QuickCuaStrings(
@@ -340,7 +365,7 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     /// the Router at once and answers `result`. `activeApp` names the frontmost non-Comma app, when known.
     case cuaSubmit(requestId: String, text: String, epoch: Int, activeApp: String? = nil)
     /// Quick CUA's stop button or Esc in listening `epoch`: what the Router is doing for that listening's workspace stops.
-    case cuaStop(epoch: Int, keepListening: Bool = false)
+    case cuaStop(epoch: Int)
     /// A step's bubble was clicked: Main shows its Task.
     case cuaOpenTask(taskId: String)
     /// Quick CUA's listening `epoch` closed: Main may hang up the call it made for it.
@@ -353,10 +378,12 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case cuaAudioCancel(epoch: Int, commandId: String?)
     /// Skydive's card for action `commandId` was answered: Continue (`proceed`) or Cancel.
     case cuaConfirmReply(commandId: String, proceed: Bool)
+    case cuaControl(epoch: Int, action: String, value: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp, keepListening
+        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp
         case commandId, pcm
+        case action, value
         case proceed = "continue"
     }
 
@@ -395,10 +422,9 @@ public enum HostEvent: Encodable, Equatable, Sendable {
             try container.encode(text, forKey: .text)
             try container.encode(epoch, forKey: .epoch)
             if let activeApp, !activeApp.isEmpty { try container.encode(activeApp, forKey: .activeApp) }
-        case let .cuaStop(epoch, keepListening):
+        case let .cuaStop(epoch):
             try container.encode("cuaStop", forKey: .type)
             try container.encode(epoch, forKey: .epoch)
-            if keepListening { try container.encode(true, forKey: .keepListening) }
         case let .cuaOpenTask(taskId):
             try container.encode("cuaOpenTask", forKey: .type)
             try container.encode(taskId, forKey: .taskId)
@@ -418,6 +444,11 @@ public enum HostEvent: Encodable, Equatable, Sendable {
             try container.encode("cuaAudioCancel", forKey: .type)
             try container.encode(epoch, forKey: .epoch)
             try container.encodeIfPresent(commandId, forKey: .commandId)
+        case let .cuaControl(epoch, action, value):
+            try container.encode("cuaControl", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+            try container.encode(action, forKey: .action)
+            try container.encode(value, forKey: .value)
         case let .cuaConfirmReply(commandId, proceed):
             try container.encode("cuaConfirmReply", forKey: .type)
             try container.encode(commandId, forKey: .commandId)

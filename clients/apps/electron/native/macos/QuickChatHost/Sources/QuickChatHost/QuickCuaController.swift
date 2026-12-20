@@ -117,6 +117,12 @@ final class QuickCuaController {
     /// The microphone goes to Main for Live Control (`summon`): the utterance under way, and audio not yet gone.
     private var liveAudio = false
     /// SkydiveHost owns the microphone itself: skip local capture and drive the pill's level from `cuaStatus.level`.
+    private var controls: SkydiveControls?
+    private var buttons: [NSButton] = []
+    private var drafts = SkydiveDrafts()
+    private var composer: NSTextField?
+    private var composerPanel: NSView?
+    private var sendButton: NSButton?
     private var skydive = false
     private var utterance: String?
     private var audio = Data()
@@ -186,7 +192,13 @@ final class QuickCuaController {
         for child in [stack, pill.layer] { content.addSublayer(child) }
         panel.onClick = { [weak self] point in self?.click(at: point) }
         panel.onScroll = { [weak self] delta in self?.scroll(by: delta) }
-        panel.onEscape = { [weak self] in self?.escapePressed() }
+        panel.onEscape = { [weak self] in
+            guard let self else { return }
+            if skydive { _ = handleKey(53) } else { escapePressed() }
+        }
+        // Carbon registers Control-Option-End in Skydive and bare Escape in Live Control.
+        panel.onEmergencyStop = { [weak self] in self?.stopPressed() }
+        panel.localKey = { [weak self] key in self?.handleKey(key) ?? false }
         // Light or dark: the capsule and the steps take the new colors, the title scrolling on.
         appearance = panel.observe(\.effectiveAppearance) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.restyle() }
@@ -270,7 +282,11 @@ final class QuickCuaController {
     /// the screen. Each time Main names a new listening (`epoch`): an open overlay goes on as that one, without
     /// closing, and so do words still settling.
     func summon(epoch: Int, liveAudio: Bool = false, skydive: Bool = false) {
-        if epoch != self.epoch { model.relisten() }
+        if epoch != self.epoch {
+            if composer != nil { setComposer(false) }
+            drafts = SkydiveDrafts()
+            model.relisten()
+        }
         self.epoch = epoch
         let wasIdle = model.phase == .idle
         let modeChanged = skydive != self.skydive
@@ -280,6 +296,7 @@ final class QuickCuaController {
             if !modeChanged { showRun() }
         }
         self.liveAudio = liveAudio
+        if modeChanged || wasIdle { clearControls() }
         self.skydive = skydive
         if wasIdle {
             model.compose()
@@ -322,6 +339,15 @@ final class QuickCuaController {
     func receive(_ status: QuickCuaStatus, epoch: Int) {
         guard model.phase != .idle, epoch == self.epoch else { return }
         model.receive(status)
+        if skydive {
+            if drafts.receive(status), composer != nil { setComposer(false) }
+            restoreDraft()
+            if controls != status.controls {
+                controls = status.controls
+                installButtons()
+            }
+            panel.wantsKeys = composer != nil || status.confirm != nil
+        }
         if skydive, let remoteLevel = status.level {
             pill.setLevel(CGFloat(remoteLevel))
         }
@@ -351,6 +377,7 @@ final class QuickCuaController {
         guard model.phase != .idle else { return }
         dropSegments()
         stopListening()
+        clearControls()
         panel.unwatchEscape()
         pointerAway(handing)
         if model.close() { emit(.cuaDismiss(epoch: epoch)) }
@@ -462,20 +489,34 @@ final class QuickCuaController {
         case nil: nil
         }
         let listening = failureText ?? strings.listening
-        let title = failureText == nil ? (model.taskTitle ?? model.statusLabel) : nil
+        let title = controls?.paused == true ? (strings.controls?["paused"] ?? "Paused") : (failureText == nil ? (model.taskTitle ?? model.statusLabel) : nil)
         let rest = QuickCuaPill.width(for: listening)
-        let width = title.map { max(rest, min(QuickCuaPill.width(for: $0), QuickCuaPill.titleWidth)) } ?? rest
+        let baseWidth = title.map { max(rest, min(QuickCuaPill.width(for: $0), QuickCuaPill.titleWidth)) } ?? rest
+        let width = min(panel.frame.width - 2 * Self.margin, baseWidth + pill.controlsWidth)
         let reduced = reduceMotion()
         let origin = CGPoint(x: ((panel.frame.width - width) / 2).rounded(), y: Self.margin)
         pill.show(title ?? listening, width: width, at: origin,
                   palette: QuickCuaPalette.current(panel.effectiveAppearance), scale: panel.backingScaleFactor,
                   reduced: reduced, animated: animated)
+        if let well = composerPanel {
+            well.frame = CGRect(x: origin.x, y: Self.margin + QuickCuaPill.height + 10, width: width, height: 42)
+            if let layer = well.layer { QuickCuaPalette.current(panel.effectiveAppearance).dress(layer, height: 42) }
+            composer?.frame = CGRect(x: 14, y: 11, width: width - 56, height: 20)
+            sendButton?.frame = CGRect(x: width - 35, y: 7, width: 28, height: 28)
+            updateSend()
+        }
+        var x = origin.x + width - 35 - pill.controlsWidth
+        for b in buttons {
+            b.setFrameOrigin(CGPoint(x: x, y: Self.margin + 7))
+            x += b.frame.width + 4
+        }
         pill.shimmer(isOpen && failureText == nil, reduced: reduced)
     }
 
     /// The colors of light or dark, on what shows.
     private func restyle() {
         guard isOpen else { return }
+        if controls != nil { installButtons() }
         layOutPill()
         showRun()
     }
@@ -858,6 +899,160 @@ final class QuickCuaController {
         segments = []
     }
 
+    private func clearControls() {
+        stack.frame.origin.y = Self.margin + QuickCuaPill.height + 10
+        controls = nil
+        for b in buttons { b.removeFromSuperview() }
+        buttons = []
+        pill.controlsWidth = 0
+        if let composer { NotificationCenter.default.removeObserver(self, name: NSControl.textDidChangeNotification, object: composer) }
+        drafts = SkydiveDrafts()
+        composerPanel?.removeFromSuperview()
+        composerPanel = nil
+        sendButton = nil
+        composer = nil
+        panel.wantsKeys = false
+    }
+
+    private func installButtons() {
+        for b in buttons { b.removeFromSuperview() }
+        buttons = []
+        pill.controlsWidth = 0
+        guard let controls else { return }
+        let palette = QuickCuaPalette.current(panel.effectiveAppearance)
+        func add(_ key: String, _ fallback: String, _ symbol: String?) {
+            let name = strings.controls?[key] ?? fallback
+            let b = NSButton(title: "", target: self, action: #selector(controlPressed(_:)))
+            b.identifier = .init(key)
+            b.isBordered = false
+            b.toolTip = name
+            b.setAccessibilityLabel(name)
+            b.wantsLayer = true
+            b.layer?.cornerRadius = 14
+            b.layer?.backgroundColor = palette.border.cgColor
+            b.contentTintColor = palette.text
+            var width: CGFloat = 28
+            if let symbol {
+                b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: name)
+                b.imagePosition = .imageOnly
+            } else {
+                b.attributedTitle = NSAttributedString(string: name, attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: palette.buttonGlyph,
+                ])
+                b.layer?.backgroundColor = palette.button.cgColor
+                width = ceil(b.attributedTitle.size().width) + 24
+            }
+            b.frame.size = CGSize(width: width, height: 28)
+            panel.contentView?.addSubview(b)
+            buttons.append(b)
+            pill.controlsWidth += width + 4
+        }
+        if controls.micOn { add("mute", "Mute", "mic") } else { add("unmute", "Unmute", "mic.slash") }
+        add("type", "Type a follow-up", "keyboard")
+        if controls.paused { add("resume", "Resume", nil) }
+    }
+
+    @objc private func controlPressed(_ button: NSButton) {
+        guard skydive, isOpen, let key = button.identifier?.rawValue else { return }
+        switch key {
+        case "type":
+            drafts.paused = composer != nil
+            setComposer(composer == nil)
+            restoreDraft()
+        case "mute", "unmute": emit(.cuaControl(epoch: epoch, action: "set_mic", value: key == "mute" ? "0" : "1"))
+        case "resume": emit(.cuaControl(epoch: epoch, action: key, value: ""))
+        default: break
+        }
+    }
+
+    private func setComposer(_ open: Bool) {
+        let bottom = Self.margin + QuickCuaPill.height + 10
+        if let composer { NotificationCenter.default.removeObserver(self, name: NSControl.textDidChangeNotification, object: composer) }
+        composerPanel?.removeFromSuperview()
+        composerPanel = nil
+        sendButton = nil
+        composer = nil
+        panel.wantsKeys = open || model.confirm != nil
+        stack.frame.origin.y = bottom + (open ? 52 : 0)
+        if open {
+            let well = NSView()
+            well.wantsLayer = true
+            well.layer?.masksToBounds = false
+            panel.contentView?.addSubview(well)
+            composerPanel = well
+            let field = NSTextField()
+            field.isBordered = false
+            field.drawsBackground = false
+            field.focusRingType = .none
+            field.usesSingleLineMode = true
+            field.placeholderString = strings.controls?["type"] ?? "Type a follow-up"
+            well.addSubview(field)
+            composer = field
+            let send = NSButton(title: "", target: self, action: #selector(sendFollowUp))
+            send.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: strings.controls?["send"] ?? "Send")
+            send.imagePosition = .imageOnly
+            send.isBordered = false
+            send.wantsLayer = true
+            send.layer?.cornerRadius = 14
+            well.addSubview(send)
+            sendButton = send
+            NotificationCenter.default.addObserver(self, selector: #selector(textChanged(_:)), name: NSControl.textDidChangeNotification, object: field)
+            panel.makeKey()
+            panel.makeFirstResponder(field)
+        } else {
+            panel.makeFirstResponder(nil)
+            panel.resignKey()
+        }
+        showRun()
+    }
+
+    @objc private func textChanged(_ notification: Notification) {
+        restoreDraft()
+        updateSend()
+    }
+
+    private func restoreDraft() {
+        let editor = composer?.currentEditor() as? NSTextView
+        guard let text = drafts.next(empty: (editor?.string ?? composer?.stringValue ?? "").isEmpty,
+                                     composing: editor?.hasMarkedText() ?? false) else { return }
+        if composer == nil { setComposer(true) }
+        composer?.stringValue = text
+        updateSend()
+    }
+
+    private func updateSend() {
+        guard let sendButton, let text = composer?.stringValue else { return }
+        let colors = QuickCuaPalette.current(panel.effectiveAppearance)
+        sendButton.isEnabled = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text.utf8.count <= 8192
+        sendButton.layer?.backgroundColor = (sendButton.isEnabled ? colors.button : colors.border).cgColor
+        sendButton.contentTintColor = sendButton.isEnabled ? colors.buttonGlyph : colors.secondary
+    }
+
+    @objc private func sendFollowUp() { _ = handleKey(36) }
+
+    private func handleKey(_ key: UInt16) -> Bool {
+        guard skydive, isOpen else { return false }
+        if let composer {
+            if (composer.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
+            if key == 53 {
+                drafts.paused = true
+                setComposer(false)
+                return true
+            }
+            guard key == 36 || key == 76 else { return false }
+            let text = composer.stringValue
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 8192 {
+                emit(.cuaControl(epoch: epoch, action: "send_text", value: text))
+                setComposer(false)
+                restoreDraft()
+            }
+            return true
+        }
+        guard let card = confirmView, [36, 76, 48, 53].contains(key) else { return false }
+        emit(.cuaConfirmReply(commandId: card.confirm.id, proceed: key != 53))
+        return true
+    }
+
     private func click(at point: CGPoint) {
         if pill.buttonTarget.contains(point) { return stopPressed() }
         let inStack = stack.convert(point, from: panel.contentView?.layer)
@@ -875,6 +1070,14 @@ final class QuickCuaController {
             return
         }
         guard let bubble = bubbles.first(where: { $0.layer.frame.contains(inStack) }) else { return }
+        if skydive, bubble.step.state == .failed {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(bubble.step.copyText ?? bubble.step.text, forType: .string)
+            bubble.showCopied(strings.controls?["copied"] ?? "Copied", schedule: schedule) { [weak self] in
+                self?.showRun()
+            }
+            return
+        }
         if let task = bubble.step.taskId { emit(.cuaOpenTask(taskId: task)) }
     }
 
@@ -897,6 +1100,7 @@ final class QuickCuaController {
     }
 
     private func scroll(by delta: CGFloat) {
+        if let card = confirmView, card.scroll(at: card.layer.convert(panel.mouseLocationOutsideOfEventStream, from: panel.contentView?.layer), by: delta) { return }
         guard scrollLimit > 0 else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)

@@ -7,6 +7,8 @@ defmodule SalixWeb.Dashboard.AuthTest do
 
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
+  import Plug.Conn
+  import Plug.Test
 
   alias SalixWeb.Dashboard.Auth
 
@@ -40,6 +42,17 @@ defmodule SalixWeb.Dashboard.AuthTest do
     test "anonymous /dash redirects to login" do
       conn = build_conn() |> Plug.Test.init_test_session(%{})
       assert {:error, {:redirect, %{to: "/dash/login"}}} = live(conn, "/dash")
+    end
+
+    test "the admin session cookie is secure and rides only /dash" do
+      # (Garden finding #22): the signed session cookie never leaves the
+      # dashboard's own paths, and rides only a secure connection.
+      conn = post(build_conn(), "/dash/session", %{"token" => @token})
+      assert [cookie] = get_resp_header(conn, "set-cookie")
+      cookie = String.downcase(cookie)
+      assert cookie =~ "_salix_dash_key="
+      assert cookie =~ "secure"
+      assert cookie =~ "path=/dash"
     end
 
     test "authenticated /dash renders the home page" do

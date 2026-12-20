@@ -635,6 +635,12 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
         None => none
       }
     AppAction::SetReplyTarget(t) => {
+      // (in the Router chat with threads, a message's Reply opens its thread beside the chat (Home) or in Home (the
+      // floating Router), its composer taking the keyboard: ConversationView.tsx `openReplyThread`'s `host.open`)
+      if t.thread == "home" && signals::untracked(fn() { self.rt_enabled() }) && self.can_reply_to(t.thread, t.message_id) {
+        let root = signals::untracked(fn() { reply_roots(self.more.chat_replies.get(), self.more.chat_senders.get()).get(t.message_id).unwrap_or(t.message_id) })
+        return self.apply_rt(RtAct::Open(root, ThreadIntent::ThreadReply, if t.message_id != root { t.message_id } else { "" }))
+      }
       // (only a committed message is one to reply to (replyThread.ts `canReplyTo`))
       if t.thread != "" && self.can_reply_to(t.thread, t.message_id) {
         // (the thread the message is in opens with it: ConversationView.tsx `resolveReplyTarget`'s

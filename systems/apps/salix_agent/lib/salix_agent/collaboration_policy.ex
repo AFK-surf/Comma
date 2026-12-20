@@ -290,27 +290,38 @@ defmodule SalixAgent.CollaborationPolicy do
   end
 
   defp allowed_send_block?(block) when is_map(block) do
-    path =
-      case arg_value(block, "path") do
-        value when is_binary(value) and value != "" ->
-          String.trim(value)
-
-        _ ->
-          case arg_value(block, "file_ref") do
-            ref when is_map(ref) ->
-              if arg_value(ref, "environment_id") == "vfs",
-                do: arg_value(ref, "path") |> to_string() |> String.trim(),
-                else: ""
-
-            _ ->
-              ""
-          end
-      end
-
-    path == "" or readable_path?(path)
+    allowed_block_path?(arg_value(block, "path")) and
+      allowed_block_file_ref?(arg_value(block, "file_ref"))
   end
 
   defp allowed_send_block?(_block), do: true
+
+  defp allowed_block_path?(nil), do: true
+
+  defp allowed_block_path?(value) when is_binary(value) do
+    trimmed = String.trim(value)
+    trimmed == "" or readable_path?(trimmed)
+  end
+
+  defp allowed_block_path?(_other), do: false
+
+  defp allowed_block_file_ref?(nil), do: true
+
+  defp allowed_block_file_ref?(ref) when is_map(ref) do
+    env_id = arg_value(ref, "environment_id")
+    env_ok? = env_id in [nil, "", "vfs"]
+
+    case arg_value(ref, "path") do
+      value when is_binary(value) ->
+        trimmed = String.trim(value)
+        env_ok? and trimmed != "" and readable_path?(trimmed)
+
+      _other ->
+        false
+    end
+  end
+
+  defp allowed_block_file_ref?(_other), do: false
 
   defp readable_path?(path), do: task_path?(path) or attachment_path?(path)
 
@@ -453,28 +464,12 @@ defmodule SalixAgent.CollaborationPolicy do
   """
   def organization_write?(ctx), do: policy(ctx) == :ordinary
 
-  defp policy(ctx) when is_map(ctx) do
-    explicit = value(ctx, :collaboration_policy)
-    disclosed = nested_value(ctx, :tool_disclosure, :collaboration_policy)
-
-    case explicit || disclosed do
-      value when value in [:restricted, "restricted"] -> :restricted
-      value when value in [:team_restricted, "team_restricted"] -> :team_restricted
-      value when value in [:sandbox_restricted, "sandbox_restricted"] -> :sandbox_restricted
-      value when value in [:ordinary, "ordinary"] -> :ordinary
-      nil -> :ordinary
-      _ -> :unresolved
-    end
-  end
-
-  defp policy(_ctx), do: :ordinary
-
-  defp value(map, key), do: Map.get(map, key) || Map.get(map, to_string(key))
-
-  defp nested_value(map, parent_key, child_key) do
-    case value(map, parent_key) do
-      nested when is_map(nested) -> value(nested, child_key)
-      _ -> nil
-    end
+  defp policy(ctx) do
+    SalixAgent.PolicyDecoder.decode(ctx, :collaboration_policy, [
+      :restricted,
+      :team_restricted,
+      :sandbox_restricted,
+      :ordinary
+    ])
   end
 end

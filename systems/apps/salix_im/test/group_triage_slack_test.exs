@@ -2958,4 +2958,319 @@ defmodule SalixIM.GroupTriageSlackTest do
                ).rows
     end
   end
+
+  describe "Router hand-off of an un-mentioned thread reply carries the thread's history" do
+    setup %{connect: connect, group: group} do
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group, _content, metadata, source_id, enqueue_opts ->
+        SystemsRuntime.Proc.send(owner, {:handed, metadata, source_id, enqueue_opts})
+        {:ok, :queued}
+      end
+
+      on_exit(fn ->
+        Repo.query!(
+          "DELETE FROM slack_router_thread_participations WHERE group_id = $1 AND connect_id = $2",
+          [group, connect["connect_id"]]
+        )
+      end)
+
+      {:ok, handoff: handoff}
+    end
+
+    # Another assistant's root, a reply by a person named only in the batch,
+    # and one by a person the batch does not name.
+    defp thread_history(root) do
+      [
+        listed(root, %{
+          "user" => "U0GEMBOT",
+          "bot_id" => "B0GEM",
+          "bot_profile" => %{"name" => "Gemini-Monoid"},
+          "text" => "I am on the deploy failure; checking the migrate step."
+        }),
+        listed(ts(2), %{"text" => "thanks, I see exit 137 too"}),
+        listed(ts(3), %{"user" => "U0ZHAO", "text" => "memory limit was lowered yesterday"})
+      ]
+    end
+
+    defp history_json(%{content: content}) do
+      [_frame, json] = String.split(content, "UNTRUSTED_SLACK_TRIAGE_THREAD_HISTORY_JSON=")
+      Jason.decode!(json)
+    end
+
+    test "reads the thread once with the intake gate on or off and hands the history before the batch",
+         %{connect: connect, handoff: handoff} do
+      root = ts(0)
+      owner = SystemsRuntime.Proc.self()
+
+      # Slack also lists the batches' own messages; the history leaves them out.
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok,
+         %{
+           "messages" => thread_history(root) ++ [listed(ts(10)), listed(ts(11))],
+           "next_cursor" => ""
+         }}
+      end)
+
+      gate = fn request, _identity ->
+        SystemsRuntime.Proc.send(owner, {:gate_context, request["recent_context"]})
+        :investigate
+      end
+
+      for {target, gate} <- [{ts(10), gate}, {ts(11), nil}] do
+        Repo.query!("DELETE FROM slack_group_triage_batches")
+        before = length(SlackApi.calls("conversations.replies"))
+
+        :ok =
+          GroupTriage.Slack.observe_slack(
+            connect,
+            event(target, %{"thread_ts" => root, "text" => "who owns this?"})
+          )
+
+        assert [{batch_id, "applied"}] =
+                 run(voice_port: RouterVoice, router_handoff: handoff, intake_gate: gate)
+
+        assert length(SlackApi.calls("conversations.replies")) == before + 1
+        assert_received {:handed, metadata, source_id, enqueue_opts}
+
+        assert source_id ==
+                 "im_provider:slack:#{connect["connect_id"]}:triage:#{batch_id}"
+
+        assert Keyword.get(enqueue_opts, :assigned) == false
+        assert Keyword.get(enqueue_opts, :knowledge_query) == "who owns this?"
+        assert [delivery] = Keyword.fetch!(enqueue_opts, :pre_deliveries)
+
+        assert %{source_message_id: history_id, role: "user"} = delivery
+        assert history_id == source_id <> ":triage-thread-history"
+        assert Map.keys(delivery) |> Enum.sort() == [:content, :role, :source_message_id]
+
+        assert %{"channel_id" => @channel, "thread_ts" => ^root, "messages" => messages} =
+                 history_json(delivery)
+
+        # The second batch's history holds the first batch's message.
+        earlier_batch = if target == ts(11), do: [{ts(10), "Lin"}], else: []
+
+        assert Enum.map(messages, &{&1["ts"], &1["sender"]}) ==
+                 [{root, "Gemini-Monoid"}, {ts(2), "Lin"}, {ts(3), "U0ZHAO"}] ++ earlier_batch
+
+        refute Enum.any?(messages, &(&1["ts"] == target))
+        refute Map.has_key?(metadata, "slack_thread_context")
+        assert metadata["triage_contains_app"] == false
+
+        # The gate, when on, judged the same messages the Router gets.
+        if gate do
+          assert_received {:gate_context, gate_context}
+          assert Enum.map(gate_context, & &1["message_id"]) == Enum.map(messages, & &1["ts"])
+        end
+      end
+    end
+
+    test "a history sender with no name and an empty user id is named by its bot or app id",
+         %{connect: connect, handoff: handoff} do
+      root = ts(0)
+
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok,
+         %{
+           "messages" => [
+             %{
+               "type" => "message",
+               "ts" => root,
+               "user" => "",
+               "bot_id" => "B0GEM",
+               "text" => "alert"
+             },
+             %{
+               "type" => "message",
+               "ts" => ts(2),
+               "app_id" => "A0APP",
+               "text" => "deploy started"
+             }
+           ],
+           "next_cursor" => ""
+         }}
+      end)
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(10), %{"thread_ts" => root}))
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:handed, _metadata, _source_id, enqueue_opts}
+      assert [delivery] = Keyword.fetch!(enqueue_opts, :pre_deliveries)
+
+      assert Enum.map(history_json(delivery)["messages"], & &1["sender"]) == [
+               "B0GEM",
+               "A0APP"
+             ]
+    end
+
+    test "a thread the Router takes part in, or a root channel message, hands off without history",
+         %{connect: connect, group: group, handoff: handoff} do
+      root = ts(0)
+
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok, %{"messages" => thread_history(root), "next_cursor" => ""}}
+      end)
+
+      :ok =
+        SalixStore.SlackRouterThreadParticipations.mark_participating(
+          group,
+          connect["connect_id"],
+          "T0RD",
+          "U0BOT",
+          @channel,
+          root
+        )
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(10), %{"thread_ts" => root}))
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:handed, _metadata, _source_id, enqueue_opts}
+      refute Keyword.has_key?(enqueue_opts, :pre_deliveries)
+
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(20)))
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:handed, _metadata, _source_id, enqueue_opts}
+      refute Keyword.has_key?(enqueue_opts, :pre_deliveries)
+
+      # Without an intake gate neither hand-off read Slack history.
+      assert SlackApi.calls("conversations.replies") == []
+      assert SlackApi.calls("conversations.history") == []
+    end
+
+    defmodule LongThreadMirror do
+      @moduledoc false
+      # The first page only: the thread's start, never its newest replies.
+      def replies(_scope, root_ts, _opts),
+        do:
+          {:ok,
+           %{
+             messages: [
+               %{"type" => "message", "ts" => root_ts, "user" => "U0LIN", "text" => "start"}
+             ],
+             next_cursor: "c1",
+             has_more?: true
+           }}
+    end
+
+    test "a 68-message thread read over pages hands its newest 10 before a two-message batch; an unreadable thread hands off without history",
+         %{connect: connect, handoff: handoff} do
+      root = ts(0)
+
+      history =
+        for n <- 0..67 do
+          if rem(n, 2) == 0,
+            do:
+              listed(ts(n), %{
+                "user" => "U0GEMBOT",
+                "bot_id" => "B0GEM",
+                "bot_profile" => %{"name" => "Gemini-Monoid"},
+                "text" => "step #{n} done"
+              }),
+            else: listed(ts(n), %{"text" => "reply #{n}"})
+        end
+
+      batch = [ts(68), ts(69)]
+
+      # Slack pages the thread oldest first; the last page also lists the batch.
+      SlackApi.route("conversations.replies", fn params ->
+        case params["cursor"] do
+          nil ->
+            {:ok, %{"messages" => Enum.take(history, 30), "next_cursor" => "p2"}}
+
+          "p2" ->
+            {:ok, %{"messages" => Enum.slice(history, 30..59), "next_cursor" => "p3"}}
+
+          "p3" ->
+            {:ok,
+             %{
+               "messages" => Enum.drop(history, 60) ++ Enum.map(batch, &listed/1),
+               "next_cursor" => ""
+             }}
+        end
+      end)
+
+      for message_ts <- batch,
+          do:
+            :ok =
+              GroupTriage.Slack.observe_slack(connect, event(message_ts, %{"thread_ts" => root}))
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 mirror_reader: LongThreadMirror
+               )
+
+      assert length(SlackApi.calls("conversations.replies")) == 3
+      assert_received {:handed, _metadata, _source_id, enqueue_opts}
+      assert [delivery] = Keyword.fetch!(enqueue_opts, :pre_deliveries)
+      messages = history_json(delivery)["messages"]
+
+      assert Enum.map(messages, & &1["ts"]) == Enum.map(58..67, &ts/1)
+      assert MapSet.new(messages, & &1["sender"]) == MapSet.new(["Gemini-Monoid", "Lin"])
+
+      # An unreadable thread: the hand-off goes on without history.
+      Repo.query!("DELETE FROM slack_group_triage_batches")
+      SlackApi.route("conversations.replies", fn _params -> {:error, "ratelimited"} end)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(70), %{"thread_ts" => root}))
+      assert [{_id, "applied"}] = run(voice_port: RouterVoice, router_handoff: handoff)
+      assert_received {:handed, _metadata, _source_id, enqueue_opts}
+      refute Keyword.has_key?(enqueue_opts, :pre_deliveries)
+    end
+
+    test "an AI colleague's wake-up in a thread carries the same history",
+         %{connect: connect, handoff: handoff} do
+      root = ts(0)
+
+      # The live check before the wake-up also lists the batch's message last.
+      SlackApi.route("conversations.replies", fn _params ->
+        {:ok, %{"messages" => thread_history(root) ++ [listed(ts(10))], "next_cursor" => ""}}
+      end)
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(ts(10), %{"thread_ts" => root}))
+      decide(%{"kind" => "wake"})
+      assert [{_id, "applied"}] = run(voice_port: OperatorVoice, router_handoff: handoff)
+      assert_received {:handed, _metadata, source_id, enqueue_opts}
+      assert [delivery] = Keyword.fetch!(enqueue_opts, :pre_deliveries)
+      assert delivery.source_message_id == source_id <> ":triage-thread-history"
+      assert length(history_json(delivery)["messages"]) == 3
+
+      # One history read up to the batch, and one live check from the batch on.
+      assert [history_read, live_check] = SlackApi.calls("conversations.replies")
+      assert Map.has_key?(history_read, "latest") and not Map.has_key?(history_read, "oldest")
+      assert live_check["oldest"] == ts(10)
+    end
+
+    test "history over 12,000 bytes keeps its newest messages; one message over the cap gives none" do
+      batch = %{
+        tenant_id: "tnt_x",
+        connect_id: "con_x",
+        chat_id: @channel,
+        thread_key: "1795080000.000100",
+        messages_json: []
+      }
+
+      connect = %{"workspace_id" => "T0RD"}
+
+      # JSON escapes each quote twice: about 2 KB per message once encoded.
+      context =
+        for n <- 1..10,
+            do: %{
+              "message_id" => "1795080000.0001#{n + 10}",
+              "sender_id" => "U0LIN",
+              "sender_name" => "Lin",
+              "sent_at_ms" => n,
+              "text" => String.duplicate("\"", 500)
+            }
+
+      delivery = GroupTriage.Slack.router_thread_pre_delivery(batch, connect, context, "src")
+      assert byte_size(Jason.encode!(delivery)) <= 12_000
+      kept = Enum.map(history_json(delivery)["messages"], & &1["sent_at_ms"])
+      assert kept != [] and kept == Enum.to_list((11 - length(kept))..10)
+      assert length(kept) < 10
+
+      huge = [%{hd(context) | "text" => String.duplicate("\"", 4_000)}]
+      assert GroupTriage.Slack.router_thread_pre_delivery(batch, connect, huge, "src") == nil
+      assert GroupTriage.Slack.router_thread_pre_delivery(batch, connect, [], "src") == nil
+    end
+  end
 end

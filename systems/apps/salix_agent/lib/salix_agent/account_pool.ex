@@ -624,7 +624,7 @@ defmodule SalixAgent.AccountPool do
          {:ok, key} <- source_key(attrs["source"], attrs["api_key"]),
          {:ok, name} <- provider_name(attrs["name"] || source["name"] <> " API Key"),
          {:ok, priority} <- optional_edit(attrs, "priority", &priority/1),
-         {:ok, endpoints} <- source_endpoints(source, attrs) do
+         {:ok, endpoints} <- source_endpoints(source, attrs, tenant) do
       protocol = Enum.find(source["protocols"], &Map.has_key?(endpoints, &1))
       # Anthropic and an Anthropic-native Custom endpoint take `x-api-key`.
       auth = if attrs["source"] in ["anthropic", "custom"], do: "api_key", else: "bearer"
@@ -633,8 +633,10 @@ defmodule SalixAgent.AccountPool do
       # own network, without TLS; so may any platform Profile, which only the
       # platform's operators and deployment configuration create (a local or
       # self-hosted installation's one model).
+      platform? = source["platform_only"] == true or tenant == platform_tenant()
+
       schemes =
-        if source["platform_only"] == true or tenant == platform_tenant(),
+        if platform?,
           do: ["https", "http"],
           else: ["https"]
 
@@ -645,7 +647,8 @@ defmodule SalixAgent.AccountPool do
                  "protocol" => @wire[protocol],
                  "auth_scheme" => if(protocol == "anthropic", do: auth, else: "bearer")
                },
-               schemes
+               schemes,
+               platform?
              ) do
         {:ok,
          %{
@@ -666,7 +669,13 @@ defmodule SalixAgent.AccountPool do
 
   # The source's own endpoints, or the user's one where the source has none.
   # A user endpoint serves one protocol: the source's only one, or the chosen one.
-  defp source_endpoints(source, attrs) do
+  # A member's endpoint must be a public destination (the egress policy); the
+  # platform's own endpoints — a platform-only source, or any endpoint the
+  # platform tenant's operators configure — may sit on the cluster's own
+  # network, as the schemes above already allow.
+  defp source_endpoints(source, attrs, tenant) do
+    platform? = source["platform_only"] == true or tenant == platform_tenant()
+
     case {source["endpoint_required"] == true, attrs["base_url"], attrs["protocol"]} do
       {false, nil, nil} ->
         {:ok, source["endpoints"]}
@@ -674,7 +683,8 @@ defmodule SalixAgent.AccountPool do
       {true, url, protocol} when is_binary(url) ->
         protocol = protocol || if(length(source["protocols"]) == 1, do: hd(source["protocols"]))
 
-        if protocol in source["protocols"] and SalixAgent.ModelDiscovery.endpoint?(url),
+        if protocol in source["protocols"] and
+             (platform? or SalixAgent.ModelDiscovery.public_endpoint?(url)),
           do: {:ok, %{protocol => SalixAgent.ModelDiscovery.normalize_url(url, protocol)}},
           else: {:error, :invalid_input}
 
@@ -755,7 +765,7 @@ defmodule SalixAgent.AccountPool do
 
   defp provider_value(attrs) when is_map(attrs) and map_size(attrs) == 3 do
     with {:ok, name} <- provider_name(attrs["name"]),
-         {:ok, connection} <- provider_connection(attrs["connection"]),
+         {:ok, connection} <- provider_connection(attrs["connection"], ["https"], false),
          {:ok, api_key} <- provider_key(attrs["credentials"]) do
       {:ok,
        %{
@@ -794,9 +804,9 @@ defmodule SalixAgent.AccountPool do
   # Whether a Profile's owner turned this model off for it.
   defp excluded?(record, model), do: model in List.wrap(record["disabled_models"])
 
-  defp provider_connection(connection, schemes \\ ["https"])
+  defp provider_connection(connection, schemes, platform?)
 
-  defp provider_connection(connection, schemes)
+  defp provider_connection(connection, schemes, platform?)
        when is_map(connection) and map_size(connection) == 3 do
     endpoint = connection["endpoint"]
     protocol = connection["protocol"]
@@ -813,14 +823,15 @@ defmodule SalixAgent.AccountPool do
 
     if is_binary(endpoint) and byte_size(endpoint) <= 2048 and not control?(endpoint) and
          uri.scheme in schemes and is_binary(uri.host) and uri.host != "" and is_nil(uri.userinfo) and
-         is_nil(uri.query) and is_nil(uri.fragment) and valid_pair do
+         is_nil(uri.query) and is_nil(uri.fragment) and valid_pair and
+         (platform? or SalixAgent.ModelDiscovery.public_endpoint?(endpoint)) do
       {:ok, Map.take(connection, ~w(endpoint protocol auth_scheme))}
     else
       {:error, :invalid_input}
     end
   end
 
-  defp provider_connection(_, _), do: {:error, :invalid_input}
+  defp provider_connection(_, _, _), do: {:error, :invalid_input}
 
   # A key's address as the Profile stores it (Store.connection gives it back).
   defp stored_connection(connection) do
@@ -2704,23 +2715,167 @@ defmodule SalixAgent.AccountPool do
       (allow_paid and key_dispatchable?(tenant, model))
   end
 
-  defp subscription_dispatchable?(tenant, model) do
+  @doc """
+  Whether `tenant` can currently dispatch a stored catalog `choice`, honoring
+  an explicit `profile_id` pin, subscription cooldowns, and `allow_paid`.
+  """
+  @spec choice_dispatchable?(String.t(), map()) :: boolean()
+  def choice_dispatchable?(tenant, %{"kind" => "catalog", "model" => model} = choice)
+      when is_binary(tenant) and is_binary(model) and model != "" do
+    case choice["profile_id"] do
+      pin when is_binary(pin) and pin != "" ->
+        pinned_profile_dispatchable?(tenant, pin, model)
+
+      _unpinned ->
+        dispatchable_catalog?(tenant, model, choice["allow_paid"] == true)
+    end
+  end
+
+  def choice_dispatchable?(_tenant, _choice), do: false
+
+  defp pinned_profile_dispatchable?(tenant, pin, model) do
+    with :ok <- connection(tenant),
+         {:ok, %{"disabled" => false} = record} <- Store.get(tenant, pin) do
+      case record["credential"] do
+        "subscription" ->
+          source = record["source"]
+
+          if source in @pool_sources and cooldown_ms(record) == 0 do
+            with {:ok, route} <- plan_route(model, source),
+                 {:ok, candidates} <-
+                   Store.candidates(tenant, source, route["model"], pin, [], model) do
+              Enum.any?(candidates, &(cooldown_ms(&1) == 0))
+            else
+              _ -> false
+            end
+          else
+            false
+          end
+
+        "api_key" ->
+          match?({:ok, _, _}, key_route(with_endpoints(record), model))
+
+        _ ->
+          false
+      end
+    else
+      _ -> false
+    end
+  end
+
+  @doc """
+  Returns `{:ok, model_id}` for an alternative catalog model currently served by
+  an enabled, signed-in, non-exhausted, non-cooling subscription Profile of
+  `tenant` (never API keys or platform keys), excluding `exclude_models`.
+  Returns `:none` when no healthy subscription fallback exists.
+  """
+  @spec fallback_subscription_model(String.t(), [String.t()]) :: {:ok, String.t()} | :none
+  def fallback_subscription_model(tenant, exclude_models \\ [])
+      when is_binary(tenant) and is_list(exclude_models) do
+    excluded = MapSet.new(exclude_models)
+
+    with :ok <- connection(tenant) do
+      plans_by_source =
+        Enum.reduce(@pool_sources, %{}, fn source, acc ->
+          case Store.serving_subscriptions(tenant, source) do
+            {:ok, %{profiles: profiles}} ->
+              ready =
+                Enum.filter(profiles, fn record ->
+                  record["credential"] == "subscription" and
+                    record["source"] == source and
+                    cooldown_ms(record) == 0
+                end)
+
+              if ready == [], do: acc, else: Map.put(acc, source, ready)
+
+            _ ->
+              acc
+          end
+        end)
+
+      if map_size(plans_by_source) == 0 do
+        :none
+      else
+        recent =
+          SalixAgent.Models.listed()
+          |> Enum.sort_by(&{&1["release_date"] || "", &1["id"]}, :desc)
+
+        recent_ids = MapSet.new(recent, & &1["id"])
+
+        older =
+          SalixAgent.Models.list()
+          |> Enum.reject(&MapSet.member?(recent_ids, &1["id"]))
+          |> Enum.sort_by(&{&1["release_date"] || "", &1["id"]}, :desc)
+
+        (recent ++ older)
+        |> Enum.reject(&MapSet.member?(excluded, &1["id"]))
+        |> Enum.find_value(:none, fn model ->
+          model_id = model["id"]
+
+          if subscription_plans_serve?(plans_by_source, model_id) do
+            {:ok, model_id}
+          end
+        end)
+      end
+    else
+      _ -> :none
+    end
+  end
+
+  defp subscription_plans_serve?(plans_by_source, model_id) do
+    Enum.any?(@pool_sources, fn source ->
+      case Map.get(plans_by_source, source) do
+        [_ | _] = source_plans ->
+          case plan_route(model_id, source) do
+            {:ok, route} ->
+              Enum.any?(source_plans, &plan_serves?(&1, model_id)) and
+                SalixAgent.Profiles.rank(source_plans,
+                  model: model_id,
+                  provider_model: route["model"]
+                ) != []
+
+            :error ->
+              false
+          end
+
+        _ ->
+          false
+      end
+    end)
+  end
+
+  @doc "Whether `tenant` currently has a ready (non-cooling) subscription for `model`."
+  @spec subscription_dispatchable?(String.t(), String.t()) :: boolean()
+  def subscription_dispatchable?(tenant, model) when is_binary(tenant) and is_binary(model) do
     Enum.any?(@pool_sources, fn source ->
       with {:ok, route} <- plan_route(model, source),
-           {:ok, [_ | _]} <- Store.candidates(tenant, source, route["model"], nil, [], model) do
-        true
+           {:ok, candidates} <- Store.candidates(tenant, source, route["model"], nil, [], model) do
+        Enum.any?(candidates, &(cooldown_ms(&1) == 0))
       else
         _ -> false
       end
     end)
   end
 
-  defp key_dispatchable?(tenant, model) do
+  def subscription_dispatchable?(_tenant, _model), do: false
+
+  @doc "Whether an error's `funding` metadata came from a tenant subscription pool attempt."
+  @spec subscription_pool_funding?(term()) :: boolean()
+  def subscription_pool_funding?(%{"source" => source} = funding)
+      when source in @pool_sources do
+    not (is_binary(funding["profile_id"]) and funding["profile_id"] != "")
+  end
+
+  def subscription_pool_funding?(_funding), do: false
+
+  defp key_dispatchable?(tenant, model) when is_binary(tenant) and is_binary(model) do
     case Store.usable_api_keys(tenant) do
       {:ok, keys} -> Enum.any?(keys, &match?({:ok, _, _}, key_route(&1, model)))
       _ -> false
     end
   end
+
+  defp key_dispatchable?(_tenant, _model), do: false
 
   # The Profile a failed attempt would have spent, for the member's own fix:
   # its catalog source and, for a key, the Profile they named. Never a credential.

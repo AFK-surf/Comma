@@ -755,7 +755,8 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread) .markdown-stream-bubble {
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
+  .markdown-stream-bubble {
   width: fit-content;
   min-width: 50px;
   max-width: 100%;
@@ -771,13 +772,18 @@ button.comma-chat-user-bubble-toggle:focus-visible {
    assistant's material, on the left. A reply's tail goes on the bubble of its
    last slot, which the renderer marks: no `:has()` re-checked every slot for
    each node streamed into the reply. */
-:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-onboarding-thread)
+:is(
+    .comma-chat-thread,
+    .comma-chat-reply-thread,
+    .comma-router-thread-pane,
+    .comma-onboarding-thread
+  )
   [data-bubble-tail="right"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"]),
 .comma-onboarding-thread
   [data-bubble-tail="left"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"]),
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
@@ -789,13 +795,18 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   backdrop-filter: none;
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-onboarding-thread)
+:is(
+    .comma-chat-thread,
+    .comma-chat-reply-thread,
+    .comma-router-thread-pane,
+    .comma-onboarding-thread
+  )
   [data-bubble-tail="right"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
 .comma-onboarding-thread
   [data-bubble-tail="left"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
@@ -827,7 +838,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 .comma-onboarding-thread
   [data-bubble-tail="left"]
   .comma-chat-user-bubble:not([data-outgoing-presentation="flying"])::before,
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   [data-bubble-tail="left"]
   .node-slot
   > .node-content
@@ -835,7 +846,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   transform: scaleX(-1);
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   [data-bubble-tail="left"]
   .markdown-stream-bubble[data-kind="code_block"] {
   --comma-chat-tail-background: var(--color-markdown-bg-table);
@@ -848,7 +859,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   width: 100%;
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:has(.markdown-stream-image-preview) {
   width: 100%;
 }
@@ -865,13 +876,13 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   max-width: min(var(--comma-chat-agent-bubble-max-width), 100%);
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble[data-kind="code_block"] {
   width: 100%;
   padding: 0;
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble[data-kind="table"] {
   width: fit-content;
   max-width: 100%;
@@ -881,7 +892,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   overflow-wrap: break-word;
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble
   > .markdown-stream-bubble-block:only-child[data-node-type="paragraph"]:not(
     :has(.markdown-stream-image-preview)
@@ -897,14 +908,14 @@ button.comma-chat-user-bubble-toggle:focus-visible {
  * vanish into, so the pill steps up to fg-senary at rest and fg-quinary on
  * hover/press.
  */
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:not([data-kind="table"])
   .comma-inline-task {
   background-color: var(--color-fg-senary);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  :is(.comma-chat-thread, .comma-chat-reply-thread)
+  :is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
     .markdown-stream-bubble:not([data-kind="table"])
     .comma-inline-task:not(.comma-inline-task--unavailable):not(
       .comma-inline-task--archived
@@ -913,7 +924,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   }
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:not([data-kind="table"])
   .comma-inline-task:not(.comma-inline-task--unavailable):not(
     .comma-inline-task--archived
@@ -925,32 +936,32 @@ button.comma-chat-user-bubble-toggle:focus-visible {
  * Inline code needs a separate fill from the agent bubble. Light mode uses
  * utility-gray-300; dark mode uses the darker shared inline-code background.
  */
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:not([data-kind="table"])
   .markdown-stream-inline-code {
   background-color: var(--color-utility-gray-300);
 }
 
 :is(.dark, [data-theme="Dark mode"])
-  :is(.comma-chat-thread, .comma-chat-reply-thread)
+  :is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:not([data-kind="table"])
   .markdown-stream-inline-code {
   background-color: var(--color-markdown-bg-inline-code);
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble-block
   + .markdown-stream-bubble-block {
   margin-top: var(--spacing-lg);
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble-block
   + .markdown-stream-bubble-block[data-node-type="heading"] {
   margin-top: var(--spacing-2xl);
 }
 
-:is(.comma-chat-thread, .comma-chat-reply-thread)
+:is(.comma-chat-thread, .comma-chat-reply-thread, .comma-router-thread-pane)
   .markdown-stream-bubble:not([data-kind="table"])
   > .markdown-stream-bubble-block
   > .markdown-stream-surface {

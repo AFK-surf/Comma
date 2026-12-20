@@ -225,6 +225,9 @@ export const MessageRow = memo(function MessageRow({
       sourceId={message.messageId}
       target={relationship.replyPreviewTarget}
       targetId={relationship.replyPreviewTargetId}
+      {...(!isQuestionAnswer && message.threadRootMessageId
+        ? { threadRootId: message.threadRootMessageId }
+        : {})}
       variant="user"
     />
   ) : null;

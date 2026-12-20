@@ -189,3 +189,167 @@ test "generated UI: one that lost its place out of view waits, unfailed and with
   t.dispose()
   set_web_views(None)
 }
+
+test "declarative UI expression evaluator handles arithmetic, div-by-zero, escaping, and when conditions" {
+  let st : Array[(String, DuvVal)] = [
+    ("servings", DuvVal::VNum(7.0)),
+    ("zero", DuvVal::VNum(0.0)),
+    ("show", DuvVal::VBool(true)),
+    ("mode", DuvVal::VStr("metric")),
+  ]
+  debug_assert(duv_interpolate("Flour: {servings * 75} g", st) == "Flour: 525 g", "multiply")
+  debug_assert(duv_interpolate("Safe: {servings / zero}", st) == "Safe: 0", "div by zero")
+  debug_assert(duv_interpolate("{{Braces}} {mode}", st) == "{Braces} metric", "escaped braces")
+  debug_assert(duv_eval_when(Some("show"), st), "when truthy")
+  debug_assert(!duv_eval_when(Some("!show"), st), "when falsy")
+  debug_assert(duv_eval_when(Some("mode=metric"), st), "when eq")
+  debug_assert(duv_eval_when(Some("mode!=imperial"), st), "when neq")
+}
+
+test "declarative UI renders natively with zero WebView, updates expressions on button press, and proposes follow-up" {
+  let payload = "{\"version\":4,\"state\":{\"servings\":3,\"showTip\":false},\"view\":{\"type\":\"surface\",\"title\":\"Bagel Scaler\",\"children\":[{\"type\":\"metric\",\"label\":\"Flour\",\"value\":\"{servings * 75}\",\"unit\":\"g\"},{\"type\":\"text\",\"when\":\"showTip\",\"text\":\"Boil 60s per side\"},{\"type\":\"row\",\"children\":[{\"type\":\"button\",\"label\":\"+1 bagel\",\"action\":{\"inc\":\"servings\",\"by\":1,\"max\":12}},{\"type\":\"button\",\"label\":\"Toggle tip\",\"action\":{\"toggle\":\"showTip\"}},{\"type\":\"button\",\"label\":\"Order\",\"variant\":\"primary\",\"action\":{\"request\":\"Buy flour for {servings} bagels\"}}]}]},\"summary\":\"Bagel recipe\"}"
+  let w = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Bagel recipe" }
+  let (m, t, seen, _) = du_open(true, widget=w)
+  debug_assert(seen.length() == 0, "native declarative view mounts zero WebViews")
+  debug_assert(ux_word_rect(t, "Bagel Scaler") is Some(_), "surface title rendered natively")
+  debug_assert(ux_word_rect(t, "225") is Some(_), "initial computed metric 3*75=225")
+  debug_assert(ux_word_rect(t, "Boil 60s per side") is None, "when=showTip hidden initially")
+  debug_assert(du_press(t, "+1 bagel"), "press +1 bagel")
+  debug_assert(ux_word_rect(t, "300") is Some(_), "updated metric 4*75=300")
+  debug_assert(du_press(t, "Toggle tip"), "press Toggle tip")
+  debug_assert(ux_word_rect(t, "Boil 60s per side") is Some(_), "when=showTip shown after toggle")
+  debug_assert(du_press(t, "Order"), "press Order")
+  debug_assert(du_press(t, msg("chat_ui_add_to_chat")), "Add to chat")
+  debug_assert(m.draft_for("t-q4") == "Buy flour for 4 bagels\n\n> Bagel recipe", "proposal interpolated with live state")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "declarative UI formats and reads numbers and keys as viewTree.ts does" {
+  let st : Array[(String, DuvVal)] = [("n", DuvVal::VNum(3.0))]
+  debug_assert(duv_interpolate("{1 / 3}", st) == "0.333333333333", "12 significant digits")
+  debug_assert(duv_interpolate("{0.1 + 0.2}", st) == "0.3", "no floating-point dust")
+  debug_assert(duv_interpolate("{n * .5}", st) == "1.5", "a leading dot is a number")
+  debug_assert(duv_interpolate("{round()}", st) == "{round()}", "round needs an argument")
+  debug_assert(!duv_valid_state_key("__proto__"), "__proto__ is no key")
+  debug_assert(!duv_eval_when(Some("constructor"), st), "an absent key is falsy")
+}
+
+test "declarative UI controls follow the state both ways and never write it as they are made" {
+  let payload = "{\"version\":4,\"state\":{\"servings\":3,\"mode\":\"diff\"},\"view\":{\"type\":\"stack\",\"children\":[{\"type\":\"slider\",\"bind\":\"servings\",\"label\":\"Batch\",\"min\":1,\"max\":12,\"unit\":\"bagels\"},{\"type\":\"stepper\",\"bind\":\"servings\",\"label\":\"Bagels\",\"min\":1,\"max\":12},{\"type\":\"metric\",\"label\":\"Flour\",\"value\":\"{servings * 75}\",\"unit\":\"g\"},{\"type\":\"button\",\"label\":\"Add one\",\"action\":{\"inc\":\"servings\",\"max\":12}},{\"type\":\"segmented\",\"bind\":\"mode\",\"options\":[{\"value\":\"diff\",\"label\":\"Diff\"},{\"value\":\"new\",\"label\":\"Revised\"}]},{\"type\":\"diff\",\"when\":\"mode=diff\",\"segments\":[{\"kind\":\"same\",\"text\":\"Ship on \"},{\"kind\":\"del\",\"text\":\"Friday\"},{\"kind\":\"add\",\"text\":\"Monday\"}]},{\"type\":\"text\",\"when\":\"mode=new\",\"text\":\"Ship on Monday\"},{\"type\":\"collapse\",\"title\":\"Details\",\"bind\":\"details\",\"body\":[{\"type\":\"text\",\"text\":\"Inside\"}]},{\"type\":\"text\",\"when\":\"details\",\"text\":\"Details are open\"}]},\"summary\":\"Bagels\"}"
+  let w = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Bagels" }
+  let (m, t, _, _) = du_open(true, widget=w)
+  debug_assert(ux_word_rect(t, "3 bagels") is Some(_), "the slider shows the state")
+  debug_assert(du_press(t, "Add one"), "press Add one")
+  debug_assert(ux_word_rect(t, "4 bagels") is Some(_), "the slider follows a button's change")
+  debug_assert(ux_word_rect(t, "300") is Some(_), "4 * 75")
+  debug_assert(du_press(t, "Bagels +"), "press the stepper's +")
+  debug_assert(ux_word_rect(t, "5 bagels") is Some(_), "the slider follows the stepper")
+  debug_assert(ux_word_rect(t, "375") is Some(_), "5 * 75")
+  debug_assert(ux_word_rect(t, "Ship on Monday") is None, "the revised text waits for its mode")
+  debug_assert(
+    match t.query(view::Role::Radio, label="Revised") {
+      Some(r) => {
+        let (x, y, rw, rh) = r.rect
+        t.tap(x + rw * 0.5, y + rh * 0.5)
+        t.run_for(100.0)
+        true
+      }
+      None => false
+    },
+    "press Revised",
+  )
+  debug_assert(ux_word_rect(t, "Ship on Monday") is Some(_), "segmented drives when")
+  debug_assert(ux_word_rect(t, "Details are open") is None, "collapse starts closed")
+  debug_assert(du_press(t, "Details"), "open the collapse")
+  debug_assert(ux_word_rect(t, "Details are open") is Some(_), "the collapse writes its bound key")
+  // (another window's saves show)
+  let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSavedLoaded([(w.state_key, "{\"servings\":4,\"mode\":\"diff\"}", "")])))
+  t.run_for(100.0)
+  debug_assert(ux_word_rect(t, "4 bagels") is Some(_), "a save from elsewhere shows")
+  let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSavedLoaded([(w.state_key, "{\"servings\":9}", "")])))
+  t.run_for(100.0)
+  debug_assert(ux_word_rect(t, "9 bagels") is Some(_), "another window's save shows")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "declarative UI charts give values close together a floor under them, and round grid values (viewTree.ts chartDomain)" {
+  // (a run of 12.0 to 12.8 km/h: from nought its bars would stand as equal blocks; from a floor its rise shows)
+  let (base, top) = duv_chart_domain([11.9, 12.1, 12.2, 12.0, 12.8])
+  debug_assert(base > 0.0 && base < 11.9, "a floor under the least, above nought")
+  debug_assert(top == 12.8, "up to the most")
+  debug_assert((12.8 - base) / (11.9 - base) > 2.0, "the least at under half the most's height")
+  // (values far apart, or crossing nought, keep nought)
+  debug_assert(duv_chart_domain([2.0, 9.0, 4.0]).0 == 0.0, "spread values from nought")
+  debug_assert(duv_chart_domain([-3.0, 5.0]).0 == -3.0, "negative values from their least")
+  let ticks = duv_chart_ticks(10.8, 12.2)
+  debug_assert(ticks == [11.0, 11.5, 12.0], "three round grid values inside the range")
+  debug_assert(duv_chart_ticks(0.0, 100.0) == [0.0, 50.0, 100.0], "nought labelled when the range starts there")
+}
+
+test "declarative UI keeps no hyphenated state key: a hyphen in {expr} is minus" {
+  // (`{bagel-count * 75}` read a key bagel-count the state could hold as bagel - count * 75: 0)
+  debug_assert(!duv_valid_state_key("bagel-count"), "a hyphen is no key")
+  debug_assert(duv_valid_state_key("bagel_count.v2"), "underscores and dots are")
+  let st = duv_state_from_json(match json::parse("{\"a\":5,\"b\":2,\"a-b\":9}") { Ok(j) => Some(j); Err(_) => None })
+  debug_assert(duv_state_get(st, "a-b") is None, "the hyphenated key is dropped")
+  debug_assert(duv_interpolate("{a-b}", st) == "3", "a - b")
+}
+
+test "declarative UI draws only views it can: past this client's level or budget is a failure notice, not a web view" {
+  debug_assert(parse_declarative_view("{\"version\":4,\"view\":{\"type\":\"text\",\"text\":\"Hi\"}}") is DeclarativeParse::Declarative(_, _), "a level-4 view")
+  debug_assert(parse_declarative_view("{\"version\":5,\"view\":{\"type\":\"text\",\"text\":\"Hi\"}}") is DeclarativeParse::Unshowable(_), "a newer level")
+  debug_assert(parse_declarative_view("{\"version\":1,\"html\":\"<p>Hi</p>\",\"script\":\"\"}") is DeclarativeParse::NotDeclarative, "html")
+  let deep = StringBuilder()
+  for _ in 0..<22 { deep.write_string("{\"type\":\"stack\",\"children\":[") }
+  deep.write_string("{\"type\":\"text\",\"text\":\"leaf\"}")
+  for _ in 0..<22 { deep.write_string("]}") }
+  let payload = "{\"version\":4,\"view\":" + deep.to_string() + ",\"summary\":\"Deep\"}"
+  debug_assert(parse_declarative_view(payload) is DeclarativeParse::Unshowable(_), "over the depth budget")
+  let (_, t, seen, _) = du_open(true, widget=comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Deep" })
+  debug_assert(seen.length() == 0, "no web view for a view it cannot draw")
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_ui_display_failed")) is Some(_), "its failure notice")
+  debug_assert(ux_word_rect(t, "Deep") is Some(_), "its summary")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "declarative UI follows the contract: subtitle-only head, observedAt, open collapse, inc without dust, link detail" {
+  let payload = "{\"version\":4,\"state\":{\"x\":0.2},\"view\":{\"type\":\"surface\",\"subtitle\":\"Only a subtitle\",\"source\":\"ECB\",\"observedAt\":\"2026-12-19T09:30:00Z\",\"children\":[{\"type\":\"button\",\"label\":\"Add a tenth\",\"action\":{\"inc\":\"x\",\"by\":0.1}},{\"type\":\"text\",\"when\":\"x=0.3\",\"text\":\"Exactly 0.3\"},{\"type\":\"collapse\",\"title\":\"More\",\"subtitle\":\"Two notes\",\"bind\":\"more\",\"open\":true,\"body\":[{\"type\":\"text\",\"text\":\"Opened by default\"}]},{\"type\":\"link\",\"label\":\"Rates\",\"detail\":\"ecb.europa.eu\",\"href\":\"https://www.ecb.europa.eu\"}]},\"summary\":\"Rates\"}"
+  let w = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Rates" }
+  let (_, t, _, _) = du_open(true, widget=w)
+  debug_assert(ux_word_rect(t, "Only a subtitle") is Some(_), "a head of a subtitle alone")
+  debug_assert(ux_word_rect(t, "ECB") is Some(_), "the source")
+  debug_assert(ux_word_rect(t, comma_app_state::task_short_date(comma_app_state::iso_ms("2026-12-19T09:30:00Z"), false) + " " + comma_app_state::clock_time(comma_app_state::iso_ms("2026-12-19T09:30:00Z"), false)) is Some(_), "when it was seen")
+  debug_assert(du_press(t, "Add a tenth"), "press")
+  debug_assert(ux_word_rect(t, "Exactly 0.3") is Some(_), "0.2 + 0.1 kept as 0.3, no dust")
+  debug_assert(ux_word_rect(t, "Opened by default") is Some(_), "a bound collapse its state lacks opens as open says")
+  debug_assert(ux_word_rect(t, "Two notes") is Some(_), "the collapse's subtitle")
+  debug_assert(ux_word_rect(t, "ecb.europa.eu") is Some(_), "the link's detail")
+  t.dispose()
+  set_web_views(None)
+}
+
+test "declarative UI saves a run of changes once they pause, and a change still settling as the view goes" {
+  let payload = "{\"version\":4,\"state\":{\"n\":1},\"view\":{\"type\":\"stepper\",\"bind\":\"n\",\"label\":\"Count\",\"min\":0,\"max\":9},\"summary\":\"Count\"}"
+  let w = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Count" }
+  let (m, t, _, _) = du_open(true, widget=w)
+  let saves : Array[String] = []
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::SaveUiState(_, _, text) => saves.push(text)
+      _ => ()
+    }
+  })
+  debug_assert(du_press(t, "Count +"), "+")
+  debug_assert(du_press(t, "Count +"), "+")
+  debug_assert(saves.length() == 0, "nothing written while the presses run")
+  t.run_for(400.0)
+  let n_of = fn(text : String) -> Double { duv_val_to_num(duv_state_get(duv_state_from_json(match json::parse(text) { Ok(j) => Some(j); Err(_) => None }), "n")) }
+  debug_assert(saves.length() == 1 && n_of(saves[0]) == 3.0, "one write of the last state")
+  debug_assert(du_press(t, "Count +"), "+")
+  t.dispose()
+  debug_assert(saves.length() == 2 && n_of(saves[1]) == 4.0, "the settling change saved as the view goes")
+  set_web_views(None)
+}

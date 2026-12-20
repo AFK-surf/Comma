@@ -340,6 +340,13 @@ pub struct ChatState {
   mut applied_scope : Option[comma_protocol::ThreadScope]
   mut highest_observed_seq : Option[Int64]
   thread_summaries : Map[String, comma_protocol::ThreadSummary]
+  // Folded thread replies already notified (`seenFoldedReplyIds`): at most 512, the oldest out first.
+  mut seen_folded : Array[String]
+  // Router threads told muted, the least recently told first, at most 512 (`mutedThreadRoots`).
+  mut muted_roots : Array[String]
+  // The newest seq seen before the chat was read again in another scope (None: never switched): what the next read
+  // holds up to it was seen already, never notified; what it holds past it arrived.
+  mut notice_watermark : Option[Int64]
 }
 
 ///|
@@ -354,6 +361,11 @@ pub struct ChatNotice {
   pub title : String
   pub message_id : String
   pub preview : String
+  // The Router thread this message replies in, for Home's chat ("" none, or the message roots its own: index.ts
+  // `noticesFor`'s `threadRootMessageId`), and whether that thread is muted as this read says (the message's
+  // `thread_muted`, or its root's summary: conversationChannel.ts `isMutedThreadReply`).
+  pub thread_root : String
+  pub thread_muted : Bool
 }
 
 pub enum BootstrapStatus {
@@ -808,6 +820,12 @@ fn Core::random_id(self : Core, prefix : String) -> String {
 }
 
 // A send's `client_request_id`, kept as one this device sent, next in the order of its sends.
+///|
+/// A new request id for a send the host makes (a Router thread's reply): unique across runs, as the core's own.
+pub fn Core::new_send_id(self : Core) -> String {
+  self.send_id()
+}
+
 fn Core::send_id(self : Core) -> String {
   let crid = self.random_id("cr")
   self.sent_ids.set(crid, self.sent_ids.length() + 1)

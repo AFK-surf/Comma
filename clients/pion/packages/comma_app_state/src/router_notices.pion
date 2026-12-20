@@ -48,3 +48,31 @@ pub fn DeliveredNotices::take(self : DeliveredNotices) -> Array[String] {
   self.shown = []
   out
 }
+
+///|
+/// What a Router message's notification opens (message-notifications.ts `routerNotificationRoute`): with Router threads
+/// on, a reply in a thread opens that thread in Home (`/?thread=<root>&workspace=<ws>&message=<msg>`); else the
+/// Router's chat in its workspace.
+pub fn router_notice_opens_thread(ws : String, thread_root : String, message : String, threads : Bool) -> String {
+  if threads && thread_root != "" {
+    router_thread_link_path(ThreadLink::{ root: thread_root, workspace: ws, message, reply: false })
+  } else {
+    router_notice_opens(ws)
+  }
+}
+
+///|
+/// The notices of a read that notify (`emitCanonicalMessagesAppended`): a reply in a thread the core says is muted
+/// (its one list of mutes: the summary a reply came with first, then the reply's own, its root's, the mutes told)
+/// notifies nothing.
+pub fn router_notices_heard(ns : Array[(RouterNotice, String, Bool)]) -> Array[RouterNotice] {
+  let out : Array[RouterNotice] = []
+  for x in ns {
+    let (n, root, muted) = x
+    if root != "" && muted {
+      continue
+    }
+    out.push(n)
+  }
+  out
+}

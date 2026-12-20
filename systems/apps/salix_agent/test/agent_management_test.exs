@@ -370,7 +370,10 @@ defmodule SalixAgent.AgentManagementTest do
 
     # The safe message stays public through tool execution and presentation.
     # It does not open private repair.
-    tool_ctx = Map.merge(ctx.ctx, %{role: "router", runtime_kind: :internal})
+    tool_ctx =
+      ctx.ctx
+      |> Map.merge(%{role: "router", runtime_kind: :internal})
+      |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
 
     tool_ctx =
       Map.put(

@@ -8,6 +8,7 @@ import {
   type ChatMacAppItem,
   type ChatMessage as ContractChatMessage,
   type ChatMessagePart,
+  type ChatQuestionPart,
   type ChatQuestionState,
   type ChatReplyState,
   type ChatTaskActivity,
@@ -83,7 +84,12 @@ import {
   questionAnswerPartValue,
   questionPartValue,
 } from "./inlineElementContract";
-import { createQuestionStates, isSilentQuestionAnswerMessage } from "./questionStates";
+import {
+  createQuestionStates,
+  isSilentQuestionAnswerMessage,
+  preferDecider,
+  questionDeciderTargetId,
+} from "./questionStates";
 import { SeqCoverage } from "./seqCoverage";
 import {
   milestonesOfBlocks,
@@ -534,11 +540,13 @@ export type ConversationThreadEvent =
 
 export type ConversationChannelOptions = {
   api: CommaApiClient;
+  findExternalQuestion?: (messageId: string) => ChatQuestionPart | undefined;
   getClientDeviceId?: () => string | undefined;
   conversationId: string;
   groupId: string;
   env: ConversationChannelEnv;
   initialKind?: CommaConversationKind;
+  initialQd?: [readonly ChatMessage[], readonly string[] | undefined];
   initialScope?: ChatThreadScope | undefined;
   /** Seeded state; `initialState.serverMessages` must hold canonical server rows, never `getSnapshot().serverMessages`. */
   initialState?: ConversationChannelState;
@@ -578,6 +586,19 @@ const CLOSED_CARD: ReadonlySet<ChatQuestionState["status"]> = new Set([
   "replied",
   "replaced",
 ]);
+const FINAL_CARD: ReadonlySet<ChatQuestionState["status"]> = new Set([
+  "answered",
+  "skipped",
+]);
+
+function rotSlice(arr: string[], n: number, cur: number): [string[], number] {
+  if (n <= 0 || !arr.length) return [[], 0];
+  if (arr.length <= n) return [arr, 0];
+  const s = cur % arr.length;
+  const out: string[] = [];
+  for (let i = 0; i < n; i++) out.push(arr[(s + i) % arr.length]!);
+  return [out, (s + n) % arr.length];
+}
 
 export class ConversationChannel {
   readonly conversationId: string;
@@ -585,6 +606,9 @@ export class ConversationChannel {
   readonly workspaceId: string;
 
   private readonly api: CommaApiClient;
+  private readonly findExternalQuestion:
+    | ((messageId: string) => ChatQuestionPart | undefined)
+    | undefined;
   private readonly getClientDeviceId: (() => string | undefined) | undefined;
   private readonly env: ConversationChannelEnv;
   private readonly locale: CommaLocale;
@@ -607,6 +631,13 @@ export class ConversationChannel {
   private suppressNextInvalidation = false;
   /** Bounded set of folded thread reply IDs already reported via `onCanonicalMessagesAppended`. */
   private readonly seenFoldedReplyIds = new Set<string>();
+  /** Target-keyed decider cache; >512 evicts only non-on-screen unloaded targets while protecting on-screen question cards. */
+  private readonly qd = new Map<string, ChatMessage>();
+  private readonly uqd = new Set<string>();
+  private ql: ChatMessage[] = [];
+  private qc: [ChatMessage[], PendingSend[], string[], ChatMessage[]] | undefined;
+  /** Bounded set of muted Router thread root IDs, synced across snapshots, SSE, and local patches. */
+  private readonly mutedThreadRoots = new Set<string>();
   /** Highest canonical seq observed across roots and folded replies, for notification dedupe. */
   private highestObservedSeq: number | undefined;
   /** Each attachment's upload under way: a fiber, stopped when the attachment is removed or the channel stops. */
@@ -710,6 +741,7 @@ export class ConversationChannel {
 
   constructor(options: ConversationChannelOptions) {
     this.api = options.api;
+    this.findExternalQuestion = options.findExternalQuestion;
     this.getClientDeviceId = options.getClientDeviceId;
     this.locale = options.locale ?? baseLocale;
     this.groupId = options.groupId;
@@ -721,15 +753,25 @@ export class ConversationChannel {
     this.onThreadEvent = options.onThreadEvent;
     this.messageScope = options.initialScope;
     this.env = normalizeEnv(options.env);
+    if (options.initialQd?.[0].length) {
+      this.recQd(options.initialQd[0], true, true);
+      if (options.initialQd[1]?.length) {
+        for (const id of options.initialQd[1]) {
+          if (this.qd.has(id)) this.uqd.add(id);
+        }
+      }
+    }
     if (options.initialState) {
       this.state = options.initialState;
       this.serverMessages = options.initialState.serverMessages;
       this.coverage = SeqCoverage.of(options.initialState.history?.ranges ?? []);
       this.hasObservedCanonicalSnapshot =
         options.initialState.serverMessages.length > 0;
+      const reconciliationMessages =
+        this.ql.length > 0 ? [...this.serverMessages, ...this.ql] : this.serverMessages;
       const reconciledPending = reconcilePending(
         this.state.pending,
-        this.serverMessages
+        reconciliationMessages
       );
       if (reconciledPending !== this.state.pending) {
         this.state = { ...this.state, pending: reconciledPending };
@@ -1261,9 +1303,11 @@ export class ConversationChannel {
    * image is not uploaded yet, or the answer says nothing.
    */
   enqueueAnswer(answer: QuestionAnswer): PendingSend | undefined {
-    const question = this.state.messages
-      .find((message) => message.messageId === answer.questionMessageId)
-      ?.parts?.find((part) => part.kind === "question");
+    const question =
+      this.state.messages
+        .find((message) => message.messageId === answer.questionMessageId)
+        ?.parts?.find((part) => part.kind === "question") ??
+      this.findExternalQuestion?.(answer.questionMessageId);
     if (!question || question.kind !== "question") return undefined;
     const clientRequestId = `question-answer:${answer.questionMessageId}`;
     const earlier = this.state.pending.find(
@@ -1384,18 +1428,26 @@ export class ConversationChannel {
     const held = this.state.questionAttachments;
     if (!held) return held;
     let kept: Record<string, DraftAttachment[]> | undefined;
-    for (const message of messages) {
-      const question = message.parts?.find((part) => part.kind === "question");
-      if (question?.kind !== "question" || !CLOSED_CARD.has(question.state.status))
-        continue;
-      const images = held[question.messageId];
-      if (!images) continue;
+    const drop = (id: string) => {
+      const images = held[id];
+      if (!images || (kept && !(id in kept))) return;
       for (const image of images) {
         this.stopUpload(image.id);
         this.forgetFile(image.id);
       }
       kept ??= { ...held };
-      delete kept[question.messageId];
+      delete kept[id];
+    };
+    const seen = new Set<string>();
+    for (const m of messages) {
+      const q = m.parts?.find((p) => p.kind === "question");
+      if (q?.kind === "question") {
+        seen.add(q.messageId);
+        if (CLOSED_CARD.has(q.state.status)) drop(q.messageId);
+      }
+    }
+    for (const id of Object.keys(held)) {
+      if (!seen.has(id) && hasQuestionAnswerPart(this.qd.get(id))) drop(id);
     }
     if (!kept) return held;
     return Object.keys(kept).length > 0 ? kept : undefined;
@@ -2251,6 +2303,10 @@ export class ConversationChannel {
           this.state.conversation?.kind !== "agent_task"
         ) {
           streamOpts.scope = this.messageScope;
+          if (streamOpts.afterSeq !== undefined && this.messageScope === "main") {
+            const openIds = this.qIds();
+            if (openIds.length > 0) streamOpts.openQuestionIds = openIds;
+          }
         }
 
         yield* this.api.streamConversationEvents(this, streamOpts);
@@ -2580,6 +2636,7 @@ export class ConversationChannel {
       unreadThreadCount: event.unread_thread_count,
       threadsIndexed: event.threads_indexed,
       appliedScope: event.applied_scope,
+      questionAnswers: event.question_answers,
     });
     this.onThreadEvent?.({
       kind: "snapshot",
@@ -2596,6 +2653,10 @@ export class ConversationChannel {
 
   getMessageScope(): ChatThreadScope | undefined {
     return this.messageScope;
+  }
+
+  isFoldingThreadReplies(): boolean {
+    return this.shouldFoldThreadReplies(this.state.conversation?.kind ?? "user_chat");
   }
 
   private shouldFoldThreadReplies(kind: CommaConversationKind): boolean {
@@ -2615,10 +2676,16 @@ export class ConversationChannel {
   private visibleMainPending(): PendingSend[] {
     const kind = this.state.conversation?.kind ?? "user_chat";
     if (!this.shouldFoldThreadReplies(kind)) return this.state.pending;
-    if (!this.state.pending.some((item) => Boolean(item.replyToMessageId))) {
+    if (
+      !this.state.pending.some((item) =>
+        Boolean(item.replyToMessageId || item.questionAnswer)
+      )
+    ) {
       return this.state.pending;
     }
-    return this.state.pending.filter((item) => !item.replyToMessageId);
+    return this.state.pending.filter(
+      (item) => !item.replyToMessageId && !item.questionAnswer
+    );
   }
 
   /**
@@ -2646,6 +2713,12 @@ export class ConversationChannel {
     this.historyHead = undefined;
     this.suppressNextInvalidation = false;
     this.seenFoldedReplyIds.clear();
+    this.qd.clear();
+    this.uqd.clear();
+    this.ql = [];
+    this.qc = undefined;
+    this.qCur = 0;
+    this.qpCur = 0;
     this.highestObservedSeq = undefined;
     this.state = {
       ...this.state,
@@ -2659,12 +2732,68 @@ export class ConversationChannel {
     }
   }
 
+  private setThreadRootMuted(rootMessageId: string, muted: boolean) {
+    if (muted) {
+      this.mutedThreadRoots.delete(rootMessageId);
+      this.mutedThreadRoots.add(rootMessageId);
+      if (this.mutedThreadRoots.size > 512) {
+        const oldest = this.mutedThreadRoots.values().next().value;
+        if (oldest !== undefined) this.mutedThreadRoots.delete(oldest);
+      }
+    } else {
+      this.mutedThreadRoots.delete(rootMessageId);
+    }
+  }
+
+  private isMutedThreadReply(
+    message: ChatMessage,
+    incomingSummary?: ChatThreadSummary,
+    rawMutedMessageIds?: ReadonlySet<string>
+  ): boolean {
+    const rootId = message.threadRootMessageId;
+    if (!rootId || rootId === message.messageId) return false;
+    if (incomingSummary !== undefined && incomingSummary.rootMessageId === rootId) {
+      return incomingSummary.muted === true;
+    }
+    if (rawMutedMessageIds?.has(message.messageId)) {
+      return true;
+    }
+    const root = this.serverMessages.find((m) => m.messageId === rootId);
+    if (root?.threadSummary) {
+      return root.threadSummary.muted === true;
+    }
+    return this.mutedThreadRoots.has(rootId);
+  }
+
+  private emitCanonicalMessagesAppended(
+    conversation: CommaConversation,
+    messages: readonly ChatMessage[],
+    incomingSummary?: ChatThreadSummary,
+    rawMutedMessageIds?: ReadonlySet<string>
+  ) {
+    if (!this.onCanonicalMessagesAppended || messages.length === 0) return;
+    const delivered = messages.map((message) => {
+      if (
+        !message.notice ||
+        !this.isMutedThreadReply(message, incomingSummary, rawMutedMessageIds)
+      ) {
+        return message;
+      }
+      const { notice: _mutedNotice, ...withoutNotice } = message;
+      return withoutNotice;
+    });
+    this.onCanonicalMessagesAppended({ conversation, messages: delivered });
+  }
+
   /** O(1) patches a single root message's `threadSummary` and optional `unreadThreadCount` in place. */
   applyThreadSummaryPatch(
     rootMessageId: string,
     patch: Partial<ChatThreadSummary>,
     unreadThreadCount?: number
   ) {
+    if (patch.muted !== undefined) {
+      this.setThreadRootMuted(rootMessageId, patch.muted);
+    }
     let changed = false;
     let nextServerMessages = this.serverMessages;
     const index = this.serverMessages.findIndex((m) => m.messageId === rootMessageId);
@@ -2742,6 +2871,8 @@ export class ConversationChannel {
 
     const kind: CommaConversationKind = this.state.conversation?.kind ?? "user_chat";
     const foldReplies = this.shouldFoldThreadReplies(kind);
+    const liveDegraded =
+      this.state.threadsIndexed === false || this.state.appliedScope === "all";
     const prevTail = this.coverage.tail?.[1];
     const seq = messageSeq(rawMessage);
     const existingById = this.serverMessages.find(
@@ -2755,7 +2886,7 @@ export class ConversationChannel {
     );
     if (seq !== undefined) {
       this.coverage =
-        foldReplies && prevTail !== undefined && seq > prevTail
+        foldReplies && !liveDegraded && prevTail !== undefined && seq > prevTail
           ? this.coverage.add(prevTail, seq)
           : this.coverage.addRuns([seq]);
     }
@@ -2782,6 +2913,11 @@ export class ConversationChannel {
 
     const rootId = normalized.threadRootMessageId ?? rawMessage.thread_root_message_id;
     const isThreadReply = Boolean(rootId && rootId !== normalized.messageId);
+    if (incomingSummary !== undefined) {
+      this.setThreadRootMuted(incomingSummary.rootMessageId, incomingSummary.muted);
+    } else if (rootId && rawMessage.thread_muted !== undefined) {
+      this.setThreadRootMuted(rootId, rawMessage.thread_muted);
+    }
     const wasAlreadyKnown =
       existingById !== undefined || this.seenFoldedReplyIds.has(normalized.messageId);
     const newestKnownSeq = this.highestObservedSeq;
@@ -2803,7 +2939,16 @@ export class ConversationChannel {
     let nextServerMessages = this.serverMessages;
     if (isThreadReply && foldReplies) {
       // Main timeline folded mode: do NOT insert thread reply into main messages;
-      // O(1) patch the corresponding root message's threadSummary in place.
+      // record folded user question deciders (always unverified until authoritative sidecar) and patch summary.
+      const ownQa = Boolean(
+        normalized.clientRequestId &&
+        this.state.pending.some(
+          (p) => p.questionAnswer && p.clientRequestId === normalized.clientRequestId
+        )
+      );
+      if (normalized.role === "user" && (!liveDegraded || ownQa)) {
+        this.recQd([normalized], ownQa, false);
+      }
       if (incomingSummary) {
         const rootIdx = nextServerMessages.findIndex(
           (m) => m.messageId === incomingSummary.rootMessageId
@@ -2872,7 +3017,19 @@ export class ConversationChannel {
     const reconciledPending = reconcilePending(this.state.pending, [normalized]);
 
     // Retire the streaming assistant draft when the committed assistant message arrives.
-    if (normalized.role === "assistant" && this.visibleReplyPresentation.activeDraft) {
+    const activeDraft = this.visibleReplyPresentation.activeDraft;
+    const activeDraftRootId = activeDraft?.threadRootMessageId;
+    const messageThreadRootId = isThreadReply ? rootId : undefined;
+    const sameSourceMessage = Boolean(
+      normalized.replyToMessageId &&
+      activeDraft?.sourceMessageIds.includes(normalized.replyToMessageId)
+    );
+    const isDifferentThreadDraft =
+      this.state.conversation?.kind === "user_chat" &&
+      activeDraft !== undefined &&
+      !sameSourceMessage &&
+      activeDraftRootId !== messageThreadRootId;
+    if (normalized.role === "assistant" && activeDraft && !isDifferentThreadDraft) {
       this.visibleReplyPresentation = reconcileVisibleReplySnapshot(
         this.visibleReplyPresentation,
         streamIncarnation,
@@ -2893,10 +3050,14 @@ export class ConversationChannel {
         normalized.seq === undefined ||
         normalized.seq > newestKnownSeq)
     ) {
-      this.onCanonicalMessagesAppended({
-        conversation: this.state.conversation,
-        messages: [normalized],
-      });
+      const rawMutedMessageIds =
+        rawMessage.thread_muted === true ? new Set([normalized.messageId]) : undefined;
+      this.emitCanonicalMessagesAppended(
+        this.state.conversation,
+        [normalized],
+        incomingSummary,
+        rawMutedMessageIds
+      );
     }
 
     this.onThreadEvent?.({
@@ -3306,6 +3467,7 @@ export class ConversationChannel {
       unreadThreadCount?: number | undefined;
       threadsIndexed?: boolean | undefined;
       appliedScope?: ChatThreadScope | undefined;
+      questionAnswers?: SalixMessage[] | undefined;
     } = {}
   ) {
     if (
@@ -3316,6 +3478,12 @@ export class ConversationChannel {
     }
     const nextRawMessages = conversation.messages ?? [];
     const foldReplies = this.shouldFoldThreadReplies(conversation.kind);
+    const degraded =
+      foldReplies &&
+      (opts.appliedScope === "all" ||
+        opts.threadsIndexed === false ||
+        (!opts.appliedScope &&
+          (this.state.appliedScope === "all" || this.state.threadsIndexed === false)));
     const visibleRawMessages = this.filterVisibleRawMessages(
       nextRawMessages,
       conversation.kind
@@ -3334,7 +3502,16 @@ export class ConversationChannel {
         );
     // When folded in main timeline, a reply returned by POST /messages still needs to
     // reconcile pending sends and local waits even though it is not added to serverMessages.
-    const reconciliationMessages =
+    const normalizedQuestionAnswers =
+      foldReplies && opts.questionAnswers && opts.questionAnswers.length > 0
+        ? normalizeServerMessages(
+            opts.questionAnswers,
+            [],
+            conversation.kind,
+            conversation.id
+          )
+        : undefined;
+    const baseReconciliationMessages =
       foldReplies && visibleRawMessages.length < nextRawMessages.length
         ? normalizeServerMessages(
             nextRawMessages,
@@ -3343,6 +3520,9 @@ export class ConversationChannel {
             conversation.id
           )
         : nextServerMessages;
+    const reconciliationMessages = normalizedQuestionAnswers
+      ? [...baseReconciliationMessages, ...normalizedQuestionAnswers]
+      : baseReconciliationMessages;
 
     // Streamed deltas live in the assistant draft, so a message id reaching
     // serverMessages is always a committed message. The baseline separates the
@@ -3357,7 +3537,29 @@ export class ConversationChannel {
     }
 
     this.serverMessages = nextServerMessages;
+    if (!degraded && normalizedQuestionAnswers) {
+      this.recQd(normalizedQuestionAnswers, true, true);
+    }
+    let rawMutedMessageIds: Set<string> | undefined;
     if (!suspiciousEmpty) {
+      for (const msg of nextServerMessages) {
+        if (msg.threadSummary) {
+          this.setThreadRootMuted(
+            msg.threadSummary.rootMessageId,
+            msg.threadSummary.muted
+          );
+        }
+      }
+      for (const raw of nextRawMessages) {
+        if (raw.thread_muted === true) {
+          (rawMutedMessageIds ??= new Set()).add(raw.message_id);
+          if (raw.thread_root_message_id) {
+            this.setThreadRootMuted(raw.thread_root_message_id, true);
+          }
+        } else if (raw.thread_muted === false && raw.thread_root_message_id) {
+          this.setThreadRootMuted(raw.thread_root_message_id, false);
+        }
+      }
       this.hasObservedCanonicalSnapshot = true;
       this.receivedCanonicalSnapshot = true;
       const seqs = messageSeqs(nextRawMessages);
@@ -3367,7 +3569,7 @@ export class ConversationChannel {
         if (this.highestObservedSeq === undefined || maxSeq > this.highestObservedSeq) {
           this.highestObservedSeq = maxSeq;
         }
-        if (foldReplies) {
+        if (foldReplies && !degraded && opts.appliedScope === "main") {
           const prevTail = this.coverage.tail?.[1];
           this.coverage =
             opts.resumed && prevTail !== undefined && maxSeq > prevTail
@@ -3401,7 +3603,12 @@ export class ConversationChannel {
             message.seq > newestKnownSeq)
       );
       if (appended.length > 0) {
-        this.onCanonicalMessagesAppended({ conversation, messages: appended });
+        this.emitCanonicalMessagesAppended(
+          conversation,
+          appended,
+          undefined,
+          rawMutedMessageIds
+        );
       }
     } else if (
       !suspiciousEmpty &&
@@ -3437,6 +3644,24 @@ export class ConversationChannel {
       this.state.pending,
       reconciliationMessages
     );
+    if (reconciledPending.length < this.state.pending.length) {
+      const kept = new Set(reconciledPending.map((r) => r.clientRequestId));
+      const seen = new Set<string>();
+      for (const p of this.state.pending) {
+        if (!p.questionAnswer || kept.has(p.clientRequestId)) continue;
+        const m = reconciliationMessages.find(
+          (x) =>
+            x.clientRequestId === p.clientRequestId &&
+            x.threadRootMessageId &&
+            x.threadRootMessageId !== x.messageId
+        );
+        if (m && !seen.has(m.messageId)) {
+          seen.add(m.messageId);
+          this.onThreadEvent?.({ kind: "message", message: m, summary: undefined });
+          if (foldReplies) this.recQd([m], true, false);
+        }
+      }
+    }
     const snapshotSettledActivity = isSettledActivityStatus(
       conversation.activity_status
     );
@@ -3528,12 +3753,17 @@ export class ConversationChannel {
   ) {
     const kind = this.state.conversation?.kind ?? "user_chat";
     const foldReplies = this.shouldFoldThreadReplies(kind);
+    const degraded =
+      foldReplies && (page.appliedScope === "all" || page.threadsIndexed === false);
     const bounds = page.bounds;
     let coverage = this.coverage;
     // History before the server's first message is gone; the ranges cannot claim it.
     if (bounds && coverage.ranges.some((range) => range[0] < bounds.first))
       coverage = coverage.clip(bounds.first, Number.MAX_SAFE_INTEGER);
-    if (page.covered) {
+    if (degraded) {
+      const seqs = messageSeqs(page.messages);
+      if (seqs.length > 0) coverage = coverage.addRuns(seqs);
+    } else if (page.covered) {
       if (foldReplies && req?.before !== undefined) {
         coverage = coverage.add(
           page.covered.first,
@@ -3565,10 +3795,23 @@ export class ConversationChannel {
       kind,
       this.conversationId
     );
+    const normalizedPageQuestionAnswers =
+      foldReplies &&
+      !degraded &&
+      page.questionAnswers &&
+      page.questionAnswers.length > 0
+        ? normalizeServerMessages(page.questionAnswers, [], kind, this.conversationId)
+        : undefined;
+    if (!degraded && normalizedPageQuestionAnswers) {
+      this.recQd(normalizedPageQuestionAnswers, true, true);
+    }
+    const pageReconciliationMessages = normalizedPageQuestionAnswers
+      ? [...this.serverMessages, ...normalizedPageQuestionAnswers]
+      : this.serverMessages;
     this.state = {
       ...this.state,
       history: this.historyState(),
-      pending: reconcilePending(this.state.pending, this.serverMessages),
+      pending: reconcilePending(this.state.pending, pageReconciliationMessages),
       serverMessages: this.serverMessages,
       ...(page.threadsIndexed !== undefined
         ? { threadsIndexed: page.threadsIndexed }
@@ -3752,13 +3995,17 @@ export class ConversationChannel {
         const watermark = this.coverage.beforeTail?.[1];
         const nextRangeStart = this.coverage.tail?.[0];
         if (watermark === undefined || this.epoch !== epoch) return;
+        const scope =
+          this.messageScope !== undefined &&
+          this.state.conversation?.kind !== "agent_task"
+            ? this.messageScope
+            : undefined;
+        const openIds = scope === "main" ? this.qIds() : [];
         const page = yield* this.api.listMessages(this, {
           after: watermark,
           limit: GAP_PAGE,
-          ...(this.messageScope !== undefined &&
-          this.state.conversation?.kind !== "agent_task"
-            ? { scope: this.messageScope }
-            : {}),
+          ...(scope !== undefined ? { scope } : {}),
+          ...(openIds.length > 0 ? { openQuestionIds: openIds } : {}),
         });
         if (this.epoch !== epoch) return;
         const before = this.coverage;
@@ -3949,7 +4196,10 @@ export class ConversationChannel {
       awaitingSince !== undefined &&
       this.env.now() - awaitingSince >= AWAITING_TIMEOUT_MS;
 
-    const messages = this.questionStates.inTranscript(this.combineMessagesCached());
+    const messages = this.questionStates.inTranscript(
+      this.combineMessagesCached(),
+      this.qDec()
+    );
     const awaited = awaitedRequest(this.serverMessages);
     const awaitingTurnKey = awaitingReply
       ? ((locallyAwaitingMain ? this.locallyAwaitedClientRequestId : undefined) ??
@@ -3974,6 +4224,127 @@ export class ConversationChannel {
     if (emit) {
       this.emit();
     }
+  }
+
+  getQd(): [ChatMessage[], string[]] {
+    return [this.ql, this.uqd.size > 0 ? [...this.uqd] : []];
+  }
+
+  private recQd(
+    messages: readonly ChatMessage[],
+    acceptUnseen = false,
+    verified = false
+  ): void {
+    let changed = false;
+    for (const m of messages) {
+      if (m.role !== "user") continue;
+      const tid = questionDeciderTargetId(m);
+      if (!tid) continue;
+      if (
+        !acceptUnseen &&
+        !hasQuestionAnswerPart(m) &&
+        !this.serverMessages.some(
+          (s) => s.messageId === tid && s.parts?.some((p) => p.kind === "question")
+        )
+      )
+        continue;
+      const prev = this.qd.get(tid);
+      const win = preferDecider(prev, m);
+      if (prev && sameMessage(prev, win)) {
+        if (verified && win.messageId === m.messageId && this.uqd.delete(tid)) {
+          changed = true;
+        }
+        continue;
+      }
+      this.qd.delete(tid);
+      this.qd.set(tid, win);
+      if (verified && win.messageId === m.messageId) this.uqd.delete(tid);
+      else if (!verified) this.uqd.add(tid);
+      changed = true;
+    }
+    if (this.qd.size > 512) {
+      const keep = new Set(
+        this.serverMessages
+          .filter((m) => m.parts?.some((p) => p.kind === "question"))
+          .map((m) => m.messageId)
+      );
+      for (const k of this.qd.keys()) {
+        if (this.qd.size <= 512) break;
+        if (!keep.has(k)) {
+          this.qd.delete(k);
+          this.uqd.delete(k);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.ql = [...this.qd.values()];
+  }
+
+  private qCur = 0;
+  private qpCur = 0;
+
+  private qIds(): string[] {
+    const out: string[] = [];
+    const active: string[] = [];
+    const soft: string[] = [];
+    const seen = new Set<string>();
+    const add = (id: string, list: string[]) => {
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        list.push(id);
+      }
+    };
+    for (const p of this.state.pending)
+      if (p.questionAnswer) add(p.questionAnswer.questionMessageId, out);
+    for (const m of this.state.messages) {
+      const q = m.parts?.find((p) => p.kind === "question");
+      if (
+        q?.kind === "question" &&
+        (!FINAL_CARD.has(q.state.status) || this.uqd.has(q.messageId))
+      )
+        add(q.messageId, CLOSED_CARD.has(q.state.status) ? soft : active);
+    }
+    const rest = [...active, ...soft];
+    const [pSlice, nextP] = rotSlice(
+      out,
+      rest.length && out.length >= 200 ? 160 : 200,
+      this.qpCur
+    );
+    this.qpCur = nextP;
+    const [rSlice, nextR] = rotSlice(rest, 200 - pSlice.length, this.qCur);
+    this.qCur = nextR;
+    return [...pSlice, ...rSlice];
+  }
+
+  private qDec(): readonly ChatMessage[] | undefined {
+    if (!this.shouldFoldThreadReplies(this.state.conversation?.kind ?? "user_chat")) {
+      this.qc = undefined;
+      return undefined;
+    }
+    const p = this.state.pending;
+    const hidden = p.filter((i) => i.replyToMessageId || i.questionAnswer);
+    if (hidden.length === 0) {
+      this.qc = undefined;
+      return this.ql.length > 0 ? this.ql : undefined;
+    }
+    const r = hidden.map(
+      (i) =>
+        this.canonicalMessageIdsByClientRequestId.get(i.clientRequestId) ??
+        `pending:${i.clientRequestId}`
+    );
+    const c = this.qc;
+    if (
+      c &&
+      c[0] === this.ql &&
+      c[1] === p &&
+      c[2].length === r.length &&
+      c[2].every((id, i) => id === r[i])
+    )
+      return c[3];
+    const pm = combineMessages([], hidden, r);
+    const out = this.ql.length > 0 ? [...this.ql, ...pm] : pm;
+    this.qc = [this.ql, p, r, out];
+    return out;
   }
 
   private readonly questionStates = createQuestionStates();
@@ -5105,6 +5476,10 @@ function deriveBlockViews(
       continue;
     }
 
+    // Display-length bounds for embedded dynamic_ui / mini_app card metadata.
+    const MAX_EMBEDDED_UI_TITLE_CHARS = 200;
+    const MAX_EMBEDDED_UI_SUMMARY_CHARS = 4000;
+
     if (type === "dynamic_ui") {
       const blobRef = salixBlobRefValue(block.blob_ref);
       if (!sourceAgentId || !blobRef) {
@@ -5116,7 +5491,9 @@ function deriveBlockViews(
         continue;
       }
       const rawTitle = stringValue(block.title)?.replace(/\s+/g, " ").trim();
-      const title = rawTitle ? rawTitle.slice(0, 200) : undefined;
+      const title = rawTitle
+        ? rawTitle.slice(0, MAX_EMBEDDED_UI_TITLE_CHARS)
+        : undefined;
       parts.push({
         kind: "dynamic-ui",
         contentId: blobRef.uuid,
@@ -5126,7 +5503,7 @@ function deriveBlockViews(
           stringValue(block.summary) ??
           stringValue(block.text) ??
           "UI unavailable"
-        ).slice(0, 4000),
+        ).slice(0, MAX_EMBEDDED_UI_SUMMARY_CHARS),
         originTaskId: stringValue(block.origin_task_id),
         version: numberValue(block.version) ?? 0,
         conversationId,
@@ -5143,7 +5520,7 @@ function deriveBlockViews(
         stringValue(block.text) ??
         stringValue(block.name) ??
         "App unavailable"
-      ).slice(0, 4000);
+      ).slice(0, MAX_EMBEDDED_UI_SUMMARY_CHARS);
       const appId = stringValue(block.app_id);
       const appVersion = numberValue(block.app_version);
       if (
@@ -5162,7 +5539,10 @@ function deriveBlockViews(
         kind: "mini-app",
         appId,
         appVersion,
-        name: (stringValue(block.name) ?? summary).slice(0, 200),
+        name: (stringValue(block.name) ?? summary).slice(
+          0,
+          MAX_EMBEDDED_UI_TITLE_CHARS
+        ),
         summary,
         conversationId,
         messageId,
@@ -5316,10 +5696,18 @@ function conversationKindValue(value: unknown): CommaConversationKind | undefine
   return value === "user_chat" || value === "agent_task" ? value : undefined;
 }
 
-function combineMessages(
+function hasQuestionAnswerPart(message?: ChatMessage): boolean {
+  return message?.parts?.some((part) => part.kind === "question-answer") === true;
+}
+
+export function combineMessages(
   serverMessages: ChatMessage[],
-  pending: PendingSend[],
-  resolvedMessageIds: readonly string[]
+  pending: readonly (Pick<
+    PendingSend,
+    "clientRequestId" | "createdAt" | "status" | "text"
+  > &
+    Partial<PendingSend>)[],
+  resolvedMessageIds?: readonly string[]
 ) {
   if (pending.length === 0) {
     return serverMessages;
@@ -5358,7 +5746,7 @@ function combineMessages(
       delivery: item.status === "failed" ? "failed" : "sending",
       error: item.error,
       failureAction: item.failureAction,
-      messageId: resolvedMessageIds[index]!,
+      messageId: resolvedMessageIds?.[index] ?? `pending:${item.clientRequestId}`,
       display: decodeUserMessage(item.text),
       parts: item.questionAnswer
         ? [

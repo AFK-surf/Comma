@@ -1,7 +1,7 @@
 defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
   use ExUnit.Case, async: false
 
-  alias SalixAgent.{BillingAvailability, LLMMetering, SessionActivity, ToolDisclosure, ToolPolicy}
+  alias SalixAgent.{BillingAvailability, LLMMetering, SessionActivity, ToolDisclosure}
   alias SalixAgent.Tools.{CftBridge, TeamWorkspaceAdmin}
 
   test "BillingAvailability.error/1 passes through exhaustion_scope, billing_account_id, settlement, and derives workspace_id from ba_team_ws_*" do
@@ -104,15 +104,23 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     end
 
     team_disclosure =
-      ToolDisclosure.materialize_static("router", :internal, %{
-        workspace_kind: "team",
-        org_id: "org_1"
-      })
+      ToolDisclosure.materialize_static(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          workspace_kind: "team",
+          org_id: "org_1"
+        })
+      )
       |> Map.put("workspace_kind", "team")
       |> Map.put("org_id", "org_1")
 
     std_disclosure =
-      ToolDisclosure.materialize_static("router", :internal, %{workspace_kind: "standard"})
+      ToolDisclosure.materialize_static(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{workspace_kind: "standard"})
+      )
       |> Map.put("workspace_kind", "standard")
 
     team_tool_names = Enum.map(team_disclosure["tools"], & &1["name"])
@@ -122,12 +130,6 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     assert "cft.send_message" in team_tool_names
     refute "cft.swarms" in std_tool_names
     refute "cft.send_message" in std_tool_names
-
-    team_prompt = ToolPolicy.session_prompt("router", %{}, nil, :internal, team_disclosure, %{})
-    std_prompt = ToolPolicy.session_prompt("router", %{}, nil, :internal, std_disclosure, %{})
-
-    assert team_prompt =~ "cft.swarms"
-    refute std_prompt =~ "cft.swarms"
   end
 
   test "team_workspace.* tools are listed only in an active Team Workspace and fail closed without an adapter" do
@@ -141,22 +143,24 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
 
     names = fn ctx ->
       disclosure =
-        ToolDisclosure.materialize_static("router", :internal, ctx)
+        ToolDisclosure.materialize_static(
+          "router",
+          :internal,
+          SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+        )
         |> Map.put("workspace_kind", ctx[:workspace_kind])
 
-      {disclosure["tools"]
-       |> Enum.map(& &1["name"])
-       |> Enum.filter(&(&1 =~ ~r/^team_workspace\./)),
-       ToolPolicy.session_prompt("router", %{}, nil, :internal, disclosure, %{})}
+      disclosure["tools"]
+      |> Enum.map(& &1["name"])
+      |> Enum.filter(&(&1 =~ ~r/^team_workspace\./))
     end
 
-    {active, active_prompt} =
-      names.(%{workspace_kind: "team", org_id: "org_1", workspace_status: "active"})
+    active = names.(%{workspace_kind: "team", org_id: "org_1", workspace_status: "active"})
 
     assert "team_workspace.overview" in active
     assert "team_workspace.remove_member" in active
     assert "team_workspace.update_models" in active
-    assert active_prompt =~ "team_workspace.list_members"
+    assert "team_workspace.list_members" in active
 
     for ctx <- [
           %{workspace_kind: "team", org_id: "org_1", workspace_status: "suspended"},
@@ -165,9 +169,8 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
           %{workspace_kind: "guest", workspace_status: "active"},
           %{workspace_kind: "unknown", org_id: "org_1", workspace_status: "active"}
         ] do
-      {listed, prompt} = names.(ctx)
+      listed = names.(ctx)
       assert listed == [], inspect(ctx)
-      refute prompt =~ "team_workspace."
     end
 
     SystemsRuntime.delete_env(:salix_agent, :team_workspace_admin_adapter_mod)
@@ -191,7 +194,13 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
     for role <- ["router", "worker"] do
       names = fn kind ->
         role
-        |> ToolDisclosure.materialize_static(:internal, %{workspace_kind: kind, org_id: "org_1"})
+        |> ToolDisclosure.materialize_static(
+          :internal,
+          SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+            workspace_kind: kind,
+            org_id: "org_1"
+          })
+        )
         |> Map.fetch!("tools")
         |> Enum.map(& &1["name"])
       end

@@ -5,7 +5,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -242,15 +241,13 @@ test("TestArchiveKeepsGitMetadataAndUserFilesWhileSkippingGeneratedCaches", asyn
 test("TestArchiveExportsMoreThanOneHundredThousandEntries", { skip: process.platform === "win32" && "a Cloud VM's archive (Linux), read back by GNU tar" }, async () => {
   const root = tempDir();
   const restored = tempDir();
-  // 100 directories of 1,000 directories: 100,100 entries, made and removed one top directory at a time, in parallel.
-  const buckets = Array.from({ length: 100 }, (_, b) => `entry-${String(b).padStart(3, "0")}`);
+  // This file has its own process. Avoid a worker-pool round trip per directory.
   try {
-    await Promise.all(
-      buckets.map(async (bucket) => {
-        await mkdir(join(root, bucket), { mode: 0o700 });
-        for (let i = 0; i < 1000; i++) await mkdir(join(root, bucket, `entry-${String(i).padStart(4, "0")}`), { mode: 0o700 });
-      }),
-    );
+    for (let b = 0; b < 100; b++) {
+      const bucket = join(root, `entry-${String(b).padStart(3, "0")}`);
+      mkdirSync(bucket, { mode: 0o700 });
+      for (let i = 0; i < 1000; i++) mkdirSync(join(bucket, `entry-${String(i).padStart(4, "0")}`), { mode: 0o700 });
+    }
     const archive = await archiveOf(root);
     assert.equal(tarGzNames(archive).filter((name) => name.startsWith("entry-")).length, 100_100);
     await run(restoreTarGz(archive, restored));
@@ -258,6 +255,6 @@ test("TestArchiveExportsMoreThanOneHundredThousandEntries", { skip: process.plat
   } finally {
     // Remove the 200,200 temporary directories inside the test so tempDir's
     // `after()` cleanup does not exceed the watchdog's 30 s post-test grace.
-    await Promise.all([root, restored].flatMap((dir) => buckets.map((bucket) => rm(join(dir, bucket), { recursive: true, force: true }))));
+    for (const dir of [root, restored]) rmSync(dir, { recursive: true, force: true });
   }
 });

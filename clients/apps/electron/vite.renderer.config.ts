@@ -35,6 +35,9 @@ export default defineConfig({
       "@comma/chat-contract/dynamic-ui-level": resolve(
         "../../packages/chat-contract/src/dynamic-ui/level.ts"
       ),
+      "@comma/chat-contract/dynamic-ui-view": resolve(
+        "../../packages/chat-contract/src/dynamic-ui/viewTree.ts"
+      ),
       "@comma/chat-contract/html-preview-runtime": resolve(
         "../../packages/chat-contract/src/html-preview/runtime.ts"
       ),

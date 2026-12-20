@@ -2680,8 +2680,6 @@ export interface AgentPersonalImSendRequest extends AgentRequestBase {
     text: string;
     textPreview: string | null;
     contentSha256: string;
-    /** Whether the synchronously recomputed 9-key SHA-256 matches `contentSha256`. */
-    digestMatches: boolean;
     attributionApplied: boolean;
     attributionText: string | null;
     messageId?: string | null | undefined;
@@ -8986,7 +8984,10 @@ export interface Calls {
   /** Stops a download under way; what arrived of it is not kept. */
   "downloads.cancel": { params: { source: FileSource }; result: { asked: number } };
   /** A reply sent with no view of the conversation (Electron Main's notification banner). */
-  "chat.sendDetached": { params: ChatTarget & { text: string }; result: null };
+  "chat.sendDetached": {
+    params: ChatTarget & { text: string; replyToMessageId?: string };
+    result: null;
+  };
   /**
    * Puts a file in the workspace's Router chat for a cloud or coding Task to carry (`chat.startTask`, `coding.start`),
    * checked as the composer's attachments are: its workspace file.
@@ -9517,6 +9518,7 @@ export type RouterUnread = {
   unreadCount: number;
   latestMessageId: string | null;
   latestSeq: number;
+  latestThreadRootMessageId?: string;
 };
 
 /** Paginated list of active Router Chat threads (`routerThreads`). */
@@ -9929,6 +9931,8 @@ export interface ChatAppendedValue {
     body: string;
     /** The banner's reply field, in the language the core words chat in. */
     replyPlaceholder: string;
+    /** Root message id when this notice is for a Router chat thread reply. */
+    threadRootMessageId?: string;
   }[];
   callFileDeliveries?: CallFileDelivery[];
 }

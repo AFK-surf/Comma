@@ -2351,6 +2351,34 @@ defmodule Comma.MemberSourceItems do
     |> Enum.take(limit)
   end
 
+  @doc "Newest pending Gmail/Outlook items by receipt timestamp (`facts.messageTimestamp`) since `since_dt` so fresh OTP candidates are not starved behind older backlogs even when ingested in the same batch."
+  def pending_fresh_mail(profile_id, %DateTime{} = since_dt, limit \\ 24)
+      when is_binary(profile_id) and is_integer(limit) and limit > 0 do
+    from(i in pending_items(profile_id),
+      where:
+        i.toolkit in ["gmail", "outlook"] and
+          (is_nil(i.attention) or fragment("?->>'outcome' IS NULL", i.attention)) and
+          fragment(
+            "CASE WHEN pg_input_is_valid(?->>'messageTimestamp', 'timestamptz') THEN (?->>'messageTimestamp')::timestamptz >= ? ELSE false END",
+            i.facts,
+            i.facts,
+            ^since_dt
+          ),
+      order_by: [
+        desc:
+          fragment(
+            "CASE WHEN pg_input_is_valid(?->>'messageTimestamp', 'timestamptz') THEN (?->>'messageTimestamp')::timestamptz ELSE NULL END",
+            i.facts,
+            i.facts
+          ),
+        desc: i.changed_at,
+        desc: i.id
+      ],
+      limit: ^limit
+    )
+    |> Repo.all()
+  end
+
   defp fair_order_items(items) do
     items
     |> Enum.group_by(fn item ->

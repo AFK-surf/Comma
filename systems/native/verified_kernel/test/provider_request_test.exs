@@ -653,17 +653,26 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
     measure(resident, :query, {:provider_dispatch, args, Session.prelude()}, read, 0, 0)
   end
 
-  # Count actual ETF traffic, without wall-clock thresholds or VM-global tracing.
+  # Count logical ETF traffic, without wall-clock thresholds or VM-global tracing.
   defp measure(resident, operation, payload, read, calls, bytes) do
     input = :erlang.term_to_binary({1, :session, 1, operation, payload}, minor_version: 2)
-    {resident, output} = SalixVerifiedKernel.Native.session(resident, input)
+    {:ok, resident, response} = SalixVerifiedKernel.invoke_session(resident, operation, payload)
+    output = :erlang.term_to_binary({1, :ok, response}, minor_version: 2)
     bytes = bytes + byte_size(input) + byte_size(output)
 
-    case :erlang.binary_to_term(output, [:safe]) do
-      {1, :ok, {:value, body}} ->
+    case response do
+      {:value, {:neutral_provider_request, protocol, cfg, messages, tools, mode}} ->
+        mode = if is_binary(mode), do: mode, else: ""
+
+        body =
+          SalixVerifiedKernel.Provider.call(:encoded_body, {protocol, cfg, messages, tools, mode})
+
         {body, calls + 1, bytes}
 
-      {1, :ok, {:observe, request, token}} ->
+      {:value, body} ->
+        {body, calls + 1, bytes}
+
+      {:observe, request, token} ->
         value =
           case request do
             {:request_batch, requests} -> Enum.map(requests, read)
@@ -677,10 +686,7 @@ defmodule SalixVerifiedKernel.ProviderRequestTest do
   defp session(fields),
     do: Session.new("agent", "session") |> Session.export() |> Map.merge(fields) |> Session.open()
 
-  defp call(op, payload) do
-    assert {:ok, {:value, value}} = SalixVerifiedKernel.invoke(:provider, op, payload)
-    value
-  end
+  defp call(op, payload), do: SalixVerifiedKernel.Provider.call(op, payload)
 
   test "activation adopts the configured prompt without changing accepted work" do
     configured = "current configured prompt"

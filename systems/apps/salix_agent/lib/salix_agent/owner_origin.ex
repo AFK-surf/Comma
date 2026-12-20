@@ -3,10 +3,16 @@ defmodule SalixAgent.OwnerOrigin do
   G1 direct-owner origin guard shared by `SalixAgent.Tools.PersonalIMSend`,
   `SalixAgent.StandingMemoryContext` (G2), and `SalixAgent.StandingMemory.Consolidator` (G1).
 
-  A message origin passes G1 iff it is a direct, interactive, human-authored
-  Comma home-chat message from the workspace's sole owner (`{:comma_user, uid}`),
-  carrying `owner_comma_interaction_v1: true`, matching `router_conversation_id`,
-  and not originating from a schedule, loop, external chat, guest, or task request.
+  `direct_owner_origin?/3` passes iff an origin is a direct, interactive,
+  human-authored Comma home-chat message from the workspace's sole owner
+  (`{:comma_user, uid}`), carrying `owner_comma_interaction_v1: true`, matching
+  `router_conversation_id`, and not originating from a schedule, loop, external
+  chat, guest, or task request.
+
+  `standing_memory_owner_origin?/5` always accepts `direct_owner_origin?/3`, and
+  in personal Workspaces (`workspace_kind == "standard"`) also accepts a
+  human-authored 1:1 provider DM (`{:provider_user, connect_id, subject_id}`)
+  verified as the sole owner's linked identity.
   """
 
   alias SalixAgent.Principal
@@ -58,33 +64,128 @@ defmodule SalixAgent.OwnerOrigin do
 
   def all_direct_owner_origins_preflight?(origins, expected_router_conv_id)
       when is_list(origins) and origins != [] do
-    Enum.all?(origins, fn
-      %{
-        "provider" => "internal",
-        "source_actor_type" => "user",
-        "conversation_kind" => "user_chat",
-        "owner_comma_interaction_v1" => true,
-        "conversation_id" => cid
-      } = origin
-      when is_binary(cid) and cid != "" ->
-        conv_ok? =
-          not is_binary(expected_router_conv_id) or expected_router_conv_id == "" or
-            cid == expected_router_conv_id
-
-        is_nil(origin["task_schedule"]) and
-          conv_ok? and
-          Principal.human_authored?(origin) and
-          match?(
-            {:comma_user, uid} when is_binary(uid) and uid != "",
-            Principal.from_origin(origin)
-          )
-
-      _ ->
-        false
-    end)
+    Enum.all?(origins, &direct_owner_origin_preflight?(&1, expected_router_conv_id))
   end
 
   def all_direct_owner_origins_preflight?(_origins, _expected_router_conv_id), do: false
+
+  @doc """
+  Zero-I/O structural preflight for Standing Memory: accepts a non-empty list
+  where every origin is either a direct internal Home-chat owner message or a
+  human-authored 1:1 provider DM (`{:provider_user, connect_id, subject_id}`).
+  Team Workspaces still reject provider DMs during owner verification.
+  """
+  @spec all_standing_memory_origins_preflight?(term(), String.t() | nil) :: boolean()
+  def all_standing_memory_origins_preflight?(origins, expected_router_conv_id \\ nil)
+
+  def all_standing_memory_origins_preflight?(origins, expected_router_conv_id)
+      when is_list(origins) and origins != [] do
+    Enum.all?(origins, fn origin ->
+      direct_owner_origin_preflight?(origin, expected_router_conv_id) or
+        personal_dm_origin_preflight?(origin)
+    end)
+  end
+
+  def all_standing_memory_origins_preflight?(_origins, _expected_router_conv_id), do: false
+
+  @doc """
+  Whether a single trusted origin is authorized for Standing Memory:
+  always accepts `direct_owner_origin?/3`; in personal Workspaces
+  (`workspace_kind == "standard"`), also accepts a human-authored 1:1 DM from
+  the sole owner's verified linked provider identity.
+  """
+  @spec standing_memory_owner_origin?(
+          term(),
+          String.t(),
+          String.t(),
+          String.t() | nil,
+          (String.t(), String.t() -> boolean())
+        ) :: boolean()
+  def standing_memory_owner_origin?(origin, uid, router_conv_id, workspace_kind, verify_fn)
+      when is_function(verify_fn, 2) do
+    cond do
+      direct_owner_origin?(origin, uid, router_conv_id) ->
+        true
+
+      workspace_kind == "standard" and personal_dm_origin_preflight?(origin) ->
+        {:provider_user, connect_id, subject_id} = Principal.from_origin(origin)
+        verify_fn.(connect_id, subject_id) == true
+
+      true ->
+        false
+    end
+  end
+
+  def standing_memory_owner_origin?(_origin, _uid, _router_conv_id, _workspace_kind, _verify_fn),
+    do: false
+
+  @doc """
+  Whether every origin in `origins` (non-empty list) passes
+  `standing_memory_owner_origin?/5`.
+  """
+  @spec all_standing_memory_owner_origins?(
+          term(),
+          String.t(),
+          String.t(),
+          String.t() | nil,
+          (String.t(), String.t() -> boolean())
+        ) :: boolean()
+  def all_standing_memory_owner_origins?(origins, uid, router_conv_id, workspace_kind, verify_fn)
+      when is_list(origins) and origins != [] and is_function(verify_fn, 2) do
+    Enum.all?(
+      origins,
+      &standing_memory_owner_origin?(&1, uid, router_conv_id, workspace_kind, verify_fn)
+    )
+  end
+
+  def all_standing_memory_owner_origins?(
+        _origins,
+        _uid,
+        _router_conv_id,
+        _workspace_kind,
+        _verify_fn
+      ),
+      do: false
+
+  defp direct_owner_origin_preflight?(
+         %{
+           "provider" => "internal",
+           "source_actor_type" => "user",
+           "conversation_kind" => "user_chat",
+           "owner_comma_interaction_v1" => true,
+           "conversation_id" => cid
+         } = origin,
+         expected_router_conv_id
+       )
+       when is_binary(cid) and cid != "" do
+    conv_ok? =
+      not is_binary(expected_router_conv_id) or expected_router_conv_id == "" or
+        cid == expected_router_conv_id
+
+    is_nil(origin["task_schedule"]) and
+      conv_ok? and
+      Principal.human_authored?(origin) and
+      match?(
+        {:comma_user, uid} when is_binary(uid) and uid != "",
+        Principal.from_origin(origin)
+      )
+  end
+
+  defp direct_owner_origin_preflight?(_origin, _expected_router_conv_id), do: false
+
+  defp personal_dm_origin_preflight?(origin) when is_map(origin) do
+    is_nil(origin["task_schedule"]) and
+      Principal.human_authored?(origin) and
+      Principal.direct_dm_origin?(origin) and
+      match?(
+        {:provider_user, connect_id, subject_id}
+        when is_binary(connect_id) and connect_id != "" and is_binary(subject_id) and
+               subject_id != "",
+        Principal.from_origin(origin)
+      )
+  end
+
+  defp personal_dm_origin_preflight?(_origin), do: false
 
   @doc "Extracts the trusted origin map from a stored session history message record."
   @spec record_origin(map()) :: map() | nil

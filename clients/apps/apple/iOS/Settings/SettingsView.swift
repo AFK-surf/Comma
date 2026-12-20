@@ -542,6 +542,9 @@ enum DebugFeatureFlags {
     /// Quick Control Computer (`quickControlComputerEnabled` on the desktop): the call's computer screen, typed
     /// commands and the shortcut. Read by `CallController`.
     static let quickControlComputerKey = "comma.debug.quick-control-computer"
+    /// Router chat threads: replies folded behind thread bars, thread pages, the Inbox's Threads and the Router
+    /// setting that shows replies inline. Off, the Router chat shows every message as before. Read by `RouterChatModel`.
+    static let routerThreadsKey = "comma.debug.router-threads"
 }
 
 /// Settings › Advanced › Debug: device-local feature flags, matching desktop Settings › Debug. Off by default.
@@ -557,6 +560,14 @@ struct PhoneDebugSettingsView: View {
             ) {
                 SettingsToggle(title: Text("Enable Quick Control Computer"), isOn: $quickControlComputerEnabled)
                     .accessibilityIdentifier("debugQuickControlComputerToggle")
+            }
+            SettingsSection(
+                Text("Router Chat Threads"),
+                footer: Text("Folds replies in the Router chat into threads you open from under each message, and adds Threads to the Inbox. Off by default.")
+            ) {
+                @Bindable var router = store.router
+                SettingsToggle(title: Text("Enable Router Chat Threads"), isOn: $router.routerThreadsEnabled)
+                    .accessibilityIdentifier("debugRouterThreadsToggle")
             }
         }
         .pageTitle("Debug")

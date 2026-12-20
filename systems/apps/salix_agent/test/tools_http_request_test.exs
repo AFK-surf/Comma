@@ -467,4 +467,56 @@ defmodule SalixAgent.ToolsHttpRequestTest do
                      else: "spinfoam binary unavailable"
                    )
   end
+
+  test "a credential reaches only the hosts its provider names", %{base: base, ctx: ctx} do
+    # The host check runs on the raw entries, before any resolution: a provider
+    # with an allowlist refuses a host it never named, and a provider without
+    # one (or one no adapter knows) sends its credential nowhere. The adapter
+    # and endpoint seams are pinned, so no other test file's leftover decides
+    # where this request's credential may go.
+    prev_adapters = SystemsRuntime.get_env(:salix_agent, :oauth_adapters_fn)
+    SystemsRuntime.delete_env(:salix_agent, :oauth_adapters_fn)
+    prev_endpoints = SystemsRuntime.get_env(:salix_store, :oauth_endpoint_overrides)
+    SystemsRuntime.delete_env(:salix_store, :oauth_endpoint_overrides)
+    on_exit(fn ->
+      restore(:salix_agent, :oauth_adapters_fn, prev_adapters)
+      restore(:salix_store, :oauth_endpoint_overrides, prev_endpoints)
+    end)
+
+    linear = %{
+      "env_var" => "LINEAR_TOKEN",
+      "provider" => "linear",
+      "alias" => "linear",
+      "value" => "access_token"
+    }
+
+    assert_raise RuntimeError, ~r/cannot be sent to host/, fn ->
+      call(
+        %{
+          "url" => base <> "/anything",
+          "headers" => %{"Authorization" => "Bearer ${LINEAR_TOKEN}"},
+          "credential_env" => [linear]
+        },
+        ctx
+      )
+    end
+
+    unknown = %{
+      "env_var" => "NOPE_TOKEN",
+      "provider" => "nope",
+      "alias" => "nope",
+      "value" => "access_token"
+    }
+
+    assert_raise RuntimeError, ~r/has no allowed hosts/, fn ->
+      call(
+        %{
+          "url" => base <> "/anything",
+          "headers" => %{"Authorization" => "Bearer ${NOPE_TOKEN}"},
+          "credential_env" => [unknown]
+        },
+        ctx
+      )
+    end
+  end
 end

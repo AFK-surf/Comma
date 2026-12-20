@@ -32,10 +32,10 @@ fn bh_page(rows : Array[String]) -> String {
   "{\"data\":[" + rows.join(",") + "]}"
 }
 
-fn bh_rig() -> (comma_core::FakeHost, comma_core::CoreSignals, comma_bridge::Bridge) {
+fn bh_rig(platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS) -> (comma_core::FakeHost, comma_core::CoreSignals, comma_bridge::Bridge) {
   let h = comma_core::FakeHost::new(comma_core::HostInfo::{
     channel: comma_protocol::CommaChannel::Staging,
-    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.0.0-test") },
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: if platform == comma_app_state::Platform::Windows { "windows" } else { "macos" }, version: Some("0.0.0-test") },
     client_kind: comma_protocol::ClientKind::Electron,
     seed: 19L,
     google: false,
@@ -47,8 +47,8 @@ fn bh_rig() -> (comma_core::FakeHost, comma_core::CoreSignals, comma_bridge::Bri
     signals: sigs,
     dispatch: fn(c : comma_core::CoreCmd) { h.cmd(c) },
     open_url: fn(_u : String) { () },
-    platform: comma_app_state::Platform::MacOS,
-    traffic_lights: true,
+    platform,
+    traffic_lights: platform == comma_app_state::Platform::MacOS,
   })
   (h, sigs, b)
 }
@@ -68,8 +68,8 @@ fn bh_respond_exact(h : comma_core::FakeHost, method : String, path : String, st
   false
 }
 
-fn bh_signed_in_bridge(ws_rows : Array[String]) -> comma_bridge::Bridge {
-  let (h, sigs, b) = bh_rig()
+fn bh_signed_in_bridge(ws_rows : Array[String], platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS) -> comma_bridge::Bridge {
+  let (h, sigs, b) = bh_rig(platform=platform)
   h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
   h.start()
   debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session ok")

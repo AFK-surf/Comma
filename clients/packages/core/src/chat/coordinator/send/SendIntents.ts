@@ -104,18 +104,32 @@ export class SendIntents {
   // Sends outside the renderer's draft lease, for Main-owned surfaces such as
   // a notification reply. The send-intent fence guards renderer draft
   // ownership, which a detached send never touches.
-  sendDetached(target: ChatTarget, text: string): Effect.Effect<void, Error> {
+  sendDetached(
+    target: ChatTarget,
+    text: string,
+    replyToMessageId?: string
+  ): Effect.Effect<void, Error> {
     return Effect.suspend(() => {
       const boundary = this.#entries.openBoundary();
       boundary.assertCurrent();
       const entry = this.#entries.get(chatKey(target));
-      if (entry && isSameLiveBoundary(entry.boundary, boundary))
-        return Effect.asVoid(entry.channel.send(text, { consumeDraft: false }));
+      if (
+        entry &&
+        isSameLiveBoundary(entry.boundary, boundary) &&
+        !(replyToMessageId && entry.channel.isFoldingThreadReplies())
+      )
+        return Effect.asVoid(
+          entry.channel.send(text, {
+            consumeDraft: false,
+            ...(replyToMessageId ? { replyToMessageId } : {}),
+          })
+        );
       const clientDeviceId = this.#getClientDeviceId?.(target.workspaceId);
       return Effect.asVoid(
         boundary.api.sendMessage(target, {
           text,
           ...(clientDeviceId ? { clientDeviceId } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
         })
       );
     });

@@ -167,14 +167,6 @@ defmodule SalixIM.GroupTriageTest do
       "WITH _s AS (DELETE FROM slack_group_triage_batches), _b AS (DELETE FROM lark_suite_triage_batches), _c AS (DELETE FROM lark_suite_triage_chats) DELETE FROM lark_suite_triage_sources"
     )
 
-    :ok =
-      SalixStore.CutoverMarkers.record("channel_context_table_v1", %{
-        "phase" => "complete",
-        "failed" => 0,
-        "backfill_complete" => true,
-        "families_completed" => ["lark_suite", "slack"]
-      })
-
     keys = [
       :lark_api_base_url,
       :feishu_api_base_url,
@@ -197,11 +189,6 @@ defmodule SalixIM.GroupTriageTest do
         {key, nil} -> SystemsRuntime.delete_env(:salix_im, key)
         {key, value} -> SystemsRuntime.put_env(:salix_im, key, value)
       end)
-
-      Repo.query!(
-        "DELETE FROM salix_cutover_markers WHERE name = 'channel_context_table_v1'",
-        []
-      )
 
       SalixIM.Provider.Lark.API.reset_token_cache()
     end)
@@ -2229,26 +2216,8 @@ defmodule SalixIM.GroupTriageTest do
   end
 
   describe "evaluation failure observability and bounded transient retry" do
-    defp attach_eval_telemetry(test_pid) do
-      handler_id = "group-triage-eval-obs-#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-      :ok =
-        :telemetry.attach(
-          handler_id,
-          [:salix, :group_triage, :evaluation_failed],
-          fn _event, measurements, metadata, pid ->
-            SystemsRuntime.Proc.send(pid, {:eval_telemetry, measurements, metadata})
-          end,
-          test_pid
-        )
-
-      on_exit(fn -> :telemetry.detach(handler_id) end)
-      handler_id
-    end
-
     test "transient :model_failed and :model_unavailable retry within 120s, recover once, or fail after 120s without leaking message plaintext",
          %{connects: connects} do
-      attach_eval_telemetry(SystemsRuntime.Proc.self())
       sentinel = "SECRET_PLAINTEXT_SENTINEL_9911"
       connect = connects["lark"]
       at = Integer.to_string(SystemsClock.system_time(:millisecond))
@@ -2282,16 +2251,6 @@ defmodule SalixIM.GroupTriageTest do
       assert retry_log =~ "outcome=retry"
       refute retry_log =~ sentinel
 
-      assert_received {:eval_telemetry, %{count: 1},
-                       %{
-                         provider: "lark",
-                         mode: "triage",
-                         reason: :model_unavailable,
-                         outcome: "retry"
-                       } = retry_meta}
-
-      refute inspect(retry_meta) =~ sentinel
-
       {[{^triage_id, "failed"}], fail_log} =
         with_log(fn ->
           run(
@@ -2307,14 +2266,6 @@ defmodule SalixIM.GroupTriageTest do
       assert fail_log =~ "reason=model_unavailable"
       assert fail_log =~ "outcome=failed"
       refute fail_log =~ sentinel
-
-      assert_received {:eval_telemetry, %{count: 1},
-                       %{
-                         provider: "lark",
-                         mode: "triage",
-                         reason: :model_unavailable,
-                         outcome: "failed"
-                       }}
 
       # 2. operator_wake path: transient :model_failed retries once, then recovers after lease expiry with exactly one handoff.
       decide(fn _request, _identity -> {:error, :model_failed} end)
@@ -2346,14 +2297,6 @@ defmodule SalixIM.GroupTriageTest do
       refute op_retry_log =~ sentinel
       refute_received {:router_handoff, _, _, _, _, _}
 
-      assert_received {:eval_telemetry, %{count: 1},
-                       %{
-                         provider: "lark",
-                         mode: "operator_wake",
-                         reason: :model_failed,
-                         outcome: "retry"
-                       }}
-
       # On retry after lease expiry, the evaluator succeeds -> exactly one Router wake-up.
       decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
 
@@ -2378,7 +2321,6 @@ defmodule SalixIM.GroupTriageTest do
 
     test "deterministic errors (:invalid_model_answer, :evaluator_unconfigured, malformed decision) fail immediately without retry and emit observability",
          %{connects: connects} do
-      attach_eval_telemetry(SystemsRuntime.Proc.self())
       sentinel = "SECRET_PLAINTEXT_SENTINEL_9911"
       connect = connects["lark"]
       at = Integer.to_string(SystemsClock.system_time(:millisecond))
@@ -2423,22 +2365,11 @@ defmodule SalixIM.GroupTriageTest do
         assert log =~ "reason=#{expected_reason}"
         assert log =~ "outcome=failed"
         refute log =~ sentinel
-
-        assert_received {:eval_telemetry, %{count: 1},
-                         %{
-                           provider: "lark",
-                           mode: ^mode,
-                           reason: ^expected_reason,
-                           outcome: "failed"
-                         } = meta}
-
-        refute inspect(meta) =~ sentinel
       end
     end
 
     test "transient error on a batch missing inserted_at fails closed immediately without retry",
          %{connects: connects} do
-      attach_eval_telemetry(SystemsRuntime.Proc.self())
       connect = connects["lark"]
       at = Integer.to_string(SystemsClock.system_time(:millisecond))
 
@@ -2463,19 +2394,10 @@ defmodule SalixIM.GroupTriageTest do
       assert log =~ "mode=operator_wake"
       assert log =~ "reason=model_failed"
       assert log =~ "outcome=failed"
-
-      assert_received {:eval_telemetry, %{count: 1},
-                       %{
-                         provider: "lark",
-                         mode: "operator_wake",
-                         reason: :model_failed,
-                         outcome: "failed"
-                       }}
     end
 
     test "repeated Worker timeouts stop after 2 evaluator calls and fail terminally on the 3rd claim (> 240s) for both triage and operator_wake",
          %{connects: connects} do
-      attach_eval_telemetry(SystemsRuntime.Proc.self())
       connect = connects["lark"]
       base_now = SystemsClock.utc_now()
       at = Integer.to_string(DateTime.to_unix(base_now, :millisecond))
@@ -2537,14 +2459,6 @@ defmodule SalixIM.GroupTriageTest do
         assert log3 =~ "mode=#{mode}"
         assert log3 =~ "reason=evaluation_expired"
         assert log3 =~ "outcome=failed"
-
-        assert_received {:eval_telemetry, %{count: 1},
-                         %{
-                           provider: "lark",
-                           mode: ^mode,
-                           reason: :evaluation_expired,
-                           outcome: "failed"
-                         }}
 
         # Claim 4 (t + 450s): terminal batch is never claimed again.
         assert run(Keyword.put(common_opts, :now, DateTime.add(base_now, 450, :second))) == []

@@ -990,6 +990,7 @@ defmodule SalixWeb.ConnectorSocket do
               %{"id" => id, "type" => "response", "result" => held}
 
             {:error, reason} ->
+              log_index_error("task.index", reason, station_id, view)
               %{"id" => id, "type" => "error", "error" => to_string(reason)}
           end
         end)
@@ -1011,8 +1012,12 @@ defmodule SalixWeb.ConnectorSocket do
 
         start_request_reply(id, %{state | stats_index_window: window}, fn ->
           case SalixWeb.StationStatsIndex.receive_page(station_id, view, params) do
-            {:ok, held} -> %{"id" => id, "type" => "response", "result" => held}
-            {:error, reason} -> %{"id" => id, "type" => "error", "error" => to_string(reason)}
+            {:ok, held} ->
+              %{"id" => id, "type" => "response", "result" => held}
+
+            {:error, reason} ->
+              log_index_error("stats.index", reason, station_id, view)
+              %{"id" => id, "type" => "error", "error" => to_string(reason)}
           end
         end)
 
@@ -1169,6 +1174,16 @@ defmodule SalixWeb.ConnectorSocket do
   end
 
   defp handle_message(_other, state), do: {:ok, state}
+
+  defp log_index_error(_method, :rate_limited, _station_id, _view), do: :ok
+
+  defp log_index_error(method, reason, station_id, view) do
+    Logger.warning(
+      "connector index rejected: method=#{method} reason=#{inspect(reason)} " <>
+        "station_id=#{station_id || "none"} device_id=#{view[:device_id] || "none"} " <>
+        "group_id=#{view[:group_id] || "none"}"
+    )
+  end
 
   # The final frame of a chunked request carries the body's checks.
   defp chunked_outcome(%{chunks: %ConnectorResponseChunks{} = chunks}, m) do

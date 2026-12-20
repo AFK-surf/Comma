@@ -17,6 +17,7 @@ import { useReplyActions } from "./useReplyActions";
 import type { useReplyChainHighlight } from "./useReplyChainHighlight";
 import type { useReplyHistory } from "./useReplyHistory";
 import { useReplyPreviewAvatar } from "./useReplyPreviewAvatar";
+import { useRouterThreadsEnabled } from "../../../router-threads/routerThreadHost";
 
 function questionAnswerTargetId(
   message: ChatMessage | undefined,
@@ -70,6 +71,7 @@ export function useThreadRelationships({
 }) {
   const { historyBoundaryMessageId, messages } = history;
   const collaborative = Boolean(useContext(ThreadWorkerNameContext));
+  const routerThreadsEnabled = useRouterThreadsEnabled();
   const highlightedMessageId = replyChain.messageId;
   const replyChains = useMemo(
     () =>
@@ -148,7 +150,10 @@ export function useThreadRelationships({
       visibleMessages,
       groupBreaks,
       defaultAssistantActorRole,
-      { alwaysPreviewAssistantReplies: collaborative }
+      {
+        alwaysPreviewAssistantReplies: collaborative,
+        quoteBlockedMemberReplies: routerThreadsEnabled,
+      }
     );
     const tailMessageIds = new Set(
       visibleMessages
@@ -188,6 +193,7 @@ export function useThreadRelationships({
     draftRelationship,
     draftTimestamped,
     historyBoundaryMessageId,
+    routerThreadsEnabled,
     visibleCanonicalTurns,
   ]);
   // Stays the same object while only the draft changes.

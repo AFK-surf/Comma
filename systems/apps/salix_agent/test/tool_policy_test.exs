@@ -149,14 +149,14 @@ defmodule SalixAgent.ToolPolicyTest do
     assert at + byte_size(instructions) <= prefix
   end
 
-  test "meeting role omits tool disclosure, turn rules, and web/shopping guidance" do
+  test "meeting role has no tools, preserves its custom system prompt, and ignores skill sections" do
     ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "meeting-agent"})
     disclosure = ToolDisclosure.materialize("meeting", :internal, ctx)
 
     assert disclosure["tools"] == []
     assert ToolPolicy.specs_for("meeting") == []
 
-    prompt =
+    with_skills =
       ToolPolicy.compose_session_prompt(
         "meeting",
         %{"system_prompt" => "Summarize the meeting."},
@@ -166,44 +166,63 @@ defmodule SalixAgent.ToolPolicyTest do
         "Available skills:\n- example"
       )
 
-    assert prompt =~ "Summarize the meeting."
-    refute prompt =~ "## Tool Disclosure"
-    refute prompt =~ "## Turn rules"
-    refute prompt =~ "## Reply style:"
-    refute prompt =~ "## Compatibility and purchase checks"
-    refute prompt =~ "## Sites that refuse cloud machines"
-    refute prompt =~ "Available skills:"
+    without_skills =
+      ToolPolicy.compose_session_prompt(
+        "meeting",
+        %{"system_prompt" => "Summarize the meeting."},
+        "meeting-agent",
+        :internal,
+        disclosure,
+        nil
+      )
+
+    assert with_skills =~ "Summarize the meeting."
+    assert with_skills == without_skills
   end
 
-  test "guest Router omits task, station, Slack, and desktop-browser sections" do
-    ctx =
+  test "guest Router restricts tool disclosure to guest-allowed capabilities" do
+    im_entries =
+      Enum.map(~w(im_api.internal.task.create im_api.internal.read_conversation), fn name ->
+        %{
+          "name" => name,
+          "summary" => "Summary for #{name}.",
+          "input_schema" => %{"type" => "object"}
+        }
+      end)
+
+    guest_ctx =
       SalixAgent.TestSupport.with_plugin_projection(%{
         agent_id: "guest-agent",
         guest_policy: :restricted
       })
 
-    disclosure =
-      "router"
-      |> ToolDisclosure.materialize(:internal, ctx)
-      |> Map.put("guest_policy", "restricted")
+    ordinary_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        agent_id: "ordinary-agent",
+        guest_policy: :ordinary
+      })
 
-    prompt = ToolPolicy.session_prompt("router", %{}, nil, :internal, disclosure)
+    guest_disclosure =
+      ToolDisclosure.materialize_prepared("router", :internal, guest_ctx, im_entries, [])
 
-    assert prompt =~ "This workspace is a guest trial."
-    assert prompt =~ "## History and memory"
-    assert prompt =~ "search this session's history"
-    assert prompt =~ "im_api.internal.read_conversation"
-    assert prompt =~ "## Compatibility and purchase checks"
-    assert prompt =~ "## Tool Disclosure"
-    refute prompt =~ "skill.create, then edit /.runtime/skills/"
-    refute prompt =~ "## What you do yourself and what goes to a Task"
-    refute prompt =~ "## Task execution"
-    refute prompt =~ "## Worker results"
-    refute prompt =~ "## Task requests"
-    refute prompt =~ "## Multi-agent collaboration"
-    refute prompt =~ "## Slack"
-    refute prompt =~ "## Sites that refuse cloud machines"
-    refute prompt =~ "station.list lists the workspace's Stations"
+    ordinary_disclosure =
+      ToolDisclosure.materialize_prepared("router", :internal, ordinary_ctx, im_entries, [])
+
+    guest_callable =
+      for %{"callable" => true, "name" => name} <- guest_disclosure["tools"], do: name
+
+    ordinary_callable =
+      for %{"callable" => true, "name" => name} <- ordinary_disclosure["tools"], do: name
+
+    for restricted <-
+          ~w(im_api.internal.task.create device.list skill.create plugin.request_install) do
+      assert restricted in ordinary_callable, restricted
+      refute restricted in guest_callable, restricted
+    end
+
+    for allowed <- ~w(history.search memory.search im_api.internal.read_conversation) do
+      assert allowed in guest_callable, allowed
+    end
   end
 
   test "router_sandbox static system prompt stays within size budget" do

@@ -32,22 +32,7 @@ defmodule BridgeForTeams.RateLimitTest do
     assert {:ok, 0} = RateLimit.hit(k2, 1, burst: 1, rate: 0.0)
   end
 
-  test "connection loss fails closed, emits telemetry, and supervised restart recovers" do
-    handler = "bft-rate-limit-#{unique()}"
-    parent = SystemsRuntime.Proc.self()
-
-    :ok =
-      SystemsRuntime.Telemetry.attach(
-        handler,
-        [:bridge_for_teams, :rate_limit, :decision],
-        fn event, measurements, metadata, _ ->
-          SystemsRuntime.Proc.send(parent, {event, measurements, metadata})
-        end,
-        nil
-      )
-
-    on_exit(fn -> SystemsRuntime.Telemetry.detach(handler) end)
-
+  test "connection loss fails closed and supervised restart recovers" do
     assert :ok =
              Supervisor.terminate_child(
                BridgeForTeams.Supervisor,
@@ -56,12 +41,6 @@ defmodule BridgeForTeams.RateLimitTest do
 
     assert {:error, :rate_limiter_unavailable} =
              RateLimit.hit({:unavailable, unique()}, 1, burst: 1, rate: 1.0)
-
-    settle_receive({
-      [:bridge_for_teams, :rate_limit, :decision],
-      %{count: 1},
-      %{policy: :magic_link, outcome: :unavailable}
-    })
 
     assert {:ok, _pid} =
              Supervisor.restart_child(

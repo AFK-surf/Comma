@@ -1,6 +1,9 @@
 import {
   appPreferencesPatchSchema,
   appPreferencesSchema,
+  commaClientSettingsPatchSchema,
+  commaClientSettingsSchema,
+  defaultCommaClientSettings,
   createGeneratedNativeBridgeMock,
   createGeneratedNativeWebBridge,
   createNativePeerAsyncCall,
@@ -27,6 +30,7 @@ import {
   filesOpenDownloadInputSchema,
   filesListOpenApplicationsResultSchema,
   maxBrowserSidebarSessionsPerOwner,
+  messageNotificationTargetSchema,
   nativeCapabilityRegistry,
   nativeEventRegistry,
   nativeStateRegistry,
@@ -111,6 +115,60 @@ describe("app preference schemas", () => {
     expect(appPreferencesPatchSchema.parse({ systemNotifications: false })).toEqual({
       systemNotifications: false,
     });
+  });
+
+  it("defaults routerThreadsEnabled to false and accepts boolean patches", () => {
+    expect(defaultCommaClientSettings.routerThreadsEnabled).toBe(false);
+    expect(
+      commaClientSettingsSchema.parse({
+        appShortcutOverrides: {},
+        appearance: defaultCommaClientSettings.appearance,
+        localePreference: "system",
+      }).routerThreadsEnabled
+    ).toBe(false);
+    expect(
+      commaClientSettingsPatchSchema.parse({ routerThreadsEnabled: true })
+    ).toEqual({ routerThreadsEnabled: true });
+    expect(
+      commaClientSettingsPatchSchema.parse({ routerThreadsEnabled: false })
+    ).toEqual({ routerThreadsEnabled: false });
+  });
+});
+
+describe("message notification target schema", () => {
+  it("accepts base and thread notification targets and rejects empty strings or unknown keys", () => {
+    const baseTarget = {
+      conversationId: "conv_1",
+      groupId: "grp_1",
+      workspaceId: "ws_1",
+    };
+    expect(messageNotificationTargetSchema.parse(baseTarget)).toEqual(baseTarget);
+
+    const threadTarget = {
+      ...baseTarget,
+      messageId: "msg_2",
+      threadRootMessageId: "msg_1",
+    };
+    expect(messageNotificationTargetSchema.parse(threadTarget)).toEqual(threadTarget);
+
+    expect(
+      messageNotificationTargetSchema.safeParse({
+        ...baseTarget,
+        threadRootMessageId: "",
+      }).success
+    ).toBe(false);
+    expect(
+      messageNotificationTargetSchema.safeParse({
+        ...baseTarget,
+        messageId: "",
+      }).success
+    ).toBe(false);
+    expect(
+      messageNotificationTargetSchema.safeParse({
+        ...threadTarget,
+        extra: "nope",
+      }).success
+    ).toBe(false);
   });
 });
 

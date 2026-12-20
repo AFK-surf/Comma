@@ -204,11 +204,11 @@ pub let split_panel_gap : Double = comma_tokens::space_md
 // (RightSidebar.tsx handleResizeKeyDown's step)
 let divider_key_step : Double = 16.0
 
-// (CSS's `ease`)
-// (an edge's hairline down `line` (`.comma-chat-sidebar-resize-handle::after`:
-// `linear-gradient(to bottom, transparent 10%, fg-quinary-hover 50%, transparent 90%)`): clear over its first and last
-// tenth, fg-quinary-hover at its middle)
-fn edge_hairline(line : view::View) -> Unit {
+///|
+/// An edge's hairline down `line` (`.comma-chat-sidebar-resize-handle::after`, as
+/// `.comma-home-thread-resize-handle::after`: `linear-gradient(to bottom, transparent 10%, fg-quinary-hover 50%,
+/// transparent 90%)`): clear over its first and last tenth, fg-quinary-hover at its middle.
+pub fn edge_hairline(line : view::View) -> Unit {
   let part = fn(share : Double, ink : () -> Option[paint::LinearGradient]) {
     let _ = line.box(fn(p : view::View) -> Unit { let _ = p.grow(view::Live::Is(share)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(ink)) })
   }
@@ -218,7 +218,9 @@ fn edge_hairline(line : view::View) -> Unit {
   part(0.1, fn() { None })
 }
 
-let css_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
+///|
+/// CSS's `ease`.
+pub let css_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
 
 ///|
 /// What a fold shows in `v` while `open` holds (the collapse content's look, styles.css `.collapse-content`): coming in

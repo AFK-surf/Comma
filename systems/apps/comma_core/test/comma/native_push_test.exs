@@ -71,6 +71,10 @@ defmodule Comma.NativePushTest.Salix do
     end
   end
 
+  def get_group_conversation_thread_summaries(_workspace, _id, root_ids) do
+    {:ok, Map.take(Process.get(:native_push_threads, %{}), root_ids)}
+  end
+
   def get_group_conversation(_workspace, id) do
     if callback = Process.get(:native_push_read_callback), do: callback.()
 
@@ -897,6 +901,129 @@ defmodule Comma.NativePushTest do
     assert main_payload["type"] == "router_message"
     assert main_payload["message_id"] == main_reply["message_id"]
     refute Map.has_key?(main_payload, "thread_root_message_id")
+  end
+
+  test "muting or reading the latest unread thread rolls back latest_* without leaking preview or swallowing earlier undelivered threads",
+       ctx do
+    alias Comma.{RouterNotifications, RouterThreads}
+    owner = SystemsRuntime.Proc.self()
+    id = Ids.new_conversation_id()
+    root_a = Ids.new_message_id()
+    root_b = Ids.new_message_id()
+
+    historical = %{
+      "message_id" => Ids.new_message_id(),
+      "seq" => 5,
+      "actor_type" => "agent",
+      "agent_id" => ctx.workspace.salix_router_agent_id,
+      "content" => "Historical"
+    }
+
+    Process.put(:native_push_router, %{"conversation_id" => id, "messages" => [historical]})
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      SystemsRuntime.Proc.send(owner, {:router_push, Jason.decode!(body)})
+      Plug.Conn.send_resp(conn, 200, "")
+    end)
+
+    # Device 1 will receive A (seq=10) before B (seq=11) arrives; Device 2 stays at last_sent=5.
+    {:ok, reg_seen_a} =
+      Notifications.register(
+        ctx.user,
+        ctx.session,
+        "device",
+        Map.put(ctx.attrs, "locale", "zh-Hans")
+      )
+
+    {:ok, session2} =
+      Accounts.create_session(ctx.user["id"], client_kind: "ios", client_platform: "ios")
+
+    {:ok, reg_unseen_a} =
+      Notifications.register(
+        ctx.user,
+        session2,
+        "device",
+        ctx.attrs
+        |> Map.put("token", String.duplicate("d", 64))
+        |> Map.put("locale", "zh-Hans")
+      )
+
+    assert :delivered = Notifications.deliver_router(reg_seen_a["id"])
+    assert_received {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
+    assert :delivered = Notifications.deliver_router(reg_unseen_a["id"])
+    assert_received {:router_push, %{"type" => "router_counter", "aps" => %{"badge" => 0}}}
+
+    reply_a = %{
+      "message_id" => Ids.new_message_id(),
+      "seq" => 10,
+      "actor_type" => "agent",
+      "agent_id" => ctx.workspace.salix_router_agent_id,
+      "thread_root_message_id" => root_a,
+      "content" => "Thread A reply"
+    }
+
+    Process.put(:native_push_router, %{
+      "conversation_id" => id,
+      "messages" => [historical, reply_a]
+    })
+
+    # Deliver A only to reg_seen_a (last_sent=10, last_badge=1); reg_unseen_a stays at last_sent=5.
+    assert :delivered = Notifications.deliver_router(reg_seen_a["id"])
+    assert_received {:router_push, %{"type" => "router_message", "aps" => %{"badge" => 1}}}
+
+    # Now B (seq=11) arrives and is projected, BEFORE either device delivers B.
+    reply_b = %{
+      "message_id" => Ids.new_message_id(),
+      "seq" => 11,
+      "actor_type" => "agent",
+      "agent_id" => ctx.workspace.salix_router_agent_id,
+      "thread_root_message_id" => root_b,
+      "content" => "Secret B preview"
+    }
+
+    Process.put(:native_push_router, %{
+      "conversation_id" => id,
+      "messages" => [historical, reply_a, reply_b]
+    })
+
+    Process.put(:native_push_threads, %{
+      root_a => %{"root_message_id" => root_a, "root_seq" => 6, "last_reply_seq" => 10},
+      root_b => %{"root_message_id" => root_b, "root_seq" => 7, "last_reply_seq" => 11}
+    })
+
+    {:ok, ws_map} = Comma.Workspaces.get(ctx.workspace.id)
+
+    assert {:ok, %{"unread_count" => 2, "latest_seq" => 11}} =
+             RouterNotifications.reconcile(ws_map)
+
+    # Simulate a device whose badge was already synced to 2 at seq=10 so we also verify router_counter(badge=1).
+    Repo.update_all(from(t in Target, where: t.id == ^reg_seen_a["id"]),
+      set: [router_last_sent_badge: 2]
+    )
+
+    # User mutes Thread B -> latest_* must roll back to A (seq=10) and clear preview.
+    {:ok, _} =
+      RouterThreads.set_muted(ctx.user, ctx.session, ctx.attrs["group_id"], id, root_b, %{
+        "muted" => true
+      })
+
+    # Case 1: reg_seen_a (last_sent=10, last_badge=2) must NOT get router_message for B; only router_counter(badge=1).
+    assert :delivered = Notifications.deliver_router(reg_seen_a["id"])
+    assert_received {:router_push, counter_payload}
+    assert counter_payload["type"] == "router_counter"
+    assert counter_payload["aps"]["badge"] == 1
+    refute Map.has_key?(counter_payload, "thread_root_message_id")
+    refute_received {:router_push, _}
+
+    # Case 2: reg_unseen_a (last_sent=5) must fall back to delivering A with generic fallback body (never B's preview).
+    assert :delivered = Notifications.deliver_router(reg_unseen_a["id"])
+    assert_received {:router_push, fallback_payload}
+    assert fallback_payload["type"] == "router_message"
+    assert fallback_payload["message_id"] == reply_a["message_id"]
+    assert fallback_payload["thread_root_message_id"] == root_a
+    assert fallback_payload["aps"]["badge"] == 1
+    assert fallback_payload["aps"]["alert"]["body"] == "Router 有新消息。"
   end
 
   defp put_task(task),

@@ -182,7 +182,7 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     const d = driver();
     const { events, push, until } = listen();
     const session = await d.open(options(), push);
-    for (const [i, prompt] of ["fail:auth", "fail:rate", "fail:model", "say:You've hit your weekly limit"].entries()) {
+    for (const [i, prompt] of ["fail:auth", "fail:rate", "fail:model", "say:You've hit your weekly limit", "fail:execution", "fail:execution-api"].entries()) {
       await session.prompt(prompt);
       await until(ended(i + 1));
     }
@@ -190,6 +190,16 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     assert.deepEqual(outcome(events, 1), { kind: "failed", reason: "rate_limit", message: "You've hit your weekly limit · resets Oct 8" });
     assert.deepEqual(outcome(events, 2), { kind: "failed", reason: "model", message: "prompt is too long" });
     assert.deepEqual(outcome(events, 3), { kind: "completed" }, "a successful text saying a limit is no failure");
+    assert.deepEqual(
+      outcome(events, 4),
+      { kind: "failed", reason: "model", message: "error_during_execution: No conversation found with session ID: s1" },
+      "a failure with no result says what claude put in errors"
+    );
+    assert.deepEqual(
+      outcome(events, 5),
+      { kind: "failed", reason: "rate_limit", message: "error_during_execution: Overloaded" },
+      "an API error in errors shows its message and is classified by its status"
+    );
     assert.equal(classifyResult("Claude AI usage limit reached"), "rate_limit");
     assert.equal(classifyResult("session limit configuration is invalid"), "model");
     assert.equal(

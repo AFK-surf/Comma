@@ -153,19 +153,52 @@ export const BROWSER_INSPECTION_COMPOSER_WEB_PREFERENCES = {
   webviewTag: false,
 } as const;
 const BROWSER_INSPECTION_COMPOSER_NAVIGATION_ORIGINS = new Set(["assets://."]);
-const CLIENT_CDP_BLOCKED_DOMAINS = new Set([
-  "Browser",
-  "SystemInfo",
-  "Target",
-  "Tethering",
+// The CDP domains an agent may drive a tab with: the tab's own page, DOM and
+// input. Every other domain — Network, Storage, Fetch, IO, Browser, Target,
+// Tethering, Tracing, WebAuthn, … — reads or writes outside that tab's web
+// context: cookies of every origin in the shared partition, local files,
+// downloads or new targets, so an allowlist (not a denylist) decides.
+const CLIENT_CDP_ALLOWED_DOMAINS = new Set([
+  "Input",
+  "Runtime",
+  "DOM",
+  "Page",
+  "Emulation",
+  "CSS",
+  "Log",
+  "DOMSnapshot",
+]);
+// Methods inside allowed domains that still cross the tab's boundary: local
+// file attachment, downloads into the user's filesystem, and the Page
+// methods that reach past this tab or this navigation — every origin's
+// cookies, script that survives into later cross-origin navigations, CSP
+// turned off, intercepting file chooser dialogs.
+const CLIENT_CDP_BLOCKED_METHODS = new Set([
+  "DOM.setFileInputFiles",
+  // Input.dispatchDragEvent attaches params.data.files entries to the page's
+  // DataTransfer: an absolute local path there is the same local file
+  // attachment DOM.setFileInputFiles does.
+  "Input.dispatchDragEvent",
+  "Page.setDownloadBehavior",
+  "Page.getCookies",
+  "Page.deleteCookie",
+  "Page.addScriptToEvaluateOnNewDocument",
+  "Page.addScriptToEvaluateOnLoad",
+  "Page.removeScriptToEvaluateOnNewDocument",
+  "Page.setInterceptFileChooserDialog",
+  "Page.setBypassCSP",
 ]);
 
 function assertClientCdpMethod(method: string) {
   if (!/^[A-Z][A-Za-z0-9]*\.[A-Za-z][A-Za-z0-9]*$/.test(method)) {
     throw new Error("Invalid CDP method.");
   }
-  if (CLIENT_CDP_BLOCKED_DOMAINS.has(method.split(".", 1)[0]!)) {
+  const domain = method.split(".", 1)[0]!;
+  if (!CLIENT_CDP_ALLOWED_DOMAINS.has(domain)) {
     throw new Error("This CDP domain is unavailable for in-app browser control.");
+  }
+  if (CLIENT_CDP_BLOCKED_METHODS.has(method)) {
+    throw new Error("This CDP method is unavailable for in-app browser control.");
   }
 }
 

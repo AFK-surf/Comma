@@ -156,3 +156,61 @@ private let item = #"{"id":"r1","mailKey":"mail:q4","lane":"R","title":"Q4 Revie
     }
     #expect(legacy.items.first?.artifactKind == nil)
 }
+
+private func loadSharedWireCases() throws -> [[String: Any]] {
+    let thisFile = URL(fileURLWithPath: #filePath)
+    // .../clients/apps/electron/native/macos/ProactiveFileCardHost/Tests/ProactiveFileCardCoreTests/ProposalWireTests.swift
+    // Walk up 8 levels to .../clients/, then shared/proactivity-wire-cases.json
+    let clientsDir = thisFile
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let fixtureURL = clientsDir.appendingPathComponent("shared/proactivity-wire-cases.json")
+    let data = try Data(contentsOf: fixtureURL)
+    let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    return try #require(root["cases"] as? [[String: Any]])
+}
+
+@Test func replaysSharedWireCasesBridgePayloads() throws {
+    let cases = try loadSharedWireCases()
+    #expect(cases.count == 9)
+
+    var sawNonPrdFormats = Set<String>()
+    var sawArtifactKinds = Set<String>()
+
+    for wireCase in cases {
+        let cid = try #require(wireCase["id"] as? String)
+        let bridgeObj = try #require(wireCase["bridge_payload"] as? [String: Any])
+        let bridgeData = try JSONSerialization.data(withJSONObject: bridgeObj)
+        let cmd = try JSONDecoder().decode(HostCommand.self, from: bridgeData)
+        guard case let .proposals(.show(content)) = cmd else {
+            Issue.record("bridge_payload did not decode to showProposals for \(cid)")
+            continue
+        }
+        #expect(content.items.count == 1)
+        let decodedItem = try #require(content.items.first)
+        #expect(decodedItem.lane == .result)
+        #expect(decodedItem.intentOnly == true)
+        #expect(decodedItem.draftRev == nil)
+
+        // When draftRev is absent (on-demand intent), primary action omits draftRev.
+        let primaryAction = ProposalAction.primary(decodedItem)
+        #expect(primaryAction.action == .preview)
+        #expect(primaryAction.draftRev == nil)
+
+        if let ak = decodedItem.artifactKind {
+            sawArtifactKinds.insert(ak)
+        }
+        if let fmt = decodedItem.deliverableFormat, fmt != "prd" {
+            sawNonPrdFormats.insert(fmt)
+        }
+    }
+
+    #expect(sawArtifactKinds == Set(["prd", "image", "demo"]))
+    #expect(sawNonPrdFormats == Set(["comparison", "summary", "reply_draft"]))
+}

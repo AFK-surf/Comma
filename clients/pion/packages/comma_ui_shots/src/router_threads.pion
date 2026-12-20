@@ -1,0 +1,128 @@
+// Home's Router chat with Router threads on (Debug › Router threads; bc46b027b2 `ThreadReplyBar.tsx`,
+// `RouterThreadPane.tsx`, `router-threads.css`): two roots with their thread bars under them (one read, one unread with
+// a card waiting), the reply being written into a third, and the first thread open beside the chat: in the trailing
+// rail at 1440 × 900, in the drawer over the chat where the route cannot hold it (860 × 760: its route 812, short of
+// the chat's floor and the thread's 821), light and dark, at 2x; and the thread dragged to 520 (9332bd0c96
+// `HomeThreadResizeHandle.tsx`): the rail with the pointer resting on its seam (its hairline and hint shown), and the
+// drawer at 520 with the pointer on its own edge.
+// The data is made up (fixture.pion's account); the core's threads are told the model as the bridge tells them.
+//
+//   router-threads-home-<mode>.png          router-threads-home-narrow-<mode>.png
+//   router-threads-home-wide-<mode>.png     router-threads-home-narrow-wide-<mode>.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+fn rts_at(min : Int) -> Int64 {
+  comma_app_state::fixture_now_ms - min.to_int64() * 60000L
+}
+
+fn rts_said(id : String, words : String, min : Int) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: rts_at(min), parts: [comma_app_state::Part::Said(words)] }
+}
+
+fn rts_agent(id : String, words : String, min : Int) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Comma", at_ms: rts_at(min), parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+// (Home's Router chat as the core folds it: the roots and the main turns, no thread reply among them)
+fn rts_chat() -> Array[comma_app_state::Message] {
+  [
+    rts_said("u-q4", "Can you pull the Q4 revenue numbers from the finance sheet?", 52),
+    rts_agent("a-q4", "On it: I'll put the totals by region in a thread so this chat stays tidy.", 51),
+    rts_said("u-launch", "Draft the launch note for Friday and check it with the release checklist.", 30),
+    rts_agent("a-launch", "Started a draft. Two items on the checklist need your answer.", 29),
+    rts_said("u-standup", "Summarize today's standup for the team.", 3),
+  ]
+}
+
+fn rts_bar(root : String, replies : Int, min : Int, unread~ : Bool = false, pending~ : Bool = false) -> comma_app_state::ThreadBar {
+  comma_app_state::ThreadBar::{
+    root,
+    replies,
+    last_reply_at_ms: rts_at(min),
+    last_reply: root + "-r\{replies}",
+    last_reply_seq: replies.to_int64() + 10L,
+    read_seq: if unread { 0L } else { replies.to_int64() + 10L },
+    unread,
+    muted: false,
+    pending_card: pending,
+    faces: [comma_app_state::ThreadFace::{ kind: "agent", initial: "" }, comma_app_state::ThreadFace::{ kind: "user", initial: "L" }],
+  }
+}
+
+fn rts_pane() -> comma_app_state::ThreadPane {
+  comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(rts_said("u-q4", "Can you pull the Q4 revenue numbers from the finance sheet?", 52)),
+    replies: [
+      rts_agent("u-q4-r1", "Q4 revenue came in at **$4.82M**, up 18% on Q3.\n\n| Region | Revenue |\n| --- | --- |\n| Americas | $2.10M |\n| EMEA | $1.64M |\n| APAC | $1.08M |", 50),
+      rts_said("u-q4-r2", "Break APAC down by country, please.", 46),
+      rts_agent("u-q4-r3", "Japan $0.52M, Australia $0.31M, Singapore $0.25M. Japan grew fastest at 31%.", 45),
+    ],
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(rts_bar("u-q4", 3, 45)),
+  }
+}
+
+fn rts_page(w : Double, h : Double, width~ : String = "") -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    comma_app::set_web_views(None)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, chat=rts_chat())
+    let rt = fn(a : comma_app_state::RtAct) { m.act(comma_app_state::AppAction::RouterThreads(a)) }
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+    if width != "" {
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::home_thread_width_pref, width))))
+    }
+    rt(comma_app_state::RtAct::Target("ws-smoke/g-smoke/c-home", "ws-smoke"))
+    let bars = [rts_bar("u-q4", 3, 45), rts_bar("u-launch", 2, 8, unread=true, pending=true)]
+    rt(comma_app_state::RtAct::Bars(bars))
+    rt(comma_app_state::RtAct::Streaming("u-standup"))
+    rt(comma_app_state::RtAct::Order([rts_bar("u-launch", 2, 8, unread=true, pending=true), rts_bar("u-q4", 3, 45)]))
+    rt(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadBrowse, ""))
+    rt(comma_app_state::RtAct::Pane(Some(rts_pane())))
+    comma_app::app_root(root, m)
+  }
+}
+
+fn router_threads_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  // (name, window, the thread's width kept on this device ("" none), whether the pointer rests on its edge)
+  let scenes : Array[(String, Double, Double, String, Bool)] = [
+    ("router-threads-home", 1440.0, 900.0, "", false),
+    ("router-threads-home-narrow", 860.0, 760.0, "", false),
+    ("router-threads-home-wide", 1440.0, 900.0, "520", true),
+    ("router-threads-home-narrow-wide", 860.0, 760.0, "520", true),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for sc in scenes {
+      let (base, w, h, width, hover) = sc
+      let name = "\{base}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let path = "\{dir}/\{name}.png"
+      let ok = if hover {
+        film::picture(rts_page(w, h, width~), path=path, w~, h~, scale=2.0, dark=dark, script="wait 1500\nhover Drag to resize\nwait 700", at=0.0, theme=comma_ui::ui_theme)
+      } else {
+        film::picture(rts_page(w, h, width~), path=path, w~, h~, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+      }
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

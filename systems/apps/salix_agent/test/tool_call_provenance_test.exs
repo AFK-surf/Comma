@@ -68,4 +68,112 @@ defmodule SalixAgent.ToolCallProvenanceTest do
       assert :none == ToolCallProvenance.activation_acting(origins)
     end
   end
+
+  test "a nested unnamed Task in a mixed CMFT batch is refused with top-level own_work guidance" do
+    human = %{
+      "provider" => "slack",
+      "source_message_id" => "lin-msg-1",
+      "source_actor_type" => "provider_user",
+      "agent_group_id" => "group"
+    }
+
+    context = %{
+      group_id: "group",
+      source_message_ids: ["sched-fire-1", "lin-msg-1"],
+      admitted_source_message_ids: ["sched-fire-1", "lin-msg-1"],
+      requester_source_message_ids: ["lin-msg-1"],
+      role: "router",
+      trusted_origins: [human],
+      acting: {:person, human, "lin-msg-1"},
+      acting_bound: true
+    }
+
+    call = %{name: "im_api.internal.task.create", args: %{"content" => "brief"}}
+
+    assert {:error, "acting_source_required" = reason} =
+             ToolCallProvenance.select(call, context)
+
+    guidance = ToolCallProvenance.acting_source_guidance(reason, call, context)
+    assert guidance =~ "lin-msg-1"
+    refute guidance =~ "sched-fire-1"
+    assert guidance =~ "top level"
+    assert guidance =~ "own_work: true"
+
+    assert {:ok, _} =
+             ToolCallProvenance.select(
+               %{call | args: %{"content" => "brief", "source_message_id" => "lin-msg-1"}},
+               context
+             )
+  end
+
+  test "a nested unnamed Task in a two-person CMFT batch names only the signed person" do
+    person = fn id ->
+      %{
+        "provider" => "slack",
+        "source_message_id" => id,
+        "source_actor_type" => "provider_user",
+        "agent_group_id" => "group"
+      }
+    end
+
+    signed = person.("signed-b-1")
+
+    context = %{
+      group_id: "group",
+      role: "router",
+      source_message_ids: ["unsigned-a-1", "signed-b-1"],
+      admitted_source_message_ids: ["unsigned-a-1", "signed-b-1"],
+      requester_source_message_ids: ["signed-b-1"],
+      trusted_origins: [person.("unsigned-a-1"), signed],
+      acting: {:person, signed, "signed-b-1"},
+      acting_bound: true
+    }
+
+    call = %{name: "im_api.internal.task.create", args: %{"content" => "brief"}}
+
+    assert {:error, "acting_source_required" = reason} =
+             ToolCallProvenance.select(call, context)
+
+    guidance = ToolCallProvenance.acting_source_guidance(reason, call, context)
+    assert guidance =~ "signed-b-1"
+    refute guidance =~ "unsigned-a-1"
+
+    assert {:ok, _} =
+             ToolCallProvenance.select(
+               %{call | args: %{"content" => "brief", "source_message_id" => "signed-b-1"}},
+               context
+             )
+  end
+
+  test "a nested own_work Task under a person's call is sent to the top level" do
+    human = %{
+      "provider" => "slack",
+      "source_message_id" => "lin-msg-1",
+      "source_actor_type" => "provider_user",
+      "agent_group_id" => "group"
+    }
+
+    context = %{
+      group_id: "group",
+      role: "router",
+      source_message_ids: ["lin-msg-1"],
+      admitted_source_message_ids: ["lin-msg-1"],
+      requester_source_message_ids: ["lin-msg-1"],
+      trusted_origins: [human],
+      acting: {:person, human, "lin-msg-1"},
+      acting_bound: true
+    }
+
+    call = %{
+      name: "im_api.internal.task.create",
+      args: %{"content" => "brief", "own_work" => true}
+    }
+
+    assert {:error, "acting_source_required" = reason} =
+             ToolCallProvenance.select(call, context)
+
+    guidance = ToolCallProvenance.acting_source_guidance(reason, call, context)
+    assert guidance =~ "top level"
+    assert guidance =~ "own_work: true"
+  end
 end

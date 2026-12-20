@@ -35,23 +35,6 @@ defmodule SalixStore.SlackGroupTriage do
   def resync_connect_authority(tenant_id, provider, connect_id, epoch, opts \\ []),
     do: Store.resync_connect_authority(tenant_id, provider, connect_id, epoch, slack(opts))
 
-  def reconcile_channel_authorities(resolve_project_fn, cutover_at_ms, opts \\ []),
-    do: Store.reconcile_channel_authorities(resolve_project_fn, cutover_at_ms, slack(opts))
-
-  def reconcile_channel_authorities_page(
-        resolve_project_fn,
-        cutover_at_ms,
-        cursor \\ nil,
-        opts \\ []
-      ),
-      do:
-        Store.reconcile_channel_authorities_page(
-          resolve_project_fn,
-          cutover_at_ms,
-          cursor,
-          slack(opts)
-        )
-
   def add_or_enable_chat(attrs, opts \\ []), do: Store.add_or_enable_chat(attrs, slack(opts))
 
   def set_chat_enabled(tenant_id, provider, connect_id, chat_id, enabled, opts \\ []),

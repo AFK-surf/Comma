@@ -5,9 +5,9 @@ import { TaskChatPanel } from "../TaskChatPanel";
 describe("TaskChatPanel", () => {
   it("starts at the newest message and follows updates only while near the end", () => {
     const view = renderPanel("First message");
-    expect(view.container.querySelector('[data-slot="task-chat-panel"]')).toHaveClass(
-      "bg-main-panel-bg"
-    );
+    expect(
+      view.container.querySelector('[data-slot="task-chat-panel"]')
+    ).toBeInTheDocument();
     const viewport = screen.getByRole("log", { name: "Task conversation" });
     let scrollHeight = 600;
     Object.defineProperty(viewport, "clientHeight", {

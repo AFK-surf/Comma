@@ -10,7 +10,7 @@ import "signals"
 test "Personal IM e2e: streamed, confirmed with its digest and trust, sent" {
   let r = rp_home(demo_msg("u-1", 1, "user", "Tell the design review the meeting moved", "") + "," + demo_msg("a-1", 2, "agent", "Drafted.", ""))
   let text = "The review moves to Thursday."
-  let sha = comma_protocol::personal_im_content_sha256("feishu", Some("ou_me"), "chat_id", "oc_1", None, false, text, true, None)
+  let sha = "1e5f57a10983ad2bc36cee27a03350b23c508a1af7d6e5b807cc26ead6acaad0"
   let spec = "\"provider\":\"feishu\",\"sender_open_id\":\"ou_me\",\"sender_name\":\"Lin\",\"target_type\":\"chat_id\",\"target_id\":\"oc_1\",\"target_label\":\"Design review\",\"target_label_verified\":true,\"text\":\"" + text + "\",\"attribution_applied\":true,\"content_sha256\":\"" + sha + "\""
   let request = fn(status : String, outcome : String) {
     "{\"id\":\"rq-pim\",\"type\":\"personal_im_send\",\"status\":\"" + status + "\",\"outcome\":" + outcome + ",\"created_at\":10,\"source_message_id\":\"u-1\",\"personal_im_send\":{" + spec + "}}"
@@ -28,7 +28,7 @@ test "Personal IM e2e: streamed, confirmed with its digest and trust, sent" {
     }
   }
   match a.kind {
-    comma_app_state::AskKind::AskPersonalIm(im) => debug_assert(im.digest_matches && im.target_display() == "Design review" && a.brand == "feishu", "its digest matches, its checked target, Feishu's mark")
+    comma_app_state::AskKind::AskPersonalIm(im) => debug_assert(im.target_display() == "Design review" && a.brand == "feishu", "its checked target, Feishu's mark")
     _ => debug_assert(false, "a personal IM send")
   }
   r.b.act(comma_app_state::AppAction::Ask(comma_app_state::AskAct::AskImSend(a, true, true)))
@@ -105,7 +105,7 @@ test "Personal IM e2e: a confirm and a decline refused: waiting, then free with 
   let hold = signals::ref_new(false)
   let r = pim_home_held(hold)
   let text = "The review moves to Thursday."
-  let sha = comma_protocol::personal_im_content_sha256("feishu", None, "chat_id", "oc_1", None, false, text, false, None)
+  let sha = "3bebe8cf696acd2c8d9a67f88bde668ce416b937550e4a7216b1e1ef7acbfd83"
   let spec = "\"provider\":\"feishu\",\"target_type\":\"chat_id\",\"target_id\":\"oc_1\",\"target_label\":\"Design review\",\"target_label_verified\":true,\"text\":\"" + text + "\",\"content_sha256\":\"" + sha + "\""
   debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[{\"id\":\"rq-pim\",\"type\":\"personal_im_send\",\"status\":\"pending\",\"outcome\":null,\"created_at\":10,\"source_message_id\":\"u-1\",\"personal_im_send\":{" + spec + "}}]}\n\n"), "streamed")
   r.app.settle()

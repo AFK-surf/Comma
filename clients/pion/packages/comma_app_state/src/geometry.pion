@@ -97,6 +97,92 @@ pub fn merge_rail_folds(folds : RailFolds, collapsed : RailFolds) -> RailFolds {
 }
 
 ///|
+/// shellGeometry.ts commaHomeThreadSidebarWidth: Home's Router thread sidebar rides the trailing rail at this width
+/// when the route can hold it.
+pub let home_thread_sidebar_width : Double = 380.0
+
+///|
+/// shellGeometry.ts commaHomeThreadSidebarMinWidth: the narrowest a reader may drag Home's thread (the right sidebar's,
+/// the Inbox's and Drive's floor).
+pub let home_thread_sidebar_min_width : Double = chat_sidebar_min_width
+
+///|
+/// shellGeometry.ts commaHomeThreadSidebarMaxWidth: the widest a reader may drag Home's thread (`--container-lg`).
+pub let home_thread_sidebar_max_width : Double = comma_tokens::width_lg
+
+///|
+/// shellGeometry.ts commaHomeThreadDrawerInset: what the drawer leaves of the chat beside it (`--spacing-4xl`).
+pub let home_thread_drawer_inset : Double = comma_tokens::space_4xl
+
+///|
+/// Where this device keeps the width a reader dragged Home's thread to (homeThreadWidth.ts `comma.home.threadWidth`).
+pub let home_thread_width_pref : String = "homeThreadWidth"
+
+///|
+/// shellGeometry.ts clampHomeThreadWidth: a thread width within the reader's bounds and the layout's room now
+/// (`max_width`), rounded; never under the 320 floor.
+pub fn clamp_home_thread_width(width : Double, max_width : Double) -> Double {
+  let least = home_thread_sidebar_min_width
+  let hi = if max_width > least { max_width } else { least }
+  let w = width.round()
+  let lo = if w > least { w } else { least }
+  if lo < hi { lo } else { hi }
+}
+
+///|
+/// shellGeometry.ts commaHomeThreadDockMaxWidth: the widest Home's thread may get beside the chat as the layout lays the
+/// trailing rail out: the chat keeps its 393 floor and both gutters, and an open Greeting (`greet_width`, its preferred
+/// width; None while it is out of the layout) keeps its column.
+pub fn home_thread_dock_max_width(route_width : Double, greet_width : Option[Double]) -> Double {
+  let fold_inset = home_content_min_width + home_layout_gutter
+  let greet_track = match greet_width {
+    Some(g) => {
+      let room = route_width - fold_inset
+      let most = if room > home_rail_min_width { room } else { home_rail_min_width }
+      (if g < most { g } else { most }) + home_layout_gutter
+    }
+    None => 0.0
+  }
+  clamp_home_thread_width((route_width - fold_inset - greet_track).floor(), home_thread_sidebar_max_width)
+}
+
+///|
+/// shellGeometry.ts commaHomeThreadDrawerMaxWidth: the widest a reader may make Home's thread drawer, leaving
+/// `home_thread_drawer_inset` of the chat beside it; never under the 320 floor (what the drawer is drawn at on a route
+/// narrower than that is `home_thread_drawer_drawn_max`'s).
+pub fn home_thread_drawer_max_width(route_width : Double) -> Double {
+  clamp_home_thread_width((route_width - home_thread_drawer_inset).floor(), home_thread_sidebar_max_width)
+}
+
+///|
+/// The widest the drawer is drawn on `route_width` (router-threads.css `min(var(--comma-home-thread-drawer-width),
+/// calc(100% - 4xl))`): `4xl` of the chat always left beside it, at most 640, never below 0.
+pub fn home_thread_drawer_drawn_max(route_width : Double) -> Double {
+  let room = (route_width - home_thread_drawer_inset).floor()
+  let most = if room < home_thread_sidebar_max_width { room } else { home_thread_sidebar_max_width }
+  if most > 0.0 { most } else { 0.0 }
+}
+
+///|
+/// A stored thread width within the reader's bounds (homeThreadWidth.ts `normalizeHomeThreadWidth`): rounded into
+/// [320, 640]; anything unreadable is the default (380).
+pub fn normalize_home_thread_width(raw : String) -> Double {
+  match raw.trim(" ").to_string().to_double() {
+    Some(v) if v == v && v < 1.0e300 && v > -1.0e300 => {
+      let w = v.round()
+      if w < home_thread_sidebar_min_width {
+        home_thread_sidebar_min_width
+      } else if w > home_thread_sidebar_max_width {
+        home_thread_sidebar_max_width
+      } else {
+        w
+      }
+    }
+    _ => home_thread_sidebar_width
+  }
+}
+
+///|
 /// resolveHomeRailFolds: each rail folds exactly at the route width where it can no longer hold its 240 floor beside
 /// the chat column's, and comes back the moment it fits (no hysteresis). `tasks_first` (the Chat Sidebar open): Tasks
 /// keeps its column and Greeting yields first. `previous` comes back itself when nothing changed.
@@ -118,6 +204,38 @@ pub fn resolve_rail_folds(
     no_rail_fits
   } else {
     route_width < home_greet_fold_width + (if greet_collapsed { 0.0 } else { greet_width + home_layout_gutter })
+  }
+  if greet == previous.greet && tasks == previous.tasks {
+    previous
+  } else {
+    RailFolds::{ greet, tasks }
+  }
+}
+
+///|
+/// resolveHomeRailFolds as bc46b027b2 has it, while Home's Router thread is its trailing rail (Router threads on): each
+/// rail folds exactly at the route width where it can no longer hold its floor beside the
+/// chat column's, and comes back the moment it fits (no hysteresis). `tasks_first` (the Chat Sidebar open, or Home's
+/// thread the trailing rail): the trailing rail keeps its column and Greeting yields first. `tasks_min_width`: the
+/// narrowest the trailing rail may get beside the chat (a Tasks rail 240; Home's thread holds its 380 or leaves the
+/// layout as a drawer over the chat, taking no room from Greeting). `previous` comes back itself when nothing changed.
+pub fn resolve_thread_rail_folds(
+  previous : RailFolds,
+  route_width : Double,
+  greet_width~ : Double = home_greet_preferred_min_width,
+  greet_collapsed~ : Bool = false,
+  tasks_collapsed~ : Bool = false,
+  tasks_first~ : Bool = false,
+  tasks_min_width~ : Double = home_rail_min_width,
+) -> RailFolds {
+  let no_rail_fits = route_width < home_greet_fold_width
+  let tasks_track = (if tasks_min_width > home_rail_min_width { tasks_min_width } else { home_rail_min_width }) + home_layout_gutter
+  let greet_track = greet_width + home_layout_gutter
+  let tasks = route_width < home_content_min_width + tasks_track + (if tasks_first || greet_collapsed { 0.0 } else { greet_track })
+  let greet = if tasks_first && !tasks_collapsed && !tasks {
+    route_width < home_content_min_width + greet_track + tasks_track
+  } else {
+    no_rail_fits
   }
   if greet == previous.greet && tasks == previous.tasks {
     previous

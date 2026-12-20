@@ -1436,6 +1436,8 @@ fn AppModel::set_pref_entry(self : AppModel, key : String, v : String) -> Unit {
         sig.set(Some(v))
       }
     None => ()
+  }  if key == router_threads_pref || key == thread_replies_in_main_pref {
+    self.rt_prefs_changed()
   }
 }
 
@@ -1751,6 +1753,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       self.prefs.set(ps)
       self.sync_pref_signals(ps)
       self.appearance_from_prefs(ps)
+      // (Router threads turned off by what this device keeps: Home's thread closes, its folds worked out again)
+      self.rt_prefs_changed()
       // (signed in before the preferences came)
       self.land()
       none
@@ -2474,11 +2478,26 @@ pub fn AppModel::quick_cua_shortcut(self : AppModel) -> String {
 pub let quick_cua_pref : String = "quickControlComputerEnabled"
 
 ///|
-/// Quick Control Computer engine (`live_control` or `skydive`, default `live_control`).
+/// Quick Control Computer engine (defaults to `skydive` on Windows and `live_control` elsewhere).
 pub let quick_cua_engine_pref : String = "quickControlComputerEngine"
+
+pub fn AppModel::quick_cua_engine(self : AppModel) -> String {
+  let saved = self.pref(quick_cua_engine_pref, "")
+  if saved == "skydive" || saved == "live_control" { saved } else if self.platform == Platform::Windows { "skydive" } else { "live_control" }
+}
 
 ///|
 /// Quick Control Computer Skydive observe-only (Dry Run) switch: off by default.
+pub let quick_cua_reasoning_pref : String = "quickControlComputerReasoning"
+
+pub fn AppModel::quick_cua_reasoning(self : AppModel) -> String {
+  match self.pref(quick_cua_reasoning_pref, "medium") {
+    "low" => "low"
+    "high" => "high"
+    _ => "medium"
+  }
+}
+
 pub let quick_cua_dry_run_pref : String = "quickControlComputerDryRun"
 
 pub let open_comma_default : String = "Alt+,"

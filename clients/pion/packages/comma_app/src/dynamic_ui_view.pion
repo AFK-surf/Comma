@@ -1,0 +1,2660 @@
+// Native Pion/Invar renderer for Level-4 declarative Generative UI view trees (`payload.view`):
+// zero WebView, synchronous first-frame layout height, reactive `signals`, direct `comma_ui`
+// primitives and `comma_tokens`, and direct `UiSave` / `UiOpenLink` / `UiAddToChat` integration.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "json"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "ui_svg"
+import "view"
+
+let DUV_MAX_NODES : Int = 500
+let DUV_MAX_DEPTH : Int = 20
+let DUV_MAX_EXPR_LEN : Int = 128
+let DUV_MAX_EXPR_OPS : Int = 32
+let DUV_MAX_EXPR_DEPTH : Int = 12
+let DUV_MAX_STATE_KEYS : Int = 128
+let DUV_MAX_STATE_BYTES : Int = 32768
+let DUV_SAVE_SETTLE_MS : Double = 160.0
+
+///|
+/// Scalar state value for declarative widgets (`Eq`-comparable for `signals::Signal`).
+#derive(Eq)
+pub enum DuvVal {
+  VNull
+  VBool(Bool)
+  VNum(Double)
+  VStr(String)
+}
+
+///|
+/// Whether `key` is a valid declarative state key (`[a-zA-Z_][a-zA-Z0-9_.]{0,63}`): a hyphen is minus in `{expr}`, so a
+/// key never holds one (viewTree.ts).
+pub fn duv_valid_state_key(key : String) -> Bool {
+  let n = key.length()
+  // (`__proto__` would change a JavaScript client's state object, so no client takes it as a key: viewTree.ts)
+  if n == 0 || n > 64 || key == "__proto__" {
+    return false
+  }
+  let c0 = key.code_unit_at(0).to_int()
+  if !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95) {
+    return false
+  }
+  for i in 1..<n {
+    let c = key.code_unit_at(i).to_int()
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+fn duv_count_budget(node : json::Json, depth : Int, count : signals::Ref[Int]) -> Bool {
+  if depth > DUV_MAX_DEPTH {
+    return false
+  }
+  count.v = count.v + 1
+  if count.v > DUV_MAX_NODES {
+    return false
+  }
+  match node.get("children") {
+    Some(json::Json::Array(xs)) => {
+      for c in xs {
+        if !duv_count_budget(c, depth + 1, count) {
+          return false
+        }
+      }
+    }
+    _ => ()
+  }
+  match node.get("body") {
+    Some(json::Json::Array(xs)) => {
+      for c in xs {
+        if !duv_count_budget(c, depth + 1, count) {
+          return false
+        }
+      }
+    }
+    _ => ()
+  }
+  if node.get_str("type") == Some("tabs") {
+    match node.get("items") {
+      Some(json::Json::Array(items)) => {
+        for it in items {
+          match it.get("body") {
+            Some(json::Json::Array(xs)) => {
+              for c in xs {
+                if !duv_count_budget(c, depth + 1, count) {
+                  return false
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+// (`dynamicUiLevel`, chat-contract dynamic-ui/level.ts; comma_protocol's DYNAMIC_UI_LEVEL): the highest version a
+// view this client draws names
+let DUV_LEVEL : Int64 = 4L
+
+///|
+/// What a widget's `payload_json` is to this renderer.
+pub enum DeclarativeParse {
+  /// Not a view tree: an html/script widget, drawn in the host's web view.
+  NotDeclarative
+  /// A view tree to draw natively, with its initial state.
+  Declarative(json::Json, Option[json::Json])
+  /// A view tree this client cannot draw (over its node or depth budget, or of a version past this client's): its
+  /// failure notice, never a web view.
+  Unshowable(String)
+}
+
+///|
+/// Parses a widget's `payload_json` as a declarative Level-4 view tree (viewTree.ts `isDeclarativeViewPayload` and
+/// `checkViewBudget`, DeclarativeUiView.tsx's budget failure).
+pub fn parse_declarative_view(payload_json : String) -> DeclarativeParse {
+  if payload_json == "" {
+    return DeclarativeParse::NotDeclarative
+  }
+  match json::parse(payload_json) {
+    Ok(doc) =>
+      match doc.get("view") {
+        Some(v) if v.get_str("type") is Some(_) => {
+          let version = match doc.get_i64("version") {
+            Some(n) => n
+            None => 0L
+          }
+          if version < 1L || version > DUV_LEVEL {
+            return DeclarativeParse::Unshowable("UI needs a newer runtime")
+          }
+          let count = signals::ref_new(0)
+          if !duv_count_budget(v, 0, count) {
+            return DeclarativeParse::Unshowable("UI tree exceeds its budget")
+          }
+          DeclarativeParse::Declarative(v, doc.get("state"))
+        }
+        _ => DeclarativeParse::NotDeclarative
+      }
+    Err(_) => DeclarativeParse::NotDeclarative
+  }
+}
+
+// --- State helpers -----------------------------------------------------------------------------------------------
+
+fn duv_is_finite(d : Double) -> Bool {
+  !(d != d) && d < 1.0e308 && d > -1.0e308
+}
+
+fn duv_val_from_json(v : json::Json) -> Option[DuvVal] {
+  match v {
+    json::Json::Null => Some(DuvVal::VNull)
+    json::Json::Bool(b) => Some(DuvVal::VBool(b))
+    json::Json::Int(i) => Some(DuvVal::VNum(i.to_double()))
+    json::Json::Float(d) if duv_is_finite(d) => Some(DuvVal::VNum(d))
+    json::Json::Str(s) => Some(DuvVal::VStr(s))
+    _ => None
+  }
+}
+
+fn duv_val_to_json(v : DuvVal) -> json::Json {
+  match v {
+    DuvVal::VNull => json::Json::Null
+    DuvVal::VBool(b) => json::Json::Bool(b)
+    DuvVal::VNum(d) => json::Json::Float(d)
+    DuvVal::VStr(s) => json::Json::Str(s)
+  }
+}
+
+fn duv_state_from_json(raw : Option[json::Json]) -> Array[(String, DuvVal)] {
+  let out : Array[(String, DuvVal)] = []
+  match raw {
+    Some(j) =>
+      match j.as_obj() {
+        Some(o) => {
+          let mut n = 0
+          for entry in o.entries() {
+            if n >= DUV_MAX_STATE_KEYS {
+              break
+            }
+            let (k, v) = entry
+            if duv_valid_state_key(k) {
+              match duv_val_from_json(v) {
+                Some(sv) => {
+                  out.push((k, sv))
+                  n = n + 1
+                }
+                None => ()
+              }
+            }
+          }
+        }
+        None => ()
+      }
+    None => ()
+  }
+  out
+}
+
+fn duv_state_get(st : Array[(String, DuvVal)], key : String) -> Option[DuvVal] {
+  for e in st {
+    if e.0 == key {
+      return Some(e.1)
+    }
+  }
+  None
+}
+
+fn duv_state_set(st : Array[(String, DuvVal)], key : String, v : DuvVal) -> Array[(String, DuvVal)] {
+  let out : Array[(String, DuvVal)] = []
+  let mut replaced = false
+  for e in st {
+    if e.0 == key {
+      out.push((key, v))
+      replaced = true
+    } else {
+      out.push(e)
+    }
+  }
+  if !replaced && out.length() < DUV_MAX_STATE_KEYS {
+    out.push((key, v))
+  }
+  out
+}
+
+fn duv_state_merge(base : Array[(String, DuvVal)], over : Array[(String, DuvVal)]) -> Array[(String, DuvVal)] {
+  let mut cur = base
+  for e in over {
+    cur = duv_state_set(cur, e.0, e.1)
+  }
+  cur
+}
+
+fn duv_state_to_json(st : Array[(String, DuvVal)]) -> String {
+  let pairs : Array[(String, json::Json)] = []
+  for e in st {
+    pairs.push((e.0, duv_val_to_json(e.1)))
+  }
+  match json::stringify(json::Json::obj(pairs)) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+}
+
+///|
+/// `d` at 12 significant digits, as viewTree.ts's `Number(d.toPrecision(12))`: no floating-point dust.
+fn duv_sig12(d : Double) -> Double {
+  if !duv_is_finite(d) || d == 0.0 {
+    return 0.0
+  }
+  let mut a = d.abs()
+  let mut e = 0
+  while a >= 10.0 && e < 400 {
+    a = a / 10.0
+    e = e + 1
+  }
+  while a < 1.0 && e > -400 {
+    a = a * 10.0
+    e = e - 1
+  }
+  let k = 11 - e
+  if k <= 0 || k > 22 {
+    return d
+  }
+  let mut f = 1.0
+  for _ in 0..<k {
+    f = f * 10.0
+  }
+  (d * f).round() / f
+}
+
+fn duv_format_double(d : Double) -> String {
+  if !duv_is_finite(d) {
+    return "0"
+  }
+  let c = duv_sig12(d)
+  let rounded = c.round()
+  if c == rounded && rounded < 9.0e15 && rounded > -9.0e15 {
+    return rounded.to_int64().to_string()
+  }
+  let s = c.to_string()
+  if s == "-0" || s == "-0.0" {
+    "0"
+  } else {
+    s
+  }
+}
+
+fn duv_format_val(v : Option[DuvVal]) -> String {
+  match v {
+    None | Some(DuvVal::VNull) => ""
+    Some(DuvVal::VBool(b)) => if b { "true" } else { "false" }
+    Some(DuvVal::VNum(d)) => duv_format_double(d)
+    Some(DuvVal::VStr(s)) => s
+  }
+}
+
+fn duv_format_json_scalar(v : Option[json::Json]) -> String {
+  match v {
+    None | Some(json::Json::Null) => ""
+    Some(json::Json::Bool(b)) => if b { "true" } else { "false" }
+    Some(json::Json::Int(i)) => i.to_string()
+    Some(json::Json::Float(d)) => duv_format_double(d)
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn duv_val_to_num(v : Option[DuvVal]) -> Double {
+  match v {
+    Some(DuvVal::VNum(d)) => if duv_is_finite(d) { d } else { 0.0 }
+    Some(DuvVal::VBool(b)) => if b { 1.0 } else { 0.0 }
+    Some(DuvVal::VStr(s)) =>
+      match json::parse(s.trim()) {
+        Ok(json::Json::Int(i)) => i.to_double()
+        Ok(json::Json::Float(d)) if duv_is_finite(d) => d
+        _ => 0.0
+      }
+    _ => 0.0
+  }
+}
+
+fn duv_json_to_num(v : Option[json::Json]) -> Double {
+  match v {
+    Some(json::Json::Int(i)) => i.to_double()
+    Some(json::Json::Float(d)) if duv_is_finite(d) => d
+    _ => 0.0
+  }
+}
+
+fn duv_is_truthy(v : Option[DuvVal]) -> Bool {
+  match v {
+    None | Some(DuvVal::VNull) => false
+    Some(DuvVal::VBool(b)) => b
+    Some(DuvVal::VNum(d)) => duv_is_finite(d) && d != 0.0
+    Some(DuvVal::VStr(s)) => s.trim() != ""
+  }
+}
+
+///|
+/// Evaluates a `when` condition (`key`, `!key`, `key=val`, `key!=val`) against `st`.
+pub fn duv_eval_when(when_opt : Option[String], st : Array[(String, DuvVal)]) -> Bool {
+  match when_opt {
+    None => true
+    Some(raw) => {
+      let t = raw.trim()
+      if t == "" || t.length() > 80 {
+        return true
+      }
+      let neq = t.index_of("!=")
+      if neq > 0 {
+        let key = t.slice(0, neq).to_string().trim()
+        let expected = t.slice(neq + 2, t.length()).to_string().trim()
+        return duv_valid_state_key(key) && duv_format_val(duv_state_get(st, key)) != expected
+      }
+      let eq = t.index_of("=")
+      if eq > 0 {
+        let key = t.slice(0, eq).to_string().trim()
+        let expected = t.slice(eq + 1, t.length()).to_string().trim()
+        return duv_valid_state_key(key) && duv_format_val(duv_state_get(st, key)) == expected
+      }
+      if t.starts_with("!") {
+        let key = t.slice(1, t.length()).to_string().trim()
+        return duv_valid_state_key(key) && !duv_is_truthy(duv_state_get(st, key))
+      }
+      duv_valid_state_key(t) && duv_is_truthy(duv_state_get(st, t))
+    }
+  }
+}
+
+// --- Pure bounded arithmetic expression evaluator ----------------------------------------------------------------
+
+enum ExprTok {
+  Num(Double)
+  Ident(String)
+  Op(Int)
+}
+
+fn duv_tokenize(src : String) -> Option[Array[ExprTok]] {
+  let n = src.length()
+  if n == 0 || n > DUV_MAX_EXPR_LEN {
+    return None
+  }
+  let toks : Array[ExprTok] = []
+  let mut i = 0
+  while i < n {
+    let c = src.code_unit_at(i).to_int()
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i = i + 1
+      continue
+    }
+    if c == 43 || c == 45 || c == 42 || c == 47 || c == 40 || c == 41 || c == 44 {
+      toks.push(ExprTok::Op(c))
+      i = i + 1
+      continue
+    }
+    if (c >= 48 && c <= 57) || c == 46 {
+      let start = i
+      let mut dots = 0
+      while i < n {
+        let ch = src.code_unit_at(i).to_int()
+        if ch >= 48 && ch <= 57 {
+          i = i + 1
+        } else if ch == 46 && dots == 0 {
+          dots = 1
+          i = i + 1
+        } else {
+          break
+        }
+      }
+      let raw = src.slice(start, i).to_string()
+      if raw == "." {
+        return None
+      }
+      // (as JavaScript's Number reads it: `.5`, `5.` and `007` are numbers too)
+      let mut lead = 0
+      while lead + 1 < raw.length() && raw.code_unit_at(lead).to_int() == 48 && raw.code_unit_at(lead + 1).to_int() != 46 {
+        lead = lead + 1
+      }
+      let trimmed = raw.slice(lead, raw.length()).to_string()
+      let whole = if trimmed.starts_with(".") { "0" + trimmed } else { trimmed }
+      let norm = if whole.ends_with(".") { whole + "0" } else { whole }
+      match json::parse(norm) {
+        Ok(json::Json::Int(v)) => toks.push(ExprTok::Num(v.to_double()))
+        Ok(json::Json::Float(d)) if duv_is_finite(d) => toks.push(ExprTok::Num(d))
+        _ => return None
+      }
+      continue
+    }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+      let start = i
+      while i < n {
+        let ch = src.code_unit_at(i).to_int()
+        if (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95 || ch == 46 {
+          i = i + 1
+        } else {
+          break
+        }
+      }
+      toks.push(ExprTok::Ident(src.slice(start, i).to_string()))
+      continue
+    }
+    return None
+  }
+  Some(toks)
+}
+
+fn duv_eval_add(toks : Array[ExprTok], pos : signals::Ref[Int], ops : signals::Ref[Int], depth : Int, st : Array[(String, DuvVal)]) -> Option[Double] {
+  if depth > DUV_MAX_EXPR_DEPTH {
+    return None
+  }
+  let mut left = duv_eval_mul(toks, pos, ops, depth + 1, st)?
+  while pos.v < toks.length() {
+    match toks[pos.v] {
+      ExprTok::Op(43) => {
+        pos.v = pos.v + 1
+        ops.v = ops.v + 1
+        if ops.v > DUV_MAX_EXPR_OPS { return None }
+        let right = duv_eval_mul(toks, pos, ops, depth + 1, st)?
+        left = left + right
+        if !duv_is_finite(left) { left = 0.0 }
+      }
+      ExprTok::Op(45) => {
+        pos.v = pos.v + 1
+        ops.v = ops.v + 1
+        if ops.v > DUV_MAX_EXPR_OPS { return None }
+        let right = duv_eval_mul(toks, pos, ops, depth + 1, st)?
+        left = left - right
+        if !duv_is_finite(left) { left = 0.0 }
+      }
+      _ => break
+    }
+  }
+  Some(left)
+}
+
+fn duv_eval_mul(toks : Array[ExprTok], pos : signals::Ref[Int], ops : signals::Ref[Int], depth : Int, st : Array[(String, DuvVal)]) -> Option[Double] {
+  if depth > DUV_MAX_EXPR_DEPTH {
+    return None
+  }
+  let mut left = duv_eval_unary(toks, pos, ops, depth + 1, st)?
+  while pos.v < toks.length() {
+    match toks[pos.v] {
+      ExprTok::Op(42) => {
+        pos.v = pos.v + 1
+        ops.v = ops.v + 1
+        if ops.v > DUV_MAX_EXPR_OPS { return None }
+        let right = duv_eval_unary(toks, pos, ops, depth + 1, st)?
+        left = left * right
+        if !duv_is_finite(left) { left = 0.0 }
+      }
+      ExprTok::Op(47) => {
+        pos.v = pos.v + 1
+        ops.v = ops.v + 1
+        if ops.v > DUV_MAX_EXPR_OPS { return None }
+        let right = duv_eval_unary(toks, pos, ops, depth + 1, st)?
+        left = if right == 0.0 { 0.0 } else { left / right }
+        if !duv_is_finite(left) { left = 0.0 }
+      }
+      _ => break
+    }
+  }
+  Some(left)
+}
+
+fn duv_eval_unary(toks : Array[ExprTok], pos : signals::Ref[Int], ops : signals::Ref[Int], depth : Int, st : Array[(String, DuvVal)]) -> Option[Double] {
+  if depth > DUV_MAX_EXPR_DEPTH || pos.v >= toks.length() {
+    return None
+  }
+  match toks[pos.v] {
+    ExprTok::Op(45) => {
+      pos.v = pos.v + 1
+      ops.v = ops.v + 1
+      if ops.v > DUV_MAX_EXPR_OPS { return None }
+      let v = duv_eval_unary(toks, pos, ops, depth + 1, st)?
+      Some(-v)
+    }
+    ExprTok::Op(43) => {
+      pos.v = pos.v + 1
+      ops.v = ops.v + 1
+      if ops.v > DUV_MAX_EXPR_OPS { return None }
+      duv_eval_unary(toks, pos, ops, depth + 1, st)
+    }
+    _ => duv_eval_primary(toks, pos, ops, depth + 1, st)
+  }
+}
+
+fn duv_pow10(digits : Int) -> Double {
+  let mut f = 1.0
+  let d = if digits < 0 { 0 } else if digits > 6 { 6 } else { digits }
+  for _ in 0..<d {
+    f = f * 10.0
+  }
+  f
+}
+
+fn duv_eval_primary(toks : Array[ExprTok], pos : signals::Ref[Int], ops : signals::Ref[Int], depth : Int, st : Array[(String, DuvVal)]) -> Option[Double] {
+  if depth > DUV_MAX_EXPR_DEPTH || pos.v >= toks.length() {
+    return None
+  }
+  let tok = toks[pos.v]
+  pos.v = pos.v + 1
+  match tok {
+    ExprTok::Num(v) => Some(v)
+    ExprTok::Op(40) => {
+      let v = duv_eval_add(toks, pos, ops, depth + 1, st)?
+      if pos.v >= toks.length() {
+        return None
+      }
+      match toks[pos.v] {
+        ExprTok::Op(41) => {
+          pos.v = pos.v + 1
+          Some(v)
+        }
+        _ => None
+      }
+    }
+    ExprTok::Ident(name) => {
+      if pos.v < toks.length() {
+        match toks[pos.v] {
+          ExprTok::Op(40) => {
+            pos.v = pos.v + 1
+            ops.v = ops.v + 1
+            if ops.v > DUV_MAX_EXPR_OPS { return None }
+            let args : Array[Double] = []
+            let mut closed = false
+            if pos.v < toks.length() {
+              match toks[pos.v] {
+                ExprTok::Op(41) => {
+                  pos.v = pos.v + 1
+                  closed = true
+                }
+                _ => ()
+              }
+            }
+            if !closed {
+              while true {
+                if args.length() >= 2 { return None }
+                args.push(duv_eval_add(toks, pos, ops, depth + 1, st)?)
+                if pos.v >= toks.length() { return None }
+                match toks[pos.v] {
+                  ExprTok::Op(44) => {
+                    pos.v = pos.v + 1
+                    continue
+                  }
+                  ExprTok::Op(41) => {
+                    pos.v = pos.v + 1
+                    break
+                  }
+                  _ => return None
+                }
+              }
+            }
+            if name == "round" && args.length() == 1 {
+              return Some(args[0].round())
+            }
+            if name == "round" && args.length() == 2 {
+              let f = duv_pow10(args[1].to_int())
+              return Some((args[0] * f).round() / f)
+            }
+            if name == "floor" && args.length() == 1 {
+              return Some(args[0].floor())
+            }
+            if name == "ceil" && args.length() == 1 {
+              return Some(args[0].ceil())
+            }
+            if name == "abs" && args.length() == 1 {
+              return Some(args[0].abs())
+            }
+            if name == "min" && args.length() == 2 {
+              return Some(if args[0] < args[1] { args[0] } else { args[1] })
+            }
+            if name == "max" && args.length() == 2 {
+              return Some(if args[0] > args[1] { args[0] } else { args[1] })
+            }
+            return None
+          }
+          _ => ()
+        }
+      }
+      Some(duv_val_to_num(duv_state_get(st, name)))
+    }
+    _ => None
+  }
+}
+
+///|
+/// Evaluates a bounded arithmetic expression over `st`. Division by zero returns `0.0`.
+pub fn duv_eval_num(expr : String, st : Array[(String, DuvVal)]) -> Option[Double] {
+  let toks = duv_tokenize(expr.trim())?
+  if toks.length() == 0 {
+    return None
+  }
+  let pos = signals::ref_new(0)
+  let ops = signals::ref_new(0)
+  let v = duv_eval_add(toks, pos, ops, 0, st)?
+  if pos.v == toks.length() && duv_is_finite(v) { Some(v) } else { None }
+}
+
+///|
+/// Interpolates `{expr}` placeholders in `tpl` against `st`, supporting `{{` and `}}`.
+pub fn duv_interpolate(tpl : String, st : Array[(String, DuvVal)]) -> String {
+  if tpl.index_of("{") < 0 && tpl.index_of("}") < 0 {
+    return tpl
+  }
+  let sb = StringBuilder::new()
+  let n = tpl.length()
+  let mut i = 0
+  while i < n {
+    let c = tpl.code_unit_at(i).to_int()
+    if c == 123 && i + 1 < n && tpl.code_unit_at(i + 1).to_int() == 123 {
+      sb.write_char('{')
+      i = i + 2
+      continue
+    }
+    if c == 125 && i + 1 < n && tpl.code_unit_at(i + 1).to_int() == 125 {
+      sb.write_char('}')
+      i = i + 2
+      continue
+    }
+    if c == 123 {
+      let mut end = -1
+      for j in (i + 1)..<n {
+        if tpl.code_unit_at(j).to_int() == 125 {
+          end = j
+          break
+        }
+      }
+      if end > i + 1 {
+        let inner = tpl.slice(i + 1, end).to_string().trim()
+        if duv_valid_state_key(inner) {
+          match duv_state_get(st, inner) {
+            Some(v) => {
+              sb.write_string(duv_format_val(Some(v)))
+              i = end + 1
+              continue
+            }
+            None => ()
+          }
+        }
+        match duv_eval_num(inner, st) {
+          Some(num) => {
+            sb.write_string(duv_format_double(num))
+            i = end + 1
+            continue
+          }
+          None => ()
+        }
+      }
+    }
+    sb.write_string(tpl.slice(i, i + 1).to_string())
+    i = i + 1
+  }
+  sb.to_string()
+}
+
+// --- Native Pion/Invar view renderer -----------------------------------------------------------------------------
+
+fn duv_gap(name : Option[String]) -> Double {
+  match name {
+    Some("xs") => comma_tokens::space_xs
+    Some("sm") => comma_tokens::space_sm
+    Some("lg") => comma_tokens::space_lg
+    _ => comma_tokens::space_md
+  }
+}
+
+fn duv_badge_tone(name : Option[String]) -> comma_ui::Tone {
+  match name {
+    Some("brand") => comma_ui::Tone::Brand
+    Some("success") => comma_ui::Tone::Success
+    Some("warning") => comma_ui::Tone::Warning
+    Some("error") => comma_ui::Tone::Error
+    _ => comma_ui::Tone::Gray
+  }
+}
+
+fn duv_tone_ink(name : Option[String], muted : Bool) -> Int64 {
+  let cs = comma_ui::colors()
+  if muted {
+    return cs.text_tertiary
+  }
+  match name {
+    Some("brand") => cs.text_brand_secondary
+    Some("success") => cs.fg_success_primary
+    Some("warning") => cs.fg_warning_primary
+    Some("error") => cs.fg_error_primary
+    _ => cs.text_secondary
+  }
+}
+
+fn duv_num_field(node : json::Json, key : String, fallback : Double) -> Double {
+  match node.get(key) {
+    Some(json::Json::Int(i)) => i.to_double()
+    Some(json::Json::Float(d)) if duv_is_finite(d) => d
+    _ => fallback
+  }
+}
+
+///|
+/// A control's own signal `local` and its value in the widget's state (`bound`, None while the state does not hold
+/// one) kept as one: a change to either shows in the other, and neither writes back what it was just told, so a
+/// control never writes the state as it is made.
+fn duv_two_way[T : Eq](at : view::View, local : signals::Signal[T], bound : () -> Option[T], write : (T) -> Unit) -> Unit {
+  let told = signals::ref_new(signals::untracked(fn() { local.get() }))
+  at.reacts(bound, fn(b : Option[T]) {
+    match b {
+      Some(v) => {
+        if v != signals::untracked(fn() { local.get() }) {
+          told.v = v
+          local.set(v)
+        }
+      }
+      None => ()
+    }
+  })
+  at.reacts(fn() { local.get() }, fn(v : T) {
+    if v != told.v {
+      told.v = v
+      write(v)
+    }
+  })
+}
+
+fn duv_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+// (a 0.5 px rule: `border-black/8 dark:border-white/10`, seen on the card in either theme)
+fn duv_hairline(parent : view::View) -> Unit {
+  parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { duv_ink(if comma_ui::is_dark() { 0.1 } else { 0.08 }) }))
+  })
+}
+
+// --- Materials: a widget, its graphic ink and the one warm accent (DeclarativeUiView.tsx's classes) ----------------
+//
+// A generated card is a widget, as comma.surf draws them: a clean `bg-popup-secondary` face with a generous
+// `rounded-4xl` corner, lifted off the chat's ground by a soft diffuse shadow and an edge barely there (a light along
+// its top in the dark). What it holds breathes on that face: no box inside it; regions part on a hairline (`divider`)
+// and on room. Its graphics are drawn in the ink (`text-primary`), bold and plain, with one warm vermilion accent for
+// what matters now (the latest point, the peak, an overlap, the sun).
+
+// (the widget's face: `bg-popup-secondary`)
+fn duv_card_ground() -> Int64 {
+  comma_ui::colors().bg_popup_secondary
+}
+
+// (ink at a share: the graphic language's lines, tracks and fills, in either theme)
+fn duv_ink(share : Double) -> Int64 {
+  comma_ui::alpha(comma_ui::colors().text_primary, share)
+}
+
+// (the one warm accent: vermilion, the error red warmed by the warning orange, `color-mix(in srgb, fg-error-primary
+// 60%, fg-warning-primary)`)
+fn duv_accent() -> Int64 {
+  let cs = comma_ui::colors()
+  comma_ui::mix(cs.fg_error_primary, 0.6, cs.fg_warning_primary)
+}
+
+///|
+/// A region of a widget in `parent`: a column `gap` apart on the widget's own face, no box of its own. The region.
+fn duv_region(parent : view::View, gap : Double, body : (view::View) -> Unit) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(gap))
+    body(w)
+  })
+}
+
+///|
+/// Figures in `parent` (`tabular-nums`): words whose digits line up and never jump as they change. The node.
+fn duv_figure_node(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, mono~ : Bool = false) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let look = view::WordsLook::{ ..comma_ui::words_in(role, weight=weight), tabular: Some(true) }
+    if mono {
+      // (`font-mono`: a code, an id, a hash)
+      let _ = w.words_runs(view::Live::By(fn() { [text::span(words(), mono=true, color=ink())] }), look~)
+    } else {
+      let _ = w.words(view::Live::By(words), look~).ink(view::Live::By(ink))
+    }
+  })
+}
+
+// (a bar's or span's fill: the ink, bold and plain, or the accent / tone the author names)
+fn duv_tone_fill(tone : Option[String]) -> Int64 {
+  let cs = comma_ui::colors()
+  match tone {
+    Some("brand") => duv_accent()
+    Some("success") => cs.fg_success_primary
+    Some("warning") => cs.fg_warning_primary
+    Some("error") => cs.fg_error_primary
+    _ => duv_ink(if comma_ui::is_dark() { 0.8 } else { 0.86 })
+  }
+}
+
+// (a chart series' ink: the ink first, then the accent, then the ink fainter)
+fn duv_series_ink(si : Int, single : Bool) -> Int64 {
+  if single || si == 0 {
+    comma_ui::colors().text_primary
+  } else if si == 1 {
+    duv_accent()
+  } else if si == 2 {
+    duv_ink(0.4)
+  } else {
+    duv_ink(0.2)
+  }
+}
+
+// (an SVG paint attribute in a colour of ours: `#rrggbb` and its alpha as the paint's own opacity)
+fn duv_svg_paint(attr : String, c : Int64) -> String {
+  let a = (c & 0xFFL).to_double() / 255.0
+  " " + attr + "=\"" + duv_svg_hex(c) + "\" " + attr + "-opacity=\"" + duv_format_double((a * 1000.0).round() / 1000.0) + "\""
+}
+
+///|
+/// A chart's value range: from nought, or, for values that sit close together far above it (the least over 65% of
+/// the most), from a floor 40% of their spread under the least, so a run of 12.0 to 12.8 rises and falls instead of
+/// standing as equal blocks (viewTree.ts `chartDomain`).
+pub fn duv_chart_domain(values : Array[Double]) -> (Double, Double) {
+  if values.length() == 0 {
+    return (0.0, 1.0)
+  }
+  let mut lo = values[0]
+  let mut hi = values[0]
+  for v in values {
+    if v < lo { lo = v }
+    if v > hi { hi = v }
+  }
+  let mut base = if lo < 0.0 { lo } else { 0.0 }
+  if lo > 0.0 && hi > lo && lo / hi > 0.65 {
+    base = lo - (hi - lo) * 0.4
+  }
+  let top = if hi > base { hi } else { base + 1.0 }
+  (duv_sig12(base), duv_sig12(top))
+}
+
+///|
+/// A round step near `raw` (1, 2, 2.5 or 5 times a power of ten): the gap between a chart's grid lines.
+pub fn duv_nice_step(raw : Double) -> Double {
+  if !duv_is_finite(raw) || raw <= 0.0 {
+    return 1.0
+  }
+  let mut p = 1.0
+  let mut turns = 0
+  while raw / p >= 10.0 && turns < 400 {
+    p = p * 10.0
+    turns = turns + 1
+  }
+  while raw / p < 1.0 && turns < 800 {
+    p = p / 10.0
+    turns = turns + 1
+  }
+  let f = raw / p
+  let n = if f <= 1.0 { 1.0 } else if f <= 2.0 { 2.0 } else if f <= 2.5 { 2.5 } else if f <= 5.0 { 5.0 } else { 10.0 }
+  n * p
+}
+
+///|
+/// The grid lines' values in a chart's range `(base, top)`: round steps above the base, about three of them.
+pub fn duv_chart_ticks(base : Double, top : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let step = duv_nice_step((top - base) / 3.0)
+  let mut k = (base / step).ceil()
+  let mut turns = 0
+  while turns < 12 {
+    let v = duv_sig12(k * step)
+    if v > top + step * 0.001 {
+      break
+    }
+    if v > base + step * 0.001 || base == 0.0 && v == 0.0 {
+      out.push(v)
+    }
+    k = k + 1.0
+    turns = turns + 1
+  }
+  out
+}
+
+///|
+/// A smooth line through `pts` (x rising) that never overshoots them, as d3's `curveMonotoneX` draws: an SVG path.
+pub fn duv_monotone_path(pts : Array[(Double, Double)]) -> String {
+  let n = pts.length()
+  let f = fn(d : Double) { duv_format_double((d * 100.0).round() / 100.0) }
+  if n == 0 {
+    return ""
+  }
+  let b = StringBuilder::new()
+  b.write_string("M" + f(pts[0].0) + " " + f(pts[0].1))
+  if n == 1 {
+    return b.to_string()
+  }
+  if n == 2 {
+    b.write_string(" L" + f(pts[1].0) + " " + f(pts[1].1))
+    return b.to_string()
+  }
+  let d : Array[Double] = []
+  for i in 0..<(n - 1) {
+    let dx = pts[i + 1].0 - pts[i].0
+    d.push(if dx == 0.0 { 0.0 } else { (pts[i + 1].1 - pts[i].1) / dx })
+  }
+  let m : Array[Double] = []
+  m.push(d[0])
+  for i in 1..<(n - 1) {
+    m.push(if d[i - 1] * d[i] <= 0.0 { 0.0 } else { (d[i - 1] + d[i]) / 2.0 })
+  }
+  m.push(d[n - 2])
+  for i in 0..<(n - 1) {
+    if d[i] == 0.0 {
+      m[i] = 0.0
+      m[i + 1] = 0.0
+    } else {
+      let a = m[i] / d[i]
+      let c = m[i + 1] / d[i]
+      let s = a * a + c * c
+      if s > 9.0 {
+        let t = 3.0 / s.sqrt()
+        m[i] = t * a * d[i]
+        m[i + 1] = t * c * d[i]
+      }
+    }
+  }
+  for i in 0..<(n - 1) {
+    let h = (pts[i + 1].0 - pts[i].0) / 3.0
+    b.write_string(" C" + f(pts[i].0 + h) + " " + f(pts[i].1 + m[i] * h) + " " + f(pts[i + 1].0 - h) + " " + f(pts[i + 1].1 - m[i + 1] * h) + " " + f(pts[i + 1].0) + " " + f(pts[i + 1].1))
+  }
+  b.to_string()
+}
+
+// (a table cell that is a figure: a number, or text such as `42`, `$1,200`, `-3.5%`, `18 min`)
+fn duv_is_figure(v : Option[json::Json]) -> Bool {
+  match v {
+    Some(json::Json::Int(_)) | Some(json::Json::Float(_)) => true
+    Some(json::Json::Str(s)) => {
+      let t = s.trim()
+      let mut i = 0
+      while i < t.length() && "+-−$€£¥".contains(t.slice(i, i + 1).to_string()) {
+        i = i + 1
+      }
+      i < t.length() && t.code_unit_at(i).to_int() >= 48 && t.code_unit_at(i).to_int() <= 57
+    }
+    _ => false
+  }
+}
+
+// (a colour as SVG's `#rrggbb`, its alpha as an opacity: mermaid.pion svg_hex)
+fn duv_svg_hex(c : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  sb.write_string("#")
+  for shift in [28, 24, 20, 16, 12, 8] {
+    let d = ((c >> shift) & 15L).to_int()
+    sb.write_string(digits.slice(d, d + 1))
+  }
+  sb.to_string()
+}
+
+fn duv_svg_box(raw : String) -> Option[(Double, Double, Double, Double)] {
+  let parts : Array[Double] = []
+  for p in raw.trim().split(" ") {
+    let t = p.to_string().trim()
+    if t != "" {
+      match json::parse(t) {
+        Ok(json::Json::Int(i)) => parts.push(i.to_double())
+        Ok(json::Json::Float(d)) if duv_is_finite(d) => parts.push(d)
+        _ => return None
+      }
+    }
+  }
+  if parts.length() != 4 || parts[2] <= 0.0 || parts[3] <= 0.0 || parts[2] > 4096.0 || parts[3] > 4096.0 {
+    return None
+  }
+  Some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+// (only path commands, numbers and separators: what ui.create lets a `d` or `points` hold)
+fn duv_svg_geometry_ok(v : String, path : Bool) -> Bool {
+  if v.length() == 0 || v.length() > 2000 {
+    return false
+  }
+  let allowed = if path { "MmLlHhVvCcSsQqTtAaZz0123456789eE+-., \n\t" } else { "0123456789eE+-., \n\t" }
+  for i in 0..<v.length() {
+    if !allowed.contains(v.slice(i, i + 1).to_string()) {
+      return false
+    }
+  }
+  true
+}
+
+fn duv_xml_escape(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let ch = s.slice(i, i + 1).to_string()
+    sb.write_string(if ch == "&" { "&amp;" } else if ch == "<" { "&lt;" } else if ch == ">" { "&gt;" } else if ch == "\"" { "&quot;" } else { ch })
+  }
+  sb.to_string()
+}
+
+///|
+/// An `svg` node's shapes as an SVG document in this theme's inks: geometry and the paint ui.create allows, no
+/// colour, URL, style or script of the author's. Its text shapes only `with_text` (the renderer lays them as words).
+pub fn duv_svg_doc(node : json::Json, with_text~ : Bool = false) -> String {
+  let cs = comma_ui::colors()
+  let (x0, y0, vw, vh) = duv_svg_box(node.get_str("viewBox").unwrap_or("")).unwrap_or((0.0, 0.0, 1.0, 1.0))
+  let f = duv_format_double
+  let b = StringBuilder::new()
+  b.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"\{f(x0)} \{f(y0)} \{f(vw)} \{f(vh)}\">")
+  let shapes = match node.get("shapes") {
+    Some(json::Json::Array(xs)) => xs
+    _ => []
+  }
+  for i, sh in shapes {
+    if i >= 64 {
+      break
+    }
+    let kind = sh.get_str("type").unwrap_or("")
+    // (a drawing's inks: the ink a little softened, the quiet one, the accent, the tones)
+    let ink = match sh.get_str("tone") {
+      Some("muted") => duv_ink(0.4)
+      Some("brand") => duv_accent()
+      Some("success") => cs.fg_success_primary
+      Some("warning") => cs.fg_warning_primary
+      Some("error") => cs.fg_error_primary
+      _ => duv_ink(0.86)
+    }
+    let solid = sh.get_bool("fill").unwrap_or(false) || kind == "text"
+    let paint = StringBuilder::new()
+    if solid { paint.write_string(duv_svg_paint("fill", ink)) } else { paint.write_string(" fill=\"none\"") }
+    if !solid {
+      let sw = duv_clamp(duv_num_field(sh, "strokeWidth", 1.5), 0.0, 12.0)
+      paint.write_string(duv_svg_paint("stroke", ink) + " stroke-width=\"" + f(sw) + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+      if sh.get_bool("dash").unwrap_or(false) {
+        paint.write_string(" stroke-dasharray=\"4 3\"")
+      }
+    }
+    match sh.get("opacity") {
+      Some(_) => paint.write_string(" opacity=\"" + f(duv_clamp(duv_num_field(sh, "opacity", 1.0), 0.0, 1.0)) + "\"")
+      None => ()
+    }
+    let num = fn(k : String) -> String { f(duv_num_field(sh, k, 0.0)) }
+    if kind == "path" {
+      let d = sh.get_str("d").unwrap_or("")
+      if duv_svg_geometry_ok(d, true) {
+        b.write_string("<path d=\"" + d + "\"" + paint.to_string() + "/>")
+      }
+    } else if kind == "circle" {
+      b.write_string("<circle cx=\"" + num("cx") + "\" cy=\"" + num("cy") + "\" r=\"" + num("r") + "\"" + paint.to_string() + "/>")
+    } else if kind == "line" {
+      b.write_string("<line x1=\"" + num("x1") + "\" y1=\"" + num("y1") + "\" x2=\"" + num("x2") + "\" y2=\"" + num("y2") + "\"" + paint.to_string() + "/>")
+    } else if kind == "rect" {
+      b.write_string("<rect x=\"" + num("x") + "\" y=\"" + num("y") + "\" width=\"" + num("width") + "\" height=\"" + num("height") + "\" rx=\"" + num("rx") + "\"" + paint.to_string() + "/>")
+    } else if kind == "polyline" || kind == "polygon" {
+      let pts = sh.get_str("points").unwrap_or("")
+      if duv_svg_geometry_ok(pts, false) {
+        b.write_string("<" + kind + " points=\"" + pts + "\"" + paint.to_string() + "/>")
+      }
+    } else if kind == "text" && with_text {
+      let anchor = match sh.get_str("anchor") {
+        Some("middle") => "middle"
+        Some("end") => "end"
+        _ => "start"
+      }
+      let size = duv_clamp(duv_num_field(sh, "size", 10.0), 6.0, 48.0)
+      b.write_string("<text x=\"" + num("x") + "\" y=\"" + num("y") + "\" text-anchor=\"" + anchor + "\" font-size=\"" + f(size) + "\" font-family=\"Inter, sans-serif\"" + paint.to_string() + ">" + duv_xml_escape(sh.get_str("text").unwrap_or("")) + "</text>")
+    }
+  }
+  b.write_string("</svg>")
+  b.to_string()
+}
+
+///|
+/// A chart in a well: its title and unit, then a plot drawn at the width it is given (DeclarativeUiView.tsx
+/// DeclarativeChart). A line is a smooth curve over a soft wash with its points, the last one ringed and its figure
+/// over it; bars are slim, rounded on top, quiet but for the peak in the accent. Three faint dashed grid lines with
+/// their values, the range from `duv_chart_domain`.
+fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signal[Array[(String, DuvVal)]]) -> Unit {
+  let labels : Array[String] = []
+  match node.get("labels") {
+    Some(json::Json::Array(xs)) => { for x in xs { labels.push(match x { json::Json::Str(t) => t; _ => duv_format_json_scalar(Some(x)) }) } }
+    _ => ()
+  }
+  let series_arr : Array[(String, Array[Double])] = []
+  match node.get("series") {
+    Some(json::Json::Array(ss)) => {
+      for s in ss {
+        let vals : Array[Double] = []
+        match s.get("values") {
+          Some(json::Json::Array(vs)) => { for v in vs { vals.push(duv_json_to_num(Some(v))) } }
+          _ => ()
+        }
+        series_arr.push((s.get_str("name").unwrap_or(""), vals))
+      }
+    }
+    _ =>
+      match node.get("values") {
+        Some(json::Json::Array(vs)) => {
+          let vals : Array[Double] = []
+          for v in vs { vals.push(duv_json_to_num(Some(v))) }
+          series_arr.push(("", vals))
+        }
+        _ => ()
+      }
+  }
+  let n = labels.length()
+  if n == 0 || series_arr.length() == 0 {
+    return
+  }
+  let all : Array[Double] = []
+  for s in series_arr {
+    for i, v in s.1 {
+      if i < n { all.push(v) }
+    }
+  }
+  let (base, top) = duv_chart_domain(all)
+  let ticks = duv_chart_ticks(base, top)
+  let single = series_arr.length() == 1
+  let first_vals = series_arr[0].1
+  let mut peak = -1
+  for i, v in first_vals {
+    if i < n && (peak < 0 || v > first_vals[peak]) { peak = i }
+  }
+  let last = if first_vals.length() < n { first_vals.length() - 1 } else { n - 1 }
+  let title = node.get_str("title")
+  let unit = node.get_str("unit").unwrap_or("")
+  let is_line = node.get_str("chart") == Some("line")
+  // (`h-36` of plot; a `text-micro` figure's room over the highest point; the labels' band under it)
+  let plot_h = comma_ui::tw(36.0)
+  let head_room = comma_tokens::type_mini.line + comma_tokens::space_xs
+  let band = comma_tokens::space_sm + comma_tokens::type_micro.line
+  let mut widest = 1
+  for t in ticks {
+    let k = duv_format_double(t).length()
+    if k > widest { widest = k }
+  }
+  // (the values' gutter: as wide as the widest of them at `text-micro` (0.62 em a digit), a `gap-sm` after)
+  let gutter = (widest.to_double() * comma_tokens::type_micro.size * 0.62).ceil() + comma_tokens::space_sm
+  let at_y = fn(v : Double) -> Double { plot_h - (v - base) / (top - base) * (plot_h - head_room) }
+  let _ = duv_region(parent, comma_tokens::space_lg, fn(fig : view::View) -> Unit {
+    if title is Some(_) || unit != "" {
+      fig.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = words_node(head, fn() { match title { Some(t) => duv_interpolate(t, state.get()); None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        if unit != "" {
+          let _ = words_node(head, fn() { unit }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        }
+      })
+    }
+    fig.box(fn(holder : view::View) -> Unit {
+      let _ = holder.min_width(view::Live::Is(Some(0.0)))
+      let _ = holder.by_room(fn(r : view::View, room : view::Room) {
+        let w = room.width()
+        if w <= gutter + comma_tokens::space_xl {
+          return
+        }
+        let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h + band)))
+        let x0 = gutter
+        // (a line keeps its last point's ring inside; bars fill to the edge)
+        let x1 = if is_line { w - comma_tokens::space_md } else { w }
+        let slot = (x1 - x0) / n.to_double()
+        let at_x = fn(i : Int) -> Double {
+          if is_line {
+            if n == 1 { (x0 + x1) / 2.0 } else { x0 + i.to_double() / (n - 1).to_double() * (x1 - x0) }
+          } else {
+            x0 + slot * (i.to_double() + 0.5)
+          }
+        }
+        let groups = series_arr.length().to_double()
+        // (a bar a full pill, `w-7` at most, over half its slot; a group's bars `gap-xxs`)
+        let bar_w = duv_clamp(slot * 0.56 / groups, comma_tokens::space_sm, comma_ui::tw(7.0))
+        let doc = fn() -> String {
+          let cs = comma_ui::colors()
+          let face = duv_card_ground()
+          let accent = duv_accent()
+          let ink_c = cs.text_primary
+          let f = fn(d : Double) { duv_format_double((d * 100.0).round() / 100.0) }
+          let b = StringBuilder::new()
+          b.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 " + f(w) + " " + f(plot_h) + "\" fill=\"none\">")
+          b.write_string("<defs><linearGradient id=\"wash\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"" + duv_svg_hex(ink_c) + "\" stop-opacity=\"" + (if comma_ui::is_dark() { "0.14" } else { "0.09" }) + "\"/><stop offset=\"1\" stop-color=\"" + duv_svg_hex(ink_c) + "\" stop-opacity=\"0\"/></linearGradient></defs>")
+          // (the grid: faint dashes at the round values, the floor a quiet solid line)
+          for t in ticks {
+            let y = (at_y(t)).round() + 0.25
+            if t > base {
+              b.write_string("<line x1=\"" + f(x0) + "\" y1=\"" + f(y) + "\" x2=\"" + f(w) + "\" y2=\"" + f(y) + "\"" + duv_svg_paint("stroke", duv_ink(0.1)) + " stroke-width=\"0.75\" stroke-dasharray=\"2 3\"/>")
+            }
+          }
+          b.write_string("<line x1=\"" + f(x0) + "\" y1=\"" + f(plot_h - 0.5) + "\" x2=\"" + f(w) + "\" y2=\"" + f(plot_h - 0.5) + "\"" + duv_svg_paint("stroke", duv_ink(0.1)) + " stroke-width=\"1\"/>")
+          if is_line {
+            for si in 0..<series_arr.length() {
+              let si_ = series_arr.length() - 1 - si
+              let vals = series_arr[si_].1
+              let pts : Array[(Double, Double)] = []
+              for i, v in vals {
+                if i < n { pts.push((at_x(i), at_y(v))) }
+              }
+              if pts.length() > 0 {
+                let line = duv_monotone_path(pts)
+                let ink = duv_series_ink(si_, single)
+                if si_ == 0 && pts.length() > 1 {
+                  b.write_string("<path d=\"" + line + " L" + f(pts[pts.length() - 1].0) + " " + f(plot_h) + " L" + f(pts[0].0) + " " + f(plot_h) + " Z\" fill=\"url(#wash)\"/>")
+                }
+                b.write_string("<path d=\"" + line + "\"" + duv_svg_paint("stroke", ink) + " stroke-width=\"" + (if si_ == 0 { "2.5" } else { "1.5" }) + "\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+                // (only the latest point is marked: a vermilion dot ringed in the face, a soft halo round it)
+                if si_ == 0 && last >= 0 && last < pts.length() {
+                  let p = pts[last]
+                  b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"9\"" + duv_svg_paint("fill", comma_ui::alpha(accent, 0.18)) + "/>")
+                  b.write_string("<circle cx=\"" + f(p.0) + "\" cy=\"" + f(p.1) + "\" r=\"4.5\"" + duv_svg_paint("fill", accent) + duv_svg_paint("stroke", face) + " stroke-width=\"2\"/>")
+                }
+              }
+            }
+          } else {
+            let gap = comma_tokens::space_xxs
+            let group_w = bar_w * groups + gap * (groups - 1.0)
+            for i in 0..<n {
+              for si, s in series_arr {
+                let v = if i < s.1.length() { s.1[i] } else { base }
+                let y = at_y(if v < base { base } else { v })
+                let h = plot_h - y
+                // (a full pill at least as tall as it is wide; the peak solid in the ink, the rest drawn as outlines)
+                let hh = if h < bar_w { bar_w } else { h }
+                let x = at_x(i) - group_w / 2.0 + si.to_double() * (bar_w + gap)
+                let rr = bar_w / 2.0
+                let solid = !single || i == peak
+                let paint = if solid { duv_svg_paint("fill", if single { ink_c } else { duv_series_ink(si, false) }) } else { " fill=\"none\"" + duv_svg_paint("stroke", duv_ink(if comma_ui::is_dark() { 0.3 } else { 0.22 })) + " stroke-width=\"1.25\"" }
+                let inset = if solid { 0.0 } else { 0.625 }
+                b.write_string("<rect x=\"" + f(x + inset) + "\" y=\"" + f(plot_h - hh + inset) + "\" width=\"" + f(bar_w - inset * 2.0) + "\" height=\"" + f(hh - inset * 2.0) + "\" rx=\"" + f(rr - inset) + "\"" + paint + "/>")
+              }
+            }
+          }
+          b.write_string("</svg>")
+          b.to_string()
+        }
+        r.box(fn(pv : view::View) -> Unit {
+          let _ = pv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h)))
+          let _ = ui_svg::svg_node(pv, view::Live::By(doc), width=w, height=plot_h, fit=ui_svg::SvgFit::Fill)
+        })
+        // (words laid over the plot where its geometry puts them: a box `w-16` about its anchor)
+        let lab_w = comma_ui::tw(16.0)
+        let place = fn(left : Double, top_ : Double, width : Double, along : view::Along, words : String, ink : () -> Int64, role : comma_tokens::TypeRole, weight : Int) {
+          r.box(fn(lv : view::View) -> Unit {
+            let _ = lv.over(view::Live::Is(true), edges=(Some(left), Some(top_), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(width))).lines_up(view::Live::Is(Some(along)))
+            let _ = duv_figure_node(lv, fn() { words }, role, ink, weight~)
+          })
+        }
+        let quiet = fn() { comma_ui::colors().text_quaternary }
+        // (a label's box centred on its point, kept inside the plot: flush right at the right edge)
+        let clamp_lab = fn(cx : Double) -> (Double, view::Along) {
+          let left = cx - lab_w / 2.0
+          if left + lab_w > w { (w - lab_w, view::Along::End) } else if left < 0.0 { (0.0, view::Along::Middle) } else { (left, view::Along::Middle) }
+        }
+        for t in ticks {
+          let y = at_y(t) - comma_tokens::type_micro.line / 2.0
+          place(0.0, y, gutter - comma_tokens::space_sm, view::Along::End, duv_format_double(t), quiet, comma_tokens::type_micro, comma_tokens::weight_regular)
+        }
+        // (the labels under the plot: as many as fit `w-12` apart, counted back from the last)
+        let fit = ((x1 - x0) / comma_ui::tw(12.0)).floor().to_int()
+        let stride = if fit <= 0 { n } else { (n + fit - 1) / fit }
+        for i in 0..<n {
+          let shown = if is_line { (n - 1 - i) % (if stride < 1 { 1 } else { stride }) == 0 } else { n <= fit || i % (if stride < 1 { 1 } else { stride }) == 0 || i == peak }
+          if shown {
+            let cx = at_x(i)
+            let hot = (is_line && i == last) || (!is_line && single && i == peak)
+            let (left, along) = clamp_lab(cx)
+            place(left, plot_h + comma_tokens::space_sm, lab_w, along, labels[i], fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, comma_tokens::type_micro, if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular })
+          }
+        }
+        // (the figure over the point that matters: a line's last, the bars' peak)
+        let mark = if is_line { last } else if single { peak } else { -1 }
+        if mark >= 0 && mark < first_vals.length() {
+          let v = first_vals[mark]
+          let cx = at_x(mark)
+          let y = at_y(v) - comma_tokens::type_mini.line - (if is_line { comma_tokens::space_sm } else { comma_tokens::space_xxs })
+          let (left, along) = clamp_lab(cx)
+          place(left, y, lab_w, along, duv_format_double(v), fn() { comma_ui::colors().text_primary }, comma_tokens::type_mini, comma_tokens::weight_semibold)
+        }
+      })
+    })
+    if series_arr.length() > 1 {
+      fig.box(fn(leg : view::View) -> Unit {
+        let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
+        for s_idx in 0..<series_arr.length() {
+          let sname = series_arr[s_idx].0
+          let si = s_idx
+          leg.box(fn(item : view::View) -> Unit {
+            let _ = item.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            item.box(fn(dot : view::View) -> Unit {
+              let _ = dot.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_series_ink(si, false) }))
+            })
+            let _ = words_node(item, fn() { sname }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          })
+        }
+      })
+    }
+  })
+}
+
+///|
+/// A widget's button in `parent`, a full pill `h-8 px-lg rounded-full text-sm font-medium` (DeclarativeUiView.tsx
+/// PillButton): `primary` solid in the ink with the face's words, `ghost` words alone, any other a clean outline on the
+/// face. Lit a step under the hand. The button.
+fn duv_pill_button(parent : view::View, words : () -> String, variant : String, press : () -> Unit) -> view::View {
+  comma_ui::plain_button_node(parent, words, press, fn(b : view::View) -> Unit {
+    let _ = b.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() { Some(if duv_finger() { comma_ui::tw(11.0) } else { comma_ui::tw(8.0) }) })).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    let lit = fn() { comma_ui::lit(b, fn() { true }) }
+    comma_ui::face(
+      b,
+      fn() { comma_tokens::radius_full },
+      fn() {
+        let cs = comma_ui::colors()
+        if variant == "primary" {
+          if lit() { comma_ui::mix(cs.text_primary, 0.86, duv_card_ground()) } else { cs.text_primary }
+        } else if lit() {
+          duv_ink(0.05)
+        } else {
+          0L
+        }
+      },
+      edge=fn() { if variant == "primary" || variant == "ghost" { (0.0, 0L) } else { (comma_tokens::border_width_default, duv_ink(if comma_ui::is_dark() { 0.18 } else { 0.12 })) } },
+    )
+    let _ = words_node(b, words, comma_tokens::type_small, fn() { if variant == "primary" { duv_card_ground() } else { comma_ui::colors().text_primary } }, weight=comma_tokens::weight_medium)
+  }, hover_ground=false, radius=fn() { comma_tokens::radius_full })
+}
+
+// (a metric in a grid of three or more columns, marked to draw its figure at `text-title-2` (DeclarativeUiView.tsx
+// `DenseMetrics`): a copy of the node with `__dense`, any other node as it is)
+fn duv_dense(node : json::Json) -> json::Json {
+  if node.get_str("type") != Some("metric") {
+    return node
+  }
+  match node.as_obj() {
+    Some(o) => {
+      let pairs : Array[(String, json::Json)] = []
+      for e in o.entries() {
+        pairs.push(e)
+      }
+      pairs.push(("__dense", json::Json::Bool(true)))
+      json::Json::obj(pairs)
+    }
+    None => node
+  }
+}
+
+// (labels `{expr}` templates read in `st`)
+fn duv_labels(templates : Array[String], st : Array[(String, DuvVal)]) -> Array[String] {
+  let out : Array[String] = []
+  for t in templates {
+    out.push(duv_interpolate(t, st))
+  }
+  out
+}
+
+
+// (a surface's `observedAt` as the viewer reads it on this machine's clock, as `formatObservedAt` (month and day, the
+// time of day); "" for none or no ISO time)
+fn duv_observed_at(iso : Option[String]) -> String {
+  match iso {
+    Some(t) => {
+      let ms = comma_app_state::iso_ms(t)
+      if ms <= 0L {
+        return ""
+      }
+      let zh = locale() == comma_i18n::Locale::ZhCn
+      comma_app_state::task_short_date(ms, zh) + " " + comma_app_state::clock_time(ms, zh)
+    }
+    None => ""
+  }
+}
+
+
+// (whether a finger points: a control then takes at least 44 (`tw(11)`, the least touch target) a side)
+fn duv_finger() -> Bool {
+  ui::pointing() is ui::Pointing::Finger
+}
+
+fn duv_render_node(
+  parent : view::View,
+  node : json::Json,
+  state : signals::Signal[Array[(String, DuvVal)]],
+  commit : (Array[(String, DuvVal)]) -> Unit,
+  propose : (String) -> Unit,
+  open_link : (String) -> Unit,
+  depth : Int,
+) -> Unit {
+  if depth > DUV_MAX_DEPTH {
+    return
+  }
+  let when_opt = node.get_str("when")
+  match when_opt {
+    Some(_) => {
+      parent.switch_by(fn() { duv_eval_when(when_opt, state.get()) }, fn(slot : view::View, shown : Bool) -> Unit {
+        if shown {
+          duv_render_typed(slot, node, state, commit, propose, open_link, depth)
+        }
+      })
+    }
+    None => duv_render_typed(parent, node, state, commit, propose, open_link, depth)
+  }
+}
+
+fn duv_render_typed(
+  parent : view::View,
+  node : json::Json,
+  state : signals::Signal[Array[(String, DuvVal)]],
+  commit : (Array[(String, DuvVal)]) -> Unit,
+  propose : (String) -> Unit,
+  open_link : (String) -> Unit,
+  depth : Int,
+) -> Unit {
+  let kind = node.get_str("type").unwrap_or("")
+  if kind == "stack" {
+    parent.box(fn(v : view::View) -> Unit {
+      let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(duv_gap(node.get_str("gap"))))
+      match node.get_str("align") {
+        Some("start") => { let _ = v.lines_up(view::Live::Is(Some(view::Along::Start))) }
+        Some("center") => { let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))) }
+        Some("end") => { let _ = v.lines_up(view::Live::Is(Some(view::Along::End))) }
+        _ => ()
+      }
+      match node.get("children") {
+        Some(json::Json::Array(xs)) => { for c in xs { duv_render_node(v, c, state, commit, propose, open_link, depth + 1) } }
+        _ => ()
+      }
+    })
+    return
+  }
+  if kind == "row" {
+    parent.box(fn(v : view::View) -> Unit {
+      let _ = v.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(duv_gap(node.get_str("gap"))))
+      let align = match node.get_str("align") {
+        Some("start") => view::Along::Start
+        Some("end") => view::Along::End
+        _ => view::Along::Middle
+      }
+      let _ = v.lines_up(view::Live::Is(Some(align)))
+      // (`flex-wrap` unless `wrap: false`: a row of buttons goes on in another line on a narrow screen)
+      if node.get_bool("wrap") != Some(false) {
+        let _ = v.wraps(view::Live::Is(Some(duv_gap(node.get_str("gap")))))
+      }
+      match node.get_str("justify") {
+        Some("between") => { let _ = v.lies_along(view::Live::Is(view::Lies::Between)) }
+        Some("end") => { let _ = v.lies_along(view::Live::Is(view::Lies::End)) }
+        _ => ()
+      }
+      match node.get("children") {
+        Some(json::Json::Array(xs)) => { for c in xs { duv_render_node(v, c, state, commit, propose, open_link, depth + 1) } }
+        _ => ()
+      }
+    })
+    return
+  }
+  if kind == "grid" {
+    let cols = match node.get_i64("cols") {
+      Some(c) if c >= 1L && c <= 4L => c.to_int()
+      _ => 2
+    }
+    let gap = match node.get_str("gap") {
+      Some(_) => duv_gap(node.get_str("gap"))
+      None => comma_tokens::space_lg
+    }
+    let col_gap = if gap < comma_tokens::space_xl { comma_tokens::space_xl } else { gap }
+    let children = match node.get("children") {
+      Some(json::Json::Array(xs)) => xs
+      _ => []
+    }
+    parent.box(fn(v : view::View) -> Unit {
+      let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(gap))
+      let mut i = 0
+      while i < children.length() {
+        let start = i
+        let end = if start + cols < children.length() { start + cols } else { children.length() }
+        v.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(col_gap))
+          for j in start..<end {
+            let child = if cols >= 3 { duv_dense(children[j]) } else { children[j] }
+            r.box(fn(cell : view::View) -> Unit {
+              let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              duv_render_node(cell, child, state, commit, propose, open_link, depth + 1)
+            })
+          }
+        })
+        i = end
+      }
+    })
+    return
+  }
+  if kind == "surface" {
+    parent.box(fn(s : view::View) -> Unit {
+      // (DeclarativeUiView.tsx surface, a widget: `rounded-4xl bg-popup-secondary p-2xl shadow-lg`, an edge barely
+      // there (`border-black/5`), a 0.5 px light along its top in the dark; its head `gap-xxs`, its body `gap-xl`, its
+      // foot quiet)
+      let _ = s.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
+      comma_ui::face(
+        s,
+        fn() { comma_tokens::radius_4xl },
+        duv_card_ground,
+        edge=fn() { (comma_tokens::border_width_0_5, duv_ink(if comma_ui::is_dark() { 0.08 } else { 0.05 })) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+        insets=fn() { if comma_ui::is_dark() { [paint::inset_shadow(color=duv_ink(0.06), dy=comma_tokens::border_width_0_5)] } else { [] } },
+      )
+      let title = node.get_str("title")
+      let subtitle = node.get_str("subtitle")
+      let meta = node.get_str("meta")
+      let badge = node.get_str("badge")
+      let tone = node.get_str("tone")
+      if title is Some(_) || subtitle is Some(_) || meta is Some(_) || badge is Some(_) {
+        s.box(fn(head : view::View) -> Unit {
+          let _ = head.row(view::Live::Is(true)).lines_up_first_line(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md))
+          head.box(fn(left : view::View) -> Unit {
+            let _ = left.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+            match title {
+              // (`text-title-3 font-semibold tracking-tight`)
+              Some(t) => { let _ = words_node(left, fn() { duv_interpolate(t, state.get()) }, comma_tokens::type_title3, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, wrap=true) }
+              None => ()
+            }
+            match subtitle {
+              Some(sub) => { let _ = words_node(left, fn() { duv_interpolate(sub, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }
+              None => ()
+            }
+          })
+          if meta is Some(_) || badge is Some(_) {
+            head.box(fn(right : view::View) -> Unit {
+              let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+              match meta {
+                Some(mt) => { let _ = words_node(right, fn() { duv_interpolate(mt, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }) }
+                None => ()
+              }
+              match badge {
+                Some(b) => { let _ = comma_ui::badge_node(right, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
+                None => ()
+              }
+            })
+          }
+        })
+      }
+      match node.get("children") {
+        Some(json::Json::Array(xs)) => {
+          let _ = s.box(fn(body : view::View) -> Unit {
+            let _ = body.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xl))
+            for c in xs {
+              duv_render_node(body, c, state, commit, propose, open_link, depth + 1)
+            }
+          })
+        }
+        _ => ()
+      }
+      // (the foot: its source, and when it was seen in the viewer's time, `formatObservedAt`)
+      let source = node.get_str("source")
+      let seen = duv_observed_at(node.get_str("observedAt"))
+      if source is Some(_) || seen != "" {
+        s.box(fn(foot : view::View) -> Unit {
+          let _ = foot.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+          let quiet = fn() { comma_ui::colors().text_quaternary }
+          match source {
+            Some(src) => { let _ = words_node(foot, fn() { duv_interpolate(src, state.get()) }, comma_tokens::type_mini, quiet, wrap=true) }
+            None => { let _ = foot.box(fn(_g : view::View) -> Unit { () }) }
+          }
+          if seen != "" {
+            let _ = duv_figure_node(foot, fn() { seen }, comma_tokens::type_mini, quiet)
+          }
+        })
+      }
+    })
+    return
+  }
+  if kind == "divider" {
+    duv_hairline(parent)
+    return
+  }
+  if kind == "text" {
+    let raw = node.get_str("text").unwrap_or("")
+    let role = match node.get_str("role") {
+      Some("title") => comma_tokens::type_regular
+      Some("heading") => comma_tokens::type_small
+      Some("caption") | Some("mono") => comma_tokens::type_mini
+      _ => comma_tokens::type_small
+    }
+    let muted = node.get_bool("muted").unwrap_or(false)
+    let tone = node.get_str("tone")
+    let is_primary = node.get_str("role") == Some("title") || node.get_str("role") == Some("heading") || node.get_bool("bold").unwrap_or(false)
+    let wt = if is_primary { comma_tokens::weight_semibold } else { comma_tokens::weight_regular }
+    let _ = words_node(
+      parent,
+      fn() { duv_interpolate(raw, state.get()) },
+      role,
+      fn() { if tone is Some(_) || muted { duv_tone_ink(tone, muted) } else if is_primary { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } },
+      weight=wt,
+      wrap=true,
+    )
+    return
+  }
+  if kind == "metric" {
+    // (DeclarativeUiView.tsx metric: no box of its own; the label quiet, the figure the widget's hero at
+    // `text-display-sm font-semibold tracking-tight tabular-nums` (`text-title-2` in a grid of three or more), its unit on
+    // its baseline, a change as a low-chroma pill)
+    let label = node.get_str("label").unwrap_or("")
+    let unit = node.get_str("unit").unwrap_or("")
+    let caption = node.get_str("caption")
+    let val_json = node.get("value")
+    let delta = node.get("delta")
+    // (a grid of three or more marks its metrics dense: `duv_dense`)
+    let hero = !node.get_bool("__dense").unwrap_or(false)
+    parent.box(fn(m : view::View) -> Unit {
+      let _ = m.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(m, fn() { duv_interpolate(label, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+      m.box(fn(val_row : view::View) -> Unit {
+        let _ = val_row.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        let _ = duv_figure_node(
+          val_row,
+          fn() {
+            match val_json {
+              Some(json::Json::Str(s)) => duv_interpolate(s, state.get())
+              _ => duv_format_json_scalar(val_json)
+            }
+          },
+          if hero { comma_tokens::TypeRole::{ ..comma_tokens::type_scale_display_sm, tracking: comma_tokens::type_title2.tracking } } else { comma_tokens::type_title2 },
+          fn() { comma_ui::colors().text_primary },
+          weight=comma_tokens::weight_semibold,
+        )
+        if unit != "" {
+          let _ = words_node(val_row, fn() { duv_interpolate(unit, state.get()) }, if hero { comma_tokens::type_regular } else { comma_tokens::type_small }, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+        }
+      })
+      let delta_words = match delta {
+        Some(dj) => dj.get_str("value")
+        None => None
+      }
+      if delta_words is Some(_) || caption is Some(_) {
+        m.box(fn(foot : view::View) -> Unit {
+          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+          match (delta, delta_words) {
+            (Some(dj), Some(dv)) => {
+              let dir = dj.get_str("direction").unwrap_or("up")
+              let good = dj.get_bool("good").unwrap_or(dir != "down")
+              let prefix = if dir == "down" { "↓ " } else if dir == "up" { "↑ " } else { "" }
+              let ink = fn() {
+                let cs = comma_ui::colors()
+                if dir == "flat" { cs.text_tertiary } else if good { cs.text_success_primary } else { cs.text_error_primary }
+              }
+              // (`rounded-full px-sm py-xxs bg-[color-mix(…_10%)]`)
+              let _ = foot.box(fn(pill : view::View) -> Unit {
+                let _ = pill.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::alpha(ink(), 0.1) }))
+                let _ = duv_figure_node(pill, fn() { prefix + duv_interpolate(dv, state.get()) }, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium)
+              })
+            }
+            _ => ()
+          }
+          match caption {
+            Some(cap) => { let _ = words_node(foot, fn() { duv_interpolate(cap, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true) }
+            None => ()
+          }
+        })
+      }
+    })
+    return
+  }
+  if kind == "badge" {
+    let label = node.get_str("label").unwrap_or("")
+    parent.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true))
+      let _ = comma_ui::badge_node(b, fn() { duv_interpolate(label, state.get()) }, tone=duv_badge_tone(node.get_str("tone")))
+    })
+    return
+  }
+  if kind == "progress" {
+    // (a hairline track `h-1 bg-quaternary`, its share in ink: a tone colours it only when the author asks)
+    let label = node.get_str("label")
+    let value_text = node.get_str("valueText")
+    let tone = node.get_str("tone")
+    let max_v = {
+      let m = duv_num_field(node, "max", 100.0)
+      if m > 0.0 { m } else { 100.0 }
+    }
+    let val_json = node.get("value")
+    let calc_pct = fn() -> Int {
+      let raw = match val_json {
+        Some(json::Json::Str(s)) => {
+          let tr = s.trim()
+          let inner = if tr.starts_with("{") && tr.ends_with("}") { tr.slice(1, tr.length() - 1).to_string() } else { tr }
+          duv_eval_num(inner, state.get()).unwrap_or(0.0)
+        }
+        _ => duv_json_to_num(val_json)
+      }
+      ((duv_clamp(raw, 0.0, max_v) / max_v) * 100.0).round().to_int()
+    }
+    parent.box(fn(p : view::View) -> Unit {
+      let _ = p.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+      p.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = words_node(head, fn() { match label { Some(l) => duv_interpolate(l, state.get()); None => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+        let _ = words_node(
+          head,
+          fn() {
+            match value_text {
+              Some(vt) => duv_interpolate(vt, state.get())
+              None => calc_pct().to_string() + "%"
+            }
+          },
+          comma_tokens::type_small,
+          fn() { comma_ui::colors().text_primary },
+          weight=comma_tokens::weight_medium,
+        )
+      })
+      p.box(fn(track : view::View) -> Unit {
+        let _ = track.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+        track.switch_by(fn() { calc_pct() }, fn(inner : view::View, pct : Int) -> Unit {
+          let _ = inner.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::space_xs)))
+          if pct > 0 {
+            inner.box(fn(fill : view::View) -> Unit {
+              let _ = fill.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(pct.to_double())).height(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { duv_tone_fill(tone) }))
+            })
+          }
+          if pct < 100 {
+            inner.box(fn(rest : view::View) -> Unit {
+              let _ = rest.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is((100 - pct).to_double())).height(view::Live::Is(Some(comma_tokens::space_xs)))
+            })
+          }
+        })
+      })
+    })
+    return
+  }
+  if kind == "chart" {
+    duv_chart_node(parent, node, state)
+    return
+  }
+  if kind == "kv" {
+    // (DeclarativeUiView.tsx kv: `py-md` rows on 0.5 px rules, the label quiet, the value `font-medium tabular-nums`)
+    let items = match node.get("items") {
+      Some(json::Json::Array(xs)) => xs
+      _ => []
+    }
+    parent.box(fn(v : view::View) -> Unit {
+      let _ = v.min_width(view::Live::Is(Some(0.0)))
+      for idx in 0..<items.length() {
+        let it = items[idx]
+        if idx > 0 {
+          duv_hairline(v)
+        }
+        let k = it.get_str("label").unwrap_or("")
+        let vj = it.get("value")
+        let tone = it.get_str("tone")
+        let badge = it.get_str("badge")
+        let first = idx == 0
+        let last = idx == items.length() - 1
+        v.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
+          .padding(view::Live::Is((0.0, if first { comma_tokens::space_xs } else { comma_tokens::space_md }, 0.0, if last { comma_tokens::space_xs } else { comma_tokens::space_md })))
+          let _ = words_node(r, fn() { duv_interpolate(k, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          r.box(fn(rhs : view::View) -> Unit {
+            let _ = rhs.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = duv_figure_node(
+              rhs,
+              fn() {
+                match vj {
+                  Some(json::Json::Str(s)) => duv_interpolate(s, state.get())
+                  _ => duv_format_json_scalar(vj)
+                }
+              },
+              if it.get_bool("mono").unwrap_or(false) { comma_tokens::type_mini } else { comma_tokens::type_small },
+              fn() { if tone is Some(_) && tone != Some("neutral") { duv_tone_ink(tone, false) } else { comma_ui::colors().text_primary } },
+              weight=comma_tokens::weight_medium,
+              mono=it.get_bool("mono").unwrap_or(false),
+            )
+            match badge {
+              Some(b) => { let _ = comma_ui::badge_node(rhs, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
+              None => ()
+            }
+          })
+        })
+      }
+    })
+    return
+  }
+  if kind == "table" {
+    let cols = match node.get("columns") {
+      Some(json::Json::Array(xs)) => xs
+      _ => []
+    }
+    let rows = match node.get("rows") {
+      Some(json::Json::Array(xs)) => xs
+      _ => []
+    }
+    // (a column of figures lines up on the right unless the author aligns it: DeclarativeUiView.tsx)
+    let aligns : Array[String] = []
+    for ci in 0..<cols.length() {
+      let given = match node.get("align") {
+        Some(json::Json::Array(xs)) if ci < xs.length() => match xs[ci] { json::Json::Str(a) => a; _ => "" }
+        _ => ""
+      }
+      if given != "" {
+        aligns.push(given)
+      } else if ci == 0 || rows.length() == 0 {
+        aligns.push("left")
+      } else {
+        let mut all_num = true
+        for row in rows {
+          match row {
+            json::Json::Array(cells) if ci < cells.length() => {
+              let c = cells[ci]
+              let raw = match c.as_obj() { Some(_) => c.get("text"); None => Some(c) }
+              if !duv_is_figure(raw) { all_num = false }
+            }
+            _ => all_num = false
+          }
+        }
+        aligns.push(if all_num { "right" } else { "left" })
+      }
+    }
+    let place = fn(cell : view::View, ci : Int) {
+      let a = if ci < aligns.length() { aligns[ci] } else { "left" }
+      if a == "right" {
+        let _ = cell.lines_up(view::Live::Is(Some(view::Along::End)))
+      } else if a == "center" {
+        let _ = cell.lines_up(view::Live::Is(Some(view::Along::Middle)))
+      }
+    }
+    parent.box(fn(t : view::View) -> Unit {
+      let _ = t.min_width(view::Live::Is(Some(0.0)))
+      t.box(fn(hr : view::View) -> Unit {
+        let _ = hr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
+        for ci, c in cols {
+          let col_str = match c { json::Json::Str(s) => s; _ => "" }
+          hr.box(fn(cell : view::View) -> Unit {
+            let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            place(cell, ci)
+            let _ = words_node(cell, fn() { duv_interpolate(col_str, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+          })
+        }
+      })
+      for row in rows {
+        duv_hairline(t)
+        match row {
+          json::Json::Array(cells) => {
+            let _ = t.box(fn(dr : view::View) -> Unit {
+              let _ = dr.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+              for ci, cell_j in cells {
+                dr.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.basis(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  place(cell, ci)
+                  let tone = cell_j.get_str("tone")
+                  let words = fn() {
+                    match cell_j.as_obj() {
+                      Some(_) => duv_interpolate(cell_j.get_str("text").unwrap_or(""), state.get())
+                      None =>
+                        match cell_j {
+                          json::Json::Null => "—"
+                          json::Json::Str(s) => duv_interpolate(s, state.get())
+                          _ => duv_format_json_scalar(Some(cell_j))
+                        }
+                    }
+                  }
+                  let ink = fn() {
+                    if tone is Some(_) && tone != Some("neutral") { duv_tone_ink(tone, false) } else if ci == 0 { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary }
+                  }
+                  let mono = cell_j.get_bool("mono").unwrap_or(false)
+                  let badge = cell_j.get_str("badge")
+                  // (a cell `{text, tone?, mono?, badge?}`: its words, then its badge)
+                  let _ = cell.box(fn(line : view::View) -> Unit {
+                    let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).min_width(view::Live::Is(Some(0.0)))
+                    if mono {
+                      let _ = duv_figure_node(line, words, comma_tokens::type_mini, ink, mono=true)
+                    } else {
+                      let _ = words_node(line, words, comma_tokens::type_small, ink, wrap=true)
+                    }
+                    match badge {
+                      Some(b) => { let _ = comma_ui::badge_node(line, fn() { duv_interpolate(b, state.get()) }, tone=duv_badge_tone(tone)) }
+                      None => ()
+                    }
+                  })
+                })
+              }
+            })
+          }
+          _ => ()
+        }
+      }
+    })
+    return
+  }
+  if kind == "tabs" {
+    let items = match node.get("items") {
+      Some(json::Json::Array(xs)) => xs
+      _ => []
+    }
+    if items.length() == 0 {
+      return
+    }
+    let labels : Array[String] = []
+    let ids : Array[String] = []
+    for it in items {
+      // (a tab's label, its badge after it: segmented_button_group_node takes words)
+      labels.push(match it.get_str("badge") { Some(b) => it.get_str("label").unwrap_or("") + "  " + b; None => it.get_str("label").unwrap_or("") })
+      ids.push(it.get_str("id").unwrap_or(""))
+    }
+    let bind_key = node.get_str("bind")
+    let active_default = node.get_str("active").unwrap_or(ids[0])
+    let mut init_idx = 0
+    let start_id = match bind_key {
+      Some(k) =>
+        match duv_state_get(signals::untracked(fn() { state.get() }), k) {
+          Some(DuvVal::VStr(s)) => s
+          _ => active_default
+        }
+      None => active_default
+    }
+    for i in 0..<ids.length() {
+      if ids[i] == start_id {
+        init_idx = i
+        break
+      }
+    }
+    let chosen = signals::signal(init_idx)
+    parent.box(fn(v : view::View) -> Unit {
+      let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_lg))
+      match bind_key {
+        Some(k) =>
+          duv_two_way(
+            v,
+            chosen,
+            fn() {
+              match duv_state_get(state.get(), k) {
+                Some(DuvVal::VStr(sv)) => {
+                  let mut at : Option[Int] = None
+                  for i in 0..<ids.length() {
+                    if ids[i] == sv && at is None {
+                      at = Some(i)
+                    }
+                  }
+                  at
+                }
+                _ => None
+              }
+            },
+            fn(idx : Int) {
+              if idx >= 0 && idx < ids.length() {
+                commit(duv_state_set(signals::untracked(fn() { state.get() }), k, DuvVal::VStr(ids[idx])))
+              }
+            },
+          )
+        None => ()
+      }
+      v.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true))
+        // (its labels in the state as it is: the control is made again when one of them changes)
+        bar.switch_by(fn() { duv_labels(labels, state.get()) }, fn(slot : view::View, shown : Array[String]) -> Unit {
+          let _ = comma_ui::segmented_button_group_node(slot, shown, chosen, label=node.get_str("id").unwrap_or("tabs"))
+        })
+      })
+      v.switch_by(fn() { chosen.get() }, fn(panel : view::View, idx : Int) -> Unit {
+        let safe_idx = if idx >= 0 && idx < items.length() { idx } else { 0 }
+        let _ = panel.gap(view::Live::Is(comma_tokens::space_lg))
+        match items[safe_idx].get("body") {
+          Some(json::Json::Array(xs)) => { for c in xs { duv_render_node(panel, c, state, commit, propose, open_link, depth + 1) } }
+          _ => ()
+        }
+      })
+    })
+    return
+  }
+  if kind == "collapse" {
+    let title = node.get_str("title").unwrap_or("")
+    let bind_key = node.get_str("bind")
+    // (a bound key the state does not hold yet opens as `open` says, as viewTree's readers do)
+    let init_open = match bind_key {
+      Some(k) =>
+        match duv_state_get(signals::untracked(fn() { state.get() }), k) {
+          Some(v) => duv_is_truthy(Some(v))
+          None => node.get_bool("open").unwrap_or(false)
+        }
+      None => node.get_bool("open").unwrap_or(false)
+    }
+    let open = signals::signal(init_open)
+    match bind_key {
+      Some(k) =>
+        duv_two_way(
+          parent,
+          open,
+          fn() {
+            let cur = state.get()
+            match duv_state_get(cur, k) {
+              Some(_) => Some(duv_is_truthy(duv_state_get(cur, k)))
+              None => None
+            }
+          },
+          fn(b : Bool) { commit(duv_state_set(signals::untracked(fn() { state.get() }), k, DuvVal::VBool(b))) },
+        )
+      None => ()
+    }
+    let body_of = fn(body : view::View) -> Unit {
+      match node.get("body") {
+        Some(json::Json::Array(xs)) => { for c in xs { duv_render_node(body, c, state, commit, propose, open_link, depth + 1) } }
+        _ => ()
+      }
+    }
+    match node.get_str("subtitle") {
+      Some(sub) => { let _ = comma_ui::collapse_node(parent, fn() { duv_interpolate(title, state.get()) }, open, body_of, subtitle=fn() { duv_interpolate(sub, state.get()) }) }
+      None => { let _ = comma_ui::collapse_node(parent, fn() { duv_interpolate(title, state.get()) }, open, body_of) }
+    }
+    return
+  }
+  if kind == "toggle" {
+    let bind = node.get_str("bind").unwrap_or("")
+    let label = node.get_str("label").unwrap_or("")
+    let note = node.get_str("note").unwrap_or("")
+    let is_check = node.get_str("style") == Some("check")
+    let on = fn() { duv_is_truthy(duv_state_get(state.get(), bind)) }
+    let turn = fn(next : Bool) {
+      if duv_valid_state_key(bind) {
+        let cur = signals::untracked(fn() { state.get() })
+        commit(duv_state_set(cur, bind, DuvVal::VBool(next)))
+      }
+    }
+    if is_check {
+      let _ = comma_ui::check_node(parent, on, turn, fn() { duv_interpolate(label, state.get()) }, show_label=true, hint=note)
+    } else {
+      let _ = comma_ui::toggle_node(parent, on, turn, fn() { duv_interpolate(label, state.get()) }, show_label=true, hint=note)
+    }
+    return
+  }
+  if kind == "slider" {
+    let bind = node.get_str("bind").unwrap_or("")
+    let label = node.get_str("label").unwrap_or("")
+    let unit = node.get_str("unit").unwrap_or("")
+    let min_v = duv_num_field(node, "min", 0.0)
+    let max_v = duv_num_field(node, "max", 100.0)
+    let step_v = {
+      let s = duv_num_field(node, "step", 1.0)
+      if s > 0.0 { s } else { 1.0 }
+    }
+    let bound = fn() {
+      let cur = state.get()
+      match duv_state_get(cur, bind) {
+        Some(_) => duv_clamp(duv_val_to_num(duv_state_get(cur, bind)), min_v, max_v)
+        None => min_v
+      }
+    }
+    let sig = signals::signal(signals::untracked(bound))
+    parent.box(fn(s : view::View) -> Unit {
+      let _ = s.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      if duv_valid_state_key(bind) {
+        duv_two_way(s, sig, fn() { Some(bound()) }, fn(v : Double) { commit(duv_state_set(signals::untracked(fn() { state.get() }), bind, DuvVal::VNum(duv_sig12(v)))) })
+      }
+      s.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_md))
+        let _ = words_node(head, fn() { duv_interpolate(label, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
+        let _ = words_node(
+          head,
+          fn() {
+            let v = sig.get()
+            if unit == "" { duv_format_double(v) } else { duv_format_double(v) + " " + unit }
+          },
+          comma_tokens::type_small,
+          fn() { comma_ui::colors().text_primary },
+          weight=comma_tokens::weight_medium,
+        )
+      })
+      let sl = comma_ui::slider_node(s, sig, fn() { label }, least=min_v, most=max_v, step=step_v)
+      let _ = sl.width(view::Live::Is(None))
+    })
+    return
+  }
+  if kind == "button" {
+    let label = node.get_str("label").unwrap_or("")
+    let variant = node.get_str("variant").unwrap_or("secondary")
+    let action = node.get("action")
+    let _ = duv_pill_button(
+      parent,
+      fn() { duv_interpolate(label, state.get()) },
+      variant,
+      fn() {
+        let cur = signals::untracked(fn() { state.get() })
+        match action {
+          Some(act) => {
+            match act.get("set") {
+              Some(j) if j.as_obj() is Some(_) => {
+                let patch = duv_state_from_json(Some(j))
+                if patch.length() > 0 {
+                  commit(duv_state_merge(cur, patch))
+                }
+                return
+              }
+              _ => ()
+            }
+            match act.get_str("toggle") {
+              Some(k) if duv_valid_state_key(k) => {
+                let prev = duv_is_truthy(duv_state_get(cur, k))
+                commit(duv_state_set(cur, k, DuvVal::VBool(!prev)))
+                return
+              }
+              _ => ()
+            }
+            match act.get_str("inc") {
+              Some(k) if duv_valid_state_key(k) => {
+                let by = duv_num_field(act, "by", 1.0)
+                let mut next = duv_val_to_num(duv_state_get(cur, k)) + by
+                match act.get("min") {
+                  Some(json::Json::Int(lo)) => if next < lo.to_double() { next = lo.to_double() }
+                  Some(json::Json::Float(lo)) if duv_is_finite(lo) => if next < lo { next = lo }
+                  _ => ()
+                }
+                match act.get("max") {
+                  Some(json::Json::Int(hi)) => if next > hi.to_double() { next = hi.to_double() }
+                  Some(json::Json::Float(hi)) if duv_is_finite(hi) => if next > hi { next = hi }
+                  _ => ()
+                }
+                if duv_is_finite(next) {
+                  commit(duv_state_set(cur, k, DuvVal::VNum(duv_sig12(next))))
+                }
+                return
+              }
+              _ => ()
+            }
+            match act.get_str("request") {
+              Some(req) => {
+                let words = duv_interpolate(req, cur).trim()
+                if words != "" {
+                  propose(comma_app_state::dynamic_ui_clip(words, comma_app_state::dynamic_ui_text_max))
+                }
+                return
+              }
+              None => ()
+            }
+            match act.get_str("openUrl") {
+              Some(url) if comma_app_state::dynamic_ui_link_ok(url) => open_link(url)
+              _ => ()
+            }
+          }
+          None => ()
+        }
+      },
+    )
+    return
+  }
+  if kind == "stepper" {
+    // (DeclarativeUiView.tsx stepper: on the widget's face, its label on the left; on the right two round tactile
+    // keys `size-8 rounded-full` around the figure `min-w-12 text-title-3 font-semibold tabular-nums`: `−` soft
+    // (`bg-black/6`), `+` solid in the ink)
+    let bind = node.get_str("bind").unwrap_or("")
+    let label = node.get_str("label").unwrap_or("")
+    let unit = node.get_str("unit").unwrap_or("")
+    let min_v = duv_num_field(node, "min", 0.0)
+    let max_v = duv_num_field(node, "max", 100.0)
+    let step_v = {
+      let s = duv_num_field(node, "step", 1.0)
+      if s > 0.0 { s } else { 1.0 }
+    }
+    let current = fn() -> Double {
+      let cur = state.get()
+      match duv_state_get(cur, bind) {
+        Some(_) => duv_clamp(duv_val_to_num(duv_state_get(cur, bind)), min_v, max_v)
+        None => min_v
+      }
+    }
+    let step_by = fn(by : Double) {
+      if duv_valid_state_key(bind) {
+        let cur = signals::untracked(fn() { state.get() })
+        let from = signals::untracked(current)
+        let next = duv_sig12(duv_clamp(from + by, min_v, max_v))
+        if duv_state_get(cur, bind) != Some(DuvVal::VNum(next)) {
+          commit(duv_state_set(cur, bind, DuvVal::VNum(next)))
+        }
+      }
+    }
+    let keycap = fn(g : view::View, icon : comma_icons::Icon, said : String, by : Double, solid : Bool, off : () -> Bool) {
+      let _ = comma_ui::plain_button_node(g, fn() { label + " " + said }, fn() { step_by(by) }, fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::By(fn() { Some(if duv_finger() { comma_ui::tw(11.0) } else { comma_ui::tw(8.0) }) })).height(view::Live::By(fn() { Some(if duv_finger() { comma_ui::tw(11.0) } else { comma_ui::tw(8.0) }) })).lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let lit = fn() { comma_ui::lit(b, fn() { !off() }) }
+        comma_ui::face(
+          b,
+          fn() { comma_tokens::radius_full },
+          fn() {
+            let cs = comma_ui::colors()
+            if solid {
+              let cap = if lit() { comma_ui::mix(cs.text_primary, 0.86, duv_card_ground()) } else { cs.text_primary }
+              if off() { comma_ui::alpha(cap, 0.24) } else { cap }
+            } else {
+              duv_ink(if off() { 0.03 } else if lit() { 0.1 } else { 0.06 })
+            }
+          },
+        )
+        let _ = comma_ui::icon_node(b, icon, comma_ui::tw(3.5), fn() {
+          let cs = comma_ui::colors()
+          if solid { duv_card_ground() } else if off() { cs.text_disabled } else { cs.text_primary }
+        })
+      }, disabled=off, hover_ground=false, radius=fn() { comma_tokens::radius_full })
+    }
+    let _ = duv_region(parent, 0.0, fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = words_node(r, fn() { duv_interpolate(label, state.get()) }, comma_tokens::type_regular, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      r.box(fn(g : view::View) -> Unit {
+        let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::By(fn() { if duv_finger() { comma_tokens::space_md } else { comma_tokens::space_xs } })).shrink(view::Live::Is(0.0))
+        keycap(g, comma_icons::outlined_minus_large, "−", -step_v, false, fn() { current() <= min_v })
+        g.box(fn(fig : view::View) -> Unit {
+          let _ = fig.row(view::Live::Is(true)).min_width(view::Live::Is(Some(comma_ui::tw(12.0)))).lies_along(view::Live::Is(view::Lies::Middle)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs))
+          let _ = duv_figure_node(fig, fn() { duv_format_double(current()) }, comma_tokens::type_title3, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
+          if unit != "" {
+            let _ = words_node(fig, fn() { unit }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+          }
+        })
+        keycap(g, comma_icons::outlined_plus_large, "+", step_v, true, fn() { current() >= max_v })
+      })
+    })
+    return
+  }
+  if kind == "segmented" {
+    let bind = node.get_str("bind").unwrap_or("")
+    let label = node.get_str("label")
+    let values : Array[String] = []
+    let templates : Array[String] = []
+    match node.get("options") {
+      Some(json::Json::Array(os)) => {
+        for o in os {
+          values.push(o.get_str("value").unwrap_or(""))
+          templates.push(o.get_str("label").unwrap_or(""))
+        }
+      }
+      _ => ()
+    }
+    if values.length() == 0 {
+      return
+    }
+    let index_of = fn(cur : Array[(String, DuvVal)]) -> Option[Int] {
+      match duv_state_get(cur, bind) {
+        Some(DuvVal::VStr(sv)) => {
+          let mut at : Option[Int] = None
+          for i in 0..<values.length() {
+            if values[i] == sv && at is None {
+              at = Some(i)
+            }
+          }
+          at
+        }
+        _ => None
+      }
+    }
+    let chosen = signals::signal(index_of(signals::untracked(fn() { state.get() })).unwrap_or(0))
+    parent.box(fn(r : view::View) -> Unit {
+      let _ = r.row(view::Live::Is(true)).lies_along(view::Live::Is(if label is Some(_) { view::Lies::Between } else { view::Lies::Start })).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_width(view::Live::Is(Some(0.0)))
+      if duv_valid_state_key(bind) {
+        duv_two_way(r, chosen, fn() { index_of(state.get()) }, fn(i : Int) {
+          if i >= 0 && i < values.length() {
+            commit(duv_state_set(signals::untracked(fn() { state.get() }), bind, DuvVal::VStr(values[i])))
+          }
+        })
+      }
+      match label {
+        Some(l) => { let _ = words_node(r, fn() { duv_interpolate(l, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }) }
+        None => ()
+      }
+      // (its labels in the state as it is: the control is made again when one of them changes)
+      r.switch_by(fn() { duv_labels(templates, state.get()) }, fn(slot : view::View, labels : Array[String]) -> Unit {
+        let _ = comma_ui::segmented_button_group_node(slot, labels, chosen, label=label.unwrap_or(bind), pill=true)
+      })
+    })
+    return
+  }
+  if kind == "diff" {
+    // (DeclarativeUiView.tsx diff: a reading well; the draft against its revision in one paragraph at `leading-6`, so
+    // wrapped highlights never touch; added words on a low-chroma green wash, removed ones a muted red struck through
+    // on a red one; a quiet legend under it)
+    let title = node.get_str("title")
+    let segs : Array[(String, String)] = []
+    match node.get("segments") {
+      Some(json::Json::Array(xs)) => { for x in xs { segs.push((x.get_str("kind").unwrap_or("same"), x.get_str("text").unwrap_or(""))) } }
+      _ => ()
+    }
+    let reading = comma_tokens::TypeRole::{ ..comma_tokens::type_small, line: comma_tokens::type_regular.line }
+    let _ = duv_region(parent, comma_tokens::space_sm, fn(d : view::View) -> Unit {
+      match title {
+        Some(t) => { let _ = words_node(d, fn() { duv_interpolate(t, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium) }
+        None => ()
+      }
+      d.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = w.words_runs(view::Live::By(fn() {
+          let cs = comma_ui::colors()
+          let runs : Array[text::Run] = []
+          for sg in segs {
+            if sg.0 == "add" {
+              runs.push(text::span(sg.1, color=cs.text_primary, bg=comma_ui::alpha(cs.fg_success_primary, if comma_ui::is_dark() { 0.2 } else { 0.13 })))
+            } else if sg.0 == "del" {
+              runs.push(text::span(sg.1, color=comma_ui::mix(cs.text_error_primary, 0.72, cs.text_tertiary), bg=comma_ui::alpha(cs.fg_error_primary, if comma_ui::is_dark() { 0.14 } else { 0.08 }), strike=true))
+            } else {
+              runs.push(text::span(sg.1, color=cs.text_secondary))
+            }
+          }
+          runs
+        }), look=comma_ui::words_in(reading, wrap=true))
+      })
+      d.box(fn(leg : view::View) -> Unit {
+        let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+        for k in [("chat_ui_diff_removed", false), ("chat_ui_diff_added", true)] {
+          leg.box(fn(item : view::View) -> Unit {
+            let _ = item.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+            item.box(fn(dot : view::View) -> Unit {
+              let _ = dot.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { let cs = comma_ui::colors(); if k.1 { cs.fg_success_primary } else { cs.fg_error_primary } }))
+            })
+            let _ = words_node(item, fn() { msg(k.0) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+          })
+        }
+      })
+    })
+    return
+  }
+  if kind == "range_bar" {
+    // (DeclarativeUiView.tsx range_bar: a timeline in a well; one lane per range on a shared scale, its label in a
+    // `w-24` column, its span a `h-3` capsule in the ink on a faint track; faint vertical rules at the
+    // ticks through every lane, the ticks under them; a range in the accent (`tone: brand`) also lays a translucent
+    // band down through all the lanes, so where they meet reads at a glance)
+    let min_v = duv_num_field(node, "min", 0.0)
+    let max_v = {
+      let m = duv_num_field(node, "max", 1.0)
+      if m > min_v { m } else { min_v + 1.0 }
+    }
+    let label = node.get_str("label")
+    let ranges = match node.get("ranges") {
+      Some(json::Json::Array(xs)) => xs
+      _ => []
+    }
+    let ticks : Array[String] = []
+    match node.get("ticks") {
+      Some(json::Json::Array(xs)) => { for x in xs { match x { json::Json::Str(t) => ticks.push(t); _ => () } } }
+      _ => ()
+    }
+    let mut labelled = false
+    for r in ranges {
+      if r.get_str("label") is Some(_) { labelled = true }
+    }
+    let label_w = if labelled { comma_ui::tw(24.0) } else { 0.0 }
+    let row_h = comma_tokens::type_mini.line
+    let row_gap = comma_tokens::space_md
+    let track_h = comma_ui::tw(3.0)
+    let lanes_h = if ranges.length() == 0 { 0.0 } else { ranges.length().to_double() * row_h + (ranges.length() - 1).to_double() * row_gap }
+    let ticks_h = if ticks.length() > 0 { comma_tokens::space_sm + comma_tokens::type_micro.line } else { 0.0 }
+    let _ = duv_region(parent, comma_tokens::space_md, fn(rb : view::View) -> Unit {
+      match label {
+        Some(l) => { let _ = words_node(rb, fn() { duv_interpolate(l, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium) }
+        None => ()
+      }
+      rb.box(fn(holder : view::View) -> Unit {
+        let _ = holder.min_width(view::Live::Is(Some(0.0)))
+        let _ = holder.by_room(fn(r : view::View, room : view::Room) {
+          let w = room.width()
+          let x0 = if labelled { label_w + comma_tokens::space_md } else { 0.0 }
+          let span_w = w - x0
+          if span_w <= comma_tokens::space_xl {
+            return
+          }
+          let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(lanes_h + ticks_h)))
+          let at = fn(v : Double) -> Double { x0 + (duv_clamp(v, min_v, max_v) - min_v) / (max_v - min_v) * span_w }
+          let lay = fn(left : Double, top : Double, width : Double, height : Double, corner : Double, ground : () -> Int64) {
+            r.box(fn(b : view::View) -> Unit {
+              let _ = b.over(view::Live::Is(true), edges=(Some(left), Some(top), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(width))).height(view::Live::Is(Some(height))).radius(view::Live::Is(corner)).ground(view::Live::By(ground))
+            })
+          }
+          // (the rules at the ticks, behind the lanes)
+          let nt = ticks.length()
+          for k in 0..<nt {
+            let x = if nt == 1 { x0 } else { x0 + k.to_double() / (nt - 1).to_double() * span_w }
+            lay(x - comma_tokens::border_width_0_5 / 2.0, 0.0, comma_tokens::border_width_0_5, lanes_h, 0.0, fn() { duv_ink(if comma_ui::is_dark() { 0.1 } else { 0.1 }) })
+          }
+          // (the accent's band through every lane)
+          for rg in ranges {
+            if rg.get_str("tone") == Some("brand") {
+              let a = at(duv_num_field(rg, "start", min_v))
+              let b = at(duv_num_field(rg, "end", min_v))
+              if b > a {
+                lay(a, -comma_tokens::space_xs, b - a, lanes_h + comma_tokens::space_xs * 2.0, comma_tokens::radius_xs, fn() { comma_ui::alpha(duv_accent(), if comma_ui::is_dark() { 0.16 } else { 0.1 }) })
+              }
+            }
+          }
+          for idx, rg in ranges {
+            let top = idx.to_double() * (row_h + row_gap)
+            let a = at(duv_num_field(rg, "start", min_v))
+            let b0 = at(duv_num_field(rg, "end", min_v))
+            let b = if b0 < a { a } else { b0 }
+            let tone = rg.get_str("tone")
+            let rl = rg.get_str("label").unwrap_or("")
+            if labelled {
+              r.box(fn(lc : view::View) -> Unit {
+                let _ = lc.over(view::Live::Is(true), edges=(Some(0.0), Some(top), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(label_w)))
+                let _ = words_node(lc, fn() { duv_interpolate(rl, state.get()) }, comma_tokens::type_mini, fn() { if tone == Some("brand") { comma_ui::colors().text_primary } else { comma_ui::colors().text_secondary } }, weight=if tone == Some("brand") { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1)
+              })
+            }
+            let ty = top + (row_h - track_h) / 2.0
+            lay(x0, ty, span_w, track_h, comma_tokens::radius_full, fn() { duv_ink(if comma_ui::is_dark() { 0.06 } else { 0.05 }) })
+            if b > a {
+              let wd = if b - a < track_h { track_h } else { b - a }
+              lay(a, ty, wd, track_h, comma_tokens::radius_full, fn() { duv_tone_fill(tone) })
+            }
+          }
+          // (the ticks under the rules: the first and the last flush with the ends)
+          let tick_w = comma_ui::tw(10.0)
+          for k, t in ticks {
+            let x = if nt == 1 { x0 } else { x0 + k.to_double() / (nt - 1).to_double() * span_w }
+            let (left, along) = if k == 0 { (x, view::Along::Start) } else if k == nt - 1 { (x - tick_w, view::Along::End) } else { (x - tick_w / 2.0, view::Along::Middle) }
+            r.box(fn(tv : view::View) -> Unit {
+              let _ = tv.over(view::Live::Is(true), edges=(Some(left), Some(lanes_h + comma_tokens::space_sm), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(tick_w))).lines_up(view::Live::Is(Some(along)))
+              let _ = duv_figure_node(tv, fn() { t }, comma_tokens::type_micro, fn() { comma_ui::colors().text_quaternary })
+            })
+          }
+        })
+      })
+    })
+    return
+  }
+  if kind == "svg" {
+    match duv_svg_box(node.get_str("viewBox").unwrap_or("")) {
+      Some((x0, y0, vw, vh)) => {
+        // (drawn at its own shape, at most `h-72` high: the width the surface gives scales it down; its text shapes
+        // are words in the app's face laid over the drawing where the viewBox puts them)
+        let shown_h = duv_clamp(vh / vw * comma_ui::tw(120.0), comma_ui::tw(12.0), comma_ui::tw(72.0))
+        let texts : Array[json::Json] = []
+        match node.get("shapes") {
+          Some(json::Json::Array(xs)) => {
+            for i, x in xs {
+              if i < 64 && x.get_str("type") == Some("text") { texts.push(x) }
+            }
+          }
+          _ => ()
+        }
+        // (DeclarativeUiView.tsx svg: drawn on the widget's own face, no box of its own)
+        let _ = duv_region(parent, 0.0, fn(stage : view::View) -> Unit {
+        stage.box(fn(holder : view::View) -> Unit {
+          let _ = holder.min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = holder.by_room(fn(r : view::View, room : view::Room) {
+            let room_w = room.width()
+            let fit_h = shown_h / vh
+            let sc = if room_w > 0.0 && vw * fit_h > room_w { room_w / vw } else { fit_h }
+            let dw = vw * sc
+            let dh = vh * sc
+            let _ = r.width(view::Live::Is(Some(dw))).height(view::Live::Is(Some(dh)))
+            let _ = ui_svg::svg_node(r, view::Live::By(fn() { duv_svg_doc(node) }), width=dw, height=dh, fit=ui_svg::SvgFit::Fill)
+            // (a label at its own `size` (viewBox units, 10 unless said, as the React svg's fontSize) scaled with the
+            // drawing; its box as wide as its words (0.62 em a letter) about its anchor; the y is its baseline, four
+            // fifths of its size under the top of its words)
+            for t in texts {
+              let words = t.get_str("text").unwrap_or("")
+              let anchor = t.get_str("anchor").unwrap_or("start")
+              let size = duv_clamp(duv_num_field(t, "size", 10.0), 6.0, 48.0) * sc
+              let role = role_of(size, (size * 1.3).ceil())
+              let label_w = (words.length().to_double() * size * 0.62).ceil() + comma_tokens::space_sm
+              let px = (duv_num_field(t, "x", 0.0) - x0) * sc
+              let py = (duv_num_field(t, "y", 0.0) - y0) * sc - (role.line - size) / 2.0 - size * 0.8
+              let left = if anchor == "middle" { px - label_w / 2.0 } else if anchor == "end" { px - label_w } else { px }
+              let tone = t.get_str("tone")
+              r.box(fn(lv : view::View) -> Unit {
+                let _ = lv.over(view::Live::Is(true), edges=(Some(left), Some(py), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(label_w)))
+                .lines_up(view::Live::Is(Some(if anchor == "middle" { view::Along::Middle } else if anchor == "end" { view::Along::End } else { view::Along::Start })))
+                let _ = duv_figure_node(lv, fn() { words }, role, fn() {
+                  match tone {
+                    Some("muted") => comma_ui::colors().text_tertiary
+                    Some(_) => duv_tone_ink(tone, false)
+                    None => comma_ui::colors().text_secondary
+                  }
+                })
+              })
+            }
+          })
+        })
+        })
+        ()
+      }
+      None => ()
+    }
+    return
+  }
+  if kind == "link" {
+    let label = node.get_str("label").unwrap_or("")
+    let href = node.get_str("href").unwrap_or("")
+    if !comma_app_state::dynamic_ui_link_ok(href) {
+      return
+    }
+    // (DeclarativeUiView.tsx link: a row `min-h-11 rounded-lg px-sm`, its label over its detail, `↗` at its end,
+    // lit under the hand)
+    let detail = node.get_str("detail")
+    let _ = comma_ui::plain_button_node(parent, fn() { duv_interpolate(label, state.get()) }, fn() { open_link(href) }, fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Between)).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).min_width(view::Live::Is(Some(0.0)))
+      let _ = b.box(fn(t : view::View) -> Unit {
+        let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(t, fn() { duv_interpolate(label, state.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        match detail {
+          Some(d) => { let _ = words_node(t, fn() { duv_interpolate(d, state.get()) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true) }
+          None => ()
+        }
+      })
+      let _ = comma_ui::icon_node(b, comma_icons::outlined_arrow_up_right, comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+    }, radius=fn() { comma_tokens::radius_lg })
+    return
+  }
+  // Forward-compatible graceful fallback for unknown future node types.
+  match node.get("children") {
+    Some(json::Json::Array(xs)) => {
+      let _ = parent.box(fn(v : view::View) -> Unit {
+        let _ = v.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
+        for c in xs {
+          duv_render_node(v, c, state, commit, propose, open_link, depth + 1)
+        }
+      })
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Mounts a pure native declarative view tree in `parent` using `comma_ui` and `signals`.
+/// Zero WebView, synchronous first-frame layout height, direct state persistence and actions.
+pub fn declarative_ui_view_node(
+  parent : view::View,
+  m : comma_app_state::AppModel,
+  w : comma_app_state::UiWidget,
+  view_root : json::Json,
+  init_state_json : Option[json::Json],
+  proposal : signals::Signal[String],
+) -> Unit {
+  let (saved_str, _) = signals::untracked(fn() { m.ui_saved_for(w.state_key) })
+  let restored = if saved_str != "" {
+    match json::parse(saved_str) {
+      Ok(j) => duv_state_from_json(Some(j))
+      Err(_) => []
+    }
+  } else {
+    []
+  }
+  let initial = duv_state_merge(duv_state_from_json(init_state_json), restored)
+  let state = signals::signal(initial)
+  // (what was kept, and the saves this view sent whose echo has not come back, oldest first: the echo of one of them,
+  // or of an older one still on its way, is already shown or overtaken and never pulls the view back; a save from
+  // another window shows here)
+  let kept = signals::ref_new(saved_str)
+  let sent : signals::Ref[Array[String]] = signals::ref_new([])
+  let save_now = fn(next : Array[(String, DuvVal)]) {
+    if w.state_key != "" && comma_app_state::dynamic_ui_units(w.state_key) <= 1024 {
+      let serialized = duv_state_to_json(next)
+      if serialized.to_bytes().length() <= DUV_MAX_STATE_BYTES {
+        let mut keep : Array[String] = []
+        let from = if sent.v.length() > 15 { sent.v.length() - 15 } else { 0 }
+        for i in from..<sent.v.length() {
+          keep.push(sent.v[i])
+        }
+        keep.push(serialized)
+        sent.v = keep
+        let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiSave(w.state_key, "state", serialized)))
+      }
+    }
+  }
+  // (a drag or a run of presses changes the state many times a second: the view follows each change at once, the
+  // account's store gets the last one once the changes pause `SAVE_SETTLE_MS` (DeclarativeUiView.tsx, 160 ms), so it
+  // is written once a gesture; a change still settling is saved as the view goes)
+  let settle : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let flush = fn() {
+    match settle.v {
+      Some(cancel) => {
+        settle.v = None
+        cancel()
+        save_now(signals::untracked(fn() { state.get() }))
+      }
+      None => ()
+    }
+  }
+  let commit = fn(next : Array[(String, DuvVal)]) {
+    state.set(next)
+    match settle.v {
+      Some(cancel) => cancel()
+      None => ()
+    }
+    settle.v = Some(ui::after(parent, DUV_SAVE_SETTLE_MS, fn() {
+      settle.v = None
+      save_now(signals::untracked(fn() { state.get() }))
+    }))
+  }
+  let _ = parent.owns(flush)
+  if w.state_key != "" {
+    parent.reacts(fn() { m.ui_saved_for(w.state_key) }, fn(pair : (String, String)) {
+      let saved = pair.0
+      let mut own = -1
+      for i in 0..<sent.v.length() {
+        if sent.v[i] == saved {
+          own = i
+        }
+      }
+      if own >= 0 {
+        let rest : Array[String] = []
+        for i in (own + 1)..<sent.v.length() {
+          rest.push(sent.v[i])
+        }
+        sent.v = rest
+        kept.v = saved
+      } else if saved != "" && saved != kept.v {
+        kept.v = saved
+        match json::parse(saved) {
+          Ok(j) => state.set(duv_state_merge(signals::untracked(fn() { state.get() }), duv_state_from_json(Some(j))))
+          Err(_) => ()
+        }
+      }
+    })
+  }
+  let propose = fn(words : String) {
+    if words != "" && comma_app_state::dynamic_ui_units(words) <= comma_app_state::dynamic_ui_text_max {
+      proposal.set(words)
+    }
+  }
+  let open_link = fn(url : String) {
+    let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiOpenLink(url)))
+  }
+  // (a generated card in the chat is a widget at `max-w-110`, never stretched across a wide column)
+  parent.box(fn(host : view::View) -> Unit {
+    let _ = host.min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(comma_ui::tw(110.0))))
+    duv_render_node(host, view_root, state, commit, propose, open_link, 0)
+  })
+}

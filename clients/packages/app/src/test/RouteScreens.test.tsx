@@ -345,7 +345,9 @@ describe("HomeRoute startup draft", () => {
           exactWorkspace: true,
         })
       );
-      expect(harness.retain).toHaveBeenCalledWith("workspace-b", "group-b", "chat-b");
+      expect(harness.retain).toHaveBeenCalledWith("workspace-b", "group-b", "chat-b", {
+        routerChat: true,
+      });
       expect(harness.conversationChannel.send).not.toHaveBeenCalled();
     }
   );

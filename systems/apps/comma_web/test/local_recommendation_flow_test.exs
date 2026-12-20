@@ -6604,17 +6604,90 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       request = Jason.decode!(body)
       SystemsRuntime.Proc.send(owner, {:jev_pregate_request, request})
 
-      answers = %{
-        "gate" => %{
-          "type" => "choice",
-          "choice" => choice,
-          "confidence" => prob,
-          "probabilities" => %{
-            "quiet" => if(choice == "quiet", do: prob, else: 1.0 - prob),
-            "escalate" => if(choice == "escalate", do: prob, else: 1.0 - prob)
+      answers =
+        if choice == "quiet" do
+          %{
+            "gate" => %{
+              "type" => "choice",
+              "choice" => "quiet",
+              "confidence" => prob,
+              "probabilities" => %{
+                "quiet" => prob,
+                "escalate" => Float.round(1.0 - prob, 4)
+              }
+            },
+            "role" => %{
+              "type" => "choice",
+              "choice" => "reference",
+              "confidence" => prob,
+              "probabilities" => %{
+                "act" => 0.01,
+                "waiting" => 0.01,
+                "calendar" => 0.01,
+                "someday" => 0.01,
+                "reference" => 0.96
+              }
+            },
+            "decision" => %{
+              "type" => "choice",
+              "choice" => "briefing",
+              "confidence" => prob,
+              "probabilities" => %{
+                "interrupt" => 0.01,
+                "ask" => 0.01,
+                "signal" => 0.01,
+                "briefing" => 0.92,
+                "resolved" => 0.04,
+                "unclear" => 0.01
+              }
+            },
+            "already_handled" => %{
+              "type" => "noul",
+              "noul" => 0.05
+            }
           }
-        }
-      }
+        else
+          %{
+            "gate" => %{
+              "type" => "choice",
+              "choice" => choice,
+              "confidence" => prob,
+              "probabilities" => %{
+                "quiet" => Float.round(1.0 - prob, 4),
+                "escalate" => prob
+              }
+            },
+            "role" => %{
+              "type" => "choice",
+              "choice" => "act",
+              "confidence" => prob,
+              "probabilities" => %{
+                "act" => 0.96,
+                "waiting" => 0.01,
+                "calendar" => 0.01,
+                "someday" => 0.01,
+                "reference" => 0.01
+              }
+            },
+            "decision" => %{
+              "type" => "choice",
+              "choice" => "interrupt",
+              "confidence" => prob,
+              "probabilities" => %{
+                "interrupt" => 0.90,
+                "ask" => 0.02,
+                "signal" => 0.02,
+                "briefing" => 0.02,
+                "resolved" => 0.02,
+                "unclear" => 0.02
+              }
+            },
+            "already_handled" => %{
+              "type" => "noul",
+              "noul" => 0.05
+            }
+          }
+        end
 
       response = %{
         "model" => "fixture",
@@ -7064,6 +7137,35 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                 "choice" => "escalate",
                 "confidence" => 0.9,
                 "probabilities" => %{"quiet" => 0.1, "escalate" => 0.9}
+              },
+              "role" => %{
+                "type" => "choice",
+                "choice" => "act",
+                "confidence" => 0.9,
+                "probabilities" => %{
+                  "act" => 0.9,
+                  "waiting" => 0.02,
+                  "calendar" => 0.02,
+                  "someday" => 0.03,
+                  "reference" => 0.03
+                }
+              },
+              "decision" => %{
+                "type" => "choice",
+                "choice" => "interrupt",
+                "confidence" => 0.9,
+                "probabilities" => %{
+                  "interrupt" => 0.9,
+                  "ask" => 0.02,
+                  "signal" => 0.02,
+                  "briefing" => 0.02,
+                  "resolved" => 0.02,
+                  "unclear" => 0.02
+                }
+              },
+              "already_handled" => %{
+                "type" => "noul",
+                "noul" => 0.05
               }
             }
         end
@@ -7238,6 +7340,256 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert Enum.any?(SalixIM.MailInteraction.entries(conv), fn {_k, v} ->
              v["pool"] == "code" and get_in(v, ["decision", "decision"]) == "notify"
            end)
+  end
+
+  defmodule RecordOnlyZeroBalanceMeter do
+    def before_llm_call(fact) do
+      if fact[:settlement] == "record" do
+        if owner = SystemsRuntime.get_env(:comma_web, :record_only_meter_owner) do
+          SystemsRuntime.Proc.send(owner, {:meter_before, fact})
+        end
+
+        {:ok, %{allowed?: true}}
+      else
+        {:error, {:billing_unavailable, %{allowed?: false, reason: "insufficient_credits"}}}
+      end
+    end
+
+    def after_llm_call(_fact), do: :ok
+  end
+
+  defmodule RecordSettlementDecidePlug do
+    @behaviour Plug
+    def init(opts), do: opts
+
+    def call(conn, _opts) do
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+      questions = request["questions"] || %{}
+
+      answers =
+        cond do
+          Map.has_key?(questions, "active_login_code") ->
+            %{"active_login_code" => %{"type" => "noul", "noul" => 0.96}}
+
+          Map.has_key?(questions, "category") ->
+            %{
+              "category" => %{
+                "type" => "choice",
+                "choice" => "automated_noise",
+                "confidence" => 0.96,
+                "probabilities" => %{
+                  "automated_noise" => 0.96,
+                  "legitimate_or_protected" => 0.04
+                }
+              }
+            }
+
+          true ->
+            %{
+              "gate" => %{
+                "type" => "choice",
+                "choice" => "quiet",
+                "confidence" => 0.96,
+                "probabilities" => %{"quiet" => 0.96, "escalate" => 0.04}
+              },
+              "role" => %{
+                "type" => "choice",
+                "choice" => "reference",
+                "confidence" => 0.96,
+                "probabilities" => %{
+                  "act" => 0.01,
+                  "waiting" => 0.01,
+                  "calendar" => 0.01,
+                  "someday" => 0.01,
+                  "reference" => 0.96
+                }
+              },
+              "decision" => %{
+                "type" => "choice",
+                "choice" => "briefing",
+                "confidence" => 0.96,
+                "probabilities" => %{
+                  "interrupt" => 0.01,
+                  "ask" => 0.01,
+                  "signal" => 0.01,
+                  "briefing" => 0.92,
+                  "resolved" => 0.04,
+                  "unclear" => 0.01
+                }
+              },
+              "already_handled" => %{"type" => "noul", "noul" => 0.05}
+            }
+        end
+
+      response = %{
+        "model" => "fixture",
+        "answers" => answers,
+        "usage" => %{"input_tokens" => 10, "output_tokens" => 1}
+      }
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(200, Jason.encode!(response))
+    end
+  end
+
+  test "personal Proactive Decide gates pass settlement: \"record\" under a zero-balance meter" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    {:ok, _} = Recommendations.set_relevance_mode(user, %{}, workspace["id"], "member")
+    gmail_source = Enum.find(profile.sources, &(&1["toolkit"] == "gmail"))
+    mail_source_id = gmail_source["connectionId"]
+
+    prev_decide = SystemsRuntime.get_env(:salix_agent, :decide)
+    prev_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    prev_owner = SystemsRuntime.get_env(:comma_web, :record_only_meter_owner)
+
+    on_exit(fn ->
+      restore_env(:salix_agent, :decide, prev_decide)
+      restore_env(:salix_agent, :llm_metering_mod, prev_meter)
+      restore_env(:comma_web, :record_only_meter_owner, prev_owner)
+    end)
+
+    base = SalixIM.TestSupport.BanditServer.serve_plug!(RecordSettlementDecidePlug, [])
+
+    SystemsRuntime.put_env(:salix_agent, :decide,
+      endpoint: base <> "/decide",
+      api_key: "fixture",
+      model: "fixture"
+    )
+
+    SystemsRuntime.put_env(:comma_web, :record_only_meter_owner, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, RecordOnlyZeroBalanceMeter)
+
+    now = SystemsClock.utc_now()
+    fresh_ts = DateTime.add(now, -60, :second) |> DateTime.to_iso8601()
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+      profile_id: profile.id,
+      source_id: mail_source_id,
+      toolkit: "gmail",
+      current_keys: ["gmail:otp-zero-bal-1", "gmail:noise-zero-bal-1"],
+      attempted_at: now,
+      collected_at: now,
+      baseline_at: now
+    })
+
+    otp_item =
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        profile_id: profile.id,
+        source_id: mail_source_id,
+        toolkit: "gmail",
+        item_key: "gmail:otp-zero-bal-1",
+        title: "Nexitally Login Verification Code",
+        excerpt: "Your verification code is: 4756CF",
+        url: "https://mail.google.com/mail/u/0/#inbox/otpzerobal1",
+        relationship: "awaiting_your_reply",
+        facts: %{"messageTimestamp" => fresh_ts},
+        context: %{
+          "text" =>
+            "sender: Nexitally <no-reply@nexitally.com>\nYour verification code is: 4756CF"
+        },
+        quote: %{"author" => "Nexitally"},
+        provider_ids: %{"threadId" => "otp-zero-bal-1", "messageId" => "msg-otp-zero-bal-1"},
+        fingerprint: "fp-otp-zero-bal-1",
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+    noise_item =
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        profile_id: profile.id,
+        source_id: mail_source_id,
+        toolkit: "gmail",
+        item_key: "gmail:noise-zero-bal-1",
+        title: "Weekly product digest",
+        excerpt: "Here is what shipped this week.",
+        url: "https://mail.google.com/mail/u/0/#inbox/noisezerobal1",
+        facts: %{"sender" => "digest@example.test"},
+        context: %{"text" => "Here is what shipped this week."},
+        fingerprint: "fp-noise-zero-bal-1",
+        baseline: false,
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+    before_count = length(DraftLLM.requests())
+    assert :ok = perform_job(CommaWeb.ProactiveCheck, %{"profile_id" => profile.id})
+
+    assert_received {:meter_before, %{entrypoint: "proactive_otp_fastpass", settlement: "record"}}
+
+    assert_received {:meter_before, %{entrypoint: "proactive_pregate", settlement: "record"}}
+
+    otp_after = Comma.Repo.get!(Comma.Data.MemberSourceItem, otp_item.id)
+    assert otp_after.attention["outcome"] == "routed"
+    assert otp_after.attention["pool"] == "code"
+    assert otp_after.attention["reason"] =~ "Decide OTP"
+
+    noise_after = Comma.Repo.get!(Comma.Data.MemberSourceItem, noise_item.id)
+    assert noise_after.attention["outcome"] == "quiet"
+    assert noise_after.attention["decision"] == "briefing"
+
+    after_requests = Enum.drop(DraftLLM.requests(), before_count)
+
+    screen_titles =
+      for {messages, _tools, _opts} <- after_requests,
+          input = Jason.decode!(List.last(messages).content),
+          Map.has_key?(input["contentSchema"]["properties"], "decision"),
+          cand <- input["candidates"] || [],
+          do: cand["title"]
+
+    assert screen_titles == []
+
+    decide_ctx = %{
+      tenant_id: workspace["salix_tenant_id"],
+      group_id: workspace["default_group_id"],
+      agent_id: workspace["router_agent_id"],
+      session_id: "sess_proactive_record_settlement",
+      billing_context: %{"billing_account_id" => "acct_zero_balance_test"}
+    }
+
+    otp_matter = %{
+      "toolkit" => "gmail",
+      "relationship" => "awaiting_your_reply",
+      "title" => "Nexitally Login Verification Code",
+      "excerpt" => "Your verification code is: 4756CF",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/otpzerobal2",
+      "facts" => %{"messageTimestamp" => fresh_ts},
+      "context" => %{
+        "text" => "sender: Nexitally <no-reply@nexitally.com>\nYour verification code is: 4756CF"
+      }
+    }
+
+    assert {:fast_pass, fast_item, message} =
+             CommaWeb.ProactiveOtpFastPath.classify_and_build(
+               decide_ctx,
+               otp_matter,
+               "4756CF",
+               "en"
+             )
+
+    assert fast_item["assessment"]["code"] == true
+    assert message =~ "4756CF"
+
+    assert_received {:meter_before, %{entrypoint: "proactive_otp_fastpass", settlement: "record"}}
+
+    signals = [
+      %{
+        "signal" => "ignored_automatic",
+        "bucket" => "gmail",
+        "channel" => "digest@example.test",
+        "count" => 3,
+        "samples" => ["Weekly product digest"]
+      }
+    ]
+
+    assert [%{"signal" => "ignored_automatic"}] =
+             CommaWeb.MemberPortrait.filter_feedback_signals_with_jev(signals, decide_ctx)
+
+    assert_received {:meter_before, %{entrypoint: "portrait_feedback_gate", settlement: "record"}}
   end
 
   test "ProactiveCheck.enqueue/1 cools down for 2 hours after a billing-denied cancel and resumes once the cooldown passes" do

@@ -10,6 +10,7 @@
     },
     "./dynamic-ui-runtime": "./src/dynamic-ui/runtime.ts",
     "./dynamic-ui-level": "./src/dynamic-ui/level.ts",
+    "./dynamic-ui-view": "./src/dynamic-ui/viewTree.ts",
     "./dynamic-ui-cards": "./src/dynamic-ui/cardsEntry.ts",
     "./dynamic-ui-card-fixtures": "./src/dynamic-ui/cardFixtures.ts",
     "./html-preview-runtime": "./src/html-preview/runtime.ts",

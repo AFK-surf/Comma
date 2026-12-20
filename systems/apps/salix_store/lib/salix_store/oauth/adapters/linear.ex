@@ -262,4 +262,16 @@ defmodule SalixStore.OAuth.Adapters.Linear do
 
   defp presence(s) when is_binary(s) and s != "", do: s
   defp presence(_), do: nil
+
+  # `web.http_request` sends this provider's OAuth credential only to the
+  # hosts its own API lives on (SalixAgent.Tools.HttpRequest).
+  @doc "Whether the OAuth credential may be sent to `host`."
+  @spec credential_host_allowed?(String.t()) :: boolean()
+  @impl true
+  def credential_host_allowed?(host) when is_binary(host) do
+    normalized = host |> String.trim() |> String.downcase()
+    normalized != "" and normalized in ~w(api.linear.app)
+  end
+
+  def credential_host_allowed?(_host), do: false
 end

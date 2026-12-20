@@ -700,6 +700,8 @@ pub struct ProposalWire {
   pub draft_id : Option[String]
   pub draft_rev : Option[Int]
   pub artifact_kind : Option[String]
+  pub deliverable_format : Option[String]
+  pub intent_only : Bool
   pub title : String
   pub source_kind : Option[AnchorType]
   pub expires_at_ms : Int64
@@ -793,6 +795,7 @@ struct ShownProposal {
   mut item : ProactiveProposalFloatItem
   anchor_key : String
   require_at_anchor : Bool
+  intent_only : Bool
   arrived_at_ms : Int64
   mut expiry_ms : Option[Int64]
   mut made : Option[MadeTask]
@@ -1870,6 +1873,14 @@ fn ProactivityService::receive_proposal(
     Some(sk) => sk.to_wire()
     None => anchor.anchor_type.to_wire()
   }
+  let effective_draft_rev = if prop.intent_only {
+    None
+  } else {
+    match prop.draft_rev {
+      Some(n) if n > 0 => Some(n)
+      _ => None
+    }
+  }
   let item = self.worded_item(ProactiveProposalFloatItem::{
     id: flight,
     mail_key: prop.key,
@@ -1879,8 +1890,10 @@ fn ProactivityService::receive_proposal(
     primary_action_label: "",
     dismiss_label: "",
     draft_id: prop.draft_id,
-    draft_rev: prop.draft_rev,
+    draft_rev: effective_draft_rev,
     artifact_kind: prop.artifact_kind,
+    deliverable_format: prop.deliverable_format,
+    intent_only: prop.intent_only,
     intent_epoch: prop.intent_epoch,
     source_kind,
     state: None,
@@ -1894,6 +1907,7 @@ fn ProactivityService::receive_proposal(
     item,
     anchor_key: anchor.key,
     require_at_anchor: prop.lane == ProposalLane::LaneR || prop.require_at_anchor,
+    intent_only: prop.intent_only,
     arrived_at_ms: now_ms,
     expiry_ms: Some(now_ms + hold_ms + PROPOSAL_HOST_GRACE_MS),
     made: None,
@@ -2119,7 +2133,15 @@ pub fn ProactivityService::on_file_card_host_event(
             match item.draft_id {
               Some(did) => {
                 self.remove_shown_by_mail_key(item.mail_key, now_ms, out)
-                out.push(ProactivityEffect::OpenDraftPreview(did, item.draft_rev))
+                let expected_rev = if shown.intent_only {
+                  None
+                } else {
+                  match item.draft_rev {
+                    Some(r) if r > 0 => Some(r)
+                    _ => None
+                  }
+                }
+                out.push(ProactivityEffect::OpenDraftPreview(did, expected_rev))
               }
               None => ()
             }
@@ -3084,6 +3106,7 @@ pub fn anchor_trigger_json(
     if w.selection_mode { lw_pairs.push(("selection_mode", json::Json::Bool(true))) }
     if w.intent_hint is Some(ih) { lw_pairs.push(("intent_hint", comma_protocol::jstr(ih.to_wire()))) }
     pairs.push(("local_writing", comma_protocol::jobj(lw_pairs)))
+    pairs.push(("on_demand_draft", json::Json::Bool(true)))
   }
   pairs.push(("workspace_id", comma_protocol::jstr(ws_id)))
   pairs.push(("anchor_type", comma_protocol::jstr(atype.to_wire())))
@@ -3558,6 +3581,17 @@ fn parse_proposal_wire_json(v : json::Json) -> Option[ProposalWire] {
     Some("demo") => Some("demo")
     _ => None
   }
+  let deliverable_format = match v.get_str("deliverable_format") {
+    Some("prd") => Some("prd")
+    Some("comparison") => Some("comparison")
+    Some("summary") => Some("summary")
+    Some("reply_draft") => Some("reply_draft")
+    _ => None
+  }
+  let intent_only = match v.get("intent_only") {
+    Some(json::Json::Bool(b)) => b
+    _ => false
+  }
   let source_kind = match v.get_str("source_kind") {
     Some(s) => AnchorType::from_wire(s)
     None => None
@@ -3566,7 +3600,7 @@ fn parse_proposal_wire_json(v : json::Json) -> Option[ProposalWire] {
     Some(json::Json::Bool(b)) => b
     _ => false
   }
-  Some(ProposalWire::{ key, lane, root_key, intent_epoch, draft_id, draft_rev, artifact_kind, title, source_kind, expires_at_ms, require_at_anchor })
+  Some(ProposalWire::{ key, lane, root_key, intent_epoch, draft_id, draft_rev, artifact_kind, deliverable_format, intent_only, title, source_kind, expires_at_ms, require_at_anchor })
 }
 
 ///|

@@ -45,6 +45,10 @@ const testTransform = {
         import.meta.dirname,
         "packages/chat-contract/src/dynamic-ui/level.ts"
       ),
+      "@comma/chat-contract/dynamic-ui-view": resolve(
+        import.meta.dirname,
+        "packages/chat-contract/src/dynamic-ui/viewTree.ts"
+      ),
       "@comma/chat-contract/dynamic-ui-cards": resolve(
         import.meta.dirname,
         "packages/chat-contract/src/dynamic-ui/cardsEntry.ts"
@@ -402,7 +406,9 @@ export function appShellPagesBuild() {
       outDir: appShellPagesDir,
       emptyOutDir: true,
       cssMinify: false,
-      minify: false,
+      // Each fresh test document loads the fixture modules again. Keep the
+      // JavaScript small without changing the styles the layout tests measure.
+      minify: "oxc" as const,
       sourcemap: false,
       reportCompressedSize: false,
       // A page loads its lazy modules with its fixture (./e2e/app-shell/support/page.ts):

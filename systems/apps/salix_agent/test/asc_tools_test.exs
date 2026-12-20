@@ -55,7 +55,7 @@ defmodule SalixAgent.Tools.AppStoreConnectTest do
         |> Map.put("enabled_plugin_ids", [])
       end
 
-    %{
+    SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
       agent_id: "ag_asc_test",
       session_id: "sess_asc_test",
       tenant_id: tenant,
@@ -63,7 +63,7 @@ defmodule SalixAgent.Tools.AppStoreConnectTest do
       role: "worker",
       runtime_kind: :internal,
       plugin_projection: projection
-    }
+    })
   end
 
   test "zero-config public tools are always disclosed, connect_from_browser requires plugin, and credentialed tools require active account",

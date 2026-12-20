@@ -1335,9 +1335,6 @@ describe("QuickChatService", () => {
     expect(cua.warm).toHaveBeenCalledExactlyOnceWith("ws_a", undefined);
     host.emitEvent({ epoch: 2, type: "cuaWarm", draft: "  Open Notes " });
     expect(cua.warm).toHaveBeenLastCalledWith("ws_a", "Open Notes");
-    host.emitEvent({ epoch: 2, type: "cuaStop", keepListening: true });
-    expect(cua.cancel).toHaveBeenCalledExactlyOnceWith("ws_a");
-    expect(cua.stop).not.toHaveBeenCalled();
     host.emitEvent({ epoch: 1, requestId, text: "Open Calendar", type: "cuaSubmit" });
     expect(await host.nextCommand()).toMatchObject({
       requestId,

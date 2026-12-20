@@ -1109,6 +1109,11 @@ defmodule Comma.AccountDeletion do
       |> Repo.delete_all()
     end
 
+    from(s in "comma_router_thread_states",
+      where: s.user_id == ^user_id or s.workspace_id in ^personal_workspace_ids
+    )
+    |> Repo.delete_all()
+
     if personal_workspace_ids != [] do
       for table <- [
             "comma_live_statuses",

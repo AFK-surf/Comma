@@ -1,0 +1,390 @@
+// Home's Router thread resized from its leading edge, and the dock's cards kept in the chat (9332bd0c96
+// `HomeThreadResize.chromium.test.tsx`, `ChatTaskDock.test.tsx`, `useChatAttentionCards.test.tsx`): the docked rail's
+// seam and the drawer's edge dragged, bounded, turned back at a bound, called off by Escape and by the thread going,
+// reset by a double press, Enter and Space, stepped by the keys, kept once as they are let go; a card the chat shows
+// itself shown where it is, only a card inside a folded thread opening that thread.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn htr_chat() -> Array[comma_app_state::Message] {
+  [
+    comma_app_state::Message::{ id: "u-q4", from: "", at_ms: comma_app_state::fixture_now_ms - 3000000L, parts: [comma_app_state::Part::Said("Pull the Q4 numbers")] },
+    comma_app_state::Message::{ id: "a-q4", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 2900000L, parts: [comma_app_state::Part::Markdown("On it.")] },
+  ]
+}
+
+fn htr_pane() -> comma_app_state::ThreadPane {
+  comma_app_state::ThreadPane::{
+    root_id: "u-q4",
+    status: "ready",
+    root: Some(htr_chat()[0]),
+    replies: [comma_app_state::Message::{ id: "u-q4-r1", from: "Comma", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Markdown("Q4 came in at 4.82M")] }],
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: None,
+  }
+}
+
+// (threads on, the thread open beside the chat in a `w` × `h` window)
+fn htr_open(w : Double, h : Double) -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, chat=htr_chat())
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::Resized(w, h, 0.0))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(htr_pane()))))
+  t.run_shown(900.0)
+  (m, t, fx)
+}
+
+// (the thread's region as drawn: its left and width)
+fn htr_region(t : ui::Tester) -> (Double, Double) {
+  // (the outer of the two: the rail or drawer itself, the pane within it)
+  let gs = t.all(view::Role::Group, label=msg("router_thread_region"))
+  let mut r = gs[0].rect
+  for g in gs {
+    if g.rect.2 > r.2 {
+      r = g.rect
+    }
+  }
+  (r.0, r.2)
+}
+
+// (the edge: its middle)
+fn htr_edge(t : ui::Tester) -> (Double, Double) {
+  let r = t.get(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize")).rect
+  (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5)
+}
+
+fn htr_kept(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetPref(k, v)) if k == comma_app_state::home_thread_width_pref => out.push(v)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn htr_near(a : Double, b : Double) -> Bool {
+  (a - b).abs() <= 1.0
+}
+
+test "home thread resize: the docked seam drags the thread wider toward the chat, previews without keeping, keeps once as let go" {
+  let (m, t, fx) = htr_open(1440.0, 900.0)
+  let (x0, w0) = htr_region(t)
+  debug_assert(htr_near(w0, 380.0), "380 at first: \{w0}")
+  let (hx, hy) = htr_edge(t)
+  debug_assert(htr_near(hx, x0), "the edge centred on the thread's leading edge: \{hx} vs \{x0}")
+  t.move_to(hx, hy)
+  t.run_shown(50.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "a resize pointer on it")
+  // (a press moved under 3px is no drag)
+  t.hold_drag(hx, hy, hx - 2.0, hy, steps=2)
+  t.release(hx - 2.0, hy)
+  t.run_shown(100.0)
+  debug_assert(htr_near(htr_region(t).1, 380.0) && htr_kept(fx).length() == 0, "under 3px: nothing")
+  // (dragged left 140: 520 shown while held, nothing kept)
+  t.hold_drag(hx, hy, hx - 140.0, hy)
+  t.run_shown(16.0)
+  let (x1, w1) = htr_region(t)
+  debug_assert(htr_near(w1, 520.0) && htr_near(x1, x0 - 140.0), "previewed at 520 while held: \{w1} at \{x1}")
+  debug_assert(htr_kept(fx).length() == 0 && m.home_thread_width() == 380.0, "nothing kept while held")
+  // (the chat beside it narrowed with it: its composer ends before the thread)
+  let chat_field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  debug_assert(chat_field.0 + chat_field.2 <= x1, "the chat gives way to the thread: \{chat_field.0 + chat_field.2} <= \{x1}")
+  t.release(hx - 140.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 520.0), "no step as it is let go: \{htr_region(t).1}")
+  t.run_shown(300.0)
+  debug_assert(htr_kept(fx) == ["520"] && m.home_thread_width() == 520.0, "kept once: \{htr_kept(fx).join(",")}")
+  debug_assert(htr_near(htr_region(t).1, 520.0), "520 after")
+  t.dispose()
+}
+
+test "home thread resize: at a bound the drag's start follows the pointer, so turning back answers at once" {
+  let (m, t, fx) = htr_open(1440.0, 900.0)
+  let (hx, hy) = htr_edge(t)
+  let most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
+  // (far past the most: held there)
+  t.hold_drag(hx, hy, hx - 700.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, most), "held at the most (\{most}): \{htr_region(t).1}")
+  // (30 back the other way: 30 narrower at once)
+  t.hold_move(hx - 670.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, most - 30.0), "turned back at once: \{htr_region(t).1}")
+  // (far past the least: held at 320)
+  t.hold_move(hx + 400.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 320.0), "held at 320: \{htr_region(t).1}")
+  t.hold_move(hx + 380.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 340.0), "turned back at once from 320: \{htr_region(t).1}")
+  t.release(hx + 380.0, hy)
+  t.run_shown(300.0)
+  debug_assert(htr_kept(fx) == ["340"], "kept once: \{htr_kept(fx).join(",")}")
+  t.dispose()
+}
+
+test "home thread resize: Escape and the thread going call a drag off, the width as it was, nothing kept" {
+  let (m, t, fx) = htr_open(1440.0, 900.0)
+  let (hx, hy) = htr_edge(t)
+  t.hold_drag(hx, hy, hx - 100.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 480.0), "previewed: \{htr_region(t).1}")
+  t.key(ui::key_escape)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 380.0), "Escape: back at once: \{htr_region(t).1}")
+  debug_assert(m.rt_open_root() == "u-q4", "Escape called the drag off, not the thread")
+  t.hold_move(hx - 160.0, hy)
+  t.release(hx - 160.0, hy)
+  t.run_shown(300.0)
+  debug_assert(htr_near(htr_region(t).1, 380.0) && htr_kept(fx).length() == 0, "the rest of it nobody's: nothing kept")
+  // (the thread closed under a drag: its edge goes, and no preview stays behind for the next time it opens)
+  let (hx2, hy2) = htr_edge(t)
+  t.hold_drag(hx2, hy2, hx2 - 120.0, hy2)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 500.0), "previewed: \{htr_region(t).1}")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+  t.run_shown(16.0)
+  debug_assert(t.query(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize")) is None, "a leaving thread offers no edge")
+  t.release(hx2 - 120.0, hy2)
+  t.run_shown(900.0)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open("u-q4", comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  t.run_shown(900.0)
+  debug_assert(htr_near(htr_region(t).1, 380.0) && htr_kept(fx).length() == 0, "opened again at its width: nothing kept, no preview left: \{htr_region(t).1} \{htr_kept(fx).join(",")}")
+  t.dispose()
+}
+
+test "home thread resize: a double press, Enter and Space reset to 380; the arrows step 16 (48 with Shift), Home and End go to the bounds" {
+  let (m, t, fx) = htr_open(1440.0, 900.0)
+  let (hx, hy) = htr_edge(t)
+  t.drag(hx, hy, hx - 140.0, hy)
+  t.run_shown(300.0)
+  debug_assert(m.home_thread_width() == 520.0, "dragged to 520")
+  let (hx2, hy2) = htr_edge(t)
+  t.tap(hx2, hy2)
+  t.tap(hx2, hy2)
+  t.run_shown(300.0)
+  debug_assert(m.home_thread_width() == 380.0 && htr_near(htr_region(t).1, 380.0), "a double press: 380 (\{htr_kept(fx).join(",")})")
+  // (the keys on it)
+  t.click(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize"))
+  t.run_shown(50.0)
+  t.key(ui::key_code_left)
+  debug_assert(m.home_thread_width() == 396.0, "← 16 wider: \{m.home_thread_width()}")
+  t.key(ui::key_code_left, mods=ui::mod_shift_key)
+  debug_assert(m.home_thread_width() == 444.0, "Shift ← 48 wider: \{m.home_thread_width()}")
+  t.key(ui::key_code_right)
+  debug_assert(m.home_thread_width() == 428.0, "→ 16 narrower: \{m.home_thread_width()}")
+  t.key(ui::key_code_home)
+  debug_assert(m.home_thread_width() == 320.0, "Home: 320")
+  t.key(ui::key_code_right)
+  debug_assert(m.home_thread_width() == 320.0, "no narrower than 320")
+  t.key(ui::key_code_end)
+  let most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
+  debug_assert(m.home_thread_width() == most, "End: the most the route holds (\{most}): \{m.home_thread_width()}")
+  t.key(ui::key_code_enter)
+  debug_assert(m.home_thread_width() == 380.0, "Enter: 380 (\{m.home_thread_width()}, focus \{match t.focused() { Some(n) => n.label; None => "none" }})")
+  t.key(ui::key_code_left)
+  t.key(ui::key_space)
+  debug_assert(m.home_thread_width() == 380.0, "Space: 380")
+  t.run_shown(300.0)
+  debug_assert(htr_near(htr_region(t).1, 380.0), "drawn at 380")
+  // (read out as a separator: its value and its bounds)
+  let sep = t.get(view::Role::Separator, label=msg("shell_sidebar_drag_to_resize"))
+  debug_assert(sep.value == "380", "its value: \{sep.value}")
+  t.dispose()
+}
+
+test "home thread resize: the drawer resizes from its own leading edge, leaving 32 of the chat, and keeps the width the rail shares" {
+  let (m, t, fx) = htr_open(860.0, 760.0)
+  debug_assert(m.folds.get().tasks, "860: a drawer")
+  let (x0, w0) = htr_region(t)
+  debug_assert(htr_near(w0, 380.0), "380 at first: \{w0}")
+  let (hx, hy) = htr_edge(t)
+  debug_assert(hx >= x0 && hx <= x0 + 12.0, "its edge along the drawer's leading edge: \{hx} vs \{x0}")
+  t.hold_drag(hx, hy, hx - 100.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 480.0) && htr_kept(fx).length() == 0, "previewed at 480: \{htr_region(t).1}")
+  t.release(hx - 100.0, hy)
+  t.run_shown(300.0)
+  debug_assert(htr_kept(fx) == ["480"] && htr_near(htr_region(t).1, 480.0), "kept once: \{htr_kept(fx).join(",")}")
+  // (dragged as far as it goes: the route less 32)
+  let (hx2, hy2) = htr_edge(t)
+  t.drag(hx2, hy2, 0.0, hy2)
+  t.run_shown(300.0)
+  let most = comma_app_state::home_thread_drawer_max_width(m.route_width())
+  debug_assert(htr_near(htr_region(t).1, most) && m.home_thread_width() == most, "at most the route less 32 (\{most}): \{htr_region(t).1}")
+  // (a wider window: the rail takes the same width)
+  m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
+  t.resize(1440.0, 900.0)
+  t.run_shown(900.0)
+  let dock_most = comma_app_state::home_thread_dock_max_width(m.route_width(), Some(m.home_greet_width()))
+  let docked = if most < dock_most { most } else { dock_most }
+  debug_assert(!m.folds.get().tasks && htr_near(htr_region(t).1, docked), "docked at the shared width, within the rail's room (\{docked}): \{htr_region(t).1}")
+  t.dispose()
+}
+
+test "home thread resize: a route narrowing under a held drag draws the thread within its room at once: the chat keeps 393, the drawer leaves 32" {
+  let (m, t, fx) = htr_open(1440.0, 900.0)
+  let (hx, hy) = htr_edge(t)
+  // (held at the most the wide route gives)
+  t.hold_drag(hx, hy, hx - 700.0, hy)
+  t.run_shown(16.0)
+  debug_assert(htr_region(t).1 >= 600.0, "held wide: \{htr_region(t).1}")
+  // (the window narrowed to 900, the pointer still)
+  m.act(comma_app_state::AppAction::Resized(900.0, 900.0, 0.0))
+  t.resize(900.0, 900.0)
+  t.run_shown(16.0)
+  debug_assert(!m.folds.get().tasks, "900: still docked")
+  let room = comma_app_state::home_thread_dock_max_width(m.route_width(), None)
+  let (x1, w1) = htr_region(t)
+  debug_assert(htr_near(w1, room), "drawn within the room at once (\{room}): \{w1}")
+  // (the chat's column laid out anew beside it once the window settles, the drag still held)
+  t.run_shown(300.0)
+  debug_assert(htr_near(htr_region(t).1, room), "still within the room, held: \{htr_region(t).1}")
+  let chat_field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+  debug_assert(chat_field.0 + chat_field.2 <= x1 + 0.5, "the chat keeps its floor beside it: composer \{chat_field.2} ends \{chat_field.0 + chat_field.2} <= \{x1}")
+  t.release(hx - 700.0, hy)
+  t.run_shown(300.0)
+  debug_assert(htr_near(htr_region(t).1, room), "let go: still within the room: \{htr_region(t).1}")
+  debug_assert(htr_kept(fx).length() == 1, "kept once: \{htr_kept(fx).join(",")}")
+  t.dispose()
+  // (the drawer: held at its most, then the window narrowed: 32 of the chat still beside it)
+  let (m2, t2, _fx2) = htr_open(860.0, 760.0)
+  let (dx, dy) = htr_edge(t2)
+  t2.hold_drag(dx, dy, 0.0, dy)
+  t2.run_shown(16.0)
+  m2.act(comma_app_state::AppAction::Resized(600.0, 760.0, 0.0))
+  t2.resize(600.0, 760.0)
+  t2.run_shown(16.0)
+  let cap = comma_app_state::home_thread_drawer_drawn_max(m2.route_width())
+  let (x2, w2) = htr_region(t2)
+  debug_assert(htr_near(w2, cap) && w2 <= m2.route_width() - comma_app_state::home_thread_drawer_inset + 1.0, "the drawer within the route less 32 at once (\{cap}): \{w2} at \{x2}")
+  t2.release(0.0, dy)
+  t2.run_shown(300.0)
+  t2.dispose()
+}
+
+// ---- the dock's cards kept in the chat beside Router threads
+
+fn htr_question(id : String, prompt : String) -> comma_app_state::Part {
+  comma_app_state::Part::Card(comma_app_state::Card::Question(id, prompt, [
+    comma_app_state::Choice::{ id: "yes", label: "Yes", detail: "", recommended: true },
+    comma_app_state::Choice::{ id: "no", label: "No", detail: "", recommended: false },
+  ], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: true }))
+}
+
+test "dock cards: the chat's question, label proposals and its own requests are never a folded thread's; only the folded threads' cards are" {
+  let ask = comma_app_state::agent_ask("rq-1", comma_app_state::AskKind::AskLocation, "Share where you are")
+  let folded_ask = comma_app_state::agent_ask("rq-2", comma_app_state::AskKind::AskLocation, "Share where you are, for the thread")
+  let chat = [
+    comma_app_state::Message::{ id: "root", from: "Comma", at_ms: 1000L, parts: [htr_question("q1", "Ship it?"), comma_app_state::Part::Card(comma_app_state::Card::Agent(ask))] },
+  ]
+  // (the same message, as a folded thread holds a card of its own on it, and a folded reply's question)
+  let folded = [
+    comma_app_state::Message::{ id: "root", from: "Comma", at_ms: 1000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(folded_ask))] },
+    comma_app_state::Message::{ id: "root-r2", from: "Comma", at_ms: 2000L, parts: [htr_question("q2", "Which region?")] },
+  ]
+  let proposal = comma_app_state::LabelProposalRow::{ id: "lp-1", op: "create", names: ["Finance"], task_title: "", summary: "", status: "pending", application_status: "", application_error: "", colors: [""], label_id: "", color: "", label_ids: [], task_id: "", conversation: "", created_ms: 0L }
+  let cards = chat_attention_cards(chat, fn(_c) { comma_app_state::card_state_blank() }, 0L, [proposal], [], folded~)
+  let by_id = fn(id : String) -> Option[AttentionCard] {
+    for c in cards {
+      if c.id == id {
+        return Some(c)
+      }
+    }
+    None
+  }
+  debug_assert(by_id("question:q1") is Some(c) && !c.in_folded_thread && c.message == "root", "the chat's question: the chat's")
+  debug_assert(by_id("request:rq-1") is Some(c) && !c.in_folded_thread, "the chat's own request: the chat's")
+  debug_assert(by_id("request:rq-2") is Some(c) && c.in_folded_thread && c.message == "root", "a folded thread's request on the same message: the thread's")
+  debug_assert(by_id("question:q2") is Some(c) && c.in_folded_thread, "a folded reply's question: the thread's")
+  let mut labels = 0
+  for c in cards {
+    if c.kind == "labels" {
+      labels += 1
+      debug_assert(!c.in_folded_thread && c.message == "root", "label proposals: always the chat's, at the chat's own message (\{c.message})")
+    }
+  }
+  debug_assert(labels == 1, "one label card: \{labels}")
+  // (no folded threads: every card the chat's, in the order they had)
+  let plain = chat_attention_cards(chat, fn(_c) { comma_app_state::card_state_blank() }, 0L, [], [])
+  for c in plain {
+    debug_assert(!c.in_folded_thread, "without threads: \{c.id} the chat's")
+  }
+}
+
+test "dock cards: beside Router threads a question on a thread's root is shown and lit in the chat; only the folded thread's card opens it" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let prompt = "Want me to look into the stuck workspaces?"
+  let chat = [comma_app_state::Message::{ id: "qc", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 3000000L, parts: [htr_question("q1", prompt)] }]
+  for i in 0..<14 {
+    chat.push(comma_app_state::Message::{ id: "f\{i}", from: if i % 2 == 0 { "" } else { "Comma" }, at_ms: comma_app_state::fixture_now_ms - 2000000L + 60000L * i.to_int64(), parts: [comma_app_state::Part::Said("Follow-up note \{i}: the queue drained, the alert cleared and the replicas caught up again after the failover.")] })
+  }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", chat))
+  // (the question's message is a thread's root: the host told its thread holds it)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::FoldedCards([], [("qc", "qc")])))
+  t.run_for(600.0)
+  let before = m.more.step_reveal.get().2
+  t.click(view::Role::Button, label=prompt)
+  t.run_for(800.0)
+  debug_assert(m.rt_open_root() == "", "the chat's question opens no thread")
+  debug_assert(m.more.step_reveal.get() == ("home", "qc", before + 1), "shown and lit where it is in the chat: \{m.more.step_reveal.get().1}")
+  let mut shown = 0
+  for d in t.drawn() {
+    if d.words == prompt && d.alpha > 0.5 {
+      shown += 1
+    }
+  }
+  debug_assert(shown == 2, "brought into view: \{shown}")
+  // (a card the folded thread holds on the same message, due soonest: it leads the dock and opens that thread)
+  let ask = comma_app_state::AgentAsk::{ ..comma_app_state::agent_ask("rq-t", comma_app_state::AskKind::AskLocation, "Share where you are"), expires_at: Some(comma_app_state::fixture_now_ms + 3600000L) }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::FoldedCards([comma_app_state::Message::{ id: "qc", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 3000000L, parts: [comma_app_state::Part::Card(comma_app_state::Card::Agent(ask))] }], [("qc", "qc")])))
+  t.run_for(600.0)
+  t.click(view::Role::Button, label="Share where you are")
+  t.run_for(800.0)
+  debug_assert(m.rt_open_root() == "qc", "the folded thread's card opens its thread: \{m.rt_open_root()}")
+  t.dispose()
+}
+
+test "dock cards: without Router threads Answer brings the question into view as before, nothing lit" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let prompt = "Ship the build?"
+  let chat = [comma_app_state::Message::{ id: "qc", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 3000000L, parts: [htr_question("q1", prompt)] }]
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::ChatLoaded("home", chat))
+  t.run_for(600.0)
+  let before = m.more.step_reveal.get()
+  t.click(view::Role::Button, label=prompt)
+  t.run_for(800.0)
+  debug_assert(m.rt_open_root() == "" && m.more.step_reveal.get() == before, "as before threads: no thread, nothing lit")
+  t.dispose()
+}

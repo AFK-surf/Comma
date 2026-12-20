@@ -1,0 +1,345 @@
+// A Router thread reply's notification in the core (0839504e96 `chat/index.ts` `noticesFor` `threadRootMessageId`,
+// `conversationChannel.ts` `mutedThreadRoots` / `emitCanonicalMessagesAppended`), Home's read scope
+// (bc46b027b2 `useMarkHomeRouterRead.ts`), and a folded thread's question cards (`router_thread_questions`).
+
+import "comma_protocol"
+
+fn rtn_notices(h : FakeHost) -> Array[ChatNotice] {
+  let out : Array[ChatNotice] = []
+  for b in h.core.take_chat_notices() {
+    for n in b {
+      out.push(n)
+    }
+  }
+  out
+}
+
+test "thread notices: a folded reply arriving live notifies once, naming its thread; a muted thread's reply is said muted" {
+  let h = signed_in_host()
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let _ = h.stream_accept(ev_path, 200, "")
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "],\"applied_scope\":\"main\"}\n\n")
+  let _ = rtn_notices(h)
+  let reply = rt_msg_json("m_r1", 2, "agent", "First reply", root="m_root")
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + reply + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 2000, true) + "}\n\n")
+  let got = rtn_notices(h)
+  debug_assert(got.length() == 1 && got[0].message_id == "m_r1" && got[0].thread_root == "m_root" && !got[0].thread_muted && got[0].home, "one notice, in its thread")
+  // (the same reply again: once)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + reply + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 2000, true) + "}\n\n")
+  debug_assert(rtn_notices(h).length() == 0, "never twice")
+  // (muted: said so, from the summary it came with)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_r2", 3, "agent", "Second", root="m_root") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 2, 3, 3000, false, muted=true) + "}\n\n")
+  let muted = rtn_notices(h)
+  debug_assert(muted.length() == 1 && muted[0].thread_muted, "a muted thread's reply is said muted")
+  // (a main-chat reply: no thread)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_main", 4, "agent", "Main reply") + "}\n\n")
+  let main = rtn_notices(h)
+  debug_assert(main.length() == 1 && main[0].thread_root == "" && !main[0].thread_muted, "the main chat's reply names no thread")
+}
+
+test "thread notices: Home's read says the scope it read in, as the request sent" {
+  let h = lv_host()
+  h.store.set("acct:u_1:home_chat:ws_1", "r_1")
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/router-notifications", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "unread")
+  h2.cmd(CoreCmd::MarkHomeRead)
+  debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\"}", "without threads: no scope")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/router-notifications/read", 200, "{\"conversation_id\":\"r_1\",\"unread_count\":2,\"latest_message_id\":\"m_9\",\"latest_seq\":9}"), "answered")
+  h2.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope("r_1", Some(comma_protocol::ThreadScope::Main))))
+  h2.cmd(CoreCmd::MarkHomeRead)
+  debug_assert(lv_body(h2, "POST", "/v1/comma/groups/g_1/router-notifications/read") == "{\"message_id\":\"m_9\",\"scope\":\"main\"}", "folded: the main chat's read")
+}
+
+test "thread questions: a folded thread's question card is the thread's, with what became of it" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Plan") + "]}")
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let q = "{\"message_id\":\"m_q\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"thread_root_message_id\":\"m_root\",\"content\":[{\"type\":\"text\",\"text\":\"Pick\"},{\"type\":\"question\",\"prompt\":\"Which week?\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}]}"
+  let _ = h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Plan") + ",\"data\":[" + q + "],\"has_older\":false,\"has_newer\":false}")
+  let qs = h.core.router_thread_questions(t)
+  debug_assert(qs.length() == 1 && qs[0].card.message_id == "m_q" && qs[0].card.prompt == "Which week?" && (match qs[0].state { CardState::Open => true; _ => false }), "the thread's question, open")
+  debug_assert(h.core.chat_cards(CONV).questions.length() == 0, "the chat holds none of it")
+}
+
+test "thread notices: switching the scope all -> main -> all notifies nothing the chat already held" {
+  let h = signed_in_host()
+  let snap = fn(applied : String, msgs : Array[String]) { "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + msgs.join(",") + "],\"applied_scope\":\"" + applied + "\"}\n\n" }
+  let all = [rt_msg_json("m_root", 1, "user", "Origin"), rt_msg_json("m_a", 2, "agent", "Answer"), rt_msg_json("m_r", 3, "agent", "Thread reply", root="m_root")]
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + all.join(",") + "]}")
+  let _ = rtn_notices(h)
+  for sc in ["main", "all"] {
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, comma_protocol::decode_thread_scope(sc))))
+    let _ = h.stream_accept(ev_path, 200, "")
+    let _ = h.stream_push(ev_path, snap(sc, if sc == "main" { [all[0], all[1]] } else { all }))
+  }
+  debug_assert(rtn_notices(h).length() == 0, "nothing notified again")
+  // (a reply that truly arrives after: notified)
+  let _ = h.stream_push(ev_path, snap("all", [all[0], all[1], all[2], rt_msg_json("m_new", 4, "agent", "New")]))
+  let got = rtn_notices(h)
+  debug_assert(got.length() == 1 && got[0].message_id == "m_new", "the new one only")
+}
+
+test "thread notices: without threads (no scope) a live message is notified as before (by reads alone) and names no thread" {
+  let h = signed_in_host()
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let _ = rtn_notices(h)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_r1", 2, "agent", "Reply", root="m_root") + "}\n\n")
+  debug_assert(rtn_notices(h).length() == 0, "no live notice without threads")
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "," + rt_msg_json("m_r1", 2, "agent", "Reply", root="m_root") + "," + rt_msg_json("m_r2", 3, "agent", "Later", root="m_root") + "]}\n\n")
+  let got = rtn_notices(h)
+  debug_assert(got.length() == 1 && got[0].message_id == "m_r2" && got[0].thread_root == "", "a read's notice, no thread named")
+}
+
+test "thread reads: one write a thread at a time; a read answered after a newer unread was asked never lands over it; a failed read is told" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let _ = h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"thread_summary\":" + rt_sum_json("m_root", 1, 1, 2, 1000, true) + ",\"data\":[],\"has_older\":false,\"has_newer\":false}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t, Some(2L), false)))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t, None, true)))
+  debug_assert(rt_req_count(h, "POST", "/threads/m_root/read") == 1, "the unread waits behind the read")
+  // (the read answered: the unread goes, and the read's answer does not mark it read)
+  debug_assert(h.respond("POST", base + "/threads/m_root/read", 200, "{\"root_message_id\":\"m_root\",\"read_seq\":2,\"unread\":false,\"muted\":false,\"unread_thread_count\":0}"), "read answered")
+  debug_assert(rt_req_count(h, "POST", "/threads/m_root/read") == 2, "then the unread")
+  debug_assert(match h.core.router_thread_messages(t).summary { Some(s) => s.unread; None => false }, "the older read did not land over the unread asked after it")
+  debug_assert(h.respond("POST", base + "/threads/m_root/read", 200, "{\"root_message_id\":\"m_root\",\"read_seq\":0,\"unread\":true,\"muted\":false,\"unread_thread_count\":1}"), "unread answered")
+  let _ = h.core.take_router_thread_read_failures()
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t, Some(2L), false)))
+  debug_assert(h.respond("POST", base + "/threads/m_root/read", 503, "{\"error\":\"busy\"}"), "refused")
+  let failed = h.core.take_router_thread_read_failures()
+  debug_assert(failed.length() == 1 && failed[0].0 == t && failed[0].1 == Some(2L), "the failure told with its thread and seq")
+}
+
+test "thread follows: a thread two consumers follow keeps its root and replies under eviction till both let go" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  let page = "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"data\":[" + rt_msg_json("m_r1", 2, "agent", "Reply", root="m_root") + "],\"has_older\":false,\"has_newer\":false}"
+  // (every read of it asked answered: each consumer's open may ask one)
+  let mut n = 0
+  while h.respond("GET", base + "/threads/m_root/messages", 200, page) {
+    n += 1
+  }
+  debug_assert(n >= 1, "its detail read")
+  let held = fn() { let v = h.core.router_thread_messages(t); v.root is Some(_) && v.messages.length() == 1 }
+  debug_assert(held(), "root and reply held")
+  let pressure = fn(tag : String) {
+    for k in 0..<20 {
+      let o = rt_target("ws_1", GROUP, CONV, "m_\{tag}\{k}")
+      h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(o)))
+      h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::CloseThread(o)))
+    }
+  }
+  // (one consumer lets go: twenty others come and go, more than the cache holds)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::CloseThread(t)))
+  pressure("a")
+  debug_assert(held(), "one still follows it: its root and reply kept")
+  // (both let go: the next pressure may evict it)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::CloseThread(t)))
+  pressure("b")
+  debug_assert(!held(), "let go by both: evicted like any other")
+}
+
+test "thread sends: a reply on its way survives eviction; refused late, it is told with its thread and request id" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_a", 1, "user", "A") + "]}")
+  let a = rt_target("ws_1", GROUP, CONV, "m_a")
+  let crid = h.core.new_send_id()
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(a, Some("to A"), Some(crid))))
+  for k in 0..<20 {
+    let o = rt_target("ws_1", GROUP, CONV, "m_o\{k}")
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(o)))
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::CloseThread(o)))
+  }
+  debug_assert(h.core.router_thread_messages(a).pending.length() == 1, "kept while on its way")
+  debug_assert(h.respond("POST", base + "/messages", 500, "{\"error\":\"boom\"}"), "refused late")
+  let failed = h.core.take_router_thread_send_failures()
+  debug_assert(failed.length() == 1 && failed[0].0 == a && failed[0].1 == crid, "told with its thread and id")
+  debug_assert(h.core.take_router_thread_sends_done().length() == 0, "never said taken")
+}
+
+test "thread reads ahead: two at a time, each till read; a hover elsewhere cancels none; a refused one is read again" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_a", 1, "user", "A") + "," + rt_msg_json("m_b", 2, "user", "B") + "," + rt_msg_json("m_c", 3, "user", "C") + "]}")
+  let page = fn(root : String, seq : Int) { "{\"root\":" + rt_msg_json(root, seq, "user", root) + ",\"data\":[" + rt_msg_json(root + "_r", seq + 10, "agent", "Reply", root~) + "],\"has_older\":false,\"has_newer\":false}" }
+  let want = [("m_a", "m_a_r"), ("m_b", "m_b_r"), ("m_c", "m_c_r")]
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::ReadAhead("ws_1", GROUP, CONV, ImmArray::from_array(want))))
+  debug_assert(h.has_request("GET", base + "/threads/m_a/messages") && h.has_request("GET", base + "/threads/m_b/messages") && !h.has_request("GET", base + "/threads/m_c/messages"), "A and B under way, C waits")
+  // (a hover over another root, and the same set said again: neither cancels A or B)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Prefetch("ws_1", GROUP, CONV, ImmArray::from_array(["m_x"]))))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::ReadAhead("ws_1", GROUP, CONV, ImmArray::from_array(want))))
+  debug_assert(h.has_request("GET", base + "/threads/m_a/messages") && h.has_request("GET", base + "/threads/m_b/messages"), "A and B still under way")
+  debug_assert(rt_req_count(h, "GET", "/threads/m_a/messages") == 1, "A asked once")
+  // (A read: C goes; B refused: read again once a place is free)
+  debug_assert(h.respond("GET", base + "/threads/m_a/messages", 200, page("m_a", 1)), "A answered")
+  debug_assert(h.has_request("GET", base + "/threads/m_c/messages"), "C under way once A is read")
+  debug_assert(h.respond("GET", base + "/threads/m_b/messages", 503, "{\"error\":\"busy\"}"), "B refused")
+  debug_assert(h.has_request("GET", base + "/threads/m_b/messages"), "B asked again")
+  debug_assert(h.core.router_threads_read_ahead("ws_1", GROUP, CONV) == ["m_a"], "only A read so far")
+  debug_assert(h.respond("GET", base + "/threads/m_b/messages", 200, page("m_b", 2)), "B answered")
+  debug_assert(h.respond("GET", base + "/threads/m_c/messages", 200, page("m_c", 3)), "C answered")
+  let read = h.core.router_threads_read_ahead("ws_1", GROUP, CONV)
+  debug_assert(read.length() == 3 && read.contains("m_a") && read.contains("m_b") && read.contains("m_c"), "all three read: " + read.join(","))
+}
+
+fn rtn_question(id : String, seq : Int, prompt : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"thread_root_message_id\":\"m_root\",\"content\":[{\"type\":\"text\",\"text\":\"Pick\"},{\"type\":\"question\",\"prompt\":\"" + prompt + "\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}]}"
+}
+
+test "thread reads ahead: a hover over the thread read ahead asks nothing more, a hover elsewhere drops nothing of it, and its question is read" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Plan") + "," + rt_msg_json("m_b", 2, "user", "B") + "]}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::ReadAhead("ws_1", GROUP, CONV, ImmArray::from_array([("m_root", "m_q1")]))))
+  // (hovered while read ahead, then another hovered)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Prefetch("ws_1", GROUP, CONV, ImmArray::from_array(["m_root"]))))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Prefetch("ws_1", GROUP, CONV, ImmArray::from_array(["m_b"]))))
+  debug_assert(rt_req_count(h, "GET", "/threads/m_root/messages") == 1, "read once: \{rt_req_count(h, "GET", "/threads/m_root/messages")}")
+  debug_assert(h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Plan") + ",\"data\":[" + rtn_question("m_q1", 3, "Which week?") + "],\"has_older\":false,\"has_newer\":false}"), "answered")
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  let v = h.core.router_thread_messages(t)
+  debug_assert(v.root is Some(_) && v.messages.length() == 1, "its root and reply held")
+  debug_assert(h.core.router_threads_read_ahead("ws_1", GROUP, CONV) == ["m_root"], "read ahead")
+  let qs = h.core.router_thread_questions(t)
+  debug_assert(qs.length() == 1 && qs[0].card.message_id == "m_q1" && (match qs[0].state { CardState::Open => true; _ => false }), "its question, open")
+}
+
+test "thread questions: one a later question replaces, or a person answers in words, is no longer open" {
+  for case in ["replaced", "replied"] {
+    let h = signed_in_host()
+    let base = rt_conv_prefix(GROUP, CONV)
+    let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Plan") + "]}")
+    let t = rt_target("ws_1", GROUP, CONV, "m_root")
+    h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+    let after = if case == "replaced" { rtn_question("m_q2", 3, "Which day?") } else { rt_msg_json("m_u", 3, "user", "Week 2 please", root="m_root") }
+    let _ = h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Plan") + ",\"data\":[" + rtn_question("m_q1", 2, "Which week?") + "," + after + "],\"has_older\":false,\"has_newer\":false}")
+    let qs = h.core.router_thread_questions(t)
+    let open : Array[String] = []
+    for q in qs {
+      match q.state { CardState::Open => open.push(q.card.message_id); _ => () }
+    }
+    if case == "replaced" {
+      debug_assert(open == ["m_q2"], "Q1 replaced by Q2: only Q2 open: " + open.join(","))
+    } else {
+      debug_assert(open.length() == 0, "Q1 answered in words: none open: " + open.join(","))
+    }
+  }
+}
+
+fn rtn_with(msg : String, extra : String) -> String {
+  msg.slice(0, msg.length() - 1).to_string() + "," + extra + "}"
+}
+
+fn rtn_live(h : FakeHost) -> String {
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let _ = h.stream_accept(ev_path, 200, "")
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "],\"applied_scope\":\"main\"}\n\n")
+  let _ = rtn_notices(h)
+  ev_path
+}
+
+test "thread mutes: the last word on a thread's mute holds, whichever way it came; an older summary never speaks over it" {
+  for first_muted in [true, false] {
+    let h = signed_in_host()
+    let ev_path = rtn_live(h)
+    let push = fn(id : String, seq : Int, extra : String, summary : String) -> ChatNotice {
+      let m = if extra == "" { rt_msg_json(id, seq, "agent", "Reply " + id, root="m_root") } else { rtn_with(rt_msg_json(id, seq, "agent", "Reply " + id, root="m_root"), extra) }
+      let s = if summary == "" { "" } else { ",\"thread_summary\":" + summary }
+      let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + m + s + "}\n\n")
+      let got = rtn_notices(h)
+      debug_assert(got.length() == 1 && got[0].message_id == id, "one notice for \{id}")
+      got[0]
+    }
+    // (a summary says it; then a reply says the other; then a reply says nothing: the reply's word holds)
+    let n1 = push("m_r1", 2, "", rt_sum_json("m_root", 1, 1, 2, 2000, true, muted=first_muted))
+    debug_assert(n1.thread_muted == first_muted, "the summary's word")
+    let n2 = push("m_r2", 3, "\"thread_muted\":" + (if first_muted { "false" } else { "true" }), "")
+    debug_assert(n2.thread_muted == !first_muted, "the reply's word")
+    let n3 = push("m_r3", 4, "", "")
+    debug_assert(n3.thread_muted == !first_muted, "nothing said: the last word, not the older summary's (first muted: \{first_muted})")
+  }
+}
+
+test "thread mutes: the 512 told last are kept, the oldest let go" {
+  let h = signed_in_host()
+  let ev_path = rtn_live(h)
+  for k in 0..<513 {
+    let m = rtn_with(rt_msg_json("m_m\{k}", k + 2, "agent", "Muted", root="m_t\{k}"), "\"thread_muted\":true")
+    let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + m + "}\n\n")
+  }
+  let _ = rtn_notices(h)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_x0", 600, "agent", "Again", root="m_t0") + "}\n\n")
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + rt_msg_json("m_x512", 601, "agent", "Again", root="m_t512") + "}\n\n")
+  let got = rtn_notices(h)
+  debug_assert(got.length() == 2 && !got[0].thread_muted && got[1].thread_muted, "the first told let go, the last kept")
+}
+
+test "thread notices: a scope switch's first read notifies only what is newer than all seen before it" {
+  let h = signed_in_host()
+  let snap = fn(applied : String, msgs : Array[String]) { "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + msgs.join(",") + "],\"applied_scope\":\"" + applied + "\"}\n\n" }
+  let held : Array[String] = []
+  for k in 1..=10 {
+    held.push(rt_msg_json("m_\{k}", k, if k % 2 == 1 { "user" } else { "agent" }, "Said \{k}"))
+  }
+  let ev_path = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + held.join(",") + "]}")
+  let _ = rtn_notices(h)
+  // (read again folded: up to seq 10, all seen before: nothing)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let _ = h.stream_accept(ev_path, 200, "")
+  let _ = h.stream_push(ev_path, snap("main", held))
+  debug_assert(rtn_notices(h).length() == 0, "<= 10: nothing")
+  // (read again unfolded, its first read holding 1..10 and 11, new: 11 alone)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, comma_protocol::decode_thread_scope("all"))))
+  let _ = h.stream_accept(ev_path, 200, "")
+  let with_new = held.copy()
+  with_new.push(rt_msg_json("m_11", 11, "agent", "New"))
+  let _ = h.stream_push(ev_path, snap("all", with_new))
+  let got = rtn_notices(h)
+  debug_assert(got.length() == 1 && got[0].message_id == "m_11", "11 alone: " + got.length().to_string())
+}
+
+test "thread reads: a read answered 200 but unreadable is told failed, and written again" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_root", 1, "user", "Origin") + "]}")
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t, Some(2L), false)))
+  debug_assert(h.respond("POST", base + "/threads/m_root/read", 200, "{\"root_message_id\":\"m_root\"}"), "answered without its fields")
+  let failed = h.core.take_router_thread_read_failures()
+  debug_assert(failed.length() == 1 && failed[0].0 == t && failed[0].1 == Some(2L), "told failed with its seq")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::MarkRead(t, Some(2L), false)))
+  debug_assert(rt_req_count(h, "POST", "/threads/m_root/read") == 2, "written again")
+  debug_assert(h.respond("POST", base + "/threads/m_root/read", 200, "{\"root_message_id\":\"m_root\",\"read_seq\":2,\"unread\":false,\"muted\":false,\"unread_thread_count\":0}"), "answered whole")
+  debug_assert(h.core.take_router_thread_read_failures().length() == 0, "no failure")
+}
+
+test "thread sends: a refused reply is told with its thread and request id, the other thread's sends untouched" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let _ = rt_open_user_chat(h, GROUP, CONV, "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + rt_msg_json("m_a", 1, "user", "A") + "," + rt_msg_json("m_b", 2, "user", "B") + "]}")
+  let a = rt_target("ws_1", GROUP, CONV, "m_a")
+  let b = rt_target("ws_1", GROUP, CONV, "m_b")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(a, Some("to A"), Some(h.core.new_send_id()))))
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(b, Some("to B"), Some(h.core.new_send_id()))))
+  debug_assert(h.respond("POST", base + "/messages", 500, "{\"error\":\"boom\"}"), "A's refused")
+  let failed = h.core.take_router_thread_send_failures()
+  debug_assert(failed.length() == 1 && failed[0].0 == a, "A's alone")
+  debug_assert(h.core.router_thread_messages(b).pending.length() == 1, "B's still on its way")
+}

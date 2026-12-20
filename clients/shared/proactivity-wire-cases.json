@@ -1,0 +1,1024 @@
+{
+  "//": "Cross-client wire replay cases for on-demand proactive drafts (Elixir server, Pion desktop, Swift macOS). All tenant subdomains, document titles, and email addresses are fictional (lin@example.test, acme.feishu.cn, beta.feishu.cn, docs.example.test). `expected_collapsed_subtitle` defines the target contract for the visual wave.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "feishu_comparison_on_demand",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:11111111111111111111111111111111",
+        "device_id": "mac-wire-feishu",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Chrome",
+          "title": "Q4 Vendor Comparison",
+          "text": "Compare Vendor Alpha and Vendor Beta on latency, pricing, and SOC2 readiness for docs.example.test.",
+          "selection_mode": true,
+          "intent_hint": "comparison",
+          "page_origin": "https://acme.feishu.cn"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "comparison",
+          "draft_rev": 0,
+          "intent_only": true,
+          "site_host": "acme.feishu.cn"
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:11111111111111111111111111111111",
+        "proposal": {
+          "key": "tr:desktop_note:11111111111111111111111111111111",
+          "lane": "R",
+          "root_key": "desktop_note:11111111111111111111111111111111",
+          "intent_epoch": "ie_wire_feishu_1",
+          "draft_id": "draft_wire_feishu_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "comparison",
+          "intent_only": true,
+          "title": "Q4 Vendor Comparison",
+          "source_kind": "desktop_note",
+          "site_host": "acme.feishu.cn",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:11111111111111111111111111111111#0",
+            "mailKey": "tr:desktop_note:11111111111111111111111111111111",
+            "lane": "R",
+            "title": "Q4 Vendor Comparison",
+            "subtitle": "Comparison from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_feishu_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "comparison",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_feishu_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 42,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Comparison from your note",
+        "zh": "根据你的本地笔记整理的对比表"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "materialize": {
+        "endpoint": "stream",
+        "concurrent_requests": 2,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "prd",
+          "deliverable_format": "comparison"
+        },
+        "expected_counts": {
+          "draft_llm_calls": 1,
+          "demo_calls": 0,
+          "image_brief_calls": 0,
+          "image_gen_calls": 0,
+          "draft_worker_enqueues": 0
+        }
+      },
+      "mute_check": {
+        "scope_key": "site_host:acme.feishu.cn",
+        "label": "acme.feishu.cn",
+        "same_host_request": {
+          "anchor_type": "desktop_note",
+          "anchor_key": "desktop_note:11111111111111111111111111111112",
+          "device_id": "mac-wire-feishu",
+          "auth_epoch": 1,
+          "breakpoint_kind": "selection_pause",
+          "on_demand_draft": true,
+          "local_writing": {
+            "app_name": "Chrome",
+            "title": "Q4 Vendor Comparison Follow-up",
+            "text": "Compare Vendor Alpha and Vendor Gamma SLA terms in the same Feishu workspace.",
+            "selection_mode": true,
+            "intent_hint": "comparison",
+            "page_origin": "https://acme.feishu.cn"
+          }
+        },
+        "expected_same_host_skipped_reason": "scope_muted",
+        "other_host_request": {
+          "anchor_type": "desktop_note",
+          "anchor_key": "desktop_note:11111111111111111111111111111113",
+          "device_id": "mac-wire-feishu",
+          "auth_epoch": 1,
+          "breakpoint_kind": "selection_pause",
+          "on_demand_draft": true,
+          "local_writing": {
+            "app_name": "Chrome",
+            "title": "Other Workspace Comparison",
+            "text": "Compare deployment options for a separate Feishu workspace at beta.feishu.cn.",
+            "selection_mode": true,
+            "intent_hint": "comparison",
+            "page_origin": "https://beta.feishu.cn"
+          }
+        },
+        "expected_other_host_ok": true,
+        "expected_other_host_site_host": "beta.feishu.cn"
+      }
+    },
+    {
+      "id": "desktop_summary_on_demand",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:22222222222222222222222222222222",
+        "device_id": "mac-wire-notes",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Weekly Sync Takeaways",
+          "text": "Summarize key decisions and action items from the Q4 planning sync for lin@example.test.",
+          "selection_mode": true,
+          "intent_hint": "summary"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "summary",
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:22222222222222222222222222222222",
+        "proposal": {
+          "key": "tr:desktop_note:22222222222222222222222222222222",
+          "lane": "R",
+          "root_key": "desktop_note:22222222222222222222222222222222",
+          "intent_epoch": "ie_wire_summary_1",
+          "draft_id": "draft_wire_summary_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "summary",
+          "intent_only": true,
+          "title": "Weekly Sync Takeaways",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:22222222222222222222222222222222#0",
+            "mailKey": "tr:desktop_note:22222222222222222222222222222222",
+            "lane": "R",
+            "title": "Weekly Sync Takeaways",
+            "subtitle": "Summary from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_summary_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "summary",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_summary_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 43,
+        "appearance": "light"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Summary from your note",
+        "zh": "根据你的本地笔记整理的摘要"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "materialize": {
+        "endpoint": "stream",
+        "concurrent_requests": 1,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "prd",
+          "deliverable_format": "summary"
+        },
+        "expected_counts": {
+          "draft_llm_calls": 1,
+          "demo_calls": 0,
+          "image_brief_calls": 0,
+          "image_gen_calls": 0,
+          "draft_worker_enqueues": 0
+        }
+      }
+    },
+    {
+      "id": "desktop_reply_draft_on_demand",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:33333333333333333333333333333333",
+        "device_id": "mac-wire-notes",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Partner Follow-up",
+          "text": "Draft a concise reply to lin@example.test confirming the Friday demo schedule and next steps.",
+          "selection_mode": true,
+          "intent_hint": "reply_draft"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "reply_draft",
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:33333333333333333333333333333333",
+        "proposal": {
+          "key": "tr:desktop_note:33333333333333333333333333333333",
+          "lane": "R",
+          "root_key": "desktop_note:33333333333333333333333333333333",
+          "intent_epoch": "ie_wire_reply_1",
+          "draft_id": "draft_wire_reply_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "reply_draft",
+          "intent_only": true,
+          "title": "Partner Follow-up",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:33333333333333333333333333333333#0",
+            "mailKey": "tr:desktop_note:33333333333333333333333333333333",
+            "lane": "R",
+            "title": "Partner Follow-up",
+            "subtitle": "Reply draft from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_reply_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "reply_draft",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_reply_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 44,
+        "appearance": "dark"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Reply draft from your note",
+        "zh": "根据你的本地笔记起草的回复草稿"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "materialize": {
+        "endpoint": "stream",
+        "concurrent_requests": 1,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "prd",
+          "deliverable_format": "reply_draft"
+        },
+        "expected_counts": {
+          "draft_llm_calls": 1,
+          "demo_calls": 0,
+          "image_brief_calls": 0,
+          "image_gen_calls": 0,
+          "draft_worker_enqueues": 0
+        }
+      }
+    },
+    {
+      "id": "desktop_prototype_demo_on_demand",
+      "capabilities": ["proactive-demo"],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:44444444444444444444444444444444",
+        "device_id": "mac-wire-notes",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Seat Pricing Prototype",
+          "text": "Build an interactive seat pricing calculator prototype for docs.example.test with tier sliders.",
+          "selection_mode": true,
+          "intent_hint": "prototype"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "demo",
+          "deliverable_format": null,
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:44444444444444444444444444444444",
+        "proposal": {
+          "key": "tr:desktop_note:44444444444444444444444444444444",
+          "lane": "R",
+          "root_key": "desktop_note:44444444444444444444444444444444",
+          "intent_epoch": "ie_wire_demo_1",
+          "draft_id": "draft_wire_demo_1",
+          "draft_rev": 0,
+          "artifact_kind": "demo",
+          "deliverable_format": null,
+          "intent_only": true,
+          "title": "Seat Pricing Prototype",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:44444444444444444444444444444444#0",
+            "mailKey": "tr:desktop_note:44444444444444444444444444444444",
+            "lane": "R",
+            "title": "Seat Pricing Prototype",
+            "subtitle": "Interactive demo from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_demo_1",
+            "artifactKind": "demo",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_demo_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 45,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Interactive demo from your note",
+        "zh": "根据你的本地笔记生成的交互原型"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "materialize": {
+        "endpoint": "preview",
+        "concurrent_requests": 2,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "demo",
+          "artifact_mime": "text/html",
+          "has_demo_html": true
+        },
+        "expected_counts": {
+          "draft_llm_calls": 0,
+          "demo_calls": 1,
+          "image_brief_calls": 0,
+          "image_gen_calls": 0,
+          "draft_worker_enqueues": 0
+        }
+      }
+    },
+    {
+      "id": "desktop_image_on_demand",
+      "capabilities": ["proactive-image"],
+      "decide_scores": {
+        "r": 9300,
+        "t": 4000,
+        "image": 8600,
+        "demo": 0,
+        "reopen": 0
+      },
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:55555555555555555555555555555555",
+        "device_id": "mac-wire-notes",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Gateway Architecture Diagram",
+          "text": "Draw a clean system diagram of edge router, queue worker, and storage for docs.example.test.",
+          "selection_mode": true
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "image",
+          "deliverable_format": null,
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:55555555555555555555555555555555",
+        "proposal": {
+          "key": "tr:desktop_note:55555555555555555555555555555555",
+          "lane": "R",
+          "root_key": "desktop_note:55555555555555555555555555555555",
+          "intent_epoch": "ie_wire_image_1",
+          "draft_id": "draft_wire_image_1",
+          "draft_rev": 0,
+          "artifact_kind": "image",
+          "deliverable_format": null,
+          "intent_only": true,
+          "title": "Gateway Architecture Diagram",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:55555555555555555555555555555555#0",
+            "mailKey": "tr:desktop_note:55555555555555555555555555555555",
+            "lane": "R",
+            "title": "Gateway Architecture Diagram",
+            "subtitle": "Image draft from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_image_1",
+            "artifactKind": "image",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_image_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 46,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Image draft from your note",
+        "zh": "根据你的本地笔记生成的图片"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "materialize": {
+        "endpoint": "preview",
+        "concurrent_requests": 1,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "image",
+          "artifact_mime": "image/png",
+          "has_image_base64": true
+        },
+        "expected_counts": {
+          "draft_llm_calls": 0,
+          "demo_calls": 0,
+          "image_brief_calls": 1,
+          "image_gen_calls": 1,
+          "draft_worker_enqueues": 0
+        }
+      }
+    },
+    {
+      "id": "desktop_prototype_demo_without_capability",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:66666666666666666666666666666666",
+        "device_id": "mac-wire-notes",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Seat Pricing Fallback Plan",
+          "text": "Build an interactive seat pricing calculator prototype for lin@example.test when demo capability is absent.",
+          "selection_mode": true,
+          "intent_hint": "prototype"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "prd",
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:66666666666666666666666666666666",
+        "proposal": {
+          "key": "tr:desktop_note:66666666666666666666666666666666",
+          "lane": "R",
+          "root_key": "desktop_note:66666666666666666666666666666666",
+          "intent_epoch": "ie_wire_demo_fallback_1",
+          "draft_id": "draft_wire_demo_fallback_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "prd",
+          "intent_only": true,
+          "title": "Seat Pricing Fallback Plan",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:66666666666666666666666666666666#0",
+            "mailKey": "tr:desktop_note:66666666666666666666666666666666",
+            "lane": "R",
+            "title": "Seat Pricing Fallback Plan",
+            "subtitle": "Draft from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_demo_fallback_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "prd",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_demo_fallback_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 47,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Draft from your note",
+        "zh": "根据你的本地笔记整理的草稿"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "materialize": {
+        "endpoint": "stream",
+        "concurrent_requests": 1,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "prd",
+          "deliverable_format": "prd"
+        },
+        "expected_counts": {
+          "draft_llm_calls": 1,
+          "demo_calls": 0,
+          "image_brief_calls": 0,
+          "image_gen_calls": 0,
+          "draft_worker_enqueues": 0
+        }
+      }
+    },
+    {
+      "id": "cross_site_same_title_isolation",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:77777777777777777777777777777771",
+        "device_id": "mac-wire-cross-site",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Chrome",
+          "title": "Q4 Roadmap",
+          "text": "Compare Q4 release milestones and owner handoffs for acme.feishu.cn with lin@example.test.",
+          "selection_mode": true,
+          "intent_hint": "comparison",
+          "page_origin": "https://acme.feishu.cn"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "comparison",
+          "draft_rev": 0,
+          "intent_only": true,
+          "site_host": "acme.feishu.cn"
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:77777777777777777777777777777771",
+        "proposal": {
+          "key": "tr:desktop_note:77777777777777777777777777777771",
+          "lane": "R",
+          "root_key": "desktop_note:77777777777777777777777777777771",
+          "intent_epoch": "ie_wire_cross_1",
+          "draft_id": "draft_wire_cross_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "comparison",
+          "intent_only": true,
+          "title": "Q4 Roadmap",
+          "source_kind": "desktop_note",
+          "site_host": "acme.feishu.cn",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:77777777777777777777777777777771#0",
+            "mailKey": "tr:desktop_note:77777777777777777777777777777771",
+            "lane": "R",
+            "title": "Q4 Roadmap",
+            "subtitle": "Comparison from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_cross_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "comparison",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_cross_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 48,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Comparison from your note",
+        "zh": "根据你的本地笔记整理的对比表"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "mute_check": {
+        "scope_key": "site_host:acme.feishu.cn",
+        "label": "acme.feishu.cn",
+        "same_host_request": {
+          "anchor_type": "desktop_note",
+          "anchor_key": "desktop_note:77777777777777777777777777777772",
+          "device_id": "mac-wire-cross-site",
+          "auth_epoch": 1,
+          "breakpoint_kind": "selection_pause",
+          "on_demand_draft": true,
+          "local_writing": {
+            "app_name": "Chrome",
+            "title": "Q4 Roadmap",
+            "text": "Compare Q4 release milestones and owner handoffs on acme.feishu.cn.",
+            "selection_mode": true,
+            "intent_hint": "comparison",
+            "page_origin": "https://acme.feishu.cn"
+          }
+        },
+        "expected_same_host_skipped_reason": "scope_muted",
+        "other_host_request": {
+          "anchor_type": "desktop_note",
+          "anchor_key": "desktop_note:77777777777777777777777777777773",
+          "device_id": "mac-wire-cross-site",
+          "auth_epoch": 1,
+          "breakpoint_kind": "selection_pause",
+          "on_demand_draft": true,
+          "local_writing": {
+            "app_name": "Chrome",
+            "title": "Q4 Roadmap",
+            "text": "Compare Q4 release milestones and owner handoffs for beta.feishu.cn.",
+            "selection_mode": true,
+            "intent_hint": "comparison",
+            "page_origin": "https://beta.feishu.cn"
+          }
+        },
+        "expected_other_host_ok": true,
+        "expected_other_host_site_host": "beta.feishu.cn"
+      }
+    },
+    {
+      "id": "expired_and_rev_changed_lock",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:88888888888888888888888888888888",
+        "device_id": "mac-wire-lock",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Release Checklist Lock",
+          "text": "Summarize release checklist gates for lin@example.test before freeze.",
+          "selection_mode": true,
+          "intent_hint": "summary"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "summary",
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:88888888888888888888888888888888",
+        "proposal": {
+          "key": "tr:desktop_note:88888888888888888888888888888888",
+          "lane": "R",
+          "root_key": "desktop_note:88888888888888888888888888888888",
+          "intent_epoch": "ie_wire_lock_1",
+          "draft_id": "draft_wire_lock_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "summary",
+          "intent_only": true,
+          "title": "Release Checklist Lock",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:88888888888888888888888888888888#0",
+            "mailKey": "tr:desktop_note:88888888888888888888888888888888",
+            "lane": "R",
+            "title": "Release Checklist Lock",
+            "subtitle": "Summary from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_lock_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "summary",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_lock_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 49,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Summary from your note",
+        "zh": "根据你的本地笔记整理的摘要"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "negative_preview_checks": {
+        "wrong_expected_draft_rev": 99,
+        "expected_rev_mismatch_error": "draft_rev_changed",
+        "expire_advance_ms": 600000,
+        "expected_expired_error": "draft_expired"
+      }
+    },
+    {
+      "id": "concurrent_open_singleflight_and_lease_only",
+      "capabilities": [],
+      "trigger_request": {
+        "anchor_type": "desktop_note",
+        "anchor_key": "desktop_note:99999999999999999999999999999999",
+        "device_id": "mac-wire-singleflight",
+        "auth_epoch": 1,
+        "breakpoint_kind": "selection_pause",
+        "on_demand_draft": true,
+        "local_writing": {
+          "app_name": "Notes",
+          "title": "Singleflight Reply Draft",
+          "text": "Draft a concise reply to lin@example.test confirming singleflight materialization.",
+          "selection_mode": true,
+          "intent_hint": "reply_draft"
+        }
+      },
+      "expected_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "proposal": {
+          "lane": "R",
+          "source_kind": "desktop_note",
+          "artifact_kind": "prd",
+          "deliverable_format": "reply_draft",
+          "draft_rev": 0,
+          "intent_only": true
+        }
+      },
+      "full_trigger_response": {
+        "ok": true,
+        "lane": "R",
+        "claimed": true,
+        "skipped_reason": null,
+        "root_key": "desktop_note:99999999999999999999999999999999",
+        "proposal": {
+          "key": "tr:desktop_note:99999999999999999999999999999999",
+          "lane": "R",
+          "root_key": "desktop_note:99999999999999999999999999999999",
+          "intent_epoch": "ie_wire_sf_1",
+          "draft_id": "draft_wire_sf_1",
+          "draft_rev": 0,
+          "artifact_kind": "prd",
+          "deliverable_format": "reply_draft",
+          "intent_only": true,
+          "title": "Singleflight Reply Draft",
+          "source_kind": "desktop_note",
+          "expires_at_ms": 1796920600000
+        }
+      },
+      "bridge_payload": {
+        "type": "showProposals",
+        "items": [
+          {
+            "id": "tr:desktop_note:99999999999999999999999999999999#0",
+            "mailKey": "tr:desktop_note:99999999999999999999999999999999",
+            "lane": "R",
+            "title": "Singleflight Reply Draft",
+            "subtitle": "Reply draft from your note",
+            "primaryActionLabel": "Preview",
+            "dismissLabel": "Dismiss",
+            "draftId": "draft_wire_sf_1",
+            "artifactKind": "prd",
+            "deliverableFormat": "reply_draft",
+            "intentOnly": true,
+            "intentEpoch": "ie_wire_sf_1",
+            "sourceKind": "desktop_note"
+          }
+        ],
+        "anchorRect": { "x": 120, "y": 80, "width": 960, "height": 720 },
+        "targetWindowNumber": 50,
+        "appearance": "system"
+      },
+      "expected_collapsed_subtitle": {
+        "en": "Reply draft from your note",
+        "zh": "根据你的本地笔记起草的回复草稿"
+      },
+      "expected_trigger_counts": {
+        "draft_llm_calls": 0,
+        "demo_calls": 0,
+        "image_brief_calls": 0,
+        "image_gen_calls": 0,
+        "oban_enqueues": 0
+      },
+      "lease_only_check": {
+        "pre_materialize_zero_generation": true,
+        "post_materialize_lease_ok": true
+      },
+      "materialize": {
+        "endpoint": "stream",
+        "concurrent_requests": 2,
+        "expected_draft_rev": 0,
+        "expected_response": {
+          "draft_rev": 1,
+          "intent_only": false,
+          "artifact_kind": "prd",
+          "deliverable_format": "reply_draft"
+        },
+        "expected_counts": {
+          "draft_llm_calls": 1,
+          "demo_calls": 0,
+          "image_brief_calls": 0,
+          "image_gen_calls": 0,
+          "draft_worker_enqueues": 0
+        }
+      }
+    }
+  ]
+}

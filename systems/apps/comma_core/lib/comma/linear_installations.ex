@@ -159,6 +159,28 @@ defmodule Comma.LinearInstallations do
 
   def take_attempt(_state), do: {:error, :invalid_linear_install_attempt}
 
+  @doc """
+  The unexpired attempt for `state`, without consuming it: for the public
+  callback to check who started it before completing anything.
+  """
+  def peek_attempt(state) when is_binary(state) and state != "" do
+    now = SystemsClock.utc_now()
+
+    Repo.one(
+      from(row in LinearInstallAttempt,
+        where:
+          row.state_hash == ^state_hash(state) and row.expires_at > ^now and
+            is_nil(row.consumed_at)
+      )
+    )
+    |> case do
+      %LinearInstallAttempt{} = attempt -> {:ok, attempt}
+      nil -> {:error, :invalid_linear_install_attempt}
+    end
+  end
+
+  def peek_attempt(_state), do: {:error, :invalid_linear_install_attempt}
+
   # ---- installation lifecycle ----
 
   @doc """

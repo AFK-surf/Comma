@@ -1,36 +1,29 @@
 defmodule SalixAgent.Tools.PersonalIMSend do
   @moduledoc """
-  Router-only tool (`personal_im.send_message`) that lets a sole-owner
-  Workspace owner send a Feishu or Lark message as their own signed-in user
-  account.
+  Tool (`personal_im.send_message`) that lets a sole-owner Workspace owner send
+  a Feishu, Lark, or Slack message as their own signed-in user account.
 
-  Defense-in-depth gates (positive allowlist; any missing gate refuses):
-    1. Feature gate (`enabled?/0`, on by default; can be disabled via
-       `{:salix_agent, :personal_im_send_enabled, false}`).
-    2. Router-only & never inside a Task: refuses non-router roles, verified
-       against `SalixAgent.Control.get(ctx.agent_id)`, and refuses any
-       `ctx[:task_conversation_id]`.
-    3. Direct owner interactive Comma conversation: reads
-       `SalixAgent.ToolCallProvenance.origins(ctx)` and
-       `SalixStore.ActingPerson.person!(ctx)` and requires `origins != []` and
-       every origin to be a human-authored `internal` `user_chat` message with
-       `owner_comma_interaction_v1: true`, `task_schedule: nil`, matching the
-       Group's `router_conversation_id` (when present) and the exact
-       `{:comma_user, uid}` principal. Refuses schedules, loops, colleague task
-       requests, API keys, external provider users, and mixed batches.
-    4. Sole-owner Workspace, non-privacy Group, verified `<provider>-member`
-       account with `im_speak` (`im:message` + `im:message.send_as_user`),
-       4A `require_directory_email_match` enforcement, and server-verified
-       reply target / chat name enforced by `SalixAgent.PersonalIMSendPort`.
-
-  Execution branches:
-    * Target in the owner's trusted allowlist (`prepared["allowlisted"] == true`):
-      executes immediately with `approval_mode: "allowlist"` and records an
-      immutable audit row.
-    * Default (1A): creates a `personal_im_send` CapabilityRequest (TTL 600s)
-      binding sender `open_id`, target, canonical `content_sha256`, full `text`,
-      attribution suffix, and scoped `idempotency_key`, and waits for the owner
-      to approve or decline on the confirmation card.
+  Policy split by Workspace kind (`SalixAgent.PersonalIMSendPort.workspace_policy_mode/2`):
+    * **Active sole-owner personal Workspaces (`:personal`, `kind in ["standard", "guest"]`)**:
+      available in both the Router and allowed owner Workers across Comma App,
+      linked personal 1:1 DM channels (WeChat, Telegram, iMessage, Line, etc.),
+      owner-created schedules, Loops, and `station:` schedules. Sends immediately
+      with `approval_mode: "direct"`, no target allowlist, no confirmation card,
+      and no attribution suffix, while rejecting unattributed/empty turns,
+      `:unnamed` turns, multi-person group chats, creator-less or foreign
+      schedules/loops/stations, `email`/`webhook`/`provider_system` origins,
+      foreign `comma_user` principals, passive `proactive_handoff: true`
+      triggers, meeting/triage/collaboration/task-request/privacy tasks, and
+      privacy Groups.
+    * **Team Workspaces (`:team`, `kind == "team"`) and strict/fallback modes**:
+      Router-only & never inside a Task. Admits only the positive allowlist of
+      sole-owner Router origins (direct Comma home chat, owner home-chat
+      `task_schedule`, owner-created schedules/Loops excluding `station:`, and
+      same-Group internal `agent_task` reports verified by `owner_agent_task?/4`),
+      enforces 4A `require_directory_email_match` and org `im_speak` policy,
+      and either sends immediately when the target is in `trusted_targets`
+      (`approval_mode: "allowlist"`) or creates a `personal_im_send`
+      confirmation card (TTL 600s) in the owner's Comma home chat.
   """
 
   alias SalixAgent.{
@@ -57,8 +50,11 @@ defmodule SalixAgent.Tools.PersonalIMSend do
 
   @doc """
   Whether `personal_im.send_message` should be disclosed in tool discovery for
-  the given agent context (Router-only, sole-owner Workspace with at least one
-  valid `<provider>-member` Feishu/Lark connection).
+  the given agent context.
+
+  In active sole-owner personal Workspaces (`:personal`), discloses in both the
+  Router and allowed owner Workers. In Team Workspaces and fallback modes,
+  discloses only in Router turns outside Tasks.
   """
   @spec disclosed?(map()) :: boolean()
   def disclosed?(ctx) when is_map(ctx) do
@@ -67,28 +63,45 @@ defmodule SalixAgent.Tools.PersonalIMSend do
     tenant = ctx[:tenant_id] || ctx["tenant_id"] || ctx[:tenant] || ctx["tenant"]
     group = ctx[:group_id] || ctx["group_id"]
 
-    enabled?() and
-      is_nil(task_conv) and
-      role in [nil, "router"] and
-      is_binary(tenant) and tenant != "" and
-      is_binary(group) and group != "" and
-      PersonalIMSendPort.disclosed?(tenant, group)
+    if enabled?() and is_binary(tenant) and tenant != "" and is_binary(group) and group != "" do
+      case PersonalIMSendPort.workspace_policy_mode(tenant, group) do
+        :personal ->
+          role in [nil, "router", "worker"] and
+            (is_nil(task_conv) or personal_task_allowed_for_ctx?(tenant, group, task_conv)) and
+            PersonalIMSendPort.disclosed?(tenant, group)
+
+        _strict ->
+          is_nil(task_conv) and role in [nil, "router"] and
+            PersonalIMSendPort.disclosed?(tenant, group)
+      end
+    else
+      false
+    end
   end
 
   def disclosed?(_ctx), do: false
+
+  defp personal_task_allowed_for_ctx?(tenant, group, task_conv) do
+    case PersonalIMSendPort.sole_owner_principal(tenant, group) do
+      {:ok, owner_principal} when is_binary(owner_principal) and owner_principal != "" ->
+        PersonalIMSendPort.personal_task_allowed?(tenant, group, task_conv, owner_principal)
+
+      _ ->
+        false
+    end
+  end
 
   def defs do
     [
       {"personal_im.send_message",
        "Send or reply to a Feishu, Lark, or Slack text message as the signed-in Workspace owner's own personal account. " <>
-         "Only available in interactive sole-owner Comma conversations (never in Workers, schedules, loops, colleague task requests, or privacy Groups). " <>
-         "By default this shows a confirmation card in the Comma chat for the owner to review and approve before sending; " <>
-         "if the target is in the owner's trusted allowlist, it sends directly. " <>
+         "In active sole-owner personal Workspaces (`standard` / `guest`), this is available in both the Router and owner Workers across Comma App, linked personal 1:1 channels (WeChat, Telegram, iMessage, Line, etc.), and owner-created schedules/loops, and sends directly without a confirmation card, allowlist, or attribution suffix (still refusing unattributed turns, multi-person group chats, foreign users, creator-less/foreign schedules, passive proactive handoffs, collaboration/task-request/triage/meeting-preparation tasks, and privacy Groups). " <>
+         "In Team Workspaces (`team`), this is Router-only and shows a confirmation card in the owner's Comma home chat before sending unless the target is in the owner's trusted allowlist (and enforces org admin `im_speak` and directory-email policy). " <>
          "For Slack, use target_type \"chat_id\" with a channel/DM ID (C.../G.../D...) or \"open_id\" with a Slack user ID (U.../W...), and pass a Slack message ts as reply_to_message_id to reply in a thread. " <>
          "If a Feishu/Lark account lacks `im_speak` permission, call oauth.request_authorization with capabilities: [\"im_speak\"] first; " <>
          "if a Slack account lacks `chat:write`, call oauth.request_authorization(provider: \"slack\", alias: \"slack\", scopes: [\"chat:write\"], ...) first.",
        schema(), &__MODULE__.send_message/2, @user_interaction_auto_wait_seconds,
-       [safety: "write", roles: ["router"], runtimes: [:internal]]}
+       [safety: "write", runtimes: [:internal]]}
     ]
   end
 
@@ -111,6 +124,90 @@ defmodule SalixAgent.Tools.PersonalIMSend do
 
   def send_message(args, ctx) do
     do_send_message(args, "personal_im.send_message", ctx, false)
+  end
+
+  @doc """
+  Returns the sole-owner principal (`"comma_user|<uid>"`) when `ctx` is a
+  verified sole-owner turn (safe to stamp as schedule/loop creator), or `nil`
+  otherwise. Decoupled from `:personal_im_send_enabled`, and fails closed
+  (`nil`) when `sole_owner_principal/2` is unavailable or raises.
+  """
+  @spec verified_sole_owner_principal(map()) :: String.t() | nil
+  def verified_sole_owner_principal(ctx) when is_map(ctx) do
+    agent_id = ctx[:agent_id] || ctx["agent_id"]
+
+    with true <- is_binary(agent_id) and agent_id != "",
+         {:ok, %{tenant: tenant, group_id: group_id}} <- resolve_agent_context(ctx),
+         {:sole_owner, owner_uid} when is_binary(owner_uid) and owner_uid != "" <-
+           resolve_sole_owner(tenant, group_id),
+         {:ok, owner_principal, _surface} <-
+           verify_sole_owner_turn(ctx, tenant, group_id, owner_uid) do
+      owner_principal
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  def verified_sole_owner_principal(_ctx), do: nil
+
+  @doc """
+  Returns the sole-owner principal (`"comma_user|<uid>"`) only when `ctx` is a
+  verified active sole-owner personal Workspace turn (`:personal` policy mode
+  and `verify_personal_workspace_access/4` succeeds — e.g. verified owner 1:1
+  DM or Comma App turn). Returns `nil` for Team/CFT Workspaces, group chats,
+  stranger DMs, and passive handoffs.
+  """
+  @spec verified_personal_owner_principal(map()) :: String.t() | nil
+  def verified_personal_owner_principal(ctx) when is_map(ctx) do
+    agent_id = ctx[:agent_id] || ctx["agent_id"]
+
+    with true <- is_binary(agent_id) and agent_id != "",
+         {:ok, %{tenant: tenant, group_id: group_id}} <- resolve_agent_context(ctx),
+         :personal <- PersonalIMSendPort.workspace_policy_mode(tenant, group_id),
+         {:sole_owner, owner_uid} when is_binary(owner_uid) and owner_uid != "" <-
+           resolve_sole_owner(tenant, group_id),
+         {:ok, owner_principal, _surface} <-
+           verify_personal_workspace_access(ctx, tenant, group_id, owner_uid) do
+      owner_principal
+    else
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
+
+  def verified_personal_owner_principal(_ctx), do: nil
+
+  defp verify_sole_owner_turn(ctx, tenant, group_id, owner_uid) do
+    if PersonalIMSendPort.workspace_policy_mode(tenant, group_id) == :personal do
+      verify_personal_workspace_access(ctx, tenant, group_id, owner_uid)
+    else
+      with :ok <- ensure_router_not_task(ctx) do
+        verify_owner_router_context(ctx, tenant, group_id, owner_uid)
+      end
+    end
+  end
+
+  @doc """
+  Minimal cross-person and passive-automation guard for `SalixMCP.SlackSendGuard`
+  in active sole-owner personal Workspaces (`:personal`).
+  """
+  @spec verify_personal_workspace_access_for_mcp(String.t(), String.t(), map()) ::
+          :ok | {:tool_result, term()}
+  def verify_personal_workspace_access_for_mcp(tenant, group_id, ctx)
+      when is_binary(tenant) and is_binary(group_id) and is_map(ctx) do
+    case resolve_sole_owner(tenant, group_id) do
+      {:sole_owner, owner_uid} when is_binary(owner_uid) and owner_uid != "" ->
+        case verify_personal_workspace_access(ctx, tenant, group_id, owner_uid) do
+          {:ok, _owner_principal, nil} -> :ok
+          {:error, reason} -> {:tool_result, map_error(reason, %{"provider" => "slack"})}
+        end
+
+      _ ->
+        {:tool_result, map_error(:not_sole_owner, %{"provider" => "slack"})}
+    end
   end
 
   @doc """
@@ -174,32 +271,48 @@ defmodule SalixAgent.Tools.PersonalIMSend do
          group_id: group_id,
          actor_principal: actor_principal,
          surface: surface,
-         prepared: prepared
+         prepared: prepared,
+         policy_mode: policy_mode
        }} ->
         tool_call_id = ctx[:tool_call_id] || ctx["tool_call_id"] || random_id()
         session_id = ctx[:session_id] || ctx["session_id"]
 
-        if prepared["allowlisted"] == true do
-          execute_allowlisted(
-            tenant,
-            group_id,
-            actor_principal,
-            prepared,
-            session_id,
-            tool_call_id,
-            args
-          )
-        else
-          create_confirmation_card(
-            tenant,
-            group_id,
-            actor_principal,
-            prepared,
-            surface,
-            ctx,
-            tool_call_id,
-            operation_id
-          )
+        cond do
+          policy_mode == :personal ->
+            execute_direct(
+              tenant,
+              group_id,
+              actor_principal,
+              prepared,
+              session_id,
+              tool_call_id,
+              args,
+              "direct"
+            )
+
+          prepared["allowlisted"] == true ->
+            execute_direct(
+              tenant,
+              group_id,
+              actor_principal,
+              prepared,
+              session_id,
+              tool_call_id,
+              args,
+              "allowlist"
+            )
+
+          true ->
+            create_confirmation_card(
+              tenant,
+              group_id,
+              actor_principal,
+              prepared,
+              surface,
+              ctx,
+              tool_call_id,
+              operation_id
+            )
         end
 
       :not_sole_owner ->
@@ -215,54 +328,79 @@ defmodule SalixAgent.Tools.PersonalIMSend do
          :ok <- SalixAgent.Tools.validate_schema(args, schema()),
          {:ok, %{tenant: tenant, group_id: group_id}} <- resolve_agent_context(ctx),
          {:ok, params} <- normalize_params(args) do
-      ownership =
-        if mcp_mode?,
-          do: PersonalIMSendPort.sole_owner_workspace?(tenant, group_id),
-          else: true
+      policy_mode = PersonalIMSendPort.workspace_policy_mode(tenant, group_id)
 
-      case ownership do
-        false ->
-          :not_sole_owner
-
-        true ->
-          with :ok <- ensure_router_not_task(ctx),
-               {:ok, actor_principal, surface} <-
-                 verify_direct_owner_interaction(ctx, tenant, group_id),
-               {:ok, prepared} <-
-                 PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
-            {:ok,
-             %{
-               tenant: tenant,
-               group_id: group_id,
-               actor_principal: actor_principal,
-               surface: surface,
-               prepared: prepared
-             }}
-          end
-
-        :unknown ->
-          with :ok <- ensure_router_not_task(ctx),
-               {:ok, actor_principal, surface} <-
-                 verify_direct_owner_interaction(ctx, tenant, group_id) do
-            case PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
-              {:ok, prepared} ->
-                {:ok,
-                 %{
-                   tenant: tenant,
-                   group_id: group_id,
-                   actor_principal: actor_principal,
-                   surface: surface,
-                   prepared: prepared
-                 }}
-
-              {:error, :not_sole_owner} ->
-                :not_sole_owner
-
-              {:error, reason} ->
-                {:error, reason}
+      if policy_mode == :personal do
+        case resolve_sole_owner(tenant, group_id) do
+          {:sole_owner, owner_uid} when is_binary(owner_uid) and owner_uid != "" ->
+            with {:ok, actor_principal, surface} <-
+                   verify_personal_workspace_access(ctx, tenant, group_id, owner_uid),
+                 {:ok, prepared} <-
+                   PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
+              {:ok,
+               %{
+                 tenant: tenant,
+                 group_id: group_id,
+                 actor_principal: actor_principal,
+                 surface: surface,
+                 prepared: prepared,
+                 policy_mode: :personal
+               }}
             end
-          end
+
+          _ ->
+            if mcp_mode?, do: :not_sole_owner, else: {:error, :not_sole_owner}
+        end
+      else
+        case resolve_sole_owner(tenant, group_id) do
+          :not_sole_owner ->
+            if mcp_mode?, do: :not_sole_owner, else: {:error, :not_sole_owner}
+
+          {ownership, expected_owner_uid} ->
+            with :ok <- ensure_router_not_task(ctx),
+                 {:ok, actor_principal, surface} <-
+                   verify_owner_router_context(ctx, tenant, group_id, expected_owner_uid) do
+              case PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
+                {:ok, prepared} ->
+                  {:ok,
+                   %{
+                     tenant: tenant,
+                     group_id: group_id,
+                     actor_principal: actor_principal,
+                     surface: surface,
+                     prepared: prepared,
+                     policy_mode: policy_mode
+                   }}
+
+                {:error, :not_sole_owner} when mcp_mode? and ownership == :unknown ->
+                  :not_sole_owner
+
+                {:error, reason} ->
+                  {:error, reason}
+              end
+            end
+        end
       end
+    end
+  end
+
+  defp resolve_sole_owner(tenant, group_id) do
+    case PersonalIMSendPort.sole_owner_principal(tenant, group_id) do
+      {:ok, "comma_user|" <> owner_uid} when byte_size(owner_uid) > 0 ->
+        {:sole_owner, owner_uid}
+
+      {:ok, _other} ->
+        :not_sole_owner
+
+      :none ->
+        :not_sole_owner
+
+      :unknown ->
+        case PersonalIMSendPort.sole_owner_workspace?(tenant, group_id) do
+          false -> :not_sole_owner
+          true -> {:sole_owner, nil}
+          :unknown -> {:unknown, nil}
+        end
     end
   end
 
@@ -443,49 +581,499 @@ defmodule SalixAgent.Tools.PersonalIMSend do
     end
   end
 
-  defp verify_direct_owner_interaction(ctx, tenant, group_id) do
+  defp verify_personal_workspace_access(ctx, tenant, group_id, expected_owner_uid)
+       when is_binary(expected_owner_uid) and expected_owner_uid != "" do
+    role = ctx[:role] || ctx["role"]
+    task_conv = blank_to_nil(ctx[:task_conversation_id] || ctx["task_conversation_id"])
+    acting_state = SalixStore.ActingPerson.get(ctx)
     origins = ToolCallProvenance.origins(ctx)
-    acting_origin = SalixStore.ActingPerson.person!(ctx)
+    owner_principal = Principal.encode!({:comma_user, expected_owner_uid})
+
+    acting_origin =
+      case acting_state do
+        {kind, origin, _source} when kind in [:person, :source] and is_map(origin) -> origin
+        _ -> nil
+      end
+
+    all_origins =
+      (List.wrap(origins) ++ List.wrap(acting_origin))
+      |> Enum.filter(&is_map/1)
+      |> Enum.uniq()
+
+    with :ok <- ensure_personal_role(ctx, role),
+         false <- acting_state == :unnamed,
+         :ok <- ensure_personal_task(tenant, group_id, task_conv, owner_principal),
+         :ok <-
+           verify_personal_origins(
+             all_origins,
+             task_conv,
+             tenant,
+             group_id,
+             expected_owner_uid,
+             owner_principal
+           ) do
+      {:ok, owner_principal, nil}
+    else
+      true -> {:error, direct_owner_required_error()}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp verify_personal_workspace_access(_ctx, _tenant, _group_id, _expected_owner_uid),
+    do: {:error, :not_sole_owner}
+
+  defp ensure_personal_role(ctx, role) do
+    agent_id = ctx[:agent_id] || ctx["agent_id"]
+
+    cond do
+      role not in [nil, "router", "worker"] ->
+        {:error,
+         {:tool_error, "worker_forbidden",
+          "personal_im.send_message can only run in a Router or owner Worker agent."}}
+
+      is_binary(agent_id) and agent_id != "" ->
+        case Control.get(agent_id) do
+          {:ok, %{"role" => agent_role}} when agent_role not in ["router", "worker"] ->
+            {:error,
+             {:tool_error, "worker_forbidden",
+              "personal_im.send_message can only run in a Router or owner Worker agent."}}
+
+          _ ->
+            :ok
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp ensure_personal_task(_tenant, _group_id, nil, _owner_principal), do: :ok
+
+  defp ensure_personal_task(tenant, group_id, task_conv, owner_principal) do
+    if PersonalIMSendPort.personal_task_allowed?(tenant, group_id, task_conv, owner_principal) do
+      :ok
+    else
+      {:error,
+       {:tool_error, "worker_forbidden",
+        "personal_im.send_message cannot run inside a collaboration, task-request, triage, meeting-preparation, or privacy Task."}}
+    end
+  end
+
+  defp verify_personal_origins(
+         [],
+         nil,
+         _tenant,
+         _group_id,
+         _expected_owner_uid,
+         _owner_principal
+       ),
+       do: {:error, direct_owner_required_error()}
+
+  defp verify_personal_origins(
+         all_origins,
+         task_conv,
+         tenant,
+         group_id,
+         expected_owner_uid,
+         owner_principal
+       ) do
+    cond do
+      Enum.any?(all_origins, fn origin ->
+        match?(
+          {:comma_user, other} when other != expected_owner_uid,
+          Principal.from_origin(origin)
+        )
+      end) ->
+        {:error, :not_sole_owner}
+
+      Enum.all?(
+        all_origins,
+        &allowed_personal_origin?(
+          &1,
+          task_conv,
+          tenant,
+          group_id,
+          expected_owner_uid,
+          owner_principal
+        )
+      ) ->
+        :ok
+
+      true ->
+        {:error, direct_owner_required_error()}
+    end
+  end
+
+  defp allowed_personal_origin?(
+         origin,
+         task_conv,
+         tenant,
+         group_id,
+         expected_owner_uid,
+         owner_principal
+       )
+       when is_map(origin) do
+    cond do
+      blocked_automated_origin?(origin) ->
+        false
+
+      not is_nil(origin["task_request_id"]) or not is_nil(origin["collaboration_id"]) or
+          origin["conversation_kind"] in ["collaboration", "task_request"] ->
+        false
+
+      true ->
+        principal = Principal.from_origin(origin)
+
+        cond do
+          principal == {:comma_user, expected_owner_uid} and Principal.human_authored?(origin) ->
+            true
+
+          match?({:provider_user, _, _}, principal) ->
+            {:provider_user, connect_id, subject_id} = principal
+
+            Principal.human_authored?(origin) and
+              Principal.direct_dm_origin?(origin) and
+              PersonalIMSendPort.personal_provider_user_owner?(
+                group_id,
+                connect_id,
+                subject_id,
+                expected_owner_uid
+              )
+
+          origin["provider"] in ["schedule", "loop"] and
+              personal_schedule_or_loop_principal?(
+                principal,
+                origin,
+                task_conv,
+                group_id,
+                expected_owner_uid
+              ) ->
+            true
+
+          origin["provider"] == "internal" and origin["conversation_kind"] == "agent_task" and
+            origin["agent_group_id"] == group_id and
+            is_binary(origin["conversation_id"]) and origin["conversation_id"] != "" ->
+            PersonalIMSendPort.personal_task_allowed?(
+              tenant,
+              group_id,
+              origin["conversation_id"],
+              owner_principal
+            )
+
+          true ->
+            false
+        end
+    end
+  end
+
+  defp allowed_personal_origin?(
+         _origin,
+         _task_conv,
+         _tenant,
+         _group_id,
+         _expected_owner_uid,
+         _owner_principal
+       ),
+       do: false
+
+  defp personal_schedule_or_loop_principal?(
+         {:schedule, sched_id, creator},
+         origin,
+         task_conv,
+         group_id,
+         expected_owner_uid
+       )
+       when is_binary(sched_id) and sched_id != "" do
+    case creator do
+      {:comma_user, ^expected_owner_uid} ->
+        true
+
+      {:provider_user, connect_id, subject_id} ->
+        origin["provider"] == "schedule" and
+          String.starts_with?(sched_id, "station:") and
+          byte_size(sched_id) > byte_size("station:") and
+          is_binary(task_conv) and task_conv != "" and
+          PersonalIMSendPort.personal_provider_user_owner?(
+            group_id,
+            connect_id,
+            subject_id,
+            expected_owner_uid
+          )
+
+      _ ->
+        false
+    end
+  end
+
+  defp personal_schedule_or_loop_principal?(
+         _principal,
+         _origin,
+         _task_conv,
+         _group_id,
+         _expected_owner_uid
+       ),
+       do: false
+
+  defp verify_owner_router_context(ctx, tenant, group_id, expected_owner_uid) do
+    acting_state = SalixStore.ActingPerson.get(ctx)
+    origins = ToolCallProvenance.origins(ctx)
+    source_ids = ToolCallProvenance.source_ids(ctx)
+
+    acting_origin =
+      case acting_state do
+        {kind, origin, _source} when kind in [:person, :source] and is_map(origin) -> origin
+        _ -> nil
+      end
+
+    all_origins =
+      (List.wrap(origins) ++ List.wrap(acting_origin))
+      |> Enum.filter(&is_map/1)
+      |> Enum.uniq()
 
     with {:ok, %{"router_conversation_id" => router_conv_id}}
          when is_binary(router_conv_id) and router_conv_id != "" <-
            GroupContext.get(group_id, tenant),
-         true <- is_list(origins) and origins != [],
-         true <- is_map(acting_origin),
-         {:comma_user, uid} when is_binary(uid) and uid != "" <-
-           Principal.from_origin(acting_origin),
-         true <- direct_owner_origin?(acting_origin, uid, router_conv_id),
-         true <- Enum.all?(origins, &direct_owner_origin?(&1, uid, router_conv_id)) do
-      cid = acting_origin["conversation_id"]
-
-      surface_ref =
-        %{"conversation_id" => cid}
-        |> then(fn ref ->
-          case blank_to_nil(acting_origin["source_message_id"]) do
-            nil -> ref
-            msg_id -> Map.put(ref, "message_id", msg_id)
-          end
-        end)
+         false <- acting_state == :unnamed,
+         {:ok, uid} <- resolve_owner_uid(all_origins, expected_owner_uid),
+         true <-
+           allowed_turn_origins?(all_origins, source_ids, tenant, uid, group_id, router_conv_id) do
+      surface_ref = build_surface_ref(router_conv_id, acting_origin, all_origins, uid)
 
       {:ok, Principal.encode!({:comma_user, uid}),
        %{"surface_kind" => "conversation", "surface_ref" => surface_ref}}
     else
+      {:error, :not_sole_owner} ->
+        {:error, :not_sole_owner}
+
       _ ->
-        {:error,
-         {:tool_error, "direct_owner_required",
-          "personal_im.send_message requires a direct interactive owner message in the Comma home chat; schedules, loops, task requests, and mixed batches are forbidden."}}
+        {:error, direct_owner_required_error()}
     end
+  end
+
+  defp direct_owner_required_error do
+    {:tool_error, "direct_owner_required",
+     "personal_im.send_message is only allowed in sole-owner Router turns from the owner's Comma home chat, owner schedules/loops, or same-Group internal task reports; external users, colleague task requests, other users' schedules/loops, and passive proactive handoffs are forbidden."}
+  end
+
+  defp resolve_owner_uid(all_origins, expected_owner_uid) do
+    {direct_uids, schedule_uids} =
+      Enum.reduce(all_origins, {[], []}, fn origin, {direct_acc, sched_acc} ->
+        case Principal.from_origin(origin) do
+          {:comma_user, u} when is_binary(u) and u != "" ->
+            {[u | direct_acc], sched_acc}
+
+          {:schedule, _id, {:comma_user, u}} when is_binary(u) and u != "" ->
+            {direct_acc, [u | sched_acc]}
+
+          _ ->
+            {direct_acc, sched_acc}
+        end
+      end)
+
+    direct_uids = Enum.uniq(direct_uids)
+    all_uids = Enum.uniq(direct_uids ++ schedule_uids)
+
+    case all_uids do
+      [u] ->
+        cond do
+          is_binary(expected_owner_uid) and expected_owner_uid != "" and u != expected_owner_uid ->
+            if u in direct_uids,
+              do: {:error, :not_sole_owner},
+              else: {:error, :direct_owner_required}
+
+          true ->
+            {:ok, u}
+        end
+
+      [] ->
+        if is_binary(expected_owner_uid) and expected_owner_uid != "",
+          do: {:ok, expected_owner_uid},
+          else: {:error, :direct_owner_required}
+
+      _multiple ->
+        {:error, :direct_owner_required}
+    end
+  end
+
+  defp allowed_turn_origins?([], _source_ids, _tenant, _uid, _group_id, _router_conv_id),
+    do: false
+
+  defp allowed_turn_origins?(all_origins, source_ids, tenant, uid, group_id, router_conv_id) do
+    Enum.all?(
+      all_origins,
+      &allowed_sole_owner_origin?(&1, tenant, uid, group_id, router_conv_id)
+    ) and
+      unattributed_sources_safe?(all_origins, source_ids, uid)
+  end
+
+  defp unattributed_sources_safe?(_all_origins, [], _uid), do: true
+
+  defp unattributed_sources_safe?(all_origins, source_ids, uid) do
+    origin_sids =
+      all_origins
+      |> Enum.map(&blank_to_nil(&1["source_message_id"]))
+      |> Enum.reject(&is_nil/1)
+      |> MapSet.new()
+
+    owner_schedule_ids =
+      all_origins
+      |> Enum.filter(fn origin ->
+        origin["provider"] == "schedule" and owner_schedule_or_loop_origin?(origin, uid)
+      end)
+      |> Enum.map(&blank_to_nil(&1["schedule_id"]))
+      |> Enum.reject(&is_nil/1)
+
+    owner_loop_ids =
+      all_origins
+      |> Enum.filter(fn origin ->
+        origin["provider"] == "loop" and owner_schedule_or_loop_origin?(origin, uid)
+      end)
+      |> Enum.map(&blank_to_nil(&1["loop_id"]))
+      |> Enum.reject(&is_nil/1)
+
+    Enum.all?(source_ids, fn sid ->
+      MapSet.member?(origin_sids, sid) or
+        Enum.any?(owner_schedule_ids, fn id ->
+          sid == "schedule:" <> id or String.starts_with?(sid, "schedule:" <> id <> ":")
+        end) or
+        Enum.any?(owner_loop_ids, fn id ->
+          sid == "loop:" <> id or String.starts_with?(sid, "loop:" <> id <> ":")
+        end)
+    end)
+  end
+
+  defp allowed_sole_owner_origin?(origin, tenant, uid, group_id, router_conv_id)
+       when is_map(origin) do
+    cond do
+      blocked_automated_origin?(origin) ->
+        false
+
+      direct_owner_origin?(origin, uid, router_conv_id) ->
+        true
+
+      owner_task_schedule_origin?(origin, uid, router_conv_id) ->
+        true
+
+      owner_schedule_or_loop_origin?(origin, uid) ->
+        true
+
+      same_group_agent_task_origin?(origin, tenant, group_id, uid) ->
+        true
+
+      true ->
+        false
+    end
+  end
+
+  defp allowed_sole_owner_origin?(_origin, _tenant, _uid, _group_id, _router_conv_id), do: false
+
+  defp blocked_automated_origin?(origin) do
+    origin["proactive_handoff"] == true or
+      not is_nil(origin["meeting_preparation"]) or
+      not is_nil(origin["triage_investigation"]) or
+      not is_nil(origin["group_triage"])
   end
 
   defp direct_owner_origin?(origin, uid, router_conv_id),
     do: SalixAgent.OwnerOrigin.direct_owner_origin?(origin, uid, router_conv_id)
 
-  defp resolve_agent_context(ctx) do
-    case OAuthStore.agent_oauth_context(ctx.agent_id) do
-      {:ok, %{tenant: tenant, group_id: group_id}}
-      when is_binary(tenant) and tenant != "" and is_binary(group_id) and group_id != "" ->
-        {:ok, %{tenant: tenant, group_id: group_id}}
+  defp owner_task_schedule_origin?(
+         %{
+           "provider" => "internal",
+           "source_actor_type" => "user",
+           "conversation_kind" => "user_chat",
+           "owner_comma_interaction_v1" => true,
+           "conversation_id" => cid
+         } = origin,
+         uid,
+         router_conv_id
+       )
+       when is_binary(cid) and cid != "" and is_binary(uid) and uid != "" and
+              is_binary(router_conv_id) and router_conv_id != "" do
+    not is_nil(origin["task_schedule"]) and
+      cid == router_conv_id and
+      Principal.human_authored?(origin) and
+      Principal.from_origin(origin) == {:comma_user, uid}
+  end
 
+  defp owner_task_schedule_origin?(_origin, _uid, _router_conv_id), do: false
+
+  defp owner_schedule_or_loop_origin?(%{"provider" => provider} = origin, uid)
+       when provider in ["schedule", "loop"] and is_binary(uid) and uid != "" do
+    is_nil(origin["device_id"]) and
+      case Principal.from_origin(origin) do
+        {:schedule, sched_id, {:comma_user, ^uid}}
+        when is_binary(sched_id) and sched_id != "" ->
+          not String.starts_with?(sched_id, "station:")
+
+        _ ->
+          false
+      end
+  end
+
+  defp owner_schedule_or_loop_origin?(_origin, _uid), do: false
+
+  defp same_group_agent_task_origin?(
+         %{
+           "provider" => "internal",
+           "conversation_kind" => "agent_task",
+           "source_actor_type" => actor_type,
+           "agent_group_id" => origin_group_id,
+           "conversation_id" => cid
+         } = origin,
+         tenant,
+         group_id,
+         uid
+       )
+       when actor_type in ["agent", "system"] and is_binary(tenant) and tenant != "" and
+              is_binary(group_id) and group_id != "" and is_binary(cid) and cid != "" and
+              is_binary(uid) and uid != "" do
+    origin_group_id == group_id and
+      is_nil(Principal.from_origin(origin)) and
+      PersonalIMSendPort.owner_agent_task?(
+        tenant,
+        group_id,
+        cid,
+        Principal.encode!({:comma_user, uid})
+      )
+  end
+
+  defp same_group_agent_task_origin?(_origin, _tenant, _group_id, _uid), do: false
+
+  defp build_surface_ref(router_conv_id, acting_origin, all_origins, uid) do
+    acting_msg_id =
+      if is_map(acting_origin) and
+           (direct_owner_origin?(acting_origin, uid, router_conv_id) or
+              owner_task_schedule_origin?(acting_origin, uid, router_conv_id)) do
+        blank_to_nil(acting_origin["source_message_id"])
+      end
+
+    direct_msg_id =
+      acting_msg_id ||
+        all_origins
+        |> Enum.reverse()
+        |> Enum.find_value(fn origin ->
+          if direct_owner_origin?(origin, uid, router_conv_id) or
+               owner_task_schedule_origin?(origin, uid, router_conv_id) do
+            blank_to_nil(origin["source_message_id"])
+          end
+        end)
+
+    %{"conversation_id" => router_conv_id}
+    |> then(fn ref ->
+      if is_binary(direct_msg_id), do: Map.put(ref, "message_id", direct_msg_id), else: ref
+    end)
+  end
+
+  defp resolve_agent_context(ctx) do
+    agent_id = ctx[:agent_id] || ctx["agent_id"]
+
+    with true <- is_binary(agent_id) and agent_id != "",
+         {:ok, %{tenant: tenant, group_id: group_id}}
+         when is_binary(tenant) and tenant != "" and is_binary(group_id) and group_id != "" <-
+           OAuthStore.agent_oauth_context(agent_id) do
+      {:ok, %{tenant: tenant, group_id: group_id}}
+    else
       _ ->
         {:error,
          {:tool_error, "missing_agent_context", "Agent workspace context is unavailable."}}
@@ -520,27 +1108,28 @@ defmodule SalixAgent.Tools.PersonalIMSend do
     end
   end
 
-  defp execute_allowlisted(
+  defp execute_direct(
          tenant,
          group_id,
          actor_principal,
          prepared,
          session_id,
          tool_call_id,
-         args
+         args,
+         approval_mode
        ) do
     scoped_key = "#{group_id}:#{session_id}:#{tool_call_id}"
 
     send_spec =
       prepared
-      |> Map.put("approval_mode", "allowlist")
+      |> Map.put("approval_mode", approval_mode)
       |> Map.put("idempotency_key", scoped_key)
 
     case PersonalIMSendPort.execute_send(tenant, group_id, actor_principal, send_spec) do
       {:ok, sent} ->
         Jason.encode!(%{
           "status" => "sent",
-          "approval_mode" => "allowlist",
+          "approval_mode" => approval_mode,
           "provider" => prepared["provider"],
           "target_type" => prepared["target_type"],
           "target_id" => prepared["target_id"],

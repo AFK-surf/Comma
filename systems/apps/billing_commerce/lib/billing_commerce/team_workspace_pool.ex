@@ -427,9 +427,8 @@ defmodule BillingCommerce.TeamWorkspacePool do
   end
 
   # Observation only: one bounded read after the sweep, outside its locks. It
-  # never changes the sweep result. The telemetry event
-  # `[:billing, :team_pool_allocation, :planned_backlog]` carries counts and
-  # ages only. The warning log names the oldest stuck allocation.
+  # never changes the sweep result. The warning log names the oldest stuck
+  # allocation.
   defp report_planned_backlog(repo, at, failed, attrs) do
     stale_after =
       case attrs[:stale_after_seconds] || attrs["stale_after_seconds"] do
@@ -474,12 +473,6 @@ defmodule BillingCommerce.TeamWorkspacePool do
 
     oldest_age_seconds =
       if oldest, do: max(DateTime.diff(at, to_utc(oldest.due_at), :second), 0), else: 0
-
-    SystemsRuntime.Telemetry.execute(
-      [:billing, :team_pool_allocation, :planned_backlog],
-      %{due_planned: due_count, oldest_age_seconds: oldest_age_seconds, failed: failed},
-      %{}
-    )
 
     if oldest && (failed > 0 or oldest_age_seconds >= stale_after) do
       Logger.warning(

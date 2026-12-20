@@ -1,12 +1,16 @@
+// Bundles chat-contract/src/dynamic-ui/pion-host.ts into the comma_host package (include_str'd by
+// dynamic_ui_host.pion). `--check` builds it in memory and fails when the committed copy differs.
 import { build } from "esbuild";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+const check = process.argv.includes("--check");
 const out =
-  process.argv[2] ??
+  process.argv.slice(2).find((arg) => arg !== "--check") ??
   resolve(
     import.meta.dirname,
     "../../../pion/packages/comma_host/src/dynamic_ui_host.js"
   );
-await build({
+const result = await build({
   entryPoints: [
     resolve(import.meta.dirname, "../../chat-contract/src/dynamic-ui/pion-host.ts"),
   ],
@@ -22,4 +26,15 @@ await build({
   target: ["safari18", "chrome120"],
   legalComments: "none",
   outfile: out,
+  write: !check,
 });
+if (check) {
+  const built = result.outputFiles[0].text;
+  if (readFileSync(out, "utf8") !== built) {
+    console.error(
+      `${out} is stale: run node clients/packages/core/scripts/dynamic-ui-pion-bundle.mjs`
+    );
+    process.exit(1);
+  }
+  console.log("dynamic_ui_host.js is current.");
+}

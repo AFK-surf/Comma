@@ -159,6 +159,15 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
              "subject" => "发布规范",
              "value" => String.duplicate("发布前先在内测群确认回滚方案。", 20)
            }
+         },
+         %{
+           kind: "follow_up",
+           next_check_at: ~U[2026-12-22 10:00:00.123456Z],
+           payload: %{
+             "knowledge_scope" => "project",
+             "subject" => "灰度复查",
+             "value" => "周二确认错误率"
+           }
          }
        ]}
     end
@@ -167,7 +176,13 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
 
     assert [
              %{"kind" => "project_fact", "subject" => "发布流程", "value" => "每周一发布"},
-             %{"kind" => "decision", "subject" => "发布规范", "value" => ^long_value}
+             %{"kind" => "decision", "subject" => "发布规范", "value" => ^long_value},
+             %{
+               "kind" => "follow_up",
+               "subject" => "灰度复查",
+               "value" => "周二确认错误率",
+               "next_check_at" => "2026-12-22T10:00:00Z"
+             }
            ] =
              Knowledge.read_for_batch(
                {:ok, %{project_id: "prj_1", agent_id: "agt_1"}},
@@ -176,8 +191,24 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
              )
 
     assert_received {:reader_called, "prj_1", opts}
-    assert opts[:kinds] == ["project_fact", "decision"]
+    assert opts[:kinds] == ["project_fact", "decision", "follow_up"]
     assert opts[:knowledge_scopes] == ["project"]
+  end
+
+  test "validate_candidates rejects follow_up on passive write side" do
+    decision = %{
+      "context_candidates" => [
+        %{
+          "kind" => "follow_up",
+          "subject" => "灰度复查",
+          "value" => "周二确认错误率",
+          "confidence" => "explicit",
+          "source_message_ids" => ["11"]
+        }
+      ]
+    }
+
+    assert [] == Knowledge.validate_candidates(decision, @batch)
   end
 
   test "a value the write side accepts by its character count is read back whole" do

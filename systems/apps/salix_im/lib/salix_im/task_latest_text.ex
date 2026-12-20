@@ -79,7 +79,7 @@ defmodule SalixIM.TaskLatestText do
           })
 
         message["actor_type"] == "user" and message["kind"] in [nil, "message"] and
-            message["visibility"] != "hidden" ->
+            message["visibility"] not in ["hidden", "private"] ->
           case ReplyPreview.build_preview(message, "agent_task") do
             %{"text" => text} when is_binary(text) and text != "" ->
               user_name =

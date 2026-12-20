@@ -9,6 +9,8 @@ import {
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type { ChatMessagePart } from "@comma/chat-contract";
 import { showsDynamicUiVersion } from "@comma/chat-contract/dynamic-ui-level";
+import { isDeclarativeViewPayload } from "@comma/chat-contract/dynamic-ui-view";
+import { DeclarativeUiView } from "./DeclarativeUiView";
 import { supportsDynamicUiWidgets } from "../../../nativePlatformActions";
 import { Button } from "@comma/ui/components/Button";
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
@@ -235,7 +237,13 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
   useEffect(() => {
     if (failureKind) captureCommaWidgetFailure(failureKind, failureReason ?? "");
   }, [failureKind, failureReason]);
+  const nativeDeclarative = isDeclarativeViewPayload(payload) && !failure;
+  // A view keyed to saved state waits for it, so its first frame is the kept state and a
+  // late restore never overwrites what the user just changed.
+  const declarativeReady =
+    nativeDeclarative && (!stateKey || resolvedSaved !== undefined);
   const ready =
+    !nativeDeclarative &&
     !released &&
     visible &&
     payload !== undefined &&
@@ -625,7 +633,12 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
           seed: part.contentId,
           locale: localeRef.current,
           timeZone: viewerTimeZone(),
-          copy: { ...cardCopy(messages), partFailed: messages.chat_ui_part_failed() },
+          copy: {
+            ...cardCopy(messages),
+            partFailed: messages.chat_ui_part_failed(),
+            diffRemoved: messages.chat_ui_diff_removed(),
+            diffAdded: messages.chat_ui_diff_added(),
+          },
           cardState,
         },
         "*",
@@ -677,9 +690,25 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
       ref={ref}
       className="comma-chat-widget relative"
       data-testid="dynamic-ui-widget"
-      style={{ minHeight: !mounted && reading && !failure ? height : undefined }}
+      style={{
+        minHeight:
+          !mounted && !nativeDeclarative && reading && !failure ? height : undefined,
+      }}
     >
-      {!mounted && textStands ? (
+      {declarativeReady && isDeclarativeViewPayload(payload) ? (
+        <DeclarativeUiView
+          key={`${stateKey}:${attempt}`}
+          payload={payload}
+          savedStateJson={resolvedSaved?.state}
+          locale={locale}
+          timeZone={viewerTimeZone()}
+          onSaveState={(next) => save.current("state", next)}
+          onRequest={setProposal}
+          onOpenLink={(url) => openLinkRef.current?.(url)}
+          onError={(reason) => setError({ kind: "display", reason })}
+        />
+      ) : null}
+      {!mounted && !nativeDeclarative && textStands ? (
         <p className="text-sm text-secondary">{part.summary}</p>
       ) : null}
       {mounted ? (

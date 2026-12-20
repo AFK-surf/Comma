@@ -305,6 +305,27 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   defp elem_or({:skip, reason}), do: reason
   defp elem_or(other), do: other
 
+  defp reserve_draft("prd", scope, root, rev, ports) do
+    Usage.reserve_draft(scope.owner_id, scope.workspace_id, "prd", root.root_key, rev, now(ports))
+  end
+
+  defp reserve_draft(kind, scope, root, rev, ports) when kind in ["image", "demo"] do
+    exhausted = if kind == "image", do: :image_budget_exhausted, else: :demo_budget_exhausted
+
+    case Usage.reserve_draft(
+           scope.owner_id,
+           scope.workspace_id,
+           kind,
+           root.root_key,
+           rev,
+           now(ports)
+         ) do
+      {:error, :already_dispatched} -> {:skip, :already_dispatched}
+      {:error, :daily_budget_exhausted} -> {:error, exhausted}
+      other -> other
+    end
+  end
+
   defp admit_draft("prd", scope, root, _, ports) do
     Usage.admit(scope.owner_id, scope.workspace_id, :draft, root.root_key, now(ports))
   end
@@ -609,35 +630,58 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   """
   def prepare_stream(user, session, id, workspace_id, expected, opts) do
     with {:ok, c, ports} <- context(user, session, workspace_id) do
-      now_ms = ProactiveTr.now_ms(ports)
-
-      case ProactiveLocalDocs.get_intent(c.owner_id, workspace_id, id, now_ms) do
-        {:ok, intent} ->
-          with :ok <- ensure_artifact_supported(%{artifact_kind: intent["artifact_kind"]}, opts),
-               true <- expected in [nil, 0] || {:error, :draft_rev_changed} do
-            {:ok, :on_demand,
-             %{
-               user: user,
-               session: session,
-               c: c,
-               ports: ports,
-               id: id,
-               workspace_id: workspace_id,
-               expected: expected,
-               opts: opts
-             }}
-          end
-
-        {:error, :draft_expired} ->
-          ProactiveLocalDocs.delete_intent(c.owner_id, workspace_id, id)
-          {:ok, :expired}
-
-        :not_found ->
-          case preview(user, session, id, workspace_id, expected, opts) do
-            {:ok, payload} -> {:ok, :ready, payload}
-            error -> error
-          end
+      case resolve_draft_access(user, session, c, ports, id, expected, opts) do
+        {:persisted, {:ok, payload}} -> {:ok, :ready, payload}
+        {:persisted, error} -> error
+        {:on_demand, ctx} -> {:ok, :on_demand, ctx}
+        {:expired, _} -> {:ok, :expired}
+        {:error, _} = error -> error
       end
+    end
+  end
+
+  # PG/Home is the single source of truth; Redis intent is only a temporary staging buffer.
+  defp resolve_draft_access(user, session, c, ports, id, expected, opts) do
+    now_ms = ProactiveTr.now_ms(ports)
+
+    case ProactiveLocalDocs.get_intent(c.owner_id, c.workspace_id, id, now_ms) do
+      {:ok, intent} ->
+        case readable(c, id, ports) do
+          {:ok, _row} ->
+            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            {:persisted, preview_persisted(c, id, expected, opts, ports, false)}
+
+          _ ->
+            with :ok <- ensure_artifact_supported(%{artifact_kind: intent["artifact_kind"]}, opts),
+                 true <- expected in [nil, 0] || {:error, :draft_rev_changed} do
+              {:on_demand,
+               %{
+                 user: user,
+                 session: session,
+                 c: c,
+                 ports: ports,
+                 id: id,
+                 workspace_id: c.workspace_id,
+                 expected: expected,
+                 opts: opts
+               }}
+            end
+        end
+
+      {:error, :draft_expired} ->
+        case readable(c, id, ports) do
+          {:ok, _row} ->
+            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            {:persisted, preview_persisted(c, id, expected, opts, ports, false)}
+
+          _ ->
+            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            withdraw_home_intent_by_draft_id(c, id)
+            {:expired, {:error, :draft_expired}}
+        end
+
+      :not_found ->
+        {:persisted, preview_persisted(c, id, expected, opts, ports, false)}
     end
   end
 
@@ -668,15 +712,23 @@ defmodule CommaWeb.ProactiveTr.Drafts do
       result =
         case ProactiveLocalDocs.get_intent(c.owner_id, c.workspace_id, id, now_ms) do
           {:ok, intent} ->
-            run_on_demand_materialization(c, intent, ports)
+            run_on_demand_materialization(c, intent, ctx.expected, ctx.opts, ports)
 
           {:error, :draft_expired} ->
             ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
-            {:error, :draft_expired}
+
+            case readable(c, id, ports) do
+              {:ok, _row} ->
+                preview_persisted(c, id, ctx.expected, ctx.opts, ports, false)
+
+              _ ->
+                withdraw_home_intent_by_draft_id(c, id)
+                {:error, :draft_expired}
+            end
 
           :not_found ->
-            case preview(ctx.user, ctx.session, id, ctx.workspace_id, nil, ctx.opts) do
-              {:ok, payload} -> {:ok, payload}
+            case readable(c, id, ports) do
+              {:ok, _row} -> preview_persisted(c, id, ctx.expected, ctx.opts, ports, false)
               _ -> {:error, :draft_expired}
             end
         end
@@ -703,16 +755,19 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
-  defp wait_for_leader_flight(%{id: id} = ctx) do
+  defp wait_for_leader_flight(%{c: c, ports: ports, id: id} = ctx) do
     topic = intent_done_topic(id)
     pubsub? = SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil
 
     if pubsub?, do: :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
 
     try do
-      case preview(ctx.user, ctx.session, id, ctx.workspace_id, nil, ctx.opts) do
+      case preview_persisted(c, id, ctx.expected, ctx.opts, ports, false) do
         {:ok, payload} ->
           {:ok, payload}
+
+        {:error, :draft_rev_changed} ->
+          {:error, :draft_rev_changed}
 
         _ when pubsub? ->
           timer_ref =
@@ -728,8 +783,9 @@ defmodule CommaWeb.ProactiveTr.Drafts do
                 result
 
               :proactive_intent_flight_timeout ->
-                case preview(ctx.user, ctx.session, id, ctx.workspace_id, nil, ctx.opts) do
+                case preview_persisted(c, id, ctx.expected, ctx.opts, ports, false) do
                   {:ok, payload} -> {:ok, payload}
+                  {:error, :draft_rev_changed} -> {:error, :draft_rev_changed}
                   _ -> {:error, :draft_failed}
                 end
             end
@@ -768,7 +824,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     _ -> :ok
   end
 
-  defp run_on_demand_materialization(c, intent, ports) do
+  defp run_on_demand_materialization(c, intent, expected, opts, ports) do
     kind = intent["artifact_kind"] || "prd"
     draft_id = intent["id"]
 
@@ -784,9 +840,14 @@ defmodule CommaWeb.ProactiveTr.Drafts do
          true <- view["intent_epoch"] == intent["intent_epoch"] || {:error, :intent_epoch_changed},
          true <- not view["accepted"] || {:error, :already_accepted},
          true <- not view["dismissed"] || {:error, :proposal_dismissed},
+         :ok <-
+           if(get_in(view, ["tr", "draft", "draft_id"]) == draft_id,
+             do: :already_materialized,
+             else: :ok
+           ),
          {:ok, _} <- draft_cfg(kind, scope, ports),
-         :ok <- admit_draft(kind, scope, root, intent["evidence_rev"], ports) do
-      case pop_and_commit_intent(c, scope, root, view, intent, kind, ports) do
+         {:ok, usage_id} <- reserve_draft(kind, scope, root, intent["evidence_rev"], ports) do
+      case pop_and_commit_intent(c, scope, root, view, intent, kind, usage_id, ports) do
         {:ok, payload} ->
           ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
           {:ok, payload}
@@ -796,6 +857,22 @@ defmodule CommaWeb.ProactiveTr.Drafts do
           {:error, reason}
       end
     else
+      :already_materialized ->
+        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+        preview_persisted(c, draft_id, expected, opts, ports, false)
+
+      {:skip, :already_dispatched} ->
+        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+
+        case readable(c, draft_id, ports) do
+          {:ok, _row} ->
+            preview_persisted(c, draft_id, expected, opts, ports, false)
+
+          _ ->
+            withdraw_home_intent(c, intent)
+            {:error, :already_dispatched}
+        end
+
       {:skip, reason} ->
         {:error, reason}
 
@@ -834,10 +911,25 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
-  defp pop_and_commit_intent(c, scope, root, view, intent, kind, ports) do
+  defp pop_and_commit_intent(c, scope, root, view, intent, kind, usage_id, ports) do
     with {:ok, read} <- pop_intent_writing(intent),
-         :ok <- check(read["evidence_rev"] == intent["evidence_rev"], :evidence_changed),
-         locale = Comma.Accounts.locale(scope.owner_id),
+         :ok <- check(read["evidence_rev"] == intent["evidence_rev"], :evidence_changed) do
+      commit_materialized_intent(c, scope, root, view, intent, kind, read, ports)
+    else
+      {:error, :draft_expired} ->
+        Usage.release_reservation(scope.owner_id, usage_id)
+        withdraw_home_intent(c, intent)
+        {:error, :draft_expired}
+
+      {:skip, :evidence_changed} ->
+        Usage.release_reservation(scope.owner_id, usage_id)
+        record_on_demand_failure(c, intent)
+        {:error, :evidence_changed}
+    end
+  end
+
+  defp commit_materialized_intent(c, scope, root, view, intent, kind, read, ports) do
+    with locale = Comma.Accounts.locale(scope.owner_id),
          {:ok, draft} <- generate_draft(kind, scope, read, ports, locale),
          :ok <- ProactiveLocalDocs.check_output(draft, read),
          :ok <- Availability.check_lane_tr(scope.owner_id),
@@ -847,15 +939,19 @@ defmodule CommaWeb.ProactiveTr.Drafts do
              already_delivered: true,
              device_id: intent["device_id"]
            ) do
-      entry = Home.entry(scope, row.mail_key)
-      {:ok, preview_payload(row, entry, false, false, ports)}
+      # Draft is already committed to PG and Home `tr.draft`; do not emit
+      # `tr_draft_failed` if reloading artifact bytes fails after commit.
+      case ensure_preview_artifact(c, row, ports) do
+        {:ok, loaded} ->
+          entry = Home.entry(scope, loaded.mail_key)
+          {:ok, preview_payload(loaded, entry, false, false, ports)}
+
+        {:error, _} ->
+          {:error, :draft_failed}
+      end
     else
       {:skip, reason} ->
         {:error, reason}
-
-      {:error, :draft_expired} ->
-        withdraw_home_intent(c, intent)
-        {:error, :draft_expired}
 
       {:error, reason} ->
         record_on_demand_failure(c, intent)
@@ -878,13 +974,46 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
+  defp ensure_preview_artifact(c, row, ports) do
+    if row.artifact_kind in ["image", "demo"] and not is_binary(row.artifact_bytes) do
+      case artifact(c, row, ports) do
+        {:ok, loaded} -> {:ok, loaded}
+        _ -> {:error, :draft_unavailable}
+      end
+    else
+      {:ok, row}
+    end
+  end
+
   defp withdraw_home_intent(c, intent) do
     Home.mail_tr(c, %{
       "action" => "tr_withdraw",
       "key" => intent["mail_key"],
       "intent_epoch" => intent["intent_epoch"],
-      "draft_id" => intent["id"]
+      "draft_id" => intent["id"],
+      "intent_only" => true
     })
+  rescue
+    _ -> :ok
+  end
+
+  defp withdraw_home_intent_by_draft_id(c, draft_id) when is_binary(draft_id) do
+    case Enum.find(Home.tr_entries(c), &(get_in(&1, ["tr", "intent", "draft_id"]) == draft_id)) do
+      %{"thread_id" => root_key, "message_id" => intent_epoch} = entry
+      when is_binary(root_key) and is_binary(intent_epoch) ->
+        mail_key = entry["key"] || MailInteraction.tr_key(root_key)
+
+        Home.mail_tr(c, %{
+          "action" => "tr_withdraw",
+          "key" => mail_key,
+          "intent_epoch" => intent_epoch,
+          "draft_id" => draft_id,
+          "intent_only" => true
+        })
+
+      _ ->
+        :ok
+    end
   rescue
     _ -> :ok
   end
@@ -1031,10 +1160,25 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   def preview(user, session, id, workspace, expected, opts) do
     lease? = Keyword.get(opts, :lease_only, false) == true
 
-    with {:ok, c, ports} <- context(user, session, workspace),
-         {:ok, row} <- readable(c, id, ports),
+    with {:ok, c, ports} <- context(user, session, workspace) do
+      if lease? do
+        preview_persisted(c, id, expected, opts, ports, true)
+      else
+        case resolve_draft_access(user, session, c, ports, id, expected, opts) do
+          {:persisted, result} -> result
+          {:on_demand, ctx} -> materialize_intent(ctx)
+          {:expired, error} -> error
+          {:error, _} = error -> error
+        end
+      end
+    end
+  end
+
+  defp preview_persisted(c, id, expected, opts, ports, lease?) do
+    with {:ok, row} <- readable(c, id, ports),
          :ok <- ensure_artifact_supported(row, opts),
-         true <- expected in [nil, row.draft_rev] || {:error, :draft_rev_changed},
+         true <-
+           preview_rev_matches?(expected, row.draft_rev, lease?) || {:error, :draft_rev_changed},
          {:ok, scope} <- scope(c, ports, :consent_revoked),
          :ok <- verify(scope, row, ports),
          {:ok, stale?, updated?} <- freshness(scope, row, ports),
@@ -1052,6 +1196,13 @@ defmodule CommaWeb.ProactiveTr.Drafts do
       {:ok, if(lease?, do: Map.put(Map.take(payload, @lease), :lease_only, true), else: payload)}
     end
   end
+
+  defp preview_rev_matches?(nil, _rev, _lease?), do: true
+  defp preview_rev_matches?(rev, rev, _lease?), do: true
+  # Non-lease preview with `expected_draft_rev=0` after an on-demand intent just committed
+  # to `draft_rev: 1` (e.g. double-click or second device racing intent deletion) returns rev 1.
+  defp preview_rev_matches?(0, 1, false), do: true
+  defp preview_rev_matches?(_expected, _rev, _lease?), do: false
 
   def artifact(c, row, ports) do
     now = now(ports)

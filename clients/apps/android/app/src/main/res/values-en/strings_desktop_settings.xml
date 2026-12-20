@@ -141,6 +141,9 @@
     <string name="ds_debug_personal_meeting_bot">Enable cloud meeting bot</string>
     <string name="ds_debug_personal_meeting_bot_footer">Shows personal cloud meeting bot settings and the active bot bar on Home. Off by default.</string>
     <string name="ds_debug_personal_meeting_bot_title">Cloud meeting bot</string>
+    <string name="ds_debug_router_threads">Enable Router Chat Threads</string>
+    <string name="ds_debug_router_threads_footer">Folds replies into threads in the Router Chat and shows Threads in the Inbox. Off by default.</string>
+    <string name="ds_debug_router_threads_title">Router Chat Threads</string>
     <string name="ds_meetings_bot_footer">Participants see this name in Google Meet. The language is used for live captions and meeting notes.</string>
     <string name="ds_meetings_calendar">Calendar</string>
     <string name="ds_meetings_join">Invite bot</string>

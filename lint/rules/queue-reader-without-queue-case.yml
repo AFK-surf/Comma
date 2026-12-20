@@ -20,18 +20,21 @@ rule:
         - pattern: "&$M.$F/$A"
     - not:
         regex: "claim_fun:"
-    - not:
-        inside:
-          stopBy: end
-          kind: source
-          has:
-            stopBy: end
-            pattern: use SalixStore.QueueCase, $$$
 constraints:
   M:
     regex: '(^|\.)(TriageProductRuntime|ProductEffectWorker|TriagePatrolCursors|ClickHousePatrolWorker|SlackMirrorOutbox|FeishuMirrorOutbox|QQMirrorOutbox|OutboxDrainer|SlackMirrorBackfillLedger|FeishuMirrorBackfillLedger|BackfillRunner|ConversationSearch|ConversationLogRecovery)$'
   F:
-    regex: '^(claim|claim_obligations|claim_companion_reactions|claim_due|claim_source_writes|claim_due_connect|claim_one|process_once|drain_once|run_once)$'
+    # Check the whole source for QueueCase only after the function name
+    # matches. The name and its call or capture share the same source.
+    all:
+      - regex: '^(claim|claim_obligations|claim_companion_reactions|claim_due|claim_source_writes|claim_due_connect|claim_one|process_once|drain_once|run_once)$'
+      - not:
+          inside:
+            stopBy: end
+            kind: source
+            has:
+              stopBy: end
+              pattern: use SalixStore.QueueCase, $$$
 files:
   - systems/apps/*/test/**/*.exs
   - systems/apps/*/test/**/*.ex

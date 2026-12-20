@@ -5987,6 +5987,27 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
       match model {
         Some(mdl) => {
           message_menu(row_box, mdl, thread, fn() { signals::untracked(now) })
+          // (a Router chat root whose replies fold away: its thread's bar under it, and while the Router writes its very
+          // first reply into it (DefaultTurns.tsx `TranscriptThreadReplyBar`); mounted only once it has one)
+          if thread == "home" && mid != "" && !mid.starts_with("draft:") {
+            let has_bar = fn() { mdl.rt_folded() && (mdl.rt_bar(mid) is Some(_) || mdl.rt.streaming.get() == mid) }
+            let bar_mounted = signals::ref_new(false)
+            let mount_bar = fn() -> Unit {
+              if !bar_mounted.v {
+                bar_mounted.v = true
+                thread_reply_bar_node(row_box, mdl, mid, is_user)
+              }
+            }
+            if signals::untracked(has_bar) {
+              mount_bar()
+            } else {
+              row_box.reacts(has_bar, fn(on : Bool) -> Unit {
+                if on {
+                  mount_bar()
+                }
+              }, at_start=false)
+            }
+          }
           // (the label proposal cards this reply filed, under it (ChatLabelProposals.tsx), there only while it has any)
           if !is_user && mid != "" && thread == "home" {
             row_box.show(fn() { proposals_at(mid).length() > 0 }, fn(slot : view::View) -> Unit {
@@ -6043,6 +6064,11 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
       }
       if signals::untracked(fn() { failed.has(mid) || with_files.has(mid) || proposals_at(mid).length() > 0 }) {
         return None
+      }
+      // (Home's Router chat folding thread replies: every row on the full path, so a root that gains a thread bar shows it)
+      match model {
+        Some(mdl) if thread == "home" && signals::untracked(fn() { mdl.rt_folded() }) => return None
+        _ => ()
       }
       let is_stamped = signals::untracked(fn() { stamped_has_at(stamped_flags(), idx) })
       match pres_state {
@@ -6777,7 +6803,7 @@ fn selection_quote_bar(frame : view::View, lane : view::View, m : comma_app_stat
 /// `voice`: whether it dictates (a composer with no model has none); `clears_on_send`: whether its words go as it sends
 /// (false: what it sends to clears them, where it took them). The screens' selections staged with their pictures go
 /// folded after its words (`compose_with_screen_notes`).
-pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, clears_on_send~ : Bool = true) -> view::View {
+pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, clears_on_send~ : Bool = true, attach~ : Bool = true, accepts? : (String) -> Bool, pending~ : () -> Bool = fn() { false }) -> view::View {
   let m = match model { Some(x) => x; None => detached_model() }
   let drafts = model.is_some() && keeps_draft
   // (its mentions: each a token over its words, the label shown and what the Agent reads)
@@ -6870,7 +6896,12 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DropScreenNote(x.key))))
       }
     }
-    if !(sends_empty || can_send_text(s) || quotes.length() > 0 || bare.length() > 0 || signals::untracked(has_files)) {
+    // (a composer whose owner judges what goes (`accepts`) sends long pastes alone too: what it judges is the whole text)
+    if !(sends_empty || can_send_text(s) || quotes.length() > 0 || bare.length() > 0 || signals::untracked(has_files) || (accepts is Some(_) && snippets.length() > 0)) {
+      return
+    }
+    // (a send under way: nothing goes, nothing is cleared)
+    if signals::untracked(pending) {
       return
     }
     // (a file that failed holds it: nothing goes, nothing is dropped)
@@ -6892,6 +6923,12 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     let screens = if model.is_some() { signals::untracked(fn() { m.screen_notes_for(thread, staged_keys) }) } else { [] }
     // (the selections go last (ConversationView.tsx:1509): what the agent reads of a picked element ends the text)
     let s = comma_app_state::compose_with_screen_notes(comma_app_state::compose_with_quotes(comma_app_state::compose_with_snippets(s, snippets), quotes), screens)
+    // (words its owner would not take now, as they would go (its long pastes and quotes with them): nothing goes,
+    // nothing is cleared)
+    match accepts {
+      Some(ok) => if !ok(s) { return }
+      None => ()
+    }
     // (a selection's picture goes named as its note is numbered (draftSelections.ts `pictureName`))
     let picture_names = comma_app_state::screen_picture_names(screens)
     let named = fn(key : String, name : String) -> String {
@@ -7077,7 +7114,8 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     } else {
       let over = composer_toolbar_height - role.line * shell.words_scale()
       let y = if over > 0.0 { over / 2.0 } else { 0.0 }
-      (comma_ui::tw(7.0) + tw_editor_inset(), y, composer_pill_tail + tw_editor_inset(), y)
+      // (no Add button (`showAttachButton={false}`): the words from the pill's own inset)
+      ((if attach { comma_ui::tw(7.0) } else { comma_tokens::space_md }) + tw_editor_inset(), y, composer_pill_tail + tw_editor_inset(), y)
     }
   }
   let inner : view::View = shell.box(fn(x : view::View) -> Unit {
@@ -7086,7 +7124,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   ui::field_backdrop(inner, field)
   let toolbar_inset = (composer_toolbar_height - 30.0) / 2.0
   let lead_with = lead
-  inner.show(fn() { !voice_busy() }, fn(lead : view::View) -> Unit {
+  inner.show(fn() { attach && !voice_busy() }, fn(lead : view::View) -> Unit {
     let _ = lead.over(view::Live::Is(true), edges=(Some(0.0), None, None, Some(toolbar_inset)))
     // (`bg-quaternary hover:bg-fg-senary`, "Add files and more" with `@`)
     match lead_with { Some(make) => { make(lead, layer); return } None => () }
@@ -7344,7 +7382,9 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   }
   // (the toolbar's end (ToolbarSendControls.tsx, `gap-md`): no words, the microphone as the primary button; words or
   // files, the voice button `bg-transparent hover:bg-quaternary` beside the send arrow, off while a file failed)
-  let filled = fn() { sends_empty || can_send_text(typed.get()) || has_files() }
+  // (a composer whose owner judges what goes sends its long pastes alone too: the send arrow then as well)
+  let pasted_alone = fn() { accepts is Some(_) && model.is_some() && m.snippets_for(thread).length() > 0 }
+  let filled = fn() { sends_empty || can_send_text(typed.get()) || has_files() || pasted_alone() }
   let voice_tip = fn() { msg("ui_ai_click_or_hold") + " " + msg("ui_ai_to_dictate") }
   // (Ctrl+D on every platform: the Mac's Control glyph there, its name elsewhere)
   let voice_keys = comma_app_state::accel_caps("Ctrl+D", m.platform)
@@ -7359,7 +7399,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
       let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice, fn() { comma_ui::colors().button_primary_bg }, fn() { comma_ui::colors().button_primary_bg_hover }, fn() { comma_ui::colors().ai_input_panel_icon_fg }, layer~, tip=voice_tip, keys=voice_keys)
     } else if k == 2 {
       // (`bg-ai-input-panel-bg-disabled text-ai-input-panel-icon-disabled` while it cannot go)
-      composer_send(v,fn() { msg("ui_ai_send_message") },fn() { submit(signals::untracked(fn() { typed.get() })) },has_failed,layer~)
+      composer_send(v,fn() { msg("ui_ai_send_message") },fn() { submit(signals::untracked(fn() { typed.get() })) },fn() { has_failed() || pending() },layer~)
     }
   })
   if model.is_some() {

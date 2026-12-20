@@ -224,7 +224,11 @@ defmodule SalixAgent.Tools.LoopsTest do
 
     test "only a Worker sees it, and a Loop program cannot call it" do
       names = fn role ->
-        SalixAgent.ToolDisclosure.materialize_static(role, :internal, %{})
+        SalixAgent.ToolDisclosure.materialize_static(
+          role,
+          :internal,
+          SalixAgent.PolicyDecoder.ordinary_defaults()
+        )
         |> Map.fetch!("tools")
         |> Enum.map(& &1["name"])
       end

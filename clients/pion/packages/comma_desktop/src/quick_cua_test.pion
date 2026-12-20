@@ -3,6 +3,7 @@
 
 import "comma_protocol"
 import "comma_bridge"
+import "comma_app_state"
 
 test "quick cua apps: an unreadable folder or .app link fails the whole read; missing ones are nothing" (w : World) {
   let root = "/tmp/comma-cua-" + os_random_hex(8)
@@ -158,4 +159,51 @@ test "an open Quick CUA window replaces its stop shortcut when the engine change
 test "quick cua excludes only its own capture through the entire session" {
   let spec = quick_cua_window_spec((120.0, 30.0, 1440.0, 900.0))
   debug_assert(spec.contains("\"excludeFromOwnCapture\":true") && !spec.contains("\"excludeFromCapture\""), "system screenshots stay available")
+}
+
+test "QCC: host registration follows the selected engine and platform availability" {
+  for windows in [true, false] {
+    let platform = if windows { comma_app_state::Platform::Windows } else { comma_app_state::Platform::MacOS }
+    let os = if windows { DesktopOs::Windows } else { DesktopOs::MacOS }
+    let fallback = if windows { "skydive" } else { "live_control" }
+    for pair in [("", fallback), ("live_control", "live_control"), ("skydive", "skydive"), ("invalid", fallback)] {
+      let (saved, expected) = pair
+      let r = cc_rig(platform=platform)
+      let set = fn(k : String, v : String) {
+        r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(k, v))))
+      }
+      set(comma_app_state::quick_cua_pref, "true")
+      if saved != "" { set(comma_app_state::quick_cua_engine_pref, saved) }
+      let (_, settings) = r.call("client-settings", "get", "{}")
+      debug_assert(settings.get_str("quickControlComputerEngine") == Some(expected), "engine for " + saved)
+      for ready in [true, false] {
+        let m = r.b.model
+        let on = quick_cua_runs(os, !windows && ready, true, m.quick_cua_engine() == "skydive", ready)
+        let want = if on { m.quick_cua_shortcut() } else { "" }
+        let (_, status, _) = follow_cua_binding(want, "", "", "unset", fn() { () }, fn(_ : String) { true })
+        set("quickControlComputerShortcutStatus", status)
+        let (_, reported) = r.call("global-settings", "get", "{}")
+        let runs = ready && (!windows || expected == "skydive")
+        debug_assert(reported.get_str("quickControlComputerShortcutStatus") == Some(if runs { "registered" } else { "unset" }), "host status for " + saved)
+      }
+      r.t.dispose()
+    }
+  }
+}
+
+test "QCC: disabling after a refused replacement clears the restored chord" {
+  let held = "Alt+Space"
+  let register = fn(key : String) { key == held }
+  let (restored, status, rollback) = follow_cua_binding("Alt+K", held, held, "registered", fn() { () }, register)
+  debug_assert(rollback && restored == held && status == "unavailable", "refusal restores the previous chord")
+  let cleared = [false]
+  let off = follow_cua_binding("", restored, restored, status, fn() { cleared[0] = true }, register)
+  debug_assert(cleared[0] && off == ("", "unset", false), "disabling clears the restored registration")
+}
+
+test "quick cua frame grows up on the same screen, leaving the capsule anchored" {
+  let work = (-1440.0, 30.0, 1440.0, 900.0)
+  let small = quick_cua_frame(work, 82.0)
+  let tall = quick_cua_frame(work, 288.0)
+  debug_assert(small.0 == tall.0 && small.1 + small.3 == tall.1 + tall.3 && small.1 > tall.1, "bottom fixed")
 }

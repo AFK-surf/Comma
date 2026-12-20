@@ -126,6 +126,13 @@ pub fn inbox_row(
   actions? : () -> Array[comma_ui::MenuRow],
   on_menu_open? : (Bool) -> Unit,
   register_menu? : (() -> Bool, () -> Unit) -> () -> Unit,
+  eyebrow? : () -> String,
+  footer? : (comma_icons::Icon, () -> String),
+  subtitle_shown~ : Bool = true,
+  quiet~ : () -> Bool = fn() { false },
+  title_ink? : () -> Int64,
+  time_lead? : (view::View) -> Unit,
+  more_label~ : String = "inbox_item_actions",
 ) -> view::View {
   let cm = comma_ui::ContextMenu::new()
   let menu_open = fn() { cm.is_open() }
@@ -142,12 +149,16 @@ pub fn inbox_row(
       // `menu.isOpen ? "opacity-0" : "group-hover/inbox-row:opacity-0 group-focus-within/inbox-row:opacity-0"`)
       let has_menu = actions is Some(_)
       let ground = fn() { let c = comma_ui::colors(); if selected() || menu_open() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(v)) } }
-      let time_shown = fn() { if has_menu && (menu_open() || wrap.pointed_in() || wrap.focus_within()) { 0.0 } else { 1.0 } }
+      // (a row with an eyebrow keeps its time on its first line, clear of the actions; its footer makes room for them
+      // instead, `inboxFooterClearance`: `pr-[24px]`)
+      let acting = fn() { has_menu && (menu_open() || wrap.pointed_in() || wrap.focus_within()) }
+      let time_shown = fn() { if eyebrow is None && acting() { 0.0 } else { 1.0 } }
+      let footer_room = fn() { if acting() { 24.0 } else { 0.0 } }
       let ident = fn() { id }
       let _ = match (badge_by, badge) {
-        (Some(bf), _) => comma_ui::inbox_item_node(v, avatar, title, subtitle, when, unread, ground~, badge_by=bf, time_shown~, title_identity=ident)
-        (None, Some(b)) => comma_ui::inbox_item_node(v, avatar, title, subtitle, when, unread, ground~, badge=b, time_shown~, title_identity=ident)
-        (None, None) => comma_ui::inbox_item_node(v, avatar, title, subtitle, when, unread, ground~, time_shown~, title_identity=ident)
+        (Some(bf), _) => comma_ui::inbox_item_node(v, avatar, title, subtitle, when, unread, ground~, badge_by=bf, time_shown~, title_identity=ident, eyebrow?=eyebrow, footer?=footer, subtitle_shown~, footer_room~, quiet~, title_ink?=title_ink, time_lead?=time_lead)
+        (None, Some(b)) => comma_ui::inbox_item_node(v, avatar, title, subtitle, when, unread, ground~, badge=b, time_shown~, title_identity=ident, eyebrow?=eyebrow, footer?=footer, subtitle_shown~, footer_room~, quiet~, title_ink?=title_ink, time_lead?=time_lead)
+        (None, None) => comma_ui::inbox_item_node(v, avatar, title, subtitle, when, unread, ground~, time_shown~, title_identity=ident, eyebrow?=eyebrow, footer?=footer, subtitle_shown~, footer_room~, quiet~, title_ink?=title_ink, time_lead?=time_lead)
       }
       comma_ui::ring_node(v, ink=comma_ui::focus_ink_gray())
     })
@@ -173,7 +184,7 @@ pub fn inbox_row(
         // focus-visible:opacity-100"`; on a touch screen, which has no hover, always)
         let _ = wrap.box(fn(o : view::View) -> Unit {
           let _ = o.over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_lg), Some(comma_tokens::space_md)))
-          let more = plain_button(o, fn() { msg("inbox_item_actions") }, fn() {
+          let more = plain_button(o, fn() { msg(more_label) }, fn() {
             if signals::untracked(fn() { cm.is_open() }) {
               cm.close()
             } else {
@@ -196,7 +207,7 @@ pub fn inbox_row(
             out.push(comma_ui::context_row(r))
           }
           out
-        }, label=msg("inbox_item_actions"), min_width=comma_ui::tw(52.0))
+        }, label=msg(more_label), min_width=comma_ui::tw(52.0))
       }
       _ => ()
     }
@@ -261,21 +272,45 @@ let inbox_end_idle_pages : Int = 20
 // one port of the port's foot (`rootMargin: 0px 0px 100% 0px`), and again while a page read still leaves it there
 // (a first page the filter hides); not while the last read failed (the failure's notice has the Retry), and after
 // `inbox_end_idle_pages` that listed nothing new not until the end has left and come back)
-fn inbox_end(lane : view::View, port : view::View, scroll : view::Scroll, m : comma_app_state::AppModel) -> Unit {
+// `paging`, `count` and `ask`: the list's (whether there is a next page, it is being read, its read failed; how many
+// rows it lists; ask for it): the Tasks' by default, the Router threads' for theirs.
+fn inbox_end(
+  lane : view::View,
+  port : view::View,
+  scroll : view::Scroll,
+  m : comma_app_state::AppModel,
+  paging? : () -> (Bool, Bool, Bool),
+  count? : () -> Int,
+  ask? : () -> Unit,
+  key? : () -> String,
+) -> Unit {
+  let key_now = match key { Some(k) => k; None => fn() { "" } }
+  let key_seen = signals::ref_new(signals::untracked(key_now))
+  let paging_now = match paging { Some(p) => p; None => fn() { inbox_paging(m) } }
+  let count_now = match count { Some(c) => c; None => fn() { m.inbox_shown().length() } }
+  let ask_now = match ask { Some(a) => a; None => fn() { m.act(comma_app_state::AppAction::LoadMoreInbox) } }
   let armed = signals::ref_new(true)
   let was_loading = signals::ref_new(false)
   let idle = signals::ref_new(0)
   let listed = signals::ref_new(0)
   lane.reacts(fn() {
-    let (more, loading, failed) = inbox_paging(m)
+    let (more, loading, failed) = paging_now()
     let near = match port.laid_size_told() {
       Some((_, h)) => Some(scroll.reach() - scroll.drawn(lane.tree) <= h)
       None => None
     }
-    (more, loading, failed, near)
-  }, fn(k : (Bool, Bool, Bool, Option[Bool])) -> Unit {
-    let (more, loading, failed, near) = k
-    let rows = signals::untracked(fn() { m.inbox_shown().length() })
+    (key_now(), more, loading, failed, near)
+  }, fn(k : (String, Bool, Bool, Bool, Option[Bool])) -> Unit {
+    let (key_is, more, loading, failed, near) = k
+    // (another list (another Router chat, section or filter): asked afresh, nothing of the last one's tries kept)
+    if key_is != key_seen.v {
+      key_seen.v = key_is
+      armed.v = true
+      was_loading.v = false
+      idle.v = 0
+      listed.v = 0
+    }
+    let rows = signals::untracked(count_now)
     if was_loading.v && !loading {
       idle.v = if rows == listed.v { idle.v + 1 } else { 0 }
       armed.v = idle.v < inbox_end_idle_pages
@@ -293,7 +328,7 @@ fn inbox_end(lane : view::View, port : view::View, scroll : view::Scroll, m : co
         if armed.v && !failed {
           armed.v = false
           listed.v = rows
-          m.act(comma_app_state::AppAction::LoadMoreInbox)
+          ask_now()
         }
       None => ()
     }
@@ -312,16 +347,31 @@ fn inbox_loading_node(parent : view::View) -> Unit {
 // (InboxFilterFooter, after the last row while a filter is on: `flex flex-col items-center gap-xs px-md text-center`,
 // "3 notifications" `font-medium text-primary` and "hidden by filters" `text-tertiary` on one `text-sm leading-5`
 // line; Clear Filters a tertiary-gray xs button, its × after its words)
+// (whether the list ends saying what a filter hides: the Inbox's filters, or under Threads their own platform)
+fn inbox_footer_on(m : comma_app_state::AppModel) -> Bool {
+  if m.rt_section() == comma_app_state::InboxSection::InboxThreads {
+    m.rt.inbox_platform.get() != "" && m.rt.inbox_list.get().status != "loading"
+  } else {
+    m.inbox_narrowed()
+  }
+}
+
 fn inbox_filter_footer(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let threads = signals::untracked(fn() { m.rt_section() == comma_app_state::InboxSection::InboxThreads })
   let _ = parent.box(fn(ft : view::View) -> Unit {
     let _ = ft.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
     let _ = ft.box(fn(w : view::View) -> Unit {
       let _ = w.words_runs(view::Live::By(fn() {
-        let hidden = (m.inbox_tasks().length() - m.inbox_shown().length()) + (inbox_request_items(m).length() - inbox_filtered_non_task_items(m).length())
+        // (under All the threads it hides count with the Tasks; under Threads only theirs)
+        let hidden = if threads { m.rt_inbox_hidden() } else { (m.inbox_tasks().length() - m.inbox_shown().length()) + (inbox_request_items(m).length() - inbox_filtered_non_task_items(m).length()) + m.rt_inbox_hidden() }
         [text::span(count_words("inbox_filter_notification_count", hidden), weight=comma_tokens::weight_medium, color=comma_ui::colors().text_primary), text::plain(" " + msg("inbox_hidden_by_filters"))]
       }), look=comma_ui::words_in(inbox_role())).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
     })
     let _ = comma_ui::button_node(ft, fn() { msg("inbox_clear_filters") }, fn() {
+      if threads {
+        m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxPlatform("")))
+        return
+      }
       m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered()))
       m.act(comma_app_state::AppAction::SetInboxUnreadOnly(false))
     }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, trailing=ic("XIcon"))
@@ -390,7 +440,18 @@ fn inbox_filter_sections(m : comma_app_state::AppModel) -> Array[FilterSection] 
     people.push(FilterOption::{ id: comma_app_state::inbox_not_request, label: msg("inbox_filter_not_request"), count: of(by_request, comma_app_state::inbox_not_request), lead: None, group: "" })
     out.push(FilterSection::{ id: comma_app_state::inbox_by_request, label: msg("tasks_filter_request"), icon: "NoteTextIcon", options: people })
   }
+  // (under All, the Router threads it holds counted with the Tasks, each by its root's platform: InboxView.tsx
+  // `platformCounts`)
   let by_platform = comma_app_state::inbox_counts(rows, metas, comma_app_state::inbox_by_platform)
+  for c in m.rt_inbox_platform_counts() {
+    let mut at = -1
+    for i, x in by_platform {
+      if x.0 == c.0 {
+        at = i
+      }
+    }
+    if at < 0 { by_platform.push(c) } else { by_platform[at] = (c.0, by_platform[at].1 + c.1) }
+  }
   let chosen_platforms = now.chosen(comma_app_state::inbox_by_platform).unwrap_or([])
   let platforms : Array[FilterOption] = []
   for key in comma_app_state::task_origin_keys {
@@ -543,11 +604,17 @@ fn inbox_filter_menu(
   f : Frame,
   on_menu_open~ : (Bool) -> Unit = fn(_open : Bool) { () },
   register_menu~ : (() -> Bool, () -> Unit) -> () -> Unit = fn(_is_open, _close) { fn() { () } },
+  quiet~ : Bool = false,
 ) -> Unit {
   let m = f.model
   let open = signals::signal(false)
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
-  let filt = toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_narrowed() })
+  // (`quiet`: in the section row, the rail's quiet icon button, filled while a filter is set)
+  let filt = if quiet {
+    inbox_quiet_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_filters.get().filtered() }, open=fn() { open.get() })
+  } else {
+    toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_narrowed() })
+  }
   let h = f.layer.holder(filt)
   // (its panels close with it, however it closes)
   let subs : Array[signals::Signal[Bool]] = []
@@ -754,6 +821,10 @@ enum InboxWindowRow {
   CollabItem(comma_app_state::TaskItem)
   JoinedItem(comma_app_state::TaskItem)
   TaskEntry(comma_app_state::TaskItem)
+  // A Task someone spoke in (a Task together): who, over what they said, in the Task (inboxRowContext.ts).
+  SaidEntry(comma_app_state::TaskItem)
+  // A Router thread (with Router threads on), and the Threads list's next page asked for as the list's end comes.
+  ThreadEntry(comma_app_state::InboxThread)
   MoreReqs
   FilterFoot
 }
@@ -874,24 +945,38 @@ pub fn inbox_rail(
       let _ = header_title(h, fn() { msg("inbox_title") })
       let _ = h.box(fn(tools : view::View) -> Unit {
         let _ = tools.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-        let more = toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) })
+        // (with Router threads, the rail's quiet icon button, as the section row's: InboxActionsMenu `triggerClassName`)
+        let press_more = fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) }
+        let more = if signals::untracked(fn() { m.rt_enabled() }) {
+          inbox_quiet_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, press_more, open=fn() { actions_open.get() })
+        } else {
+          toolbar_icon_button(tools, "MoreHorizontalIcon", fn() { msg("inbox_actions") }, press_more)
+        }
         // (InboxActionsMenu: `w-44`, rows `h-8`; each act on the rows listed now, filters included, disabled where it
         // has nothing to act on; decided sent requests are deletable, pending requests are never deleted: D08)
         comma_ui::menu_node(f.layer, more, actions_open, fn() {
-          let rows = m.inbox_shown()
+          // (with Router threads: Mark all as read reads what the section lists, the threads too; Router threads are not
+          // deleted from the Inbox, so under Threads the menu only marks read)
+          let section = m.rt_section()
+          let shows_tasks = section != comma_app_state::InboxSection::InboxThreads
+          let shows_threads = m.rt_enabled() && section != comma_app_state::InboxSection::InboxTasks && m.rt_inbox_unread()
+          let rows = if shows_tasks { m.inbox_shown() } else { [] }
           let unread = m.inbox_unread.get()
-          let decided_sent = inbox_decided_sent_revs(m)
+          let decided_sent = if shows_tasks { inbox_decided_sent_revs(m) } else { [] }
           let unread_ids : Array[String] = []
           let read_ids : Array[String] = []
           for r in rows {
             if unread.contains(r.id) { unread_ids.push(r.id) } else { read_ids.push(r.id) }
           }
-          [
+          let all = [
             comma_ui::menu_item(msg("inbox_mark_all_read"), fn() {
               if unread_ids.length() > 0 {
                 m.act(comma_app_state::AppAction::MarkReadMany(unread_ids))
               }
-            }, icon=ic("InboxMarkUnreadIcon"), disabled=unread_ids.length() == 0),
+              if shows_threads {
+                m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxMarkAllRead))
+              }
+            }, icon=ic("InboxMarkUnreadIcon"), disabled=unread_ids.length() == 0 && !shows_threads),
             comma_ui::menu_item(msg("inbox_delete_all"), fn() {
               let ids : Array[String] = []
               for r in signals::untracked(fn() { m.inbox_shown() }) { ids.push(r.id) }
@@ -916,9 +1001,17 @@ pub fn inbox_rail(
               }
             }, icon=ic("InboxDeleteIcon"), disabled=read_ids.length() + decided_sent.length() == 0),
           ]
+          if shows_tasks { all } else { [all[0]] }
         }, label=msg("inbox_actions"), width=comma_ui::tw(44.0))
-        inbox_filter_menu(tools, f, on_menu_open~, register_menu~)
+        // (with Router threads the filters are the section row's)
+        tools.show(fn() { !m.rt_enabled() }, fn(slot : view::View) -> Unit {
+          inbox_filter_menu(slot, f, on_menu_open~, register_menu~)
+        })
       })
+    })
+    // (with Router threads, the section row under the header: All, Tasks, Threads, and the list's controls)
+    rail.show(fn() { m.rt_enabled() }, fn(sb : view::View) -> Unit {
+      inbox_section_bar(sb, f, fn(slot : view::View) { inbox_filter_menu(slot, f, on_menu_open~, register_menu~, quiet=true) })
     })
     // (InboxView.tsx's `inbox-source`, `app-sr-only`: where the list comes from and when it was read, said to assistive
     // technology and never drawn; none until the list is known)
@@ -937,19 +1030,43 @@ pub fn inbox_rail(
           false
         }
       })
-      let rows = fn() { m.inbox_shown() }
-      let invitations = fn() { m.more.invitations.get() }
+      // (All lists everything by when it came; Tasks the Tasks with their requests; Threads the Router chat's threads:
+      // without Router threads, All is the Tasks with their requests)
+      let shows_tasks = fn() { m.rt_section() != comma_app_state::InboxSection::InboxThreads }
+      let rows = fn() { if shows_tasks() { m.inbox_shown() } else { [] } }
+      let invitations = fn() { if shows_tasks() { m.more.invitations.get() } else { [] } }
       // (the requests, collaboration invitations, and people_joined rows among the Tasks by when
-      // each came or last changed, InboxView.tsx `mergeByTime` + `applyInboxRequestFilters`: D07)
+      // each came or last changed, InboxView.tsx `mergeByTime` + `applyInboxRequestFilters`: D07; the threads with them)
       let listed = fn() {
-        inbox_merged(rows(), inbox_filtered_non_task_items(m))
+        let others = if shows_tasks() { inbox_filtered_non_task_items(m) } else { [] }
+        let ts = m.rt_inbox_rows()
+        if ts.length() == 0 {
+          inbox_merged(rows(), others)
+        } else {
+          let more = others.copy()
+          for t in ts {
+            more.push(inbox_thread_item(t))
+          }
+          inbox_merged(rows(), more)
+        }
       }
       follow_request_failures(list, m)
       // (the list while it has a row to show or a next page to read: a page may hold only what the filter hides; else
       // Loading until the Task list's first read is over, never the empty state before it)
-      let loading = fn() { m.more.tasks_load.get().loading }
+      // (the threads' read: under Threads, nothing to show yet while it is under way)
+      // (the threads this section lists, with Router threads on: not under Tasks, nor under All while a Task-only filter
+      // leaves them out (`listsThreads`))
+      let shows_threads = fn() {
+        let s = m.rt_section()
+        m.rt_enabled() && m.rt.target.get() != "" && s != comma_app_state::InboxSection::InboxTasks && !(s == comma_app_state::InboxSection::InboxAll && m.rt_inbox_narrowed())
+      }
+      let threads_loading = fn() { shows_threads() && { let st = m.rt.inbox_list.get().status; st == "" || st == "loading" } }
+      // (nothing to show yet while either list's first read is under way: Tasks under All and Tasks, the threads under
+      // All and Threads)
+      let loading = fn() { (shows_tasks() && m.more.tasks_load.get().loading) || threads_loading() }
       let none = fn() { listed().length() == 0 && invitations().length() == 0 }
-      let has_any = fn() { !none() || inbox_paging(m).0 }
+      let threads_more = fn() { shows_threads() && m.rt.inbox_list.get().has_more }
+      let has_any = fn() { !none() || (shows_tasks() && inbox_paging(m).0) || threads_more() }
       list.show(has_any, fn(sc : view::View) -> Unit {
         let _ = sc.fill()
         let scroll = view::Scroll::list()
@@ -962,6 +1079,7 @@ pub fn inbox_rail(
           for t in listed() {
             match comma_app_state::inbox_request_of(t.id) {
               Some((sent, rid)) => out.push((t.id, inbox_request_dot_of(sf, sent, rid), inbox_request_when(t.updated_ms, now)))
+              None if comma_app_state::inbox_thread_of(t.id) is Some(_) => ()
               None =>
                 match comma_app_state::inbox_collab_of(t.id) {
                   Some(_) => out.push((t.id, true, if t.updated_ms > 0L { relative_words(t.updated_ms, now) } else { "" }))
@@ -990,6 +1108,8 @@ pub fn inbox_rail(
         }, fn(x : (String, String, String, String)) { x.0 })
         // (each listed Task as it is now, by its id: what a row kept by its id reads its title, status and line from)
         let task_items = sc.keyed_by(listed, fn(x : comma_app_state::TaskItem) { x.id })
+        // (each listed Router thread as it is now, by its root: what a thread's row kept by its root reads)
+        let threads = sc.keyed_by(fn() { m.rt_inbox_rows() }, fn(x : comma_app_state::InboxThread) { x.bar.root })
         // (flattened windowed entries with stable keys: updating one task changes only its key, leaving untouched rows
         // and their context menus as the exact same nodes)
         let entries = signals::computed_ref(fn(_was : Option[(Array[String], Map[String, InboxWindowRow])]) {
@@ -1015,6 +1135,21 @@ pub fn inbox_rail(
             first_group = false
             for t in ts {
               let id = t.id
+              match comma_app_state::inbox_thread_of(id) {
+                Some(root) => {
+                  // (a thread's row kept by its root alone: its replies, read and mute read by the row (`threads`))
+                  match threads.get(root) {
+                    Some(x) => {
+                      let k = "th:" + root
+                      keys.push(k)
+                      at.set(k, InboxWindowRow::ThreadEntry(x))
+                    }
+                    None => ()
+                  }
+                  continue
+                }
+                None => ()
+              }
               match comma_app_state::inbox_request_of(id) {
                 Some((sent, rid)) => {
                   let k = "rq:" + id + "|" + t.title + "|" + t.assignee + "|" + inbox_request_look(m.settings_feed.get(), sent, rid)
@@ -1035,23 +1170,32 @@ pub fn inbox_rail(
                           keys.push(k)
                           at.set(k, InboxWindowRow::JoinedItem(t))
                         }
-                        None => {
-                          // (a Task's row kept by its id alone (InboxList.tsx `getItemKey: item.id`): renamed, its status
-                          // or what it said changed, the same row reads them (`task_items`))
-                          let k = "t:" + id
-                          keys.push(k)
-                          at.set(k, InboxWindowRow::TaskEntry(t))
-                        }
+                        None =>
+                          match comma_app_state::task_row_layout(m.inbox_said(id)) {
+                            comma_app_state::TaskRowLayout::TaskRowPlain => {
+                              // (a Task's row kept by its id alone (InboxList.tsx `getItemKey: item.id`): renamed, its
+                              // status or what it said changed, the same row reads them (`task_items`))
+                              let k = "t:" + id
+                              keys.push(k)
+                              at.set(k, InboxWindowRow::TaskEntry(t))
+                            }
+                            _ => {
+                              // (someone spoke in it: its three lines, kept by its id while they do)
+                              let k = "ts:" + id
+                              keys.push(k)
+                              at.set(k, InboxWindowRow::SaidEntry(t))
+                            }
+                          }
                       }
                   }
               }
             }
           }
-          if m.settings_feed.get().incoming_requests_more && !m.inbox_narrowed() {
+          if shows_tasks() && m.settings_feed.get().incoming_requests_more && !m.inbox_narrowed() {
             keys.push("~more-reqs")
             at.set("~more-reqs", InboxWindowRow::MoreReqs)
           }
-          if m.inbox_narrowed() {
+          if inbox_footer_on(m) {
             keys.push("~filter-foot")
             at.set("~filter-foot", InboxWindowRow::FilterFoot)
           }
@@ -1144,7 +1288,15 @@ pub fn inbox_rail(
                 // each read as the Task now is, the row kept)
                 let live = fn() { match task_items.get(id) { Some(x) => x; None => t } }
                 let said = fn() { let x = live(); if x.report != "" { inbox_subtitle(x.report) } else { status_of(x.state).label(locale()) } }
-                let _ = inbox_row(row, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, press_task, avatar=fn(slot : view::View) { inbox_task_avatar(slot, m, fn() { match task_faces.get(id) { Some(x) => (x.1, x.2, x.3); None => ("", "", "") } }) }, badge_by=fn() { Some(inbox_status_badge(live().state)) }, subtitle=said, title_by=fn() { live().title }, label_by=fn() { inbox_task_label(m, live()) }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) }, on_menu_open~, register_menu~)
+                let _ = inbox_row(row, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, press_task, avatar=fn(slot : view::View) { inbox_task_avatar(slot, m, fn() { match task_faces.get(id) { Some(x) => (x.1, x.2, x.3); None => ("", "", "") } }) }, badge_by=fn() { Some(inbox_status_badge(live().state)) }, subtitle=said, title_by=fn() { let x = comma_app_state::squish(live().title); if x == "" { msg("inbox_task_untitled") } else { x } }, label_by=fn() { inbox_task_label(m, live()) }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) }, on_menu_open~, register_menu~)
+              }
+              Some(InboxWindowRow::SaidEntry(t)) => {
+                let id = t.id
+                inbox_said_row(row, f, t, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, fn() { match task_items.get(id) { Some(x) => x; None => t } }, on_row_open~, on_menu_open~, register_menu~)
+              }
+              Some(InboxWindowRow::ThreadEntry(x)) => {
+                let root = x.bar.root
+                inbox_thread_row(row, f, x, fn() { match threads.get(root) { Some(y) => y; None => x } }, fn() { is_open(comma_app_state::inbox_thread_id(root)) }, on_open=fn() { on_row_open(true) }, on_menu_open~, register_menu~)
               }
               Some(InboxWindowRow::MoreReqs) => inbox_more_requests(row, m)
               Some(InboxWindowRow::FilterFoot) => {
@@ -1154,7 +1306,22 @@ pub fn inbox_rail(
               None => ()
             }
           }, est=inbox_row_est_height, gap=comma_tokens::space_xxs, at_once=true, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, end_room=fn() { comma_tokens::space_md })
-          inbox_end(lane, sc, scroll, m)
+          // (each list's next page as the list's end comes: the Tasks' where the section lists them, never under Threads;
+          // the threads' where it lists them, a page the filter hides read on, `inbox_end_idle_pages` at most)
+          inbox_end(lane, sc, scroll, m, paging=fn() { if shows_tasks() { inbox_paging(m) } else { (false, false, false) } })
+          inbox_end(lane, sc, scroll, m, paging=fn() {
+            let l = m.rt.inbox_list.get()
+            if shows_threads() { (l.has_more, l.loading_more, l.status == "error") } else { (false, false, false) }
+          }, count=fn() { m.rt_inbox_rows().length() }, ask=fn() { m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxMore)) }, key=fn() {
+            // (the list it pages: the Router chat, the section, Unread only, the Threads platform and All's filters)
+            let (unread_only, platform) = m.rt_inbox_filter()
+            let f = m.inbox_filters.get()
+            let parts = [m.rt.target.get(), (match m.rt_section() { comma_app_state::InboxSection::InboxAll => "all"; comma_app_state::InboxSection::InboxTasks => "tasks"; comma_app_state::InboxSection::InboxThreads => "threads" }), (if unread_only { "unread" } else { "" }), platform]
+            for s in [comma_app_state::inbox_by_status, comma_app_state::inbox_by_request, comma_app_state::inbox_by_platform, comma_app_state::inbox_by_schedule] {
+              parts.push(s + "=" + (match f.chosen(s) { Some(c) => c.join(","); None => "*" }))
+            }
+            parts.join("|")
+          })
         })
       })
       // (nothing to list: Loading, or under a filter what it hides, `gap-lg px-md pb-md pt-lg`)
@@ -1164,13 +1331,13 @@ pub fn inbox_rail(
           let _ = l.fill()
           inbox_loading_node(l)
         })
-        e.switch_by(fn() { !loading() && m.inbox_narrowed() }, fn(ft : view::View, on : Bool) -> Unit { if on { inbox_filter_footer(ft, m) } })
+        e.switch_by(fn() { !loading() && inbox_footer_on(m) }, fn(ft : view::View, on : Bool) -> Unit { if on { inbox_filter_footer(ft, m) } })
       })
       // (no notification: on the rail's own middle, over what else it holds, level with the detail pane's words beside
       // it (InboxState `overlay`: `pointer-events-none absolute inset-0 flex items-center justify-center`))
       list.show(fn() { !loading() && !has_any() }, fn(e : view::View) -> Unit {
         let _ = e.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = words_node(e, fn() { msg("inbox_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        let _ = words_node(e, fn() { msg(if m.rt_section() == comma_app_state::InboxSection::InboxThreads { "inbox_threads_empty" } else { "inbox_empty" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
       })
     })
     // (`border-r-[0.5px] border-primary`)
@@ -1206,10 +1373,11 @@ pub fn inbox_item_actions(m : comma_app_state::AppModel, id : String, unread : B
 
 ///|
 /// The detail pane while nothing is open (InboxNoSelection: InboxState's `text-sm text-tertiary` in the middle, `gap-md`).
-pub fn inbox_no_selection(parent : view::View) -> view::View {
+/// `words`: what it says (a thread's: "No thread selected").
+pub fn inbox_no_selection(parent : view::View, words~ : String = "inbox_no_selection") -> view::View {
   parent.box(fn(p : view::View) -> Unit {
     let _ = p.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-    let _ = words_node(p, fn() { msg("inbox_no_selection") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+    let _ = words_node(p, fn() { msg(words) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
   })
 }
 
@@ -1220,13 +1388,14 @@ pub fn inbox_no_selection(parent : view::View) -> view::View {
 /// StepButton, off at the list's end it would step past). `at`: where the Task is in its list (1-based) and how many
 /// there are; nothing is drawn of it while the list does not hold the Task or holds it alone (`index >= 0 && total >
 /// 1`).
-pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int) -> Unit) -> view::View {
+/// `labels`: the position's, next's and previous's messages (a Router thread's: `router_thread_position`, …).
+pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int) -> Unit, labels~ : (String, String, String) = ("task_sequence_position", "task_sequence_next", "task_sequence_previous")) -> view::View {
   parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.shrink(view::Live::Is(0.0))
     slot.show(fn() { let (i, total) = at(); i > 0 && total > 1 }, fn(s : view::View) -> Unit {
       let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
       let _ = s.box(fn(n : view::View) -> Unit {
-        let _ = n.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).says(view::Live::By(fn() { let (i, total) = at(); Some(view::said(view::Role::Text, label=msg("task_sequence_position", args=[("index", "\{i}"), ("total", "\{total}")]))) }))
+        let _ = n.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0))).says(view::Live::By(fn() { let (i, total) = at(); Some(view::said(view::Role::Text, label=msg(labels.0, args=[("index", "\{i}"), ("total", "\{total}")]))) }))
         let _ = n.words_runs(view::Live::By(fn() {
           let (i, total) = at()
           let a = text::plain("\{i}")
@@ -1237,11 +1406,11 @@ pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int)
       let _ = s.box(fn(pill : view::View) -> Unit {
         let _ = pill.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0))
         comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().fg_button }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-        find_step(pill, "ArrowDownIcon", msg("task_sequence_next"), fn() { let (i, total) = at(); i >= total }, fn() { step(1) }, shortcut="M")
+        find_step(pill, "ArrowDownIcon", msg(labels.1), fn() { let (i, total) = at(); i >= total }, fn() { step(1) }, shortcut="M")
         let _ = pill.box(fn(rule : view::View) -> Unit {
           let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).height(view::Live::Is(Some(comma_tokens::space_3xl))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
         })
-        find_step(pill, "ArrowUpIcon", msg("task_sequence_previous"), fn() { at().0 <= 1 }, fn() { step(-1) }, shortcut="K")
+        find_step(pill, "ArrowUpIcon", msg(labels.2), fn() { at().0 <= 1 }, fn() { step(-1) }, shortcut="K")
       })
     })
   })
@@ -1270,7 +1439,11 @@ pub fn inbox_page(parent : view::View, f : Frame, dialogs~ : Bool = true) -> Uni
       let _ = pane.fill()
       pane.show(fn() { open_id(m) == None }, fn(e : view::View) -> Unit {
         let _ = e.fill()
-        let _ = inbox_no_selection(e)
+        // (it names what the list beside it would open: a notification, or a thread)
+        e.switch_by(fn() { m.rt_section() == comma_app_state::InboxSection::InboxThreads }, fn(w : view::View, threads : Bool) -> Unit {
+          let _ = w.fill()
+          let _ = if threads { inbox_no_selection(w, words="inbox_thread_no_selection") } else { inbox_no_selection(w) }
+        })
       })
       pane.show(fn() { open_id(m) != None }, fn(d : view::View) -> Unit {
         let _ = d.fill()
@@ -1278,7 +1451,9 @@ pub fn inbox_page(parent : view::View, f : Frame, dialogs~ : Bool = true) -> Uni
           let _ = dv.fill()
           match oid {
             Some(id) =>
-              if comma_app_state::inbox_request_of(id) is Some((sent, rid)) {
+              if comma_app_state::inbox_thread_of(id) is Some(_) {
+                inbox_thread_detail(dv, f)
+              } else if comma_app_state::inbox_request_of(id) is Some((sent, rid)) {
                 inbox_request_pane(dv, f, sent, rid)
               } else if comma_app_state::inbox_collab_of(id) is Some(cid) {
                 inbox_collab_pane(dv, f, cid)

@@ -19,6 +19,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -26,6 +28,7 @@ import surf.comma.android.BuildConfig
 import surf.comma.android.R
 import surf.comma.android.platform.logging.AppLog
 import surf.comma.android.auth.AuthGraph
+import surf.comma.android.auth.ConversationScope
 import surf.comma.android.tasks.TaskSummary
 import surf.comma.android.tasks.data.ServerTaskRepository
 import surf.comma.android.tasks.data.TaskGraph
@@ -52,6 +55,8 @@ import surf.comma.android.chat.render.codeSyntaxTheme
 import surf.comma.android.conversation.AgentRequest
 import surf.comma.android.conversation.ChatView
 import surf.comma.android.conversation.ConversationState
+import surf.comma.android.conversation.RouterThreads
+import surf.comma.android.conversation.sameRouterChat
 import surf.comma.android.scroll.widget.RecyclerView
 import surf.comma.android.ui.connection.ConnectionRetryTarget
 import surf.comma.android.ui.connection.connectionAvailability
@@ -237,6 +242,8 @@ class LiveChatScreen(
             }
         }
     }
+    /** The question and request cards as they work here, for this chat's thread pages wherever they open. */
+    internal val threadCards = ThreadCards(questions, requests, questionImages.shown, repository.requests, repository.state)
     private val imageGroupExpanded = HashMap<Long, Boolean>()
     private val imageGroupBrowse = HashMap<Long, MediaImageGroupBrowseState>()
     private val imageGroups = object : ImageGroupHost {
@@ -255,7 +262,8 @@ class LiveChatScreen(
             .then(TaskRefCardLayout(TaskTheme(activity), activity.getString(R.string.chat_task_ref), UiSansTypeface))
             .then(QuestionCardLayout(activity, interactive = true))
             .then(AgentRequestCardLayout(activity))
-            .then(surf.comma.android.dynamicui.DynamicUiCardLayout(activity)),
+            .then(surf.comma.android.dynamicui.DynamicUiCardLayout(activity))
+            .then(ThreadRepliesLayout(activity)),
         bubbles = true,
     )
     private val palette = ChatPalette.from(activity)
@@ -366,6 +374,79 @@ class LiveChatScreen(
     /** The Group id carried on a task chip or ref in the transcript, when present. */
     fun referencedTaskGroup(taskId: String): String? = tasks.referencedGroup(taskId)
 
+    /**
+     * The Router Chat's threads: how its roots show them, and the stack its thread pages push onto, over the chat.
+     * Null for a Task's chat, which never folds.
+     */
+    private val threadPresentation: ThreadPresentation? =
+        if (router && !embedded) ThreadPresentation(selfName = activity.getString(R.string.thread_you)) else null
+    private val routerThreads = if (threadPresentation != null) RouterThreads(AuthGraph.core(activity)) else null
+    /** The device's settings: the Router Chat's threads show only with their Debug flag on. */
+    private val localSettings = surf.comma.android.settings.SettingsGraph.local(activity).state
+
+    /** The Router Chat's threads are on: thread bars, quotes and pages. Off, every reply shows in place. */
+    private val threadsOn: Boolean get() = threadPresentation != null && localSettings.value.routerThreads
+    private val threadHost: surf.comma.android.settings.PageHost? = threadPresentation?.let {
+        surf.comma.android.settings.PageHost(activity) { threadsShown(false) }.apply {
+            splits = false
+            isVisible = false
+            // The chat shows under the page as it slides in and out, dimmed: the host itself paints nothing.
+            background = null
+        }
+    }
+    private var threadInsets = 0 to 0
+
+    /** The thread page on top, for tests and the notification's link. */
+    internal val shownThread: RouterThreadScreen?
+        get() = threadHost?.pages()?.lastOrNull() as? RouterThreadScreen
+
+    /**
+     * Opens [rootMessageId]'s thread over the Router Chat, in the Workspace the chat shows now. An open thread of
+     * another root is replaced; the same one stays.
+     */
+    fun openThread(rootMessageId: String, animate: Boolean = true, scope: ConversationScope? = null) {
+        val host = threadHost ?: return
+        val threads = routerThreads ?: return
+        if (!threadsOn) return
+        // A notification's link names the scope it checked: the chat may not have taken it up yet (a cold start).
+        val scope = scope ?: repository.state.value.scope ?: return
+        if (shownThread?.let { it.rootMessageId == rootMessageId && sameRouterChat(it.scope, scope) } == true) return
+        composer.dismiss()
+        if (host.pages().isNotEmpty()) host.clear()
+        threadsShown(true)
+        val page = RouterThreadScreen(activity, threads, scope, rootMessageId, onBack = { host.pop() },
+            onOpenTask = { id, group -> onOpenThreadTask?.invoke(id, group) }, cards = threadCards)
+        page.applyInsets(threadInsets.first, threadInsets.second)
+        host.push(page, animate)
+    }
+
+    /** A Task card in an open thread was tapped: the Task opens, in its Group. */
+    var onOpenThreadTask: ((taskId: String, groupId: String?) -> Unit)? = null
+
+    /** Closes every thread page at once, as when the account or Workspace changes under them. */
+    fun closeThreads() {
+        val host = threadHost ?: return
+        if (host.pages().isEmpty()) return
+        host.clear()
+        threadsShown(false)
+    }
+
+    /** Whether back takes a thread page off now; for tests. */
+    internal val threadBackEnabled: Boolean get() = threadHost?.backCallback?.isEnabled == true
+
+    /** Whether back belongs to the thread pages: only while the Router Chat itself is on screen. */
+    fun setThreadBackEnabled(enabled: Boolean) {
+        threadHost?.active = enabled
+    }
+
+    /** A thread page came over the chat or left it. */
+    var onThreadsShown: ((Boolean) -> Unit)? = null
+
+    private fun threadsShown(shown: Boolean) {
+        threadHost?.isVisible = shown
+        onThreadsShown?.invoke(shown)
+    }
+
     init {
         // The top chrome floats over the list the way the composer floats over its bottom, with
         // the list reaching up behind the status bar. Its height is the list's top inset, so a
@@ -393,11 +474,17 @@ class LiveChatScreen(
         tasks.attach(timeline)
         root.addView(flight, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         mountConnectionError(activity, root, repository, session, retrySession, onOpenAccount, owner)
+        threadHost?.let { host ->
+            root.addView(host, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            timeline.onOpenThread = { rootId -> openThread(rootId) }
+        }
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             // The backdrop reaches both screen edges, including beneath the system navigation bar.
             view.setPadding(bars.left, 0, bars.right, 0)
             topBar.setStatusBarInset(bars.top)
+            threadInsets = bars.top to bars.bottom
+            threadHost?.pages()?.forEach { (it as? RouterThreadScreen)?.applyInsets(bars.top, bars.bottom) }
             // Before the first layout, so a cold start never places a message under the chrome.
             if (!embedded && !topBar.isLaidOut) updateTopInset(topBar.heightFor(bars.top))
             insets
@@ -415,6 +502,8 @@ class LiveChatScreen(
 
     /** Starts following the conversation for as long as [activity] is started. */
     fun bind() {
+        // Registered after the shell's own callbacks, so back takes a thread page off before it closes the chat.
+        threadHost?.let { activity.onBackPressedDispatcher.addCallback(owner, it.backCallback) }
         owner.lifecycleScope.launch {
             owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 session.collect { renderConnection(lastState) }
@@ -430,7 +519,8 @@ class LiveChatScreen(
                 awaitLaidOut()
                 // A StateFlow collector that is still rendering skips to the newest state.
                 combine(repository.state, callLogVersion, questionImages.shown, repository.requests,
-                    combine(tasks.known, suggestions, namesRead) { _, _, _ -> }) { state, _, _, _, _ -> state }.collect(::render)
+                    combine(tasks.known, suggestions, namesRead, localSettings.map { it.routerThreads }.distinctUntilChanged()) { _, _, _, _ -> }
+                ) { state, _, _, _, _ -> state }.collect(::render)
             }
         }
         owner.lifecycleScope.launch {
@@ -498,6 +588,7 @@ class LiveChatScreen(
     }
 
     fun release() {
+        closeThreads()
         if (ChatMediaLink.reveal == timeline::revealMediaRow) ChatMediaLink.reveal = null
         if (ChatMediaLink.onAlignGroup == ::alignImageGroup) ChatMediaLink.onAlignGroup = null
         notice.removeCallbacks(noticeTick)
@@ -515,6 +606,11 @@ class LiveChatScreen(
 
     private suspend fun render(state: ConversationState) {
         if (!repository.isCurrent(state)) return
+        // A thread page belongs to the Workspace it opened in: another one's chat closes it at once.
+        shownThread?.let { if (state.scope != null && !sameRouterChat(it.scope, state.scope)) closeThreads() }
+        // The threads turned off: no page of one stays.
+        if (!threadsOn) closeThreads()
+        val threads = threadPresentation?.takeIf { threadsOn }
         showBrowserButton(state)
         val captured = media.http.session.value
         if (geometrySession != captured?.id) {
@@ -535,7 +631,7 @@ class LiveChatScreen(
         val writers = writers.writers(state.timeline, task = embedded)
         val mapped = withContext(Background.compute) {
             mapConversation(state, labels, questionImages = questionShown, requests = shownRequests, tasks = knownTasks,
-                writers = writers) { attachment ->
+                writers = writers, threads = threads) { attachment ->
                 val source = attachment.file.source
                 if (source == null || attachment.display == AttachmentDisplay.FILE) attachment.copy(session = captured?.id) else {
                     val dimensions = frozenSizes.getOrPut(source) {
@@ -651,43 +747,8 @@ class LiveChatScreen(
      * of the loaded rows, in timeline order: at most [MEDIA_WINDOW] on either side of it. Paging there
      * aligns the source group's front card and reveals each page's tile here.
      */
-    private fun openMedia(item: PreparedChatMessage, imageIndex: Int) {
-        val session = media.http.session.value ?: return
-        data class Entry(val rowId: Long, val groupIndex: Int, val viewer: ViewerImage)
-        val flattened = ArrayList<Entry>()
-        for (row in prepared) {
-            val group = row.message.imageGroup
-            if (group.isNotEmpty()) {
-                group.forEachIndexed { idx, att ->
-                    if (att.file.source != null && (att.session == null || att.session == session.id)) {
-                        att.viewerItem()?.let { flattened += Entry(row.message.id, idx, it) }
-                    }
-                }
-            } else {
-                val attachment = row.message.attachment
-                if (attachment != null && attachment.file.source != null && attachment.display != AttachmentDisplay.FILE &&
-                    (attachment.session == null || attachment.session == session.id)
-                ) {
-                    attachment.viewerItem()?.let { flattened += Entry(row.message.id, -1, it) }
-                }
-            }
-        }
-        val targetGroupIndex = if (item.message.imageGroup.isNotEmpty()) imageIndex else -1
-        val at = flattened.indexOfFirst { it.rowId == item.message.id && it.groupIndex == targetGroupIndex }
-        if (at < 0) return
-        val window = flattened.subList((at - MEDIA_WINDOW).coerceAtLeast(0), (at + MEDIA_WINDOW + 1).coerceAtMost(flattened.size))
-        val index = window.indexOfFirst { it.rowId == item.message.id && it.groupIndex == targetGroupIndex }
-        if (index < 0) return
-        ChatMediaLink.reveal = timeline::revealMediaRow
-        ChatMediaLink.onAlignGroup = ::alignImageGroup
-        ImageViewerActivity.startFromChat(
-            context = activity,
-            items = window.map { it.viewer },
-            rows = window.map { it.rowId },
-            index = index,
-            groupIndices = window.map { it.groupIndex },
-        )
-    }
+    private fun openMedia(item: PreparedChatMessage, imageIndex: Int) =
+        openChatMedia(activity, media, prepared, item, imageIndex, timeline::revealMediaRow, ::alignImageGroup, MEDIA_WINDOW)
 
     /** A chip sends only its prompt; the composer's text and files stay in the draft. */
     private fun sendSuggestion(suggestion: ChatSuggestion) {
@@ -727,6 +788,12 @@ class LiveChatScreen(
         pendingReveal = entryKey to SystemClock.uptimeMillis() + REVEAL_WAIT_MS
         if (prepared.isNotEmpty()) revealPending()
     }
+
+    /** The rows the chat shows now, for tests. */
+    internal val shownRows: List<surf.comma.android.chat.model.ChatMessage> get() = prepared.map { it.message }
+
+    /** The entry or message the chat is waiting to scroll to, for tests. */
+    internal val revealing: String? get() = pendingReveal?.first
 
     private fun revealPending() {
         val (key, until) = pendingReveal ?: return
@@ -839,8 +906,11 @@ class LiveChatScreen(
         }
         timeline.onCopyCode = { MessageActionsPopup.copyCode(activity, it) }
         timeline.onReplyPreviewClick = { entryKey, targetMessageId ->
+            // In the Router Chat a reply's quote is its thread's anchor: it opens the thread. Elsewhere it scrolls to it.
             val resolvedKey = entryKey ?: messageEntries[targetMessageId]
-            if (resolvedKey != null && entryRows[resolvedKey] != null) {
+            if (threadsOn) {
+                openThread(targetMessageId)
+            } else if (resolvedKey != null && entryRows[resolvedKey] != null) {
                 reveal(resolvedKey)
             } else {
                 reveal(targetMessageId)

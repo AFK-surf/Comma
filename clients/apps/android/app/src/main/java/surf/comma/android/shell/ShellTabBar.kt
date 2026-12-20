@@ -484,6 +484,9 @@ class ShellTabBar(context: Context) : ViewGroup(context) {
         rowViews.forEach { it.avatar?.show(source, name, generation) }
     }
 
+    /** Whether the Inbox tab shows its unread dot, for tests. */
+    val inboxUnreadShown: Boolean get() = inboxDot.isVisible
+
     fun setInboxUnread(unread: Boolean) {
         inboxDot.isVisible = unread
         describeDots()

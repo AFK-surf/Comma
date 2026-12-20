@@ -152,7 +152,9 @@ defmodule SalixAgent.SubscriptionWorkerTest do
       "refuse_model_not_found" =>
         ~s({"error":{"type":"invalid_request_error","code":"model_not_found","message":"PRIVATE_PROVIDER_DETAIL"}}),
       "refuse_unknown" =>
-        ~s({"error":{"code":"PRIVATE_PROVIDER_CODE","message":"PRIVATE_PROVIDER_DETAIL"}})
+        ~s({"error":{"code":"PRIVATE_PROVIDER_CODE","message":"PRIVATE_PROVIDER_DETAIL"}}),
+      "refuse_billing" =>
+        ~s({"error":{"type":"billing_error","message":"PRIVATE_PROVIDER_DETAIL"}})
     }
 
     def call(conn, owner) do
@@ -618,7 +620,8 @@ defmodule SalixAgent.SubscriptionWorkerTest do
 
     for {model, class} <- [
           {"refuse_model_not_found", "model_not_found"},
-          {"refuse_unknown", "unclassified"}
+          {"refuse_unknown", "unclassified"},
+          {"refuse_billing", "billing_error"}
         ] do
       {:ok, config} =
         AccountPool.resolve_config(%{"account_pool" => "codex", "model" => model}, tenant)
@@ -635,6 +638,13 @@ defmodule SalixAgent.SubscriptionWorkerTest do
 
             assert %{"code" => "subscription_request_failed", "failure_class" => ^class} =
                      Jason.decode!(body)["error"]
+
+            # A provider billing refusal stops the input as the account's, as
+            # the same refusal does on a direct Anthropic call.
+            assert SalixAgent.LLM.Error.provider_quota_exhausted?(%{
+                     "status" => 400,
+                     "body" => body
+                   }) == (class == "billing_error")
           end
         )
 

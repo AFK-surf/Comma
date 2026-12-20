@@ -8,9 +8,19 @@ if (typeof host !== "string" || !host) fail("bad_args", "host is required");
 if (typeof args.token !== "string" || !args.token) fail("bad_token", "No Home Assistant token: give secrets {\"token\": \"<saved api_token>\"}.");
 if (typeof args.path !== "string" || args.path.indexOf("/api/") !== 0) fail("bad_args", "path must start with /api/");
 var method = (args.method || (args.body === undefined ? "GET" : "POST")).toUpperCase();
+var portCheck = function (port) {
+  if (port === undefined) return undefined;
+  if (typeof port !== "number" && typeof port !== "string") fail("bad_args", "port must be an integer from 1 to 65535");
+  var text = String(port).trim();
+  if (!/^[0-9]+$/.test(text)) fail("bad_args", "port must be an integer from 1 to 65535");
+  var n = Number(text);
+  if (n < 1 || n > 65535) fail("bad_args", "port must be an integer from 1 to 65535");
+  return n;
+};
+var port = portCheck(args.port) || 8123;
 var request = {
   method: method,
-  url: (args.https ? "https://" : "http://") + host + ":" + (args.port || 8123) + args.path,
+  url: (args.https ? "https://" : "http://") + host + ":" + port + args.path,
   headers: { Authorization: "Bearer " + args.token, Accept: "application/json" },
   timeout_seconds: 20
 };

@@ -55,14 +55,19 @@ const channelSections: SettingsPanelSection[] = [
 ];
 
 describe("SettingsPanel", () => {
-  it("renders default panel and row with main-panel background tokens", async () => {
+  it("renders default panel and row with distinct main-panel surfaces", async () => {
     await page.viewport(1280, 1080);
     const { container } = render(<SettingsPanel className="h-[1008px] w-[1134px]" />);
     const panel = container.querySelector('[data-slot="settings-panel"]');
     const row = container.querySelector('[data-slot="settings-row"]');
 
-    expect(panel).toHaveClass("bg-main-panel-bg");
-    expect(row).toHaveClass("bg-main-panel-item-bg");
+    expect(panel).not.toBeNull();
+    expect(row).not.toBeNull();
+    const panelBg = getComputedStyle(panel!).backgroundColor;
+    const rowBg = getComputedStyle(row!).backgroundColor;
+    expect(panelBg).not.toBe("rgba(0, 0, 0, 0)");
+    expect(rowBg).not.toBe("rgba(0, 0, 0, 0)");
+    expect(rowBg).not.toBe(panelBg);
   });
 
   it("drops service card action below title while keeping content aligned on narrow width", async () => {
@@ -115,7 +120,10 @@ describe("SettingsPanel", () => {
     );
 
     const note = container.querySelector('[data-slot="settings-section-note"]');
-    expect(note).toHaveClass("text-warning-primary");
+    expect(note).toBeVisible();
+    expect(note).toHaveTextContent(
+      "Once a profile here is connected and turned on, the Router can choose its models for Tasks on its own."
+    );
   });
 
   it("keeps empty-state description readable without collapsing to spacing-md width", async () => {

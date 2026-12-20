@@ -12,7 +12,7 @@ defmodule SalixAgent.Tools.AppStoreConnect do
   """
 
   alias SalixAgent.AppStoreConnect.{Account, BrowserProvisioner, Client, TaskTrigger}
-  alias SalixAgent.{CollaborationPolicy, FileBackend, GuestPolicy, PluginPolicy, PluginStore}
+  alias SalixAgent.{FileBackend, PluginPolicy, PluginStore}
   alias SalixAgent.Tools.AppStoreConnect.{Diagnostics, Schemas}
   alias SalixStore.{Ids, TenantProfiles}
 
@@ -381,21 +381,13 @@ defmodule SalixAgent.Tools.AppStoreConnect do
     end
   end
 
-  defp authorize_base(ctx, tool_name) when is_map(ctx) do
+  defp authorize_base(ctx, _tool_name) when is_map(ctx) do
     tenant_id = clean_str(Map.get(ctx, :tenant_id) || Map.get(ctx, "tenant_id"))
 
-    cond do
-      not GuestPolicy.allowed_tool?(ctx, tool_name) ->
-        {:error, :guest_restricted}
-
-      not CollaborationPolicy.allowed_tool?(ctx, tool_name) ->
-        {:error, :guest_restricted}
-
-      is_binary(tenant_id) and TenantProfiles.router_only?(tenant_id) ->
-        {:error, :guest_restricted}
-
-      true ->
-        :ok
+    if is_binary(tenant_id) and TenantProfiles.router_only?(tenant_id) do
+      {:error, :guest_restricted}
+    else
+      :ok
     end
   end
 

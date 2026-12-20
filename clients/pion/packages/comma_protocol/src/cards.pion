@@ -242,7 +242,7 @@ pub let DYNAMIC_UI_MAX_KEPT : Int = 64
 
 // `dynamicUiLevel` (chat-contract dynamic-ui/level.ts): the widget runtime level this client carries. A widget of a
 // higher version shows as its summary, as an older client's would.
-pub let DYNAMIC_UI_LEVEL : Int64 = 3L
+pub let DYNAMIC_UI_LEVEL : Int64 = 4L
 
 // `showsDynamicUiVersion` (level.ts): whether this client's runtime shows a widget of that version.
 pub fn shows_dynamic_ui_version(version : Int64) -> Bool {

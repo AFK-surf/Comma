@@ -171,7 +171,7 @@ defmodule SalixVerifiedKernel.SessionStepTest do
   test "resident handles step by reference and export the state once" do
     handle = Session.open(state())
     assert {:verified_kernel, 1, :session_state, resident} = handle
-    assert is_reference(resident)
+    assert is_map(resident)
 
     {:done, prompted} =
       Session.step(handle, %{"type" => "session_system_prompt", "prompt" => "p"})
@@ -205,17 +205,8 @@ defmodule SalixVerifiedKernel.SessionStepTest do
       Session.open(state()) |> Session.step(%{"unknown" => %URI{}})
     end
 
-    assert {_, response} =
-             SalixVerifiedKernel.Native.session(
-               nil,
-               :erlang.term_to_binary({1, :session, 1, :step, %{}})
-             )
-
-    assert {1, :error, :session, "missing_state"} = :erlang.binary_to_term(response, [:safe])
-
-    assert_raise ArgumentError, fn ->
-      SalixVerifiedKernel.Native.session(make_ref(), <<131, 106>>)
-    end
+    assert {:error, :session, "missing_state"} =
+             SalixVerifiedKernel.invoke_session(nil, :step, %{})
   end
 
   test "invalid status and missing fields retain their exception classes" do

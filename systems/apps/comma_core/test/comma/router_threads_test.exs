@@ -4,13 +4,19 @@ defmodule Comma.RouterThreadsTest.Salix do
   end
 
   def get_group_conversation(_workspace, id) do
-    {:ok,
-     %{
-       "kind" => "user_chat",
-       "conversation_id" => id,
-       "message_tail_seq" => Process.get(:router_tail_seq, 0),
-       "message_count" => Process.get(:router_tail_seq, 0)
-     }}
+    case Process.get(:router_conv_error) do
+      nil ->
+        {:ok,
+         %{
+           "kind" => "user_chat",
+           "conversation_id" => id,
+           "message_tail_seq" => Process.get(:router_tail_seq, 0),
+           "message_count" => Process.get(:router_tail_seq, 0)
+         }}
+
+      error ->
+        error
+    end
   end
 
   def get_group_conversation_message(_workspace, _id, message_id) do
@@ -63,8 +69,14 @@ defmodule Comma.RouterThreadsTest.Salix do
   end
 
   def get_group_conversation_thread_summaries(_workspace, _id, root_ids) do
-    threads = Process.get(:router_threads, %{})
-    {:ok, Map.take(threads, root_ids)}
+    case Process.get(:router_summaries_error) do
+      nil ->
+        threads = Process.get(:router_threads, %{})
+        {:ok, Map.take(threads, root_ids)}
+
+      error ->
+        error
+    end
   end
 
   def count_group_conversation_unread_threads(
@@ -130,7 +142,13 @@ defmodule Comma.RouterThreadsTest.Salix do
       |> Enum.sort_by(&{-&1["last_reply_at"], &1["root_message_id"]})
       |> Enum.take(limit)
 
-    {:ok, %{"data" => items, "has_more" => false, "next_cursor" => nil}}
+    {:ok,
+     %{
+       "data" => items,
+       "has_more" => false,
+       "next_cursor" => nil,
+       "threads_indexed" => Process.get(:router_threads_indexed, true)
+     }}
   end
 end
 
@@ -460,5 +478,334 @@ defmodule Comma.RouterThreadsTest do
     assert [msg] = attached
     assert msg["thread_summary"]["task_conversation_id"] == task_id
     assert msg["thread_summary"]["task_title"] == "Deploy staging cluster"
+  end
+
+  test "mark_read, set_muted, and mark_all_read clear RouterNotifications unread positions",
+       ctx do
+    thread_a = Ids.new_message_id()
+    thread_b = Ids.new_message_id()
+    thread_c = Ids.new_message_id()
+
+    Process.put(:router_threads, %{
+      thread_a => thread_fixture(thread_a, 11),
+      thread_b => thread_fixture(thread_b, 12),
+      thread_c => thread_fixture(thread_c, 13)
+    })
+
+    Process.put(:router_tail_seq, 13)
+
+    Process.put(:router_messages, [
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 10,
+        "actor_type" => "user",
+        "content" => [%{"type" => "text", "text" => "baseline"}]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 11,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => thread_a,
+        "content" => [%{"type" => "text", "text" => "reply a"}]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 12,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => thread_b,
+        "content" => [%{"type" => "text", "text" => "reply b"}]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 13,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => thread_c,
+        "content" => [%{"type" => "text", "text" => "reply c"}]
+      }
+    ])
+
+    {:ok, ws_map} = Comma.Workspaces.get(ctx.workspace.id)
+    assert {:ok, %{"unread_count" => 3}} = RouterNotifications.reconcile(ws_map)
+
+    {:ok, _} =
+      RouterThreads.mark_read(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_a, %{
+        "read_seq" => 11
+      })
+
+    assert RouterNotifications.stored(ctx.workspace.id)["unread_count"] == 2
+
+    {:ok, _} =
+      RouterThreads.set_muted(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_b, %{
+        "muted" => true
+      })
+
+    assert RouterNotifications.stored(ctx.workspace.id)["unread_count"] == 1
+
+    {:ok, _} = RouterThreads.mark_all_read(ctx.user, ctx.session, ctx.group, ctx.router_id, %{})
+    assert RouterNotifications.stored(ctx.workspace.id)["unread_count"] == 0
+  end
+
+  test "marking a muted thread unread clears muted and returns unread: true, muted: false", ctx do
+    thread_a = Ids.new_message_id()
+    Process.put(:router_threads, %{thread_a => thread_fixture(thread_a, 15)})
+
+    {:ok, muted_res} =
+      RouterThreads.set_muted(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_a, %{
+        "muted" => true
+      })
+
+    assert muted_res["muted"] == true
+    assert muted_res["unread"] == false
+    assert muted_res["unread_thread_count"] == 0
+
+    {:ok, unread_res} =
+      RouterThreads.mark_read(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_a, %{
+        "unread" => true
+      })
+
+    assert unread_res["muted"] == false
+    assert unread_res["unread"] == true
+    assert unread_res["unread_thread_count"] == 1
+  end
+
+  test "mark_all_read propagates Salix get_group_conversation errors instead of clamping to 0",
+       ctx do
+    Process.put(:router_conv_error, {:error, :salix_unavailable})
+
+    assert {:error, :salix_unavailable} =
+             RouterThreads.mark_all_read(ctx.user, ctx.session, ctx.group, ctx.router_id, %{})
+  end
+
+  test "interleaved notification/thread mutations preserve unread_count == position count and latest_seq invariants",
+       ctx do
+    alias Comma.RouterNotifications.MessagePosition
+
+    assert_invariants = fn ->
+      stored = RouterNotifications.stored(ctx.workspace.id)
+
+      count =
+        Repo.aggregate(
+          from(p in MessagePosition, where: p.workspace_id == ^ctx.workspace.id),
+          :count
+        )
+
+      newest_seq =
+        Repo.one(
+          from(p in MessagePosition,
+            where: p.workspace_id == ^ctx.workspace.id,
+            order_by: [desc: p.seq],
+            limit: 1,
+            select: p.seq
+          )
+        ) || 0
+
+      assert stored["unread_count"] == count
+      assert stored["latest_seq"] == newest_seq
+    end
+
+    thread_a = Ids.new_message_id()
+    thread_b = Ids.new_message_id()
+    thread_c = Ids.new_message_id()
+    main_12 = Ids.new_message_id()
+    main_16 = Ids.new_message_id()
+
+    Process.put(:router_threads, %{
+      thread_a => thread_fixture(thread_a, 11),
+      thread_b => thread_fixture(thread_b, 14),
+      thread_c => thread_fixture(thread_c, 15)
+    })
+
+    msgs_1 = [
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 10,
+        "actor_type" => "user",
+        "content" => [%{"type" => "text", "text" => "baseline"}]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 11,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => thread_a,
+        "content" => [%{"type" => "text", "text" => "reply a"}]
+      },
+      %{
+        "message_id" => main_12,
+        "seq" => 12,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [%{"type" => "text", "text" => "main 12"}]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 13,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => thread_b,
+        "content" => [%{"type" => "text", "text" => "reply b1"}]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "seq" => 14,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => thread_b,
+        "content" => [%{"type" => "text", "text" => "reply b2"}]
+      }
+    ]
+
+    Process.put(:router_messages, msgs_1)
+    Process.put(:router_tail_seq, 14)
+
+    {:ok, ws_map} = Comma.Workspaces.get(ctx.workspace.id)
+    assert {:ok, _} = RouterNotifications.reconcile(ws_map)
+    assert_invariants.()
+
+    # Main read at seq 12 clears only main_12 (leaves seq 11, 13, 14)
+    assert {:ok, _} =
+             RouterNotifications.read(ctx.user, ctx.session, ctx.group, main_12, scope: "main")
+
+    assert_invariants.()
+
+    # Mute thread_b -> deletes seq 13, 14, rolls latest_seq back to 11
+    assert {:ok, _} =
+             RouterThreads.set_muted(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_b, %{
+               "muted" => true
+             })
+
+    assert_invariants.()
+
+    # Unmute thread_b and receive thread_c (15) + main_16 (16)
+    assert {:ok, _} =
+             RouterThreads.set_muted(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_b, %{
+               "muted" => false
+             })
+
+    assert_invariants.()
+
+    msgs_2 =
+      msgs_1 ++
+        [
+          %{
+            "message_id" => Ids.new_message_id(),
+            "seq" => 15,
+            "actor_type" => "agent",
+            "agent_id" => ctx.router_agent_id,
+            "thread_root_message_id" => thread_c,
+            "content" => [%{"type" => "text", "text" => "reply c"}]
+          },
+          %{
+            "message_id" => main_16,
+            "seq" => 16,
+            "actor_type" => "agent",
+            "agent_id" => ctx.router_agent_id,
+            "content" => [%{"type" => "text", "text" => "main 16"}]
+          }
+        ]
+
+    Process.put(:router_messages, msgs_2)
+    Process.put(:router_tail_seq, 16)
+    assert {:ok, _} = RouterNotifications.reconcile(ws_map)
+    assert_invariants.()
+
+    # Single-thread mark_read on thread_a (seq 11) keeps thread_c (15) and main_16 (16)
+    assert {:ok, _} =
+             RouterThreads.mark_read(ctx.user, ctx.session, ctx.group, ctx.router_id, thread_a, %{
+               "read_seq" => 11
+             })
+
+    assert_invariants.()
+
+    # mark_all_read clears thread_c (15) while keeping main_16 (16)
+    assert {:ok, _} = RouterThreads.mark_all_read(ctx.user, ctx.session, ctx.group, ctx.router_id)
+    assert_invariants.()
+
+    # scope="all" read at main_16 zeroes everything
+    assert {:ok, _} =
+             RouterNotifications.read(ctx.user, ctx.session, ctx.group, main_16, scope: "all")
+
+    assert_invariants.()
+  end
+
+  test "attach_thread_summaries marks off-window muted replies and live_message_event falls back to thread_muted when summaries fail",
+       ctx do
+    muted_root = Ids.new_message_id()
+    unmuted_root = Ids.new_message_id()
+    muted_reply_id = Ids.new_message_id()
+    unmuted_reply_id = Ids.new_message_id()
+
+    Process.put(:router_threads, %{
+      muted_root => thread_fixture(muted_root, 12),
+      unmuted_root => thread_fixture(unmuted_root, 13)
+    })
+
+    {:ok, _} =
+      RouterThreads.set_muted(ctx.user, ctx.session, ctx.group, ctx.router_id, muted_root, %{
+        "muted" => true
+      })
+
+    ws_map = %{"id" => ctx.workspace.id, "default_group_id" => ctx.group}
+
+    # Page contains ONLY off-window replies (root_ids == [])
+    page = [
+      %{"message_id" => muted_reply_id, "seq" => 12, "thread_root_message_id" => muted_root},
+      %{"message_id" => unmuted_reply_id, "seq" => 13, "thread_root_message_id" => unmuted_root}
+    ]
+
+    [m_out, u_out] =
+      RouterThreads.attach_thread_summaries(ctx.user["id"], ws_map, ctx.router_id, page)
+
+    assert m_out["thread_muted"] == true
+    refute Map.has_key?(u_out, "thread_muted")
+
+    # Root message itself is never tagged with thread_muted (it carries thread_summary.muted instead)
+    [root_out] =
+      RouterThreads.attach_thread_summaries(ctx.user["id"], ws_map, ctx.router_id, [
+        %{"message_id" => muted_root, "seq" => 1, "content" => []}
+      ])
+
+    refute Map.has_key?(root_out, "thread_muted")
+    assert root_out["thread_summary"]["muted"] == true
+
+    # Live SSE fallback: when Salix summaries fail, live_message_event still tags muted replies
+    Process.put(:router_summaries_error, {:error, :salix_timeout})
+
+    Process.put(:router_messages, [
+      %{
+        "message_id" => muted_reply_id,
+        "seq" => 12,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => muted_root,
+        "content" => [%{"type" => "text", "text" => "muted live reply"}]
+      },
+      %{
+        "message_id" => unmuted_reply_id,
+        "seq" => 13,
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "thread_root_message_id" => unmuted_root,
+        "content" => [%{"type" => "text", "text" => "unmuted live reply"}]
+      }
+    ])
+
+    stream_ctx = %{
+      kind: "user_chat",
+      conversation_id: ctx.router_id,
+      source_conversation_id: ctx.router_id,
+      user_id: ctx.user["id"],
+      workspace: ws_map
+    }
+
+    muted_event = Comma.Conversations.live_message_event(stream_ctx, muted_reply_id)
+    assert muted_event["message"]["thread_muted"] == true
+    refute Map.has_key?(muted_event, "thread_summary")
+
+    unmuted_event = Comma.Conversations.live_message_event(stream_ctx, unmuted_reply_id)
+    refute Map.has_key?(unmuted_event["message"], "thread_muted")
   end
 end

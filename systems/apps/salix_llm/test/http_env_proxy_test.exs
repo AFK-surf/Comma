@@ -73,9 +73,13 @@ defmodule SalixLlm.HttpEnvProxyTest do
   end
 
   test "provider HTTP calls only use the original proxy in live-only runs" do
+    # This child VM carries no test configuration, so the public-egress gate
+    # is on there and would refuse the unresolvable target before any proxy
+    # is dialed: this case is about the proxy, not the gate.
     script = """
     {:ok, _} = SystemsRuntime.NetworkGuard.start_link([])
     {:ok, _} = Application.ensure_all_started(:req)
+    Application.put_env(:salix_llm, :llm_public_egress_only, false)
     {:error, _} =
       SalixLlm.Http.post(%{}, #{inspect(@target)},
         body: "{}", retry: false, receive_timeout: 1_000, connect_options: [timeout: 1_000]

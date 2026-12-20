@@ -35,10 +35,34 @@ class LocalSettingsTest {
         override fun applyTextSize(value: TextSize) = apply(value)
         override fun applyLanguage(value: Language) = apply(value)
         override fun applyGlass(value: Boolean) = apply(value)
+        override fun applyShowThreadRepliesInMain(value: Boolean) = apply("threads:$value")
         private fun apply(value: Any) {
             if (fail) throw IllegalStateException("not saved")
             applied += value
         }
+    }
+
+    @Test fun threadRepliesFoldByDefaultAndTheChoiceIsKeptOnTheDevice() {
+        val backend = FakeBackend()
+        val settings = LocalSettings(backend)
+        assertFalse(settings.state.value.showThreadRepliesInMain)
+        settings.setShowThreadRepliesInMain(true)
+        assertTrue(settings.state.value.showThreadRepliesInMain)
+        assertEquals(listOf<Any>("threads:true"), backend.applied)
+        // The same value again changes nothing.
+        settings.setShowThreadRepliesInMain(true)
+        assertEquals(1, backend.applied.size)
+
+        assertFalse(ThreadRepliesStore.get(app))
+        AndroidLocalSettings(app).applyShowThreadRepliesInMain(true)
+        assertTrue(AndroidLocalSettings(app).read().showThreadRepliesInMain)
+        AndroidLocalSettings(app).applyShowThreadRepliesInMain(false)
+    }
+
+    @Test fun aThreadRepliesChoiceThatCannotBeSavedComesBack() {
+        val settings = LocalSettings(FakeBackend(fail = true))
+        settings.setShowThreadRepliesInMain(true)
+        assertFalse(settings.state.value.showThreadRepliesInMain)
     }
 
     @Test fun changesShowAtOnceAndAreApplied() {

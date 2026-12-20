@@ -206,8 +206,12 @@ pub fn segmented_button_group_node(
   chosen : signals::Signal[Int],
   label~ : String = "",
   dark? : Bool,
+  pill~ : Bool = false,
 ) -> SegmentedTrack {
-  // (`dark`: drawn in the dark theme's colours whatever the window is, as on a media preview's dark ground)
+  // (`dark`: drawn in the dark theme's colours whatever the window is, as on a media preview's dark ground; `pill`:
+  // the track, the chosen part and each part as full pills (ButtonGroup.tsx `shape="pill"`))
+  let track_corner = if pill { comma_tokens::radius_full } else { comma_tokens::radius_lg }
+  let part_corner = if pill { comma_tokens::radius_full } else { comma_tokens::radius_md }
   let cs = fn() { match dark { Some(true) => dark_colors(); _ => colors() } }
   let dk = fn() { match dark { Some(true) => true; _ => is_dark() } }
   let track_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
@@ -219,13 +223,13 @@ pub fn segmented_button_group_node(
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_xxs))
       .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
-      .radius(view::Live::Is(comma_tokens::radius_lg))
+      .radius(view::Live::Is(track_corner))
       .shrink(view::Live::Is(0.0))
       .ground(view::Live::By(fn() { let c = cs(); if dk() { c.bg_secondary } else { c.bg_quaternary } }))
       let seg = segmented_indicator_node(
         g,
         fn() { chosen.get().to_string() },
-        fn() { comma_tokens::radius_md },
+        fn() { part_corner },
         fn() { let c = cs(); if dk() { c.bg_quaternary } else { c.bg_primary } },
         shadow=fn() { if dk() { comma_tokens::shadow_dark_xs() } else { comma_tokens::shadow_xs() } },
       )
@@ -242,8 +246,8 @@ pub fn segmented_button_group_node(
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::Is(view::Lies::Middle))
           .min_height(view::Live::Is(Some(tw(7.0))))
-          .padding(view::Live::Is((tw(3.0), tw(1.0), tw(3.0), tw(1.0))))
-          .radius(view::Live::Is(comma_tokens::radius_md))
+          .padding(view::Live::Is((tw(if pill { 3.5 } else { 3.0 }), tw(1.0), tw(if pill { 3.5 } else { 3.0 }), tw(1.0))))
+          .radius(view::Live::Is(part_corner))
           .cursor(view::Live::By(fn() { interactive_cursor() }))
           .ground(view::Live::By(fn() {
             if on() && !seg.is_ready() {

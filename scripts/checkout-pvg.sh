@@ -3,14 +3,35 @@
 # Git credentials are scoped to fetch and never enter the shared snapshot.
 set -euo pipefail
 
+# The host's s3.env is read, never sourced: the shared cache mount is writable
+# by untrusted pull_request guests too, so a rewritten file must not run as
+# Bash. Only plain SYNCH_S3_<NAME>=VALUE lines with URL-safe values load.
+synch_s3_load() {
+  local file="${1:?}" line name value
+  local name_pattern='^SYNCH_S3_[A-Z0-9_]+$' value_pattern='^[A-Za-z0-9:/._~?&=%+@-]+$'
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == SYNCH_S3_*=* ]] || continue
+    name="${line%%=*}" value="${line#*=}"
+    [[ "$name" =~ $name_pattern && "$value" =~ $value_pattern ]] || return 1
+    export "$name=$value"
+  done < "$file"
+  [[ -n "${SYNCH_S3_ENDPOINT:-}" && -n "${SYNCH_S3_ACCESS_KEY:-}" && -n "${SYNCH_S3_SECRET_KEY:-}" && -n "${SYNCH_S3_READ_BUCKET:-}" ]]
+}
+
+# Untrusted pull_request jobs never publish to the cluster's shared store:
+# what they publish is restored — and run — inside trusted and signing jobs.
+untrusted_run() {
+  case "${GITHUB_EVENT_NAME:-}" in pull_request|pull_request_target) return 0 ;; *) return 1 ;; esac
+}
+
 # restore [exact]: seed .git from a peer snapshot of the commit or, unless
 # `exact`, of its base.
 restore() (
   set -euo pipefail
   config="${SYNCH_CACHE_SHARED_DIRECTORY:-/Volumes/My Shared Files/cache}/synch/s3.env"
   [[ -f "$config" && ! -e .git ]] || exit 0
-  # shellcheck source=/dev/null
-  source "$config"
+  synch_s3_load "$config" || exit 0
   repo_key="$(printf '%s' "$GITHUB_REPOSITORY" | od -An -tx1 | tr -d ' \n')"
   # A full-history checkout takes only a full snapshot; a shallow one takes
   # either, the shallow one first. Without one for this commit, a shallow
@@ -87,6 +108,10 @@ restore() (
 
 publish() (
   set -euo pipefail
+  if untrusted_run; then
+    echo "Synch git: pull_request runs do not publish snapshots"
+    exit 0
+  fi
   config="${SYNCH_CACHE_SHARED_DIRECTORY:-/Volumes/My Shared Files/cache}/synch/s3.env"
   if [[ ! -f "$config" ]]; then
     if [[ "${PVG_REQUIRE_CACHE:-false}" == true ]]; then
@@ -95,8 +120,7 @@ publish() (
     fi
     exit 0
   fi
-  # shellcheck source=/dev/null
-  source "$config"
+  synch_s3_load "$config" || exit 0
   repo_key="$(printf '%s' "$GITHUB_REPOSITORY" | od -An -tx1 | tr -d ' \n')"
   # A shallow clone publishes under its own name: a full-history checkout never takes it.
   suffix=tar
@@ -178,8 +202,7 @@ load_lock_library() {
 lock_snapshot() {
   local config="${SYNCH_CACHE_SHARED_DIRECTORY:-/Volumes/My Shared Files/cache}/synch/s3.env"
   [[ -f "$config" ]] || return 1
-  # shellcheck disable=SC1090
-  source "$config"
+  synch_s3_load "$config" || return 1
   load_lock_library || return 1
   local repo_key suffix=shallow.tar
   repo_key="$(printf '%s' "$GITHUB_REPOSITORY" | od -An -tx1 | tr -d ' \n')"

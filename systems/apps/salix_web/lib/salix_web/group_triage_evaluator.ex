@@ -154,9 +154,11 @@ defmodule SalixWeb.GroupTriageEvaluator do
       "how do I fix this" refers to the quoted message).
     - If "team_context" is present, use it to judge whether the topic fits your
       team's responsibilities.
-    - If "team_knowledge" is present, it contains active project-scoped facts
-      and decisions for your Swarm. Use it to answer directly when it cleanly
-      settles a question without needing tools.
+    - If "team_knowledge" is present, it contains active project-scoped facts,
+      decisions, and open follow_up items (with "next_check_at") for your Swarm.
+      Use facts and decisions to answer directly when they cleanly settle a
+      question without needing tools; treat "follow_up" items as open items to
+      recheck rather than confirmed completed facts.
     - If "stillfail_session" is present, a teammate's agent session already
       works on this thread; its "state" is "working", "waiting_for_person"
       (with "waits_for", what it waits on, such as a login) or "failed". Do

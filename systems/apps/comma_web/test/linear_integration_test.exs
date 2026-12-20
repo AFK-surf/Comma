@@ -435,6 +435,23 @@ defmodule CommaWeb.LinearIntegrationTest do
       assert callback(install_query["state"], "app-code").status == 400
     end
 
+    test "a Linear user following someone else's authorization URL binds nothing", c do
+      attempt =
+        api_request(c.session, :post, linear_path(c.workspace) <> "/connect", %{
+          "environment" => "dev"
+        })
+        |> expect_json(201)
+
+      state = state_of(attempt["authorization_url"])
+
+      # Another Linear user's browser: no binding cookie, no Comma session.
+      conn = foreign_callback(state, "user-code-other")
+
+      assert conn.status == 400
+      assert conn.resp_body =~ "started by someone else's browser"
+      assert api_request(c.session, :get, linear_path(c.workspace)) |> expect_json(200) |> Map.fetch!("member") == nil
+    end
+
     test "a second person in an installed organization links without installing", c do
       install!(c)
       other = other_person!("xp")
@@ -1829,6 +1846,23 @@ defmodule CommaWeb.LinearIntegrationTest do
   end
 
   defp callback(state, code) do
+    :get
+    |> conn(
+      "/v1/comma/integrations/linear/connect/callback?" <>
+        URI.encode_query(%{"code" => code, "state" => state})
+    )
+    |> put_req_cookie(
+      "_comma_linear_connect",
+      case CommaWeb.OAuthConnectBinding.binding_value("linear", state) do
+        {:ok, value} -> value
+        :error -> ""
+      end
+    )
+    |> call()
+  end
+
+  # Another browser, or no browser state at all: no binding cookie.
+  defp foreign_callback(state, code) do
     :get
     |> conn(
       "/v1/comma/integrations/linear/connect/callback?" <>

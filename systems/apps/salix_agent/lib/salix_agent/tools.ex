@@ -2264,7 +2264,7 @@ defmodule SalixAgent.Tools do
   end
 
   # The runtime shows its own messages as `get_runtime_message` calls
-  # (`VerifiedKernel.Provider.Messages.runtimeToolName`). It has no manual, so
+  # (`SalixVerifiedKernel.Provider.Messages`). It has no manual, so
   # its guidance carries no help call; the kernel's error text names wait_for
   # and end_turn instead.
   defp guidance_next_step(@runtime_message_name, _reason), do: %{}

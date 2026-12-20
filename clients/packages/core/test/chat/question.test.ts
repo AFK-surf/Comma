@@ -1137,4 +1137,619 @@ describe("an Agent's question card", () => {
     client.close();
     core.close();
   });
+
+  it("preserves folded answered state across an offline restart in scope=main", async () => {
+    const mainView = { ...view, scope: "main" as const };
+    const mainAsked = { ...asked, thread_root_message_id: "m1" };
+    const foldedAnswer = {
+      ...answer(2, ["c1"], "把同步会挪到周四。"),
+      thread_root_message_id: "m1",
+    };
+    const host = new FakeHost();
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([mainAsked]))
+      .on("GET", `${base}/messages`, () =>
+        json(200, {
+          data: [mainAsked],
+          question_answers: [foldedAnswer],
+          covered: { first: 1, last: 1 },
+          bounds: { first: 1, last: 2 },
+          has_older: false,
+          has_newer: false,
+          threads_indexed: true,
+          applied_scope: "main",
+        })
+      );
+
+    const firstCore = startTestCore(host);
+    firstCore.observeSession(signedIn());
+    const firstClient = new CoreClient(inProcessOpener(firstCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let firstValue: ChatViewValue | undefined;
+    firstClient.subscribe(
+      mainView,
+      (v) => (firstValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([mainAsked]),
+      question_answers: [foldedAnswer],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(1_500);
+    const firstCard = firstValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(firstCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    firstClient.close();
+    firstCore.close();
+
+    // Restart completely offline: persisted questionDeciders keeps m1 answered in scope=main.
+    host.api
+      .on("GET", base, offline())
+      .on("GET", `${base}/messages`, offline())
+      .on("GET", events, offline());
+    const secondCore = startTestCore(host);
+    secondCore.observeSession(signedIn());
+    const secondClient = new CoreClient(inProcessOpener(secondCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let secondValue: ChatViewValue | undefined;
+    secondClient.subscribe(
+      mainView,
+      (v) => (secondValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(200);
+    const offlineCard = secondValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(offlineCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    secondClient.close();
+    secondCore.close();
+  });
+
+  it("background refresh on scope=main keeps folded replies out of serverMessages and preserves questionDeciders", async () => {
+    const mainView = { ...view, scope: "main" as const };
+    const mainAsked = { ...asked, thread_root_message_id: "m1" };
+    const foldedAnswer = {
+      ...answer(2, ["c1"], "把同步会挪到周四。"),
+      thread_root_message_id: "m1",
+    };
+    const newRoot = {
+      message_id: "m3",
+      seq: 3,
+      kind: "message",
+      actor_type: "agent",
+      created_at: 3,
+      thread_root_message_id: "m3",
+      content: [{ type: "text", text: "New main root" }],
+    };
+    const groupFeed = "/v1/comma/groups/grp_1/conversations/events";
+    const host = new FakeHost();
+    let backgroundRefreshHit = false;
+    host.api
+      .onStream(events)
+      .onStream(groupFeed)
+      .on("GET", base, () => {
+        if (!backgroundRefreshHit) return json(200, detail([mainAsked]));
+        return json(200, detail([foldedAnswer, newRoot]));
+      })
+      .on("GET", `${base}/messages`, () =>
+        json(200, {
+          data: [mainAsked],
+          covered: { first: 1, last: 1 },
+          bounds: { first: 1, last: 1 },
+          has_older: false,
+          has_newer: false,
+          threads_indexed: true,
+          applied_scope: "main",
+        })
+      );
+
+    const core = startTestCore(host);
+    core.observeSession(signedIn());
+    const client = new CoreClient(inProcessOpener(core, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    const unsub = client.subscribe(
+      mainView,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(100);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([mainAsked]),
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(1_500);
+    // Unmount view so background refresh owns the kept conversation.
+    unsub();
+    await host.time!.pass(100);
+
+    backgroundRefreshHit = true;
+    host.api.open(groupFeed)!.named("conversation_changed", {
+      type: "conversation_changed",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      kind: "user_chat",
+      change: "message",
+      seq: 3,
+      version: "v2",
+    });
+    await host.time!.pass(500);
+    // P2-2: Verify background #refresh actually called GET base with after_seq=1
+    expect(host.api.seen("GET", base).some((r) => r.path.includes("after_seq=1"))).toBe(
+      true
+    );
+    client.close();
+    core.close();
+
+    // Reopen completely offline: foldedAnswer must NOT pollute main messages, and m1 must be answered.
+    host.api
+      .on("GET", base, offline())
+      .on("GET", `${base}/messages`, offline())
+      .on("GET", events, offline());
+    const offlineCore = startTestCore(host);
+    offlineCore.observeSession(signedIn());
+    const offlineClient = new CoreClient(
+      inProcessOpener(offlineCore, host, "win_main"),
+      {
+        schedule: () => undefined,
+      }
+    );
+    let offlineValue: ChatViewValue | undefined;
+    offlineClient.subscribe(
+      mainView,
+      (v) => (offlineValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(200);
+    expect(offlineValue!.state!.messages.map((m) => m.messageId)).toEqual(["m1", "m3"]);
+    const card = offlineValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(card.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    offlineClient.close();
+    offlineCore.close();
+  });
+
+  it("keeps draft question images on an open independent card when an ordinary direct reply arrives, clearing them only on explicit question_answer", async () => {
+    const mainView = { ...view, scope: "main" as const };
+    const indepAsked = {
+      ...asked,
+      thread_root_message_id: "m1",
+      content: [
+        asked.content[0],
+        { ...(asked.content[1] as Record<string, unknown>), independent: true },
+        asked.content[2],
+      ],
+    };
+    const host = new FakeHost();
+    const path = `/uploads/${"p".repeat(22)}-photo.png`;
+    host.api
+      .onStream(events)
+      .onStream("/v1/comma/groups/grp_1/conversations/events")
+      .on("GET", base, detail([indepAsked]))
+      .on("POST", files, { name: "photo.png", path, size: 3 });
+
+    const core = startTestCore(host);
+    core.observeSession(signedIn());
+    const client = new CoreClient(inProcessOpener(core, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let latest: ChatViewValue | undefined;
+    client.subscribe(
+      mainView,
+      (v) => (latest = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([indepAsked]),
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(100);
+
+    await client.call("chatView.attach", {
+      ...named,
+      questionMessageId: "m1",
+      files: [{ name: "photo.png", size: 3, bytes: new Uint8Array([1, 2, 3]) }],
+    });
+    await host.time!.pass(100);
+    expect(latest!.state!.questionAttachments?.m1).toHaveLength(1);
+
+    // Ordinary direct reply (no question_answer block) must NOT close independent card or drop its draft image.
+    host.api.open(events)!.named("message", {
+      type: "message",
+      conversation_id: "cnv_1",
+      message: {
+        message_id: "m2",
+        seq: 2,
+        kind: "message",
+        actor_type: "user",
+        created_at: 2,
+        reply_to_message_id: "m1",
+        thread_root_message_id: "m1",
+        content: [{ type: "text", text: "Just a side comment" }],
+      },
+    });
+    await host.time!.pass(100);
+    const openCard = latest!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(openCard.state).toEqual({ status: "open" });
+    expect(latest!.state!.questionAttachments?.m1).toHaveLength(1);
+
+    // Explicit question_answer closes the independent card and drops its draft image.
+    host.api.open(events)!.named("message", {
+      type: "message",
+      conversation_id: "cnv_1",
+      message: {
+        ...answer(3, ["c1"], "把同步会挪到周四。"),
+        thread_root_message_id: "m1",
+      },
+    });
+    await host.time!.pass(100);
+    const closedCard = latest!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(closedCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    expect(latest!.state!.questionAttachments).toBeUndefined();
+    client.close();
+    core.close();
+  });
+
+  it("PR2 R9 P1-2: background refresh truncated tail never poisons persisted scope=main questionDeciders", async () => {
+    const mainView = { ...view, scope: "main" as const };
+    const mainAsked = { ...asked, thread_root_message_id: "m1" };
+    const firstAnsA = {
+      ...answer(2, ["c1"], "First c1"),
+      message_id: "m_a2",
+      client_request_id: "custom-a2",
+      thread_root_message_id: "m1",
+    };
+    const lateAnsB = {
+      ...answer(55, ["c2"], "Late c2"),
+      message_id: "m_b55",
+      client_request_id: "question-answer:m1",
+      thread_root_message_id: "m1",
+    };
+    const mainTailRoot = {
+      message_id: "m54",
+      seq: 54,
+      kind: "message",
+      actor_type: "agent",
+      created_at: 54,
+      thread_root_message_id: "m54",
+      content: [{ type: "text", text: "Later root 54" }],
+    };
+
+    const host = new FakeHost();
+    const groupFeed = "/v1/comma/groups/grp_1/conversations/events";
+    let bgHit = false;
+    host.api
+      .onStream(events)
+      .onStream(groupFeed)
+      .on("GET", base, () =>
+        json(
+          200,
+          bgHit
+            ? detail([mainTailRoot, lateAnsB]) // truncated tail [54..55] missing [2..53] (and firstAnsA)!
+            : detail([mainAsked])
+        )
+      )
+      .on("GET", `${base}/messages`, () =>
+        json(200, {
+          data: [mainAsked],
+          covered: { first: 1, last: 1 },
+          has_older: false,
+          has_newer: false,
+          threads_indexed: true,
+          applied_scope: "main",
+        })
+      );
+
+    const core = startTestCore(host);
+    core.observeSession(signedIn());
+    const client = new CoreClient(inProcessOpener(core, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    const unsub = client.subscribe(
+      mainView,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(100);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([mainAsked]),
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(1_500);
+    // Unmount so background #refresh owns persistence
+    unsub();
+    await host.time!.pass(100);
+
+    bgHit = true;
+    host.api.open(groupFeed)!.named("conversation_changed", {
+      type: "conversation_changed",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      kind: "user_chat",
+      change: "message",
+      seq: 55,
+      version: "v55",
+    });
+    await host.time!.pass(500);
+    // P2-2: Verify background #refresh actually called GET base with after_seq=1
+    expect(host.api.seen("GET", base).some((r) => r.path.includes("after_seq=1"))).toBe(
+      true
+    );
+    client.close();
+    core.close();
+
+    // Reopen offline: m1 MUST remain open (NEVER poisoned by lateAnsB c2!)
+    host.api
+      .on("GET", base, offline())
+      .on("GET", `${base}/messages`, offline())
+      .on("GET", events, offline());
+    const offlineCore = startTestCore(host);
+    offlineCore.observeSession(signedIn());
+    const offlineClient = new CoreClient(
+      inProcessOpener(offlineCore, host, "win_main"),
+      {
+        schedule: () => undefined,
+      }
+    );
+    let offlineValue: ChatViewValue | undefined;
+    offlineClient.subscribe(
+      mainView,
+      (v) => (offlineValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(200);
+    // P2-2: Verify background-refreshed root m54 was persisted while m1 stays open
+    expect(offlineValue!.state!.messages.map((m) => m.messageId)).toContain("m54");
+    const offlineCard = offlineValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(offlineCard.state).toEqual({ status: "open" });
+    offlineClient.close();
+    offlineCore.close();
+
+    // Reconnect online: sends open_question_ids=m1 and receives authoritative firstAnsA(c1) -> shows c1!
+    host.api
+      .onStream(events)
+      .on("GET", base, detail([mainAsked]))
+      .on("GET", `${base}/messages`, () =>
+        json(200, {
+          data: [mainAsked],
+          question_answers: [firstAnsA],
+          covered: { first: 1, last: 55 },
+          has_older: false,
+          has_newer: false,
+          threads_indexed: true,
+          applied_scope: "main",
+        })
+      );
+    const onlineCore = startTestCore(host);
+    onlineCore.observeSession(signedIn());
+    const onlineClient = new CoreClient(inProcessOpener(onlineCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let onlineValue: ChatViewValue | undefined;
+    onlineClient.subscribe(
+      mainView,
+      (v) => (onlineValue = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+    // P2-2: Verify reconnect request genuinely carries BOTH after_seq=55 AND open_question_ids=m1
+    expect(
+      host.api
+        .seen("GET", events)
+        .some(
+          (r) =>
+            r.path.includes("after_seq=55") && r.path.includes("open_question_ids=m1")
+        )
+    ).toBe(true);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([]),
+      after_seq: 55,
+      question_answers: [firstAnsA],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(100);
+    const onlineCard = onlineValue!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(onlineCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    onlineClient.close();
+    onlineCore.close();
+  });
+
+  it("PR2 R10: P1-2 background refresh extracted reply stays unverified across offline restart; P2-1 degraded flush preserves verified deciders", async () => {
+    const mainView = { ...view, scope: "main" as const };
+    const indepAsked = {
+      ...asked,
+      thread_root_message_id: "m1",
+      content: [
+        asked.content[0],
+        { ...(asked.content[1] as Record<string, unknown>), independent: true },
+        asked.content[2],
+      ],
+    };
+    const firstAnsA = {
+      ...answer(2, ["c1"], "First c1"),
+      message_id: "m_a2",
+      client_request_id: "custom-a2",
+      thread_root_message_id: "m1",
+    };
+    const ordinary3 = {
+      message_id: "m3",
+      seq: 3,
+      kind: "message",
+      actor_type: "user",
+      created_at: 3,
+      thread_root_message_id: "m3",
+      content: [{ type: "text", text: "ordinary 3" }],
+    };
+    const lateAnsB = {
+      ...answer(4, ["c2"], "Late c2"),
+      message_id: "m_b4",
+      client_request_id: "question-answer:m1",
+      thread_root_message_id: "m1",
+    };
+
+    const host = new FakeHost();
+    const groupFeed = "/v1/comma/groups/grp_1/conversations/events";
+    let bgPhase = false;
+    host.api
+      .onStream(events)
+      .onStream(groupFeed)
+      .on("GET", base, () =>
+        json(200, bgPhase ? detail([lateAnsB]) : detail([indepAsked]))
+      )
+      .on("POST", `${base}/messages`, () =>
+        json(200, detail([indepAsked, firstAnsA, ordinary3]))
+      )
+      .on("GET", `${base}/messages`, () =>
+        json(200, {
+          data: [indepAsked, ordinary3],
+          covered: { first: 1, last: 3 },
+          has_older: false,
+          has_newer: false,
+          threads_indexed: true,
+          applied_scope: "main",
+        })
+      );
+
+    // 1. P1-2: Ready scope=main -> POST ordinary 3 (returns [Q1, A2, 3]) -> unmount -> #refresh gets B4(c2)
+    const core = startTestCore(host);
+    core.observeSession(signedIn());
+    const client = new CoreClient(inProcessOpener(core, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    const unsub = client.subscribe(
+      mainView,
+      () => undefined,
+      () => undefined
+    );
+    await host.time!.pass(100);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([indepAsked]),
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(100);
+    await client.call("chatView.send", { ...named, text: "ordinary 3" });
+    await host.time!.pass(1_500);
+    unsub();
+    await host.time!.pass(100);
+
+    bgPhase = true;
+    host.api.open(groupFeed)!.named("conversation_changed", {
+      type: "conversation_changed",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      kind: "user_chat",
+      change: "message",
+      seq: 4,
+      version: "v4",
+    });
+    await host.time!.pass(500);
+    client.close();
+    core.close();
+
+    // Online restart: persisted B4(c2) MUST be unverified -> sends after_seq=4 & open_question_ids=m1 -> converges to A2(c1)!
+    host.api.onStream(events).on("GET", base, detail([indepAsked, ordinary3]));
+    const onlineCore = startTestCore(host);
+    onlineCore.observeSession(signedIn());
+    const onlineClient = new CoreClient(inProcessOpener(onlineCore, host, "win_main"), {
+      schedule: () => undefined,
+    });
+    let onlineVal: ChatViewValue | undefined;
+    onlineClient.subscribe(
+      mainView,
+      (v) => (onlineVal = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(100);
+    expect(
+      host.api
+        .seen("GET", events)
+        .some(
+          (r) =>
+            r.path.includes("after_seq=4") && r.path.includes("open_question_ids=m1")
+        )
+    ).toBe(true);
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([]),
+      after_seq: 4,
+      question_answers: [firstAnsA],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await host.time!.pass(100);
+    const verifiedCard = onlineVal!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(verifiedCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+
+    // 2. P2-1: Ready verified Q1(c1) -> degraded snapshot adds new root m_new -> flush -> offline restart preserves BOTH!
+    const newMainMsg = {
+      message_id: "m_new",
+      seq: 5,
+      kind: "message",
+      actor_type: "agent",
+      created_at: 5,
+      thread_root_message_id: "m_new",
+      content: [{ type: "text", text: "New degraded main msg" }],
+    };
+    host.api.open(events)!.named("snapshot", {
+      ...snapshot([newMainMsg]),
+      after_seq: 4,
+      threads_indexed: false,
+      applied_scope: "all",
+    });
+    await host.time!.pass(1_500);
+    onlineClient.close();
+    onlineCore.close();
+
+    host.api
+      .on("GET", base, offline())
+      .on("GET", `${base}/messages`, offline())
+      .on("GET", events, offline());
+    const restartCore = startTestCore(host);
+    restartCore.observeSession(signedIn());
+    const restartClient = new CoreClient(
+      inProcessOpener(restartCore, host, "win_main"),
+      {
+        schedule: () => undefined,
+      }
+    );
+    let restartVal: ChatViewValue | undefined;
+    restartClient.subscribe(
+      mainView,
+      (v) => (restartVal = v as ChatViewValue),
+      () => undefined
+    );
+    await host.time!.pass(200);
+    expect(restartVal!.state!.messages.map((m) => m.messageId)).toContain("m_new");
+    const persistedCard = restartVal!
+      .state!.messages.find((m) => m.messageId === "m1")!
+      .parts!.find((part): part is ChatQuestionPart => part.kind === "question")!;
+    expect(persistedCard.state).toEqual({ status: "answered", choiceIds: ["c1"] });
+    restartClient.close();
+    restartCore.close();
+  });
 });

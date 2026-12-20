@@ -1,3 +1,4 @@
+import type { ChatThreadScope } from "@comma/chat-contract";
 import { useCall } from "@comma/core-client";
 import { useEffect, useRef, type RefObject } from "react";
 
@@ -10,16 +11,21 @@ import { useEffect, useRef, type RefObject } from "react";
  * `wheel`, or returning to the Home surface while focused) so a reminder that
  * arrives while the desktop app was left open unattended stays unread for
  * fallback delivery.
+ *
+ * `scope` says what the reader saw: with thread replies folded (`main`) the
+ * main chat's read position moves and each thread keeps its own unread state.
  */
 export function useMarkHomeRouterRead({
   enabled,
   groupId,
   latestAssistantMessageId,
+  scope,
   surfaceRef,
 }: {
   enabled: boolean;
   groupId?: string | undefined;
   latestAssistantMessageId?: string | undefined;
+  scope?: ChatThreadScope | undefined;
   surfaceRef?: RefObject<HTMLElement | null> | undefined;
 }): void {
   const call = useCall();
@@ -33,7 +39,7 @@ export function useMarkHomeRouterRead({
 
     if (!surfaceActive || !groupId || !latestAssistantMessageId) return;
 
-    const key = `${groupId}:${latestAssistantMessageId}`;
+    const key = `${groupId}:${latestAssistantMessageId}:${scope ?? ""}`;
     const acknowledge = () => {
       if (typeof document !== "undefined") {
         if (document.visibilityState === "hidden") return;
@@ -44,6 +50,7 @@ export function useMarkHomeRouterRead({
       void call("notifications.readRouter", {
         group: groupId,
         messageId: latestAssistantMessageId,
+        ...(scope ? { scope } : {}),
       }).catch(() => {
         if (acknowledgedRef.current === key) acknowledgedRef.current = null;
       });
@@ -91,5 +98,5 @@ export function useMarkHomeRouterRead({
       window.removeEventListener("wheel", acknowledgeOnInteraction);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [call, enabled, groupId, latestAssistantMessageId, surfaceRef]);
+  }, [call, enabled, groupId, latestAssistantMessageId, scope, surfaceRef]);
 }

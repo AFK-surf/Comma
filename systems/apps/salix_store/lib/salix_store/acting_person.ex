@@ -16,7 +16,14 @@ defmodule SalixStore.ActingPerson do
       (credentials, a creator, a requester, a device, a calendar) reads
       `person/1` or `person!/1` and treats it as nobody; only placement and
       provenance (where a reply goes, which Task a grant names) read
-      `origin/1`;
+      `origin/1`. Exception: in a sole-owner Workspace Router turn where
+      `SalixAgent.Tools.PersonalIMSend.verified_sole_owner_principal/1` verifies
+      that every origin belongs to that sole owner (including an owner-requested
+      normal `agent_task` Worker report verified by `owner_agent_task?/4`,
+      aligned with `parent_task_requester` inheritance), `SalixAgent.Tools.Schedules`
+      and `SalixAgent.Loops` seal that sole owner as `ifc_creator`/`creator`, so
+      the resulting schedule/Loop fires with that owner's delegated `{:person}`
+      authority across all person-bound tools (not limited to personal IM);
     * `:unnamed`: several people wait and the call names none of them;
     * `:none`: nobody.
   """

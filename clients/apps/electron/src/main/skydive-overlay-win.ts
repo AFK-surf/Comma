@@ -1,4 +1,4 @@
-import { BrowserWindow, globalShortcut, screen } from "electron";
+import { BrowserWindow, clipboard, globalShortcut, screen } from "electron";
 import type {
   QuickCuaCommand,
   QuickCuaConfirm,
@@ -7,15 +7,19 @@ import type {
 } from "../quick-chat-host/messages";
 
 // Windows Quick Control Computer overlay for Skydive: a frameless, transparent, always-on-top,
-// non-focusable BrowserWindow. SkydiveHost excludes layered windows from its own capture.
+// initially inactive BrowserWindow. SkydiveHost excludes layered windows from its own capture.
 // Main pushes state snapshots into the document via executeJavaScript
 // and receives button clicks via intercepted `comma-skydive://` navigations, keeping the overlay
 // completely sandboxed with zero raw ipcMain channels.
 
 const OVERLAY_WIDTH = 480;
-const OVERLAY_HEIGHT = 440;
+const OVERLAY_HEIGHT = 540;
 const BOTTOM_MARGIN = 18;
 const MAX_VISIBLE_STEPS = 3;
+
+export function skydivePillLimit(windowWidth: number) {
+  return Math.min(440, windowWidth - 2 * 20);
+}
 
 export interface SkydiveOverlayWindowLike {
   isDestroyed(): boolean;
@@ -44,6 +48,8 @@ export interface SkydiveShortcutRegistrar {
 export interface SkydiveOverlayOptions {
   onCancel(): void;
   onDismiss(): void;
+  writeClipboard?(text: string): void;
+  onControl?(action: string, value: string): void;
   onConfirmReply(commandId: string, proceed: boolean): void;
   getWorkArea?: () => { x: number; y: number; width: number; height: number };
   createWindow?: (bounds: {
@@ -56,6 +62,13 @@ export interface SkydiveOverlayOptions {
 }
 
 interface OverlayPayload {
+  draft?: string;
+  draftNonce?: number;
+  drafts?: string[];
+  draftSession?: number;
+  epoch: number;
+  controls: { paused: boolean; micOn: boolean; annotationsCount: number };
+  labels: QuickCuaStrings["controls"];
   strings: {
     label: string;
     listening: string;
@@ -91,7 +104,7 @@ function defaultCreateWindow(bounds: {
     transparent: true,
     alwaysOnTop: true,
     skipTaskbar: true,
-    focusable: false,
+    focusable: true,
     resizable: false,
     movable: false,
     hasShadow: false,
@@ -296,7 +309,7 @@ export function buildSkydiveOverlayHtml(): string {
   .pill {
     height: 42px;
     min-width: 196px;
-    max-width: 340px;
+    max-width: ${skydivePillLimit(OVERLAY_WIDTH)}px;
     padding: 0 8px 0 14px;
     border-radius: 21px;
     background: var(--surface);
@@ -352,6 +365,23 @@ export function buildSkydiveOverlayHtml(): string {
     border-radius: 2px;
     background: currentColor;
   }
+
+  .pill {gap:6px;animation:enter 240ms cubic-bezier(.22,1,.36,1);transition:width 240ms cubic-bezier(.22,1,.36,1)}
+  #controls {display:flex;gap:4px;flex:none}
+  #controls button {border:0;height:28px;width:28px;border-radius:50%;display:grid;place-items:center;padding:0;color:var(--text);background:var(--surface-sub);cursor:pointer}
+  #controls button:hover {background:var(--track)}
+  #controls .resume {width:auto;border-radius:14px;padding:0 12px;background:var(--accent);color:var(--accent-fg)}
+  #well:not([hidden]) {display:flex;align-items:center;min-width:196px;height:42px;flex:none;border:.5px solid var(--border);border-radius:21px;background:var(--surface);padding:0 8px 0 14px;box-shadow:var(--shadow);transition:width 240ms cubic-bezier(.22,1,.36,1)}
+  #composer {flex:1;min-width:0;border:none;background:transparent;color:var(--text);font:inherit;font-size:13px;outline:none}
+  #send {border:0;width:28px;height:28px;border-radius:50%;background:var(--accent);color:var(--accent-fg);cursor:pointer;display:grid;place-items:center}
+  #send:disabled {background:var(--surface-sub);color:var(--text-muted);cursor:default}
+  .spin {animation:spin 900ms steps(54) infinite}
+  .pill-label span {display:inline-block}
+  .marquee {animation:scroll 7s steps(320) infinite alternate}
+  @keyframes spin {to{transform:rotate(360deg)}}
+  @keyframes enter {from{opacity:0;transform:translateY(6px) scale(.96)}}
+  @keyframes scroll {0%,15%{transform:translateX(0)}85%,100%{transform:translateX(var(--travel))}}
+  @media(prefers-reduced-motion:reduce){.pill,.spin,.marquee,#well:not([hidden]){animation:none;transition:none}}
 </style>
 </head>
 <body>
@@ -359,8 +389,12 @@ export function buildSkydiveOverlayHtml(): string {
     <div class="bubbles" id="bubbles"></div>
     <div class="speech-card" id="speech" role="status"></div>
     <div id="confirm-slot"></div>
+    <div id="well" hidden><input id="composer" autocomplete="off" />
+      <button id="send" disabled><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M12 20V4M4 12l8-8 8 8"/></svg></button>
+    </div>
     <div class="pill">
       <div class="pill-label" id="pill-label"></div>
+      <div id="controls"></div>
       <div class="stop-wrap">
         <div class="ring" id="ring"></div>
         <button class="stop-btn" id="stop-btn" type="button"><span class="stop-sq"></span></button>
@@ -388,12 +422,104 @@ export function buildSkydiveOverlayHtml(): string {
   document.addEventListener("pointerleave", () => setInteractive(false));
   window.addEventListener("blur", () => setInteractive(false));
   document.getElementById("stop-btn").addEventListener("click", () => send({ type: "stop" }));
+  const composer = document.getElementById("composer");
+  const controls = document.getElementById("controls");
+  const well = document.getElementById("well");
+  const submit = document.getElementById("send");
+  bindInteractive(well);
+  let pending=[], composing=false;
+  function restore() {
+    if (composing || composer.value || !pending.length) return;
+    composer.value=pending.shift();
+    well.hidden=false;
+    composer.oninput();
+    composer.focus();
+  }
+  composer.addEventListener("compositionstart",()=>{composing=true});
+  composer.addEventListener("compositionend",()=>{composing=false;restore()});
+  composer.oninput = (event) => {
+    if (!event?.isComposing) restore();
+    submit.disabled = !composer.value.trim() || new TextEncoder().encode(composer.value).length > 8192;
+  };
+  submit.onclick = () => {
+    if (composing || submit.disabled || well.hidden) return;
+    control("send_text", composer.value);
+    composer.value = "";
+    submit.disabled = well.hidden = true;
+    restore();
+  };
+  let draftNonce=0;
+  let current, signature, previousSteps, lastConfirmId;
+  function control(action,value="") { send({type:"control",epoch:String(current.epoch),action,value}); }
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") send({ type: "dismiss" });
+    if (e.isComposing || !document.hasFocus() || !current) return;
+    if (!well.hidden) {
+      if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault();
+        if (e.key === "Enter") submit.click();
+        else well.hidden = true;
+      }
+      return;
+    }
+    if(current.confirm?.id && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && ["Enter","Tab","Escape"].includes(e.key)){
+      e.preventDefault();
+      if(!e.repeat) send({type:"confirm",id:current.confirm.id,continue:e.key==="Escape"?"0":"1"});
+    }
   });
+  function resetComposer() {
+    pending=[];
+    composing=false;
+    draftNonce=0;
+    well.hidden=submit.disabled=true;
+    composer.value="";
+    signature="";
+    current=previousSteps=lastConfirmId=undefined;
+  }
+  function drawControls(state) {
+    if(current?.epoch!==state.epoch || (current?.draftSession!=null && current.draftSession!==state.draftSession)) resetComposer();
+    current=state;
+    if(state.draft && state.draftNonce>draftNonce){
+      const batch=state.drafts ?? [state.draft];
+      pending=pending.concat(batch.slice(draftNonce-state.draftNonce).filter(Boolean)).slice(-32);
+      draftNonce=state.draftNonce;
+      restore();
+    }
+    const labels=state.labels || {resume:"Resume",paused:"Paused",mute:"Mute",unmute:"Unmute",type:"Type a follow-up",copied:"Copied"};
+    const c=state.controls;
+    const label=document.getElementById("pill-label");
+    const title=c.paused?labels.paused:state.statusLabel || (state.running ? state.strings.working : state.strings.listening);
+    const key=JSON.stringify([title,c.paused,c.micOn,labels]);
+    if(key===signature) return;
+    signature=key;
+    controls.replaceChildren();
+    composer.placeholder=labels.type;
+    submit.setAttribute("aria-label", labels.send || "Send");
+    function button(name,path,click){
+      const b=document.createElement("button");
+      b.title=name;b.setAttribute("aria-label",name);b.onclick=click;
+      if(path) b.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+path+'"/></svg>';
+      else { b.textContent=name;b.className="resume"; }
+      controls.append(b);
+    }
+    button(c.micOn?labels.mute:labels.unmute,"M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4"+(c.micOn?"":"M3 3l18 18"),()=>control("set_mic",c.micOn?"0":"1"));
+    button(labels.type,"M2 5h20v14H2zM6 9h.5M10 9h.5M14 9h.5M18 9h.5M7 15h10",()=>{well.hidden=!well.hidden;if(!well.hidden)composer.focus()});
+    if(c.paused) button(labels.resume,null,()=>control("resume"));
+    const span=document.createElement("span");span.textContent=title;label.replaceChildren(span);
+    const pill=label.parentElement;
+    well.style.width=pill.style.width=Math.min(${skydivePillLimit(OVERLAY_WIDTH)},span.scrollWidth+controls.offsetWidth+68)+"px";
+    const fit=()=>{const diff=label.clientWidth-span.scrollWidth;span.style.setProperty("--travel",diff+"px");span.classList.toggle("marquee",diff<0)};
+    pill.ontransitionend=fit;fit();
+  }
   window.__skydiveUpdate = function(state) {
-    const label = document.getElementById("pill-label");
-    label.textContent = state.statusLabel || (state.running > 0 ? state.strings.working : state.strings.listening);
+    if (!state) {
+      resetComposer();
+      document.getElementById("bubbles").replaceChildren();
+      document.getElementById("confirm-slot").replaceChildren();
+      controls.replaceChildren();
+      speech.textContent="";
+      return;
+    }
+    drawControls(state);
     const reply = state.speech || "";
     if (speech.textContent !== reply) {
       const continued = reply.startsWith(speech.textContent);
@@ -409,24 +535,40 @@ export function buildSkydiveOverlayHtml(): string {
 
     const bubbles = document.getElementById("bubbles");
     const position = bubbles.scrollTop;
+    const stepsKey=JSON.stringify(state.steps); if(stepsKey!==previousSteps){ previousSteps=stepsKey;
     bubbles.innerHTML = "";
     const steps = Array.isArray(state.steps) ? state.steps.slice(-${MAX_VISIBLE_STEPS}) : [];
-    for (const step of steps) {
+    for (const [idx, step] of steps.entries()) {
       const el = document.createElement("div");
       el.className = "bubble" + (step.state === "past" ? " past" : "");
       const icon = document.createElement("span");
       icon.className = "bubble-icon";
       icon.setAttribute("aria-hidden", "true");
-      icon.textContent = { past: "✓", done: "✓", stopped: "■", failed: "⚠︎", working: "◌" }[step.state];
+      icon.textContent = { past: "✓", done: "✓", stopped: "■", failed: "⚠︎", working: "" }[step.state];
       const text = document.createElement("span");
       text.textContent = step.text || "";
+      if(step.state==="working") icon.innerHTML='<svg class="spin" width="14" height="14" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 1-6 6" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round"/></svg>';
+      if(step.state==="failed"){
+        el.style.cursor="copy";
+        let timer;
+        el.onclick = () => {
+          send({type:"copy", index:String(idx), epoch:String(state.epoch)});
+          text.textContent = state.labels?.copied || "Copied";
+          clearTimeout(timer);
+          timer = setTimeout(() => text.textContent = step.text, 1200);
+        };
+      }
       el.append(icon, text);
       bindInteractive(el);
       bubbles.appendChild(el);
     }
 
     bubbles.scrollTop = position;
+    }
     const slot = document.getElementById("confirm-slot");
+    const scroll = lastConfirmId && lastConfirmId === state.confirm?.id
+      ? slot.querySelector(".confirm-action")?.scrollTop || 0 : 0;
+    lastConfirmId = state.confirm?.id;
     slot.innerHTML = "";
     if (state.confirm && state.confirm.id) {
       const c = state.confirm;
@@ -479,6 +621,7 @@ export function buildSkydiveOverlayHtml(): string {
       card.append(head, action, bar, btns);
       bindInteractive(card);
       slot.appendChild(card);
+      action.scrollTop=scroll;
     }
   };
 </script>
@@ -507,6 +650,9 @@ export class SkydiveOverlayWindow {
   show(epoch: number, strings: QuickCuaStrings) {
     this.#epoch = epoch;
     this.#payload = {
+      epoch,
+      labels: strings.controls,
+      controls: { paused: false, micOn: false, annotationsCount: 0 },
       strings: {
         label: strings.label,
         listening: strings.listening,
@@ -540,8 +686,24 @@ export class SkydiveOverlayWindow {
     if (command.type !== "cuaStatus") return;
     if (this.#epoch === undefined || command.epoch !== this.#epoch || !this.#payload)
       return;
+    if (command.draftSession !== this.#payload.draftSession) {
+      delete this.#payload.draft;
+      delete this.#payload.drafts;
+      delete this.#payload.draftNonce;
+    }
     this.#payload = {
       ...this.#payload,
+      ...(command.draftSession !== undefined
+        ? { draftSession: command.draftSession }
+        : {}),
+      ...(command.draft && command.draftNonce
+        ? {
+            draft: command.draft,
+            drafts: command.drafts ?? [command.draft],
+            draftNonce: command.draftNonce,
+          }
+        : {}),
+      controls: command.controls ?? this.#payload.controls,
       running: command.running,
       level: command.level ?? 0,
       speech: command.speech ?? "",
@@ -555,16 +717,22 @@ export class SkydiveOverlayWindow {
   hide() {
     this.#unregisterEmergencyStop();
     this.#visible = false;
+    this.#payload = undefined;
     this.#epoch = undefined;
     if (this.#win && !this.#win.isDestroyed()) {
       this.#win.setIgnoreMouseEvents(true, { forward: true });
       this.#win.hide();
+      if (this.#loaded)
+        void this.#win.webContents
+          .executeJavaScript("window.__skydiveUpdate?.(null)")
+          .catch(() => undefined);
     }
   }
 
   close() {
     this.#unregisterEmergencyStop();
     this.#visible = false;
+    this.#payload = undefined;
     this.#epoch = undefined;
     const win = this.#win;
     this.#win = undefined;
@@ -640,6 +808,34 @@ export class SkydiveOverlayWindow {
       this.hide();
       return;
     }
+    if (
+      type === "control" &&
+      this.#visible &&
+      parsed.searchParams.get("epoch") === String(this.#epoch)
+    ) {
+      this.opts.onControl?.(
+        parsed.searchParams.get("action") ?? "",
+        parsed.searchParams.get("value") ?? ""
+      );
+      return;
+    }
+    if (type === "copy") {
+      const index = parsed.searchParams.get("index");
+      if (
+        !this.#visible ||
+        parsed.searchParams.get("epoch") !== String(this.#epoch) ||
+        !index ||
+        !/^[0-9]+$/.test(index)
+      )
+        return;
+      const step = this.#payload?.steps[Number(index)];
+      if (step?.state === "failed" && step.text) {
+        if (this.opts.writeClipboard)
+          this.opts.writeClipboard(step.copyText ?? step.text);
+        else clipboard.writeText(step.copyText ?? step.text);
+      }
+      return;
+    }
     if (type === "confirm") {
       const id = parsed.searchParams.get("id") ?? "";
       const proceed = parsed.searchParams.get("continue") === "1";
@@ -679,7 +875,15 @@ export class SkydiveOverlayWindow {
   #flush() {
     if (!this.#loaded || !this.#win || this.#win.isDestroyed() || !this.#payload)
       return;
-    const code = `window.__skydiveUpdate && window.__skydiveUpdate(${JSON.stringify(this.#payload)})`;
+    // The clipboard handler in Main owns the original text.
+    const payload = {
+      ...this.#payload,
+      steps: this.#payload.steps.map(({ state, text }) => ({ state, text })),
+    };
+    const code = `window.__skydiveUpdate && window.__skydiveUpdate(${JSON.stringify(payload)})`;
+    delete this.#payload.drafts;
+    delete this.#payload.draft;
+    delete this.#payload.draftNonce;
     void this.#win.webContents.executeJavaScript(code).catch(() => undefined);
   }
 }

@@ -46,7 +46,26 @@ describe("Grafana alerting contract", () => {
       "comma-stg-meeting-stuck",
       "comma-stg-meeting-delivery-error",
       "comma-stg-proactive-tr-accept-rate",
+      "comma-stg-telemetry-scrape-liveness",
+      "comma-stg-event-archive-lost",
     ]);
+    expect(byUid.get("comma-stg-telemetry-scrape-liveness")?.no_data_state).toBe(
+      "NoData",
+    );
+    for (const lazyUid of [
+      "comma-stg-llm-error",
+      "bfsralwg6q1hcd",
+      "comma-stg-meeting-runtime-lost",
+      "comma-stg-meeting-stuck",
+      "comma-stg-meeting-delivery-error",
+      "comma-stg-proactive-tr-accept-rate",
+      "comma-stg-event-archive-lost",
+    ]) {
+      expect(byUid.get(lazyUid)?.no_data_state).toBe("OK");
+    }
+    expect(terraformAlertingProjection.production_rules[0].no_data_state).toBe(
+      "OK",
+    );
     expect(queryExpression(byUid.get("comma-stg-llm-error"))).toBe(
       businessAlertShadowContracts.llmLogicalRequestError.breachExpression,
     );

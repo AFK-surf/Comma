@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  statSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -45,6 +46,8 @@ test("runner-native Go paths and Playwright downloads survive guest replacement"
       execFileSync("bash", [selector, mount], {
         env: {
           ...process.env,
+          // An untrusted guest selects: no ambient event decides the slot.
+          GITHUB_EVENT_NAME: "pull_request",
           HOME: home,
           RUNNER_OS: os,
           RUNNER_NAME: slot,
@@ -163,6 +166,81 @@ test("runner-native Go paths and Playwright downloads survive guest replacement"
   }
 });
 
+test("a trusted run keeps its own slot apart from pull_request guests", () => {
+  const root = mkdtempSync(join(tmpdir(), "comma slot-"));
+  try {
+    const shared = join(root, "My Shared Files", "cache");
+    mkdirSync(shared, { recursive: true });
+    const select = (guest, event) => {
+      const tools = join(root, guest, "_tool");
+      const home = join(root, guest, "home");
+      mkdirSync(home, { recursive: true });
+      const env = join(root, `${guest}.env`);
+      writeFileSync(env, "");
+      execFileSync("bash", [selector, shared], {
+        env: {
+          ...process.env,
+          HOME: home,
+          RUNNER_OS: "macOS",
+          RUNNER_NAME: "tokyo 1",
+          RUNNER_TOOL_CACHE: tools,
+          GITHUB_ENV: env,
+          GITHUB_OUTPUT: join(root, `${guest}.output`),
+          // The empty event stands for unset: an ambient pull_request (the
+          // CI job's own event) never decides the slot for a local script.
+          GITHUB_EVENT_NAME: event || "",
+        },
+      });
+      const values = Object.fromEntries(
+        readFileSync(env, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => {
+            const index = line.indexOf("=");
+            return [line.slice(0, index), line.slice(index + 1)];
+          }),
+      );
+      return realpathSync(values.npm_config_store_dir);
+    };
+    // The untrusted pull_request guests of one host share the plain slot;
+    // a trusted run restores nothing they wrote there.
+    const untrusted = select("guest-pr", "pull_request");
+    assert.equal(select("guest-pr2", "pull_request_target"), untrusted);
+    // A run with no event (a test, a local script) keeps the plain slot too.
+    assert.equal(select("guest-none", ""), untrusted);
+    const trusted = select("guest-push", "push");
+    assert.notEqual(trusted, untrusted);
+    assert.ok(trusted.startsWith(realpathSync(shared)));
+    assert.ok(
+      Buffer.from("tokyo 1-trusted").toString("hex").length > 0 &&
+        trusted.includes(Buffer.from("tokyo 1-trusted").toString("hex")),
+      "the trusted slot names the run's trust",
+    );
+    // An explicit slot (a signing job) is its own, whatever the event.
+    mkdirSync(join(root, "guest-sign", "home"), { recursive: true });
+    execFileSync("bash", [selector, shared], {
+      env: {
+        ...process.env,
+        HOME: join(root, "guest-sign", "home"),
+        RUNNER_OS: "macOS",
+        RUNNER_NAME: "tokyo 1",
+        SYNCH_CACHE_SLOT: "tokyo 1-signing",
+        RUNNER_TOOL_CACHE: join(root, "guest-sign", "_tool"),
+        GITHUB_ENV: join(root, "guest-sign.env"),
+        GITHUB_OUTPUT: join(root, "guest-sign.output"),
+      },
+    });
+    const signingEnv = readFileSync(join(root, "guest-sign.env"), "utf8");
+    assert.ok(
+      signingEnv.includes(Buffer.from("tokyo 1-signing").toString("hex")),
+      "an explicit slot wins over the derived one",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a fresh guest copies only the image Go versions shared storage lacks", () => {
   const root = mkdtempSync(join(tmpdir(), "comma go-"));
   try {
@@ -186,6 +264,8 @@ test("a fresh guest copies only the image Go versions shared storage lacks", () 
       execFileSync("bash", [selector, shared], {
         env: {
           ...process.env,
+          // A fresh guest selects: no ambient event decides the slot.
+          GITHUB_EVENT_NAME: "pull_request",
           // A fresh home: the selector links caches under $HOME.
           HOME: join(root, name, "home"),
           RUNNER_OS: "macOS",
@@ -303,6 +383,11 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       writeFileSync(join(temp, "env"), "");
       const env = {
         ...process.env,
+        // These hosts publish and restore snapshots: trusted runs, whatever
+        // event the CI job itself runs under, on slots they name themselves
+        // as privileged workflows do.
+        GITHUB_EVENT_NAME: "push",
+        SYNCH_CACHE_SLOT: `${host.name} 1`,
         // A fresh home: the selector links caches under $HOME.
         HOME: join(root, host.name, "home"),
         RUNNER_OS: "macOS",
@@ -543,6 +628,14 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       ].join("\n") + "\n",
     );
     chmodSync(join(rustupBin, "rustup"), 0o755);
+    const script = "systems/station/scripts/native.ts";
+    mkdirSync(join(workspace, "systems/station/scripts"), { recursive: true });
+    writeFileSync(join(workspace, script), readFileSync(join(repository, script)));
+    const crate = join(workspace, "systems/station/vendor/noq-udp");
+    mkdirSync(join(crate, "src"), { recursive: true });
+    writeFileSync(join(crate, "Cargo.toml"), "[package]");
+    const rustSource = join(crate, "src/lib.rs");
+    writeFileSync(rustSource, "a");
     // Keys as the workflows make them: the job's kind, its inputs' hash, the SDK.
     const stationKey = (hash) => `station-rust-v1-${hash.repeat(64)}-26.2`;
     const rust = async (host, mode, key = stationKey("a")) => {
@@ -556,13 +649,15 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
         {
           env: {
             ...process.env,
+            // This job publishes its toolchain: a trusted run.
+            GITHUB_EVENT_NAME: "push",
             RUNNER_OS: "macOS",
             HOME: temp,
             PATH: `${rustupBin}:${process.env.PATH}`,
             RUNNER_TEMP: temp,
             GITHUB_ENV: output,
             SYNCH_CACHE_SHARED_DIRECTORY: host.shared,
-            GITHUB_WORKSPACE: repository,
+            GITHUB_WORKSPACE: workspace,
             RUST_CACHE_KEY: key,
           },
         },
@@ -580,7 +675,14 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       return { values, stdout };
     };
     const { values: rustA } = await rust(hosts[0], "restore");
+    const modified = (file) => statSync(file, { bigint: true }).mtimeNs;
+    const builtFrom = modified(rustSource);
+    assert.notEqual(builtFrom, modified(join(crate, "Cargo.toml")));
+    const depInfo = "release/examples/mesh_station.d";
+    const crossDepInfo = "aarch64-apple-ios/debug/examples/relay.d";
     const rustEntries = [
+      ["CARGO_TARGET_DIR", crossDepInfo, "relay: src/b.rs"],
+      ["CARGO_TARGET_DIR", depInfo, "mesh_station: src/a.rs"],
       ["CARGO_HOME", "registry/crate", "download"],
       ["CARGO_HOME", "git/checkout", "git dependency"],
       ["CARGO_TARGET_DIR", "native/mesh/dependency.rlib", "compiled crate"],
@@ -596,6 +698,7 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       "private fixture",
     );
     await rust(hosts[0], "save");
+    utimesSync(rustSource, 2000000000, 2000000000);
     const { values: rustB, stdout: rustRestore } = await rust(
       hosts[1],
       "restore",
@@ -605,10 +708,34 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       assert.equal(readFileSync(join(rustB[variable], path), "utf8"), content);
     }
     assert.equal(existsSync(join(rustB.CARGO_HOME, "credentials.toml")), false);
+    assert.equal(modified(rustSource), builtFrom);
+    const uploads = () => puts.filter((name) => name.includes("/station-rust/")).length;
+    const beforeSave = uploads();
+    // Cargo rewrites the example dependency list on a fresh test run.
+    const dependencies = join(rustB.CARGO_TARGET_DIR, depInfo);
+    writeFileSync(dependencies, "mesh_station: src/a.rs");
+    utimesSync(join(rustB.CARGO_TARGET_DIR, crossDepInfo), 1, 1);
+    utimesSync(dependencies, 1, 1);
+    await rust(hosts[1], "save");
+    assert.equal(uploads(), beforeSave);
+    writeFileSync(dependencies, "mesh_station: src/b.rs");
+    utimesSync(dependencies, 1, 1);
+    await rust(hosts[1], "save");
+    assert.equal(uploads(), beforeSave + 1);
+    writeFileSync(dependencies, "mesh_station: src/a.rs");
+    writeFileSync(join(rustB.CARGO_TARGET_DIR, "new.rlib"), "new");
+    await rust(hosts[1], "save");
+    assert.equal(uploads(), beforeSave + 2);
+    await rust(hosts[1], "restore");
+    writeFileSync(join(rustB.COMMA_STATION_NATIVE_CACHE, "new.node"), "new");
+    await rust(hosts[1], "save");
+    assert.equal(uploads(), beforeSave + 3);
     // A key nothing was published under (a changed lockfile) starts from the
     // newest snapshot of the same kind of job: Cargo rebuilds only what
     // changed. Another kind's, published after it, is not taken.
     await rust(hosts[0], "save", `phone-mesh-rust-v1-client-mesh-ios-arm64-${"c".repeat(64)}-26.2`);
+    writeFileSync(rustSource, "b");
+    utimesSync(rustSource, 1, 1);
     const { values: rustC, stdout: rustFallback } = await rust(
       hosts[2],
       "restore",
@@ -619,6 +746,11 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       assert.equal(readFileSync(join(rustC[variable], path), "utf8"), content);
     }
     assert.equal(existsSync(join(rustC.CARGO_HOME, "credentials.toml")), false);
+    const outputTime = modified(join(rustC.CARGO_TARGET_DIR, "new.rlib"));
+    assert.ok(modified(rustSource) > outputTime);
+    const beforeFallback = uploads();
+    await rust(hosts[2], "save", stationKey("b"));
+    assert.equal(uploads(), beforeFallback + 1);
     // The toolchain a job installed reaches another host's guest once, in a
     // snapshot of its own (one per version, not one per Rust key), with every
     // target the clients' mesh builds.
@@ -655,6 +787,9 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
         {
           env: {
             ...process.env,
+            // Saves publish: trusted runs, whatever event the CI job runs
+            // under.
+            GITHUB_EVENT_NAME: "push",
             RUNNER_OS: "macOS",
             SYNCH_CACHE_SHARED_DIRECTORY: host.shared,
             SYNCH_S3_LOCK_BUCKET: "lock",
@@ -773,6 +908,12 @@ test("a guest restores main's install and installs only what its lockfile change
     // Only main keeps its install.
     assert.equal(install("guest1", "lock: 1", main).result, "installed");
     assert.equal(snapshots().length, 1);
+    const archive = join(cache, "main", snapshots()[0]);
+    const legacy = join(root, "legacy");
+    mkdirSync(legacy);
+    execFileSync("tar", ["-xf", archive, "-C", legacy]);
+    assert.equal(readFileSync(join(legacy, "node_modules/dep/index.js"), "utf8"), "dependency\n");
+    execFileSync("tar", ["-cf", archive, "-C", legacy, "node_modules", "packages"]);
     const second = install("guest2", "lock: 1", branch);
     assert.equal(second.result, "reused");
     assert.equal(
@@ -808,6 +949,40 @@ test("a guest restores main's install and installs only what its lockfile change
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Computer Use installs the E2E dependencies for its permission probes", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "computer-use-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workflow = fileURLToPath(
+    new URL("../.github/workflows/client-checks.yml", import.meta.url),
+  );
+  const step = execFileSync("ruby", [
+    "-ryaml",
+    "-e",
+    `steps = YAML.safe_load(File.read(ARGV.first), aliases: true).fetch("jobs").fetch("computer-use").fetch("steps")
+     print steps.find { |s| s["id"] == "native-checks" }.fetch("run")`,
+    workflow,
+  ]);
+  const stub = (path, body = "exit 0") => {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  };
+  stub("swift");
+  stub("python3");
+  stub(".github/actions/host-snapshot/computer-use.sh");
+  stub("systems/station/computer-use/scripts/package-computer-use-helper.sh");
+  stub(
+    ".github/actions/setup-macos-cache/install-node-modules.sh",
+    'echo "$COMMA_NODE_MODULES_SCOPE $*" > "$RUNNER_TEMP/install"',
+  );
+  mkdirSync(join(root, "clients"));
+  execFileSync("bash", ["-e", "-o", "pipefail"], {
+    cwd: join(root, "clients"),
+    input: step,
+    env: { PATH: root + ":" + process.env.PATH, RUNNER_TEMP: root },
+  });
+  assert.equal(readFileSync(join(root, "install"), "utf8"), "e2e --ignore-scripts\n");
 });
 
 test("E2E restores only exact filtered trees and updates only full installs", (t) => {
@@ -906,6 +1081,16 @@ fi
   for (const path of kept) assert.ok(existsSync(join(hit.repo, path)), path);
   for (const path of omitted)
     assert.ok(!existsSync(join(hit.repo, path)), path);
+
+  // A failed write must leave the previous snapshot usable, even with a limit of one.
+  const previous = readFileSync(join(cache, "e2e", first));
+  const dd = join(root, "dd");
+  writeFileSync(dd, '#!/bin/sh\ncat >/dev/null\nexit 1\n', { mode: 0o755 });
+  const failed = run("two");
+  assert.ok(!failed.calls.some((call) => call.startsWith("save ")));
+  assert.deepEqual(archives("e2e"), [first]);
+  assert.deepEqual(readFileSync(join(cache, "e2e", first)), previous);
+  rmSync(dd);
 
   const miss = run("two", "e2e", "pull_request");
   assert.ok(miss.calls.includes("install"));

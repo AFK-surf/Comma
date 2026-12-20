@@ -1,13 +1,12 @@
 // Personal IM (a Feishu or Lark message sent as the sole Workspace owner's own account): the send confirmation a Router
-// asks for (`personal_im_send`, agentRequests.ts:203), its canonical content digest (personalImDigest.ts) and the
-// owner's settings and send log (personalIm.ts: `/v1/comma/groups/:group/personal-im/...`).
+// asks for (`personal_im_send`, agentRequests.ts:203) and the owner's settings and send log
+// (personalIm.ts: `/v1/comma/groups/:group/personal-im/...`).
 
-import "crypto"
 import "json"
 
 ///|
 /// What a `personal_im_send` request asks to send (`AgentPersonalImSendRequest.personalImSend`, contract.ts:2139):
-/// feishu | lark, chat_id | open_id. `digest_matches`: the 9-key SHA-256 recomputed here equals `content_sha256`.
+/// feishu | lark | slack, chat_id | open_id.
 #derive(Eq)
 pub struct PersonalImSend {
   pub provider : String
@@ -22,118 +21,10 @@ pub struct PersonalImSend {
   pub text : String
   pub text_preview : Option[String]
   pub content_sha256 : String
-  pub digest_matches : Bool
   pub attribution_applied : Bool
   pub attribution_text : Option[String]
   pub message_id : Option[String]
   pub error : Option[String]
-}
-
-// --- The canonical digest (personalImDigest.ts; `Comma.PersonalIM.content_sha256/1`) --------------------------------
-
-// (`normalizeOptionalString`: trimmed, and None when nothing is left)
-fn digest_optional(v : Option[String]) -> Option[String] {
-  match v {
-    Some(s) => {
-      let t = js_trim(s)
-      if t == "" { None } else { Some(t) }
-    }
-    None => None
-  }
-}
-
-fn hex_nibble(n : Int) -> Int {
-  if n < 10 { 0x30 + n } else { 0x61 + n - 10 }
-}
-
-// (a string as `JSON.stringify` writes it: `"` and `\` escaped, the control characters as `\b \t \n \f \r` or `\u00xx`
-// (lowercase hex), everything else as it is)
-fn write_js_string(sb : StringBuilder, s : String) -> Unit {
-  sb.write_byte((0x22).to_byte())
-  for i in 0..<s.length() {
-    let c = s.code_unit_at(i)
-    if c == 0x22 || c == 0x5C {
-      sb.write_byte((0x5C).to_byte())
-      sb.write_byte(c.to_byte())
-    } else if c == 0x08 {
-      sb.write_string("\\b")
-    } else if c == 0x09 {
-      sb.write_string("\\t")
-    } else if c == 0x0A {
-      sb.write_string("\\n")
-    } else if c == 0x0C {
-      sb.write_string("\\f")
-    } else if c == 0x0D {
-      sb.write_string("\\r")
-    } else if c < 0x20 {
-      sb.write_string("\\u00")
-      sb.write_byte(hex_nibble(c >> 4).to_byte())
-      sb.write_byte(hex_nibble(c & 0x0F).to_byte())
-    } else {
-      sb.write_byte(c.to_byte())
-    }
-  }
-  sb.write_byte((0x22).to_byte())
-}
-
-fn write_js_optional(sb : StringBuilder, v : Option[String]) -> Unit {
-  match v {
-    Some(s) => write_js_string(sb, s)
-    None => sb.write_string("null")
-  }
-}
-
-///|
-/// `canonicalPersonalImSendJson` (personalImDigest.ts:96): the 9 keys in their fixed order as compact JSON, the
-/// optional strings trimmed (None when blank), the flags true only when they are.
-pub fn canonical_personal_im_send_json(
-  provider : String,
-  sender_open_id : Option[String],
-  target_type : String,
-  target_id : String,
-  reply_to_message_id : Option[String],
-  reply_in_thread : Bool,
-  text : String,
-  attribution_applied : Bool,
-  attribution_text : Option[String],
-) -> String {
-  let sb = StringBuilder::new()
-  sb.write_string("{\"provider\":")
-  write_js_string(sb, provider)
-  sb.write_string(",\"sender_open_id\":")
-  write_js_optional(sb, digest_optional(sender_open_id))
-  sb.write_string(",\"target_type\":")
-  write_js_string(sb, target_type)
-  sb.write_string(",\"target_id\":")
-  write_js_string(sb, target_id)
-  sb.write_string(",\"reply_to_message_id\":")
-  write_js_optional(sb, digest_optional(reply_to_message_id))
-  sb.write_string(",\"reply_in_thread\":")
-  sb.write_string(if reply_in_thread { "true" } else { "false" })
-  sb.write_string(",\"text\":")
-  write_js_string(sb, text)
-  sb.write_string(",\"attribution_applied\":")
-  sb.write_string(if attribution_applied { "true" } else { "false" })
-  sb.write_string(",\"attribution_text\":")
-  write_js_optional(sb, digest_optional(attribution_text))
-  sb.write_string("}")
-  sb.to_string()
-}
-
-///|
-/// `computePersonalImContentSha256` (personalImDigest.ts:114): the lowercase hex SHA-256 of the canonical JSON's UTF-8.
-pub fn personal_im_content_sha256(
-  provider : String,
-  sender_open_id : Option[String],
-  target_type : String,
-  target_id : String,
-  reply_to_message_id : Option[String],
-  reply_in_thread : Bool,
-  text : String,
-  attribution_applied : Bool,
-  attribution_text : Option[String],
-) -> String {
-  crypto::sha256_hex(canonical_personal_im_send_json(provider, sender_open_id, target_type, target_id, reply_to_message_id, reply_in_thread, text, attribution_applied, attribution_text).to_bytes())
 }
 
 // --- The request (agentRequests.ts:203 `personalImSendSchema`, :353 its decode) -------------------------------------
@@ -164,7 +55,7 @@ fn im_ok[T](r : Result[T, Unit]) -> Option[T] {
 }
 
 ///|
-/// The `personal_im_send` object of a request (None when it does not read), with its digest checked.
+/// The `personal_im_send` object of a request (None when it does not read).
 pub fn decode_personal_im_send(p : json::Json) -> Option[PersonalImSend] {
   match p {
     json::Json::Object(_) => ()
@@ -195,7 +86,6 @@ pub fn decode_personal_im_send(p : json::Json) -> Option[PersonalImSend] {
   let reply_in_thread = im_ok(im_flag(p, "reply_in_thread"))?
   let attribution_applied = im_ok(im_flag(p, "attribution_applied"))?
   let attribution_text = im_ok(im_text(p, "attribution_text"))?
-  let computed = personal_im_content_sha256(provider, sender_open_id, target_type, target_id, reply_to_message_id, reply_in_thread, text, attribution_applied, attribution_text)
   // (`messageId` and `error` only when said and not empty)
   let said = fn(x : Option[String]) -> Option[String] {
     match x {
@@ -216,7 +106,6 @@ pub fn decode_personal_im_send(p : json::Json) -> Option[PersonalImSend] {
     text,
     text_preview: im_ok(im_text(p, "text_preview"))?,
     content_sha256,
-    digest_matches: computed == content_sha256,
     attribution_applied,
     attribution_text,
     message_id: said(im_ok(im_text(p, "message_id"))?),

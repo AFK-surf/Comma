@@ -5,7 +5,7 @@ defmodule CommaWeb.ProactiveOtpFastPath do
   Before building heavy Notebook/research context or running the full screening
   LLM batch, fresh (`<= 10m`), non-junk, single-message Gmail/Outlook items that
   yield exactly one unambiguous deterministic code token are classified by
-  `SalixAgent.Decide` (`jev-1.13`). Only high-confidence hits (`>= 9000 bp`)
+  `SalixAgent.Decide` (`jev-1.16`). Only high-confidence hits (`>= 9000 bp`)
   fast-pass straight into `direct_home` with a deterministic localized message;
   ambiguous tokens, sub-threshold scores, and Decide errors fail open to the
   normal screening LLM pipeline.
@@ -153,7 +153,8 @@ defmodule CommaWeb.ProactiveOtpFastPath do
 
     case SalixAgent.Decide.system_call(args, ctx,
            entrypoint: "proactive_otp_fastpass",
-           admission_deadline: deadline
+           admission_deadline: deadline,
+           settlement: "record"
          ) do
       {:ok, answer} ->
         evaluate_answer(matter, code, locale, answer)

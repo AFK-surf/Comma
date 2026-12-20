@@ -189,6 +189,62 @@ defmodule CommaWeb.ProactiveRoutineRecallTest do
     assert Enum.map(result.member_candidates, & &1["title"]) == expected_titles
   end
 
+  defmodule RecordOnlyZeroBalanceMeter do
+    def before_llm_call(fact) do
+      if fact[:settlement] == "record" do
+        if owner = SystemsRuntime.get_env(:comma_web, :routine_recall_meter_owner) do
+          SystemsRuntime.Proc.send(owner, {:meter_before, fact})
+        end
+
+        {:ok, %{allowed?: true}}
+      else
+        {:error, {:billing_unavailable, %{allowed?: false, reason: "insufficient_credits"}}}
+      end
+    end
+
+    def after_llm_call(_fact), do: :ok
+  end
+
+  test "passes settlement: \"record\" to Decide metering so zero-balance accounts still recall overflow candidates",
+       ctx do
+    prev_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    prev_owner = SystemsRuntime.get_env(:comma_web, :routine_recall_meter_owner)
+
+    on_exit(fn ->
+      if is_nil(prev_meter),
+        do: SystemsRuntime.delete_env(:salix_agent, :llm_metering_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, prev_meter)
+
+      if is_nil(prev_owner),
+        do: SystemsRuntime.delete_env(:comma_web, :routine_recall_meter_owner),
+        else: SystemsRuntime.put_env(:comma_web, :routine_recall_meter_owner, prev_owner)
+    end)
+
+    SystemsRuntime.put_env(:comma_web, :routine_recall_meter_owner, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, RecordOnlyZeroBalanceMeter)
+    start_decide_server!({:scores, %{"Edge 6" => 0.65}})
+
+    direct =
+      for i <- 1..20 do
+        candidate("direct:#{i}", "mentioned_you", "Direct #{i}")
+      end
+
+    edge =
+      for i <- 1..6 do
+        candidate("edge:#{i}", "posted_where_your_work_is", "Edge #{i}")
+      end
+
+    result =
+      ProactiveRoutine.prioritize_candidates(%{member_candidates: direct ++ edge}, ctx.workspace)
+
+    assert_received {:meter_before,
+                     %{entrypoint: "proactive_routine_recall", settlement: "record"}}
+
+    assert Enum.map(result.member_candidates, & &1["title"]) ==
+             Enum.map(1..20, &"Direct #{&1}") ++
+               ["Edge 1", "Edge 2", "Edge 3", "Edge 4", "Edge 6"]
+  end
+
   test "falls back to original candidate list when Decide returns 500 or is unconfigured", ctx do
     candidates =
       for i <- 1..30 do

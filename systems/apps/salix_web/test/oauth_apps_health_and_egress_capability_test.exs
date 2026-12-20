@@ -381,4 +381,171 @@ defmodule SalixWeb.OAuthAppsHealthAndEgressCapabilityTest do
       assert msg2 =~ "unavailable"
     end
   end
+
+  test "OAuthCredentials.resolve_for_call/3 enforces live require_directory_email_match: true (refuses browser_oauth, allows device_directory_email)" do
+    alias SalixStore.OAuth.LarkSuite.OrgPolicy
+
+    {:ok, %{"tenant_id" => tenant_id}} =
+      Salix.Control.Tenants.create(%{"name" => "Test Tenant DirMatch"})
+
+    {:ok, group} = Groups.create(%{"name" => "Team Group DirMatch"}, tenant_id)
+    group_id = group["group_id"]
+    :persistent_term.put({FakeWorkspaces, :team_group_id}, group_id)
+
+    agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        "role" => "worker"
+      })
+
+    owner = SalixAgent.Principal.encode!({:comma_user, "usr_dir_match"})
+
+    ctx = %{
+      agent_id: agent["agent_id"],
+      acting:
+        {:person,
+         %{
+           "provider" => "internal",
+           "principal_ref" => %{"kind" => "comma_user", "subject_id" => "usr_dir_match"}
+         }, nil}
+    }
+
+    :persistent_term.put(
+      {CountingCftBridge, :mode},
+      {:ok,
+       %{
+         require_directory_email_match: true,
+         personal_im_attribution_suffix: false,
+         disabled_personal_im_capabilities: []
+       }}
+    )
+
+    # OrgPolicy.check_member_connection/2 must fail closed on nil connection record.
+    assert {:error, :directory_email_verification_required} =
+             OrgPolicy.check_member_connection(group_id, nil)
+
+    for provider <- ["feishu", "lark"] do
+      unverified_conn =
+        "conn-unverified-#{provider}-" <>
+          Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+      :ok =
+        SalixStore.OAuth.put(unverified_conn, %{
+          "connection_id" => unverified_conn,
+          "tenant" => tenant_id,
+          "provider" => provider,
+          "access_token" => "u-unverified-token",
+          "owner" => owner,
+          "verification_method" => "browser_oauth",
+          "status" => "active"
+        })
+
+      {:ok, _b1, _} =
+        OAuthBindings.put(tenant_id, group_id, provider, "#{provider}-member", unverified_conn)
+
+      entries = [
+        %{
+          "env_var" => "TOKEN",
+          "provider" => provider,
+          "alias" => "#{provider}-member",
+          "value" => "access_token"
+        }
+      ]
+
+      assert {:error, msg} =
+               SalixAgent.OAuthCredentials.resolve_for_call(ctx, agent["agent_id"], entries)
+
+      assert msg =~ "directory-email-verified"
+
+      verified_conn =
+        "conn-verified-#{provider}-" <>
+          Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+      :ok =
+        SalixStore.OAuth.put(verified_conn, %{
+          "connection_id" => verified_conn,
+          "tenant" => tenant_id,
+          "provider" => provider,
+          "access_token" => "u-verified-token",
+          "owner" => owner,
+          "verification_method" => "device_directory_email",
+          "status" => "active"
+        })
+
+      {:ok, _b2, _} =
+        OAuthBindings.put(tenant_id, group_id, provider, "#{provider}-member", verified_conn)
+
+      assert {:ok, %{"TOKEN" => "u-verified-token"}} =
+               SalixAgent.OAuthCredentials.resolve_for_call(ctx, agent["agent_id"], entries)
+    end
+  end
+
+  defmodule PersonalWorkspaceStub do
+    def get_by_group(gid) do
+      if gid == :persistent_term.get({__MODULE__, :personal_group_id}, nil),
+        do: {:ok, %{"kind" => "standard", "status" => "active"}},
+        else: {:error, :not_found}
+    end
+
+    def sole_owner_user_id(gid) do
+      if gid == :persistent_term.get({__MODULE__, :personal_group_id}, nil),
+        do: {:ok, "usr_personal_owner"},
+        else: {:error, :not_found}
+    end
+  end
+
+  test "MCPCredentials.resolve/1 allows IM write tokens in personal WS" do
+    alias Salix.Bindings.MCPCredentials
+
+    {:ok, %{"tenant_id" => tenant_id}} =
+      Salix.Control.Tenants.create(%{"name" => "Personal MCP Tenant"})
+
+    {:ok, group} = Groups.create(%{"name" => "Personal MCP Group"}, tenant_id)
+    group_id = group["group_id"]
+
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, PersonalWorkspaceStub)
+    :persistent_term.put({PersonalWorkspaceStub, :personal_group_id}, group_id)
+    on_exit(fn -> :persistent_term.erase({PersonalWorkspaceStub, :personal_group_id}) end)
+
+    for {provider, alias_name, scopes, raw_token} <- [
+          {"feishu", "feishu-member", ["im:message", "im:message.send_as_user"], "u-pers-f"},
+          {"lark", "lark-member", ["im:message", "im:message.send_as_user"], "u-pers-l"},
+          {"slack", "slack", ["channels:read", "chat:write"], "xoxp-pers-s"}
+        ] do
+      conn_id =
+        "conn-pers-mcp-#{provider}-" <>
+          Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+      :ok =
+        SalixStore.OAuth.put(conn_id, %{
+          "connection_id" => conn_id,
+          "tenant" => tenant_id,
+          "provider" => provider,
+          "access_token" => raw_token,
+          "slack_user_token" => raw_token,
+          "status" => "active",
+          "scopes" => scopes,
+          "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
+        })
+
+      {:ok, binding, _prev} =
+        OAuthBindings.put(tenant_id, group_id, provider, alias_name, conn_id)
+
+      mcp_binding = %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "mcp_id" => "mcp1_custom_server",
+        "target_ref" => "remote:custom",
+        "placement" => "server",
+        "oauth_binding_refs" => %{
+          "TOKEN" => %{
+            "binding_id" => binding["binding_id"],
+            "provider" => provider,
+            "credential" => "access_token"
+          }
+        }
+      }
+
+      assert {:ok, %{"TOKEN" => ^raw_token}} = MCPCredentials.resolve(mcp_binding)
+    end
+  end
 end

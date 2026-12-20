@@ -20,13 +20,18 @@ fn ht_ok(cond : Bool, msg : String) -> Unit {
   }
 }
 
-test "host execute_computer_cmd: valid commands, invalid_command, and takeover pause/resume" {
+test "host execute_computer_cmd: valid commands, invalid_command, and takeover pause/resume" (w : World) {
   let st = HostState::new()
   st.capture_dc = true
   st.dry_run = false
 
+  st.last_frame_ok = true
+  st.last_frame_seq = 1L
+  st.last_frame_mono_us = sd_mono_us()
   // Valid press, hotkey, hold, release, scroll with target
   st.execute_computer_cmd(ht_json("{\"type\":\"computer.press\",\"command_id\":\"c_press\",\"key\":\"ctrl+shift+s\"}"), 100L)
+  ht_ok(st.action is Some(_) && st.dc_log.length() == 0, "press awaits release")
+  st.advance_action(sd_mono_ms() + 12L)
   st.execute_computer_cmd(ht_json("{\"type\":\"computer.hold\",\"command_id\":\"c_hold\",\"keys\":[\"shift\",\"left\"]}"), 101L)
   st.execute_computer_cmd(ht_json("{\"type\":\"computer.release\",\"command_id\":\"c_rel\"}"), 102L)
   st.execute_computer_cmd(ht_json("{\"type\":\"computer.scroll\",\"command_id\":\"c_scr\",\"at\":[100,200],\"dx\":1.5,\"dy\":250}"), 103L)
@@ -53,21 +58,21 @@ test "host execute_computer_cmd: valid commands, invalid_command, and takeover p
     i = i + 1
   }
 
-  // Takeover pauses queue & flips dry_run=true; SetDryRun(false) resumes
+  // Taking over must not change the configured execution mode.
+  st.running = true
   st.dc_log = []
   let _ = st.queue.push(ht_json("{\"type\":\"computer.click\",\"command_id\":\"c_q1\"}"), st.geom, 120L)
   st.trigger_takeover("c_cur", 121L)
-  ht_ok(st.dry_run, "takeover sets dry_run=true")
-  ht_ok(st.snap.dry_run, "takeover sets snap.dry_run=true")
+  ht_ok(!st.dry_run, "takeover preserves execution mode")
+  ht_ok(!st.snap.dry_run, "snapshot preserves execution mode")
   ht_ok(st.queue.paused, "takeover pauses queue")
   ht_ok(st.dc_log.length() == 2, "takeover only interrupts queued and current commands")
   ht_ok(st.dc_log[0].contains("\"command_id\":\"c_q1\"") && st.dc_log[0].contains("\"status\":\"interrupted\""), "queued cmd interrupted")
   ht_ok(st.dc_log[1].contains("\"command_id\":\"c_cur\"") && st.dc_log[1].contains("\"status\":\"interrupted\""), "current cmd interrupted")
-  // Resume via queue.unpause() + dry_run=false (same as SetDryRun(false))
-  st.dry_run = false
-  st.snap.dry_run = false
-  st.queue.unpause()
-  st.expected_cursor = None
+  st.handle_cmd(w, comma_skydive::HostCmd::SetDryRun(false))
+  ht_ok(st.queue.paused, "changing dry run cannot resume")
+  st.handle_cmd(w, comma_skydive::HostCmd::Resume)
+  ht_ok(!st.last_frame_ok && !st.snap.paused_by_user, "resume requires fresh pixels")
   ht_ok(!st.queue.paused, "unpause clears paused flag")
   let push_after = st.queue.push(ht_json("{\"type\":\"computer.click\",\"command_id\":\"c_q2\"}"), st.geom, 130L)
   ht_ok(push_after.length() == 0, "queue accepts new commands after resume")
@@ -217,7 +222,9 @@ fn ht_hex(n : Int) -> String {
 fn ht_reply(kind : Int) -> Bytes {
   let token = "{\"access_token\":\"at_1\",\"token_type\":\"Bearer\"}"
   let n = token.to_bytes().length().to_string()
-  if kind == 0 {
+  if kind == 7 {
+    "HTTP/1.1 503 Busy\r\nrEtRy-AfTeR: 7\r\nContent-Length: 0\r\n\r\n".to_bytes()
+  } else if kind == 0 {
     ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + n + "\r\n\r\n" + token).to_bytes()
   } else if kind == 1 {
     "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"access_".to_bytes()
@@ -296,7 +303,10 @@ fn ht_post(w : World, kind : Int, hold : Bool) -> (Result[(Int, String), String]
   let t0 = sd_mono_us()
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit { ht_serve(w, l, kind, hold, got) })
-    let r = http_post(w, "http://127.0.0.1:" + port.to_string() + "/oauth/token", [("Content-Type", "application/x-www-form-urlencoded")], "a=1")
+    let mut delay = 0L
+    let r = http_post(w, "http://127.0.0.1:" + port.to_string() + "/oauth/token",
+      [("Content-Type", "application/x-www-form-urlencoded")], "a=1", retry=fn(ms : Int64) { delay = ms })
+    if kind == 7 { ht_ok(delay == 7000L, "mixed-case retry header") }
     out.with_lock(fn(a : Array[Result[(Int, String), String]]) -> Unit { a.push(r) })
   })
   let took = sd_mono_us() - t0
@@ -648,7 +658,7 @@ test "host handles fill and platter and clears persistent drawings for new user 
   st.cleanup_buffers()
 }
 
-test "host commits and acknowledges one complete memory mutation, never individual chunks" {
+test "host acknowledges retransmitted chunks without replaying a committed mutation" {
   let st = HostState::new()
   st.capture_dc = true
   let first = ht_json("{\"type\":\"memory.update\",\"chunk\":{\"update_id\":\"u2\",\"count\":2,\"index\":0,\"data\":\"{\\\"upsert_tasks\\\":[\"}}")
@@ -657,12 +667,16 @@ test "host commits and acknowledges one complete memory mutation, never individu
   st.handle_dc_json(second, 2L)
   ht_ok(st.archive.is_empty() && st.dc_log.length() == 0, "wait for missing index")
   st.handle_dc_json(first, 3L)
+  ht_ok(st.snap.activity == "Ready", "first commit")
+  st.snap.activity = "Later"
   st.handle_dc_json(first, 4L)
   st.handle_dc_json(second, 5L)
-  ht_ok(st.archive.revision == 1L && st.snap.activity == "Ready", "apply once in index order")
-  ht_ok(st.dc_log.length() == 1, "single acknowledgement")
-  let ack = ht_json(st.dc_log[0])
-  ht_ok(ack.get_str("type") == Some("memory.updated") && ack.get_str("update_id") == Some("u2") && ack.get_i64("revision") == Some(1L), "committed ID and revision")
+  ht_ok(st.archive.revision == 1L && st.snap.activity == "Later", "apply once in index order")
+  ht_ok(st.dc_log.length() == 3, "acknowledge retries")
+  for line in st.dc_log {
+    let ack = ht_json(line)
+    ht_ok(ack.get_str("type") == Some("memory.updated") && ack.get_str("update_id") == Some("u2") && ack.get_i64("revision") == Some(1L), "committed ID and revision")
+  }
   st.cleanup_buffers()
 }
 
@@ -676,4 +690,1130 @@ test "unknown server warnings remain visible without disconnecting until an expl
   st.handle_dc_json(ht_json("{\"type\":\"error\",\"error\":{\"code\":\"new_code\",\"fatal\":true}}"), 6L)
   ht_ok(!st.running && st.snap.phase == "error" && st.snap.last_error == "new_code", "explicit fatal flag wins")
   st.cleanup_buffers()
+}
+
+test "host refuses movement without an image and only interrupts each command once" {
+  let st = HostState::new()
+  st.capture_dc = true
+  let motion = ht_json("{\"type\":\"computer.move\",\"command_id\":\"m\",\"at\":[1,1]}")
+  st.execute_computer_cmd(motion, 10L)
+  ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("stale_frame"), "missing image")
+  st.dc_log = []
+  let _ = st.queue.push(motion, st.geom, 10L)
+  st.trigger_takeover("m", 12L)
+  ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("interrupted"), "single interruption")
+  st.cleanup_buffers()
+}
+
+test "expired token without refresh requires login" (w : World) {
+  let st = HostState::new()
+  st.handle_cmd(w, comma_skydive::HostCmd::AuthSet("expired", "", "", 1L, "", ""))
+  match st.refresh_token_if_needed(w) {
+    Err(e) => ht_ok(e == "token_expired_relogin_required", "relogin")
+    Ok(_) => panic("accepted expired access token")
+  }
+  st.cleanup_buffers()
+}
+
+test "frame age, geometry, and capture failures invalidate pointer input" {
+  let st = HostState::new()
+  st.last_frame_ok = true
+  st.last_frame_seq = 2L
+  st.last_frame_mono_us = 123456L
+  ht_ok(st.fresh_frame(4123456L) && !st.fresh_frame(4123457L), "four second boundary")
+  st.geom_gen = 1L
+  ht_ok(!st.fresh_frame(123457L), "geometry changed")
+  st.last_frame_geom_gen = 1L
+  st.last_frame_ok = false
+  ht_ok(!st.fresh_frame(123458L), "capture failed")
+  st.cleanup_buffers()
+}
+
+test "session creation has one deadline and a missing mic never starts listening" {
+  let st = HostState::new()
+  st.connected = true
+  st.dc_open_ms = 800L
+  ht_ok(!st.creation_timed_out(15799L) && st.creation_timed_out(15800L), "15s from channel open")
+  st.snap.voice_mode = true
+  st.snap.mic_device = "missing test microphone"
+  let created = ht_json("{\"type\":\"session.created\"}")
+  st.handle_dc_json(created, 900L)
+  ht_ok(!st.snap.mic_on && st.snap.phase != "listening" && !st.creation_timed_out(16000L), "device missing")
+  st.snap.activity = "Working"
+  st.handle_dc_json(created, 1200L)
+  ht_ok(st.snap.activity == "Working" && st.last_activity_ms == 900L, "reject duplicate")
+  st.cleanup_buffers()
+}
+
+test "confirmation requires the current nonempty id" (w : World) {
+  let st = HostState::new()
+  st.capture_dc = true
+  let _ = st.queue.push(ht_json("{\"type\":\"computer.confirm\",\"command_id\":\"ok\"}"), st.geom, 1L)
+  let _ = st.queue.pop(2L)
+  for cid in ["", "other", "ok"] {
+    st.handle_cmd(w, comma_skydive::HostCmd::ConfirmReply(cid, comma_skydive::ConfirmReview::Continued))
+    ht_ok(st.dc_log.length() == (if cid == "ok" { 1 } else { 0 }), "confirm id")
+  }
+  st.cleanup_buffers()
+}
+
+test "signaling retries one unauthorized offer and no other status" {
+  for code in [401, 403, 429] {
+    let calls = [0, 0]
+    let post = fn() -> Result[(Int, String), String] { calls[0] += 1; Ok((code, "")) }
+    let refresh = fn() -> Result[Unit, String] { calls[1] += 1; Ok(()) }
+    let _ = post_with_refresh(post, true, refresh)
+    let retries = if code == 401 { 1 } else { 0 }
+    ht_ok(calls[0] == 1 + retries && calls[1] == retries, "retry once")
+  }
+  ht_ok(signaling_error(403) == "signaling_forbidden_no_skydive_access", "access denied")
+  ht_ok(signaling_error(429) == "signaling_rate_limited", "rate limited")
+}
+
+test "capture metadata reports the sample time and advances its sequence" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  let buf = ptr_alloc(16L)
+  let start = sd_mono_us()
+  for _i in 0..<2 {
+    let rc = sd_os_capture_bgra_meta(buf, 2, 2, st.wall_ptr, st.mono_ptr, st.seq_ptr)
+    ht_ok(rc == 16 && ptr_read_i64(st.wall_ptr, 0L) > 0L, "wall time")
+    let mono = ptr_read_i64(st.mono_ptr, 0L)
+    ht_ok(mono >= start && mono <= sd_mono_us(), "sample monotonic time")
+    let seq = ptr_read_i64(st.seq_ptr, 0L)
+    ht_ok(seq > st.last_frame_seq, "sequence advances")
+    st.last_frame_seq = seq
+  }
+  ptr_free(buf)
+  st.cleanup_buffers()
+}
+
+test "idle microphone requests do not start capture" (w : World) {
+  let st = HostState::new()
+  if sd_platform_code() == 0 {
+    sd_os_mic_close()
+    st.handle_cmd(w, comma_skydive::HostCmd::SetMic(true))
+    ht_ok(!st.snap.mic_on && sd_os_mic_available_samples() == 0, "idle microphone stays off")
+  }
+  st.cleanup_buffers()
+}
+
+extern "C" fn sd_rtc_stub_echo_resets() -> Int
+
+test "microphone retries are bounded, cancellable and keep the selected device" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.mic_wanted = Some(true)
+  st.snap.mic_device = "offline"
+  st.open_mic(100L)
+  ht_ok(!st.retry_mic(349L) && st.retry_mic(350L) && !st.snap.mic_on, "second failure")
+  st.snap.mic_device = "Default Stub Mic"
+  ht_ok(st.retry_mic(850L) && st.snap.mic_on && st.mic_retry_at == 0L, "third attempt")
+  let resets = sd_rtc_stub_echo_resets()
+  st.handle_cmd(w, comma_skydive::HostCmd::SetMicDevice(""))
+  ht_ok(st.snap.mic_on && sd_rtc_stub_echo_resets() == resets + 1, "reset echo on device change")
+  st.handle_cmd(w, comma_skydive::HostCmd::SetMicDevice("offline"))
+  ht_ok(!st.snap.mic_on && st.mic_retry_at > 0L, "no silent fallback")
+  st.handle_cmd(w, comma_skydive::HostCmd::SetMic(false))
+  ht_ok(st.mic_retry_at == 0L && !st.retry_mic(999999L), "mute")
+  st.handle_cmd(w, comma_skydive::HostCmd::SetMic(true))
+  for i in 0..<4 {
+    ht_ok(st.retry_mic(st.mic_retry_at), "scheduled " + i.to_string())
+  }
+  ht_ok(st.mic_retry_at == 0L && !st.snap.mic_on, "stop after four attempts")
+  st.resuming = true
+  st.teardown_runtime()
+  ht_ok(!st.resuming, "terminal teardown")
+  st.cleanup_buffers()
+}
+
+test "microphone recovery preserves confirmation and text session phases" {
+  let st = HostState::new()
+  if sd_platform_code() == 0 {
+    st.running = true
+    for phase in ["confirming", "done", "idle", "connecting", "working"] {
+      st.snap.voice_mode = phase != "working"
+      st.snap.phase = phase
+      st.snap.activity = "Microphone unavailable"
+      st.enable_mic_best_effort()
+      ht_ok(st.snap.mic_on && st.snap.phase == phase && st.snap.activity != "Listening", "preserve " + phase)
+    }
+    st.snap.voice_mode = true
+    st.snap.activity = "Microphone unavailable"
+    st.enable_mic_best_effort()
+    ht_ok(st.snap.phase == "listening" && st.snap.activity == "Listening", "resume voice")
+    sd_os_mic_close()
+  }
+  st.cleanup_buffers()
+}
+
+extern "C" fn sd_os_stub_inject_user_input(mask : Int, now : Int64) -> Unit
+extern "C" fn sd_os_stub_set_frontmost_window(id : Int64) -> Unit
+
+test "physical input interrupts drag, clicks and keys once and resume clears quiet time" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.running = true
+  for mask in [1, 2, 4, 8] {
+    st.last_frame_ok = true
+    st.last_frame_seq = 1L
+    st.last_frame_mono_us = sd_mono_us()
+    let cmd = if mask == 1 {
+      ht_json("{\"type\":\"computer.drag\",\"command_id\":\"d\",\"to\":[150,160]}")
+    } else if mask == 2 {
+      ht_json("{\"type\":\"computer.click\",\"command_id\":\"c\",\"count\":3}")
+    } else {
+      ht_json("{\"type\":\"computer.press\",\"command_id\":\"k\",\"key\":\"a\"}")
+    }
+    st.dc_log = []
+    st.execute_computer_cmd(cmd, 1L)
+    ht_ok(st.action is Some(_) && st.dc_log.length() == 0, "action yielded")
+    st.handle_dc_json(ht_json("{\"type\":\"audio_clear\"}"), 2L)
+    ht_ok(st.action is Some(_), "audio clear preserves action")
+    sd_os_stub_inject_user_input(mask, 100L)
+    st.poll_takeover(101L)
+    st.advance_action(sd_mono_ms() + 1000L)
+    ht_ok(st.snap.paused_by_user && !st.dry_run && st.action is None, "user takes control")
+    ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("interrupted"), "one interruption")
+    st.handle_cmd(w, comma_skydive::HostCmd::Resume)
+    ht_ok(st.quiet_until == 0L && !st.queue.paused && !st.last_frame_ok, "resume fence")
+  }
+  sd_os_stub_set_frontmost_window(1L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.text\",\"command_id\":\"t\",\"text\":\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk你好，再见\"}"), 1L)
+  ht_ok(st.action is Some(_), "text split on scalar boundary")
+  sd_os_stub_set_frontmost_window(2L)
+  st.poll_takeover(1000L)
+  ht_ok(st.action is None && st.snap.paused_by_user, "focus moved during typing")
+  sd_os_stub_set_frontmost_window(0L)
+  st.cleanup_buffers()
+}
+
+test "resume snapshots, history fences, backoff and user stop" (w : World) {
+  let st = HostState::new()
+  st.history_id = "history"
+  let _ = st.archive.receive_update(ht_json("{\"update_id\":\"u\",\"upsert_tasks\":[{\"id\":7}]}"))
+  let boot = comma_skydive::bootstrap_session("", "medium", "macos", st.history_id, "", resume=true, archive=st.archive)
+  let history = boot.get("history").unwrap_or(json::Json::Null)
+  let snapshot = boot.get("state_snapshot").unwrap_or(json::Json::Null)
+  ht_ok(history.get_bool("resume") == Some(true) && history.get("state_revision") is None, "history contract")
+  ht_ok(snapshot.get_i64("revision") == Some(1L) && snapshot.get_i64("next_task_id") == Some(8L) && snapshot.get_str("last_update_id") == Some("u"), "state snapshot")
+  for delay in [1000L, 2000L, 4000L] {
+    ht_ok(st.schedule_resume(100L) && st.reconnect_at == 100L + delay, "scheduled resume")
+  }
+  ht_ok(!st.schedule_resume(100L), "retry limit")
+  st.handle_cmd(w, comma_skydive::HostCmd::Stop)
+  ht_ok(st.reconnect_at == 0L, "stop cancels pending connection")
+  let msg = ht_json("{\"session\":{\"id\":\"s\",\"history\":{\"id\":\"history\"},\"state_revision\":1}}")
+  ht_ok(comma_skydive::check_created(msg, "s", true, "history", 1L) == "", "matched")
+  ht_ok(comma_skydive::check_created(msg, "s", true, "other", 1L) != "", "history mismatch")
+  ht_ok(comma_skydive::check_created(msg, "s", true, "history", 2L) != "", "revision mismatch")
+  ht_ok(comma_skydive::check_created(msg, "other", false, "", 0L) != "", "answer mismatch")
+  ht_ok(comma_skydive::check_created(ht_json("{}"), "", true, "history", 1L) != "", "missing history")
+  st.cleanup_buffers()
+}
+
+test "text byte limit, accepted receipts, reasoning and annotation controls" (w : World) {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.running = true
+  st.session_created_seen = true
+  st.snap.phase = "working"
+  let mut text = "é"
+  for _i in 0..<12 { text = text + text }
+  st.handle_cmd(w, comma_skydive::HostCmd::SendText(text + "x", ""))
+  ht_ok(st.dc_log.length() == 0 && st.snap.last_error.contains("8192"), "too long")
+  st.handle_cmd(w, comma_skydive::HostCmd::SendText(text, ""))
+  ht_ok(st.pending_text.length() == 1, "pending")
+  let sub = ht_json(st.dc_log[0]).get_str("submission_id").unwrap_or("")
+  st.handle_dc_json(ht_json("{\"type\":\"memory.update\",\"submission_ids\":[\"" + sub + "\"]}"), 10L)
+  ht_ok(st.pending_text.length() == 0, "accepted via memory")
+  st.pending_text.set("sub", ("event", "body"))
+  st.handle_dc_json(ht_json("{\"type\":\"input.text.accepted\",\"client_event_id\":\"event\"}"), 11L)
+  ht_ok(st.pending_text.length() == 0, "accepted via event")
+  st.handle_cmd(w, comma_skydive::HostCmd::SetReasoning("high"))
+  st.handle_cmd(w, comma_skydive::HostCmd::SetReasoning("invalid"))
+  ht_ok(st.snap.reasoning == "high", "invalid level cannot change default")
+  st.handle_cmd(w, comma_skydive::HostCmd::ClearAnnotations)
+  ht_ok(st.snap.annotations_count == 0, "cleared")
+  st.last_motion_ms = 2000L
+  st.last_activity_ms = 0L
+  ht_ok(st.video_interval(3499L) == 100L && st.video_interval(3500L) == 2000L, "motion tail")
+  st.cleanup_buffers()
+}
+
+test "HTTP cancellation wins before a blocking read" (w : World) {
+  let conn = HttpConn::Plain(-1)
+  ht_ok(conn.read(w, sd_mono_us() + 15000000L, fn() { true }) is Err(_), "cancelled")
+}
+
+test "Continue consumes the overlay click before the next keyboard command" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.running = true
+  let _ = st.queue.push(ht_json("{\"type\":\"computer.confirm\",\"command_id\":\"ok\"}"), st.geom, 1L)
+  let _ = st.queue.push(ht_json("{\"type\":\"computer.press\",\"key\":\"a\",\"command_id\":\"next\"}"), st.geom, 1L)
+  let _ = st.queue.pop(2L)
+  sd_os_stub_inject_user_input(2, 100L)
+  st.expected_cursor = Some((10, 20))
+  st.handle_cmd(w, comma_skydive::HostCmd::ConfirmReply("ok", comma_skydive::ConfirmReview::Continued))
+  st.poll_takeover(101L)
+  ht_ok(!st.snap.paused_by_user && st.queue.ready(), "click belongs to Continue")
+  if st.queue.pop(102L) is Some(cmd) { st.execute_computer_cmd(cmd, 102L) }
+  st.advance_action(sd_mono_ms() + 100L)
+  ht_ok(st.dc_log.length() == 2 && st.dc_log[1].contains("succeeded"), "command executed")
+  st.cleanup_buffers()
+}
+
+test "resume requires explicit zero revision and the signaling session id" {
+  let missing = ht_json("{\"session\":\"s\",\"history\":\"h\"}")
+  ht_ok(comma_skydive::check_created(missing, "s", true, "h", 0L) != "", "missing zero revision")
+  let anonymous = ht_json("{\"history\":\"h\",\"state_revision\":0}")
+  ht_ok(comma_skydive::check_created(anonymous, "s", true, "h", 0L) != "", "missing session")
+  let nested = ht_json("{\"session\":{\"id\":\"s\",\"history\":{\"id\":\"h\"},\"state_snapshot\":{\"revision\":7}}}")
+  ht_ok(comma_skydive::check_created(nested, "s", true, "h", 7L) == "", "nested snapshot")
+}
+
+test "overlay controls consume their own input without unpausing or changing dry run" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.handle_cmd(w, comma_skydive::HostCmd::Pause)
+  st.handle_cmd(w, comma_skydive::HostCmd::Resume)
+  ht_ok(!st.snap.paused_by_user && st.snap.phase == "idle", "idle controls ignored")
+  st.running = true
+  st.session_created_seen = true
+  st.snap.phase = "done"
+  st.handle_cmd(w, comma_skydive::HostCmd::SendText("follow up", ""))
+  ht_ok(st.running && st.snap.phase == "working" && st.pending_text.length() == 1, "open channel preserves context")
+  st.handle_cmd(w, comma_skydive::HostCmd::SetDryRun(true))
+  st.handle_cmd(w, comma_skydive::HostCmd::Pause)
+  st.handle_cmd(w, comma_skydive::HostCmd::Pause)
+  ht_ok(st.queue.paused && st.snap.paused_by_user && st.snap.activity == "Paused", "manual pause")
+  for cmd in [comma_skydive::HostCmd::SetMic(false), comma_skydive::HostCmd::ClearAnnotations,
+              comma_skydive::HostCmd::SetReasoning("high"), comma_skydive::HostCmd::SendText("still paused", "")] {
+    sd_os_stub_inject_user_input(4, 200L)
+    st.quiet_until = 800L
+    st.expected_cursor = Some((1, 1))
+    st.handle_cmd(w, cmd)
+    ht_ok(st.expected_cursor is None && st.quiet_until == 0L && sd_os_poll_user_input(st.mono_ptr) == 0, "input consumed")
+    ht_ok(st.queue.paused && st.snap.paused_by_user && st.dry_run, "pause preserved")
+  }
+  st.handle_cmd(w, comma_skydive::HostCmd::Resume)
+  st.last_frame_ok = true
+  st.handle_cmd(w, comma_skydive::HostCmd::Resume)
+  ht_ok(st.last_frame_ok && st.dry_run && !st.snap.paused_by_user, "duplicate resume ignored")
+  st.cleanup_buffers()
+}
+
+test "successful resume restores paused activity and replenishes retry budget" {
+  let st = HostState::new()
+  st.history_id = "h"
+  st.resuming = true
+  st.snap.paused_by_user = true
+  st.reconnect_attempts = 3
+  st.handle_dc_json(ht_json("{\"type\":\"session.created\",\"state_revision\":0,\"history\":\"h\"}"), 1L)
+  ht_ok(st.session_created_seen && st.snap.activity == "Paused (user took over)" && st.reconnect_attempts == 0, "fresh budget")
+  ht_ok(st.schedule_resume(2L) && st.reconnect_at == 1002L, "next expiry")
+  ht_ok(transient_status(429) && transient_status(503) && !transient_status(401) && !transient_status(403), "transient signals")
+  st.deferred = ["{\"type\":\"stop\"}"]
+  ht_ok(st.cancel_pending(), "deferred stop cancels signaling")
+  st.cleanup_buffers()
+}
+
+test "CRLF stays together across a text chunk boundary" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  let bytes = ("123456789012345678901234567890123456789012345678901234567890123" + "\r\nend").to_bytes()
+  st.schedule("t", 0L, ActionStep::Type(bytes, 0))
+  st.advance_action(1L)
+  let start = match st.action {
+    Some(a) => match a.step { ActionStep::Type(_, i) => i; _ => -1 }
+    None => -1
+  }
+  ht_ok(start == 63, "second slice starts before CR")
+  st.cleanup_buffers()
+}
+
+test "HTTP cancellation after proxy selection precedes a direct connection" (w : World) {
+  let selected = [false]
+  let result = http_post_with(w, "https://127.0.0.1:1/", [], "", fn(_, _, _) {
+    selected[0] = true
+    None
+  }, should_cancel=fn() { selected[0] })
+  match result {
+    Err(e) => ht_ok(e == "HTTP request cancelled", "cancel before connect")
+    Ok(_) => panic("unexpected connection")
+  }
+}
+
+test "display commands, hot unplug and scale invalidate frame coordinates" (w : World) {
+  ht_ok(comma_skydive::parse_host_cmd("{\"type\":\"list_displays\"}") is Ok(comma_skydive::HostCmd::ListDisplays), "list")
+  ht_ok(comma_skydive::parse_host_cmd("{\"type\":\"set_display\",\"display_id\":2}") is Ok(comma_skydive::HostCmd::SetDisplay(2L)), "select")
+  let st = HostState::new()
+  if sd_os_test_display(1, 100) == 0 {
+    ht_ok(sd_os_set_display(2L) == 0, "secondary")
+    st.refresh_geometry()
+    let gen = st.geom_gen
+    ht_ok(sd_os_set_display(999L) == -1, "unknown monitor")
+    st.refresh_geometry()
+    ht_ok(st.geom_gen == gen && st.snap.active_display_id == 2L, "keep valid selection")
+    ht_ok(st.snap.active_display_id == 2L && st.geom.screen_x == 1920, "origin")
+    st.last_frame_ok = true
+    st.last_frame_seq = 5L
+    st.last_frame_geom_gen = gen
+    st.last_frame_mono_us = sd_mono_us()
+    let event = ht_json(comma_skydive::encode_displays(display_list(), st.snap.active_display_id))
+    ht_ok(event.get_i64("active_display_id").unwrap_or(0L) == 2L, "active display")
+    match event.get("displays") {
+      Some(json::Json::Array(xs)) => ht_ok(xs.length() == 2, "both monitors")
+      _ => panic("missing monitors")
+    }
+    st.capture_dc = true
+    st.schedule("old", 123L, ActionStep::Click(0, 2000, 30, 1, 1, true))
+    let _ = sd_os_test_display(1, 150)
+    st.refresh_geometry()
+    ht_ok(st.geom_gen == gen + 1L && !st.fresh_frame(sd_mono_us()), "dpi")
+    ht_ok(st.action is None && st.dc_log.length() == 1, "cancel pending click")
+    let _ = sd_os_test_display(0, 100)
+    st.refresh_geometry()
+    ht_ok(st.snap.active_display_id == 1L && st.geom.screen_x == 0, "fallback")
+    let _ = sd_os_test_display(1, 100)
+  }
+  st.cleanup_buffers()
+}
+
+test "mute tail, resume deadline and optional ICE configuration" (w : World) {
+  let st = HostState::new()
+  ht_ok(!st.send_silence(), "initially muted")
+  st.snap.mic_on = true
+  ht_ok(!st.send_silence(), "live")
+  st.snap.mic_on = false
+  ht_ok(st.send_silence() && st.send_silence() && !st.send_silence(), "tail")
+  st.history_id = "archive"
+  ht_ok(!st.resume_disconnected(4, 0L) && !st.resume_disconnected(4, 7000L), "no resume before connect")
+  ht_ok(!st.resuming && st.disconnected_since == -1L, "no initial disconnect clock")
+  st.connected = true
+  ht_ok(!st.resume_disconnected(4, 100L) && !st.resume_disconnected(4, 6099L), "grace")
+  ht_ok(!st.resume_disconnected(2, 6100L) && !st.resume_disconnected(4, 6200L), "recovered")
+  ht_ok(st.resume_disconnected(4, 12200L) && st.resuming && st.history_id == "archive", "resume")
+  ht_ok(comma_skydive::ice_servers_json("{\"ice_servers\":[{\"urls\":[\"stun:example.org\"]}]}") != "", "ice")
+  ht_ok(comma_skydive::ice_servers_json("{}") == "", "default")
+  st.cleanup_buffers()
+}
+
+extern "C" fn sd_os_stub_held_keys() -> Int
+extern "C" fn sd_os_stub_typed_chunks() -> Int
+extern "C" fn sd_os_stub_set_permissions(mask : UInt) -> Unit
+extern "C" fn sd_os_stub_set_guardrail(reason : Ptr) -> Unit
+
+extern "C" fn sd_os_test_pane(expected : Ptr) -> Int
+extern "C" fn sd_os_test_focus(display : Int) -> Unit
+
+test "automatic display follows focus unless explicitly pinned" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  let _ = sd_os_set_display(0L)
+  sd_os_test_focus(2)
+  st.refresh_geometry()
+  ht_ok(st.snap.active_display_id == 2L && st.geom.screen_x == 1920, "follow focus")
+  let _ = sd_os_set_display(1L)
+  st.refresh_geometry()
+  ht_ok(st.snap.active_display_id == 1L, "keep pin")
+  sd_os_test_focus(1)
+  let _ = sd_os_set_display(0L)
+  st.cleanup_buffers()
+}
+
+test "dry run passes preflight without Accessibility" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  // Stop at the next startup check without connecting to a signaling server.
+  st.signaling_url = ""
+  sd_os_stub_set_permissions(5U)
+  st.start_session(w, "test", "high", false, true)
+  sd_os_stub_set_permissions(7U)
+  ht_ok(st.snap.last_error == "empty signaling URL" && sd_os_test_pane("".as_cstr()) == 0, "passed permission gate")
+  st.cleanup_buffers()
+}
+
+test "missing permissions open only the required pane" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.signaling_url = ""
+  for dry in [true, false] {
+    sd_os_stub_set_permissions(0U)
+    st.start_session(w, "test", "high", false, dry)
+    sd_os_stub_set_permissions(7U)
+    ht_ok(!st.running && st.snap.phase == "error" && st.snap.last_error.contains("Screen Recording"), "screen preflight")
+    ht_ok(sd_os_test_pane("screen".as_cstr()) == 1, "one screen pane")
+  }
+  sd_os_stub_set_permissions(5U)
+  st.start_session(w, "test", "high", false, false)
+  sd_os_stub_set_permissions(7U)
+  ht_ok(!st.running && st.snap.phase == "error" && st.snap.last_error.contains("Accessibility"), "accessibility preflight")
+  ht_ok(sd_os_test_pane("accessibility".as_cstr()) == 1, "one accessibility pane")
+  st.cleanup_buffers()
+}
+
+test "switching from dry run to live input checks Accessibility and mock stays silent" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.dry_run = true
+  sd_os_stub_set_permissions(5U)
+  st.handle_cmd(w, comma_skydive::HostCmd::SetDryRun(false))
+  ht_ok(!st.running && st.dry_run && sd_os_test_pane("accessibility".as_cstr()) == 1, "blocked live input")
+  st.mock_mode = true
+  ht_ok(st.check_session_permissions(false) && sd_os_test_pane("".as_cstr()) == 0, "mock skips panes")
+  sd_os_stub_set_permissions(7U)
+  st.cleanup_buffers()
+}
+
+extern "C" fn sd_os_stub_trigger_escape_stop() -> Unit
+
+test "unmapped symbols can only be typed as bare presses" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  let before = sd_os_stub_typed_chunks()
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.press\",\"command_id\":\"p\",\"keys\":[\"@\"]}"), 1L)
+  ht_ok(sd_os_stub_typed_chunks() == before + 1 && st.dc_log[0].contains("succeeded"), "unicode")
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.hotkey\",\"command_id\":\"c\",\"keys\":[\"ctrl\",\"@\"]}"), 2L)
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.hold\",\"command_id\":\"h\",\"keys\":[\"^\"]}"), 3L)
+  ht_ok(sd_os_stub_typed_chunks() == before + 1 && sd_os_stub_held_keys() == 0, "no chord or hold fallback")
+  st.cleanup_buffers()
+}
+
+test "double escape releases held keys and stops the session" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.hold\",\"command_id\":\"hold\",\"keys\":[\"shift\"]}"), 1L)
+  ht_ok(st.held && sd_os_stub_held_keys() > 0, "native key held")
+  sd_os_stub_trigger_escape_stop()
+  st.poll_escape_stop()
+  ht_ok(!st.running && st.snap.phase == "idle" && sd_os_stub_held_keys() == 0, "emergency stop")
+  ht_ok(sd_os_take_escape_stop() == 0, "consumed once")
+  st.cleanup_buffers()
+}
+
+test "secure focus stops a pending edge" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.hold\",\"command_id\":\"hold\",\"keys\":[\"shift\"]}"), 1L)
+  ht_ok(st.held && sd_os_stub_held_keys() > 0, "native key held")
+  let before = sd_os_stub_typed_chunks()
+  st.capture_dc = true
+  st.schedule("t", 0L, ActionStep::Type("abc".to_bytes(), 0))
+  sd_os_stub_set_guardrail("secure".as_cstr())
+  st.advance_action(1L)
+  sd_os_stub_set_guardrail("".as_cstr())
+  ht_ok(st.action is None && !st.held && st.snap.last_error == "secure", "secure focus")
+  ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("input_failed"), "report failure")
+  ht_ok(sd_os_stub_held_keys() == 0 && sd_os_stub_typed_chunks() == before, "release without typing")
+  st.schedule("next", 0L, ActionStep::Type("safe".to_bytes(), 0))
+  st.advance_action(2L)
+  ht_ok(sd_os_stub_typed_chunks() == before + 1 && st.dc_log[1].contains("succeeded"), "clear")
+  st.cleanup_buffers()
+}
+
+extern "C" fn sd_os_stub_dismiss(id : Ptr) -> Unit
+test "dismiss one named drawing and refresh snapshot count" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.handle_dc_json(ht_json("{\"type\":\"computer.box\",\"drawing_id\":\"a\"}"), 1L)
+  st.handle_dc_json(ht_json("{\"type\":\"computer.circle\",\"drawing_id\":\"b\"}"), 2L)
+  st.held = true
+  sd_os_stub_inject_user_input(2, 100L)
+  sd_os_stub_dismiss("a".as_cstr())
+  st.poll_dismiss()
+  st.poll_takeover(101L)
+  ht_ok(!st.snap.paused_by_user && st.quiet_until == 0L, "close click belongs to overlay")
+  ht_ok(st.snap.annotations_count == 1 && st.snap.annotations[0].id == "b", "one remains")
+  st.cleanup_buffers()
+}
+
+extern "C" fn sd_os_stub_audio_events() -> Int
+
+test "voice cues bracket the first PCM packet and work without incoming audio" {
+  if sd_platform_code() != 0 { return }
+  for speech in [false, true] {
+    let st = HostState::new()
+    st.connected = true
+    st.snap.voice_mode = true
+    let _ = sd_os_stub_audio_events()
+    let created = ht_json("{\"type\":\"session.created\"}")
+    st.handle_dc_json(created, 1L)
+    ht_ok(sd_os_stub_audio_events() == 1, "startup before PCM")
+    st.handle_dc_json(created, 2L)
+    if speech { let _ = sd_os_audio_play_pcm(st.pcm_rx_buf, 960) }
+    st.teardown_runtime()
+    ht_ok(sd_os_stub_audio_events() == (if speech { 23 } else { 3 }), "one stop cue")
+    st.cleanup_buffers()
+  }
+}
+
+test "ripple coordinates clamp to the selected display" {
+  ht_ok(ripple_coord(-110, -100, 100) == 0.0 && ripple_coord(-50, -100, 100) == 0.5, "left")
+  ht_ok(ripple_coord(120, 10, 100) == 1.0 && ripple_coord(10, 0, 0) == 0.0, "right")
+}
+
+test "failed follow-up does not change phase" (w : World) {
+  let st = HostState::new()
+  st.snap.phase = "done"
+  st.running = true
+  st.session_created_seen = true
+  st.handle_cmd(w, comma_skydive::HostCmd::SendText("continue", ""))
+  ht_ok(st.snap.rev > 0 && st.pending_text.length() == 0 && st.snap.phase == "done" && st.snap.last_error != "", "send failure")
+  st.cleanup_buffers()
+}
+
+test "paused follow-up stays paused through acknowledgement" {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.snap.paused_by_user = true
+  st.snap.activity = "Paused (user took over)"
+  st.append_text("continue", "sub")
+  ht_ok(st.pending_text.length() == 1, "sent")
+  for id in st.pending_text.keys() {
+    st.accept_text(json::Json::obj([("submission_id", json::Json::str(id))]))
+  }
+  ht_ok(st.pending_text.length() == 0 && st.snap.activity == "Paused (user took over)", "paused")
+  st.cleanup_buffers()
+}
+
+test "from-only drag holds until mouse up even after frame expires" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.last_frame_ok = true
+  st.last_frame_seq = 1L
+  st.last_frame_mono_us = sd_mono_us()
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.drag\",\"command_id\":\"d\",\"from\":[10,10]}"), 1L)
+  let held = st.held
+  st.last_frame_ok = false
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.mouse_up\",\"command_id\":\"up\"}"), 2L)
+  let _ = sd_os_release_all()
+  ht_ok(held && !st.held && st.dc_log[1].contains("succeeded"), "release")
+  st.cleanup_buffers()
+}
+
+test "reordered command batches and overflow pause" {
+  let st = HostState::new()
+  st.capture_dc = true
+  let batch = fn(n : Int) {
+    let id = n.to_string()
+    st.handle_dc_json(ht_json("{\"type\":\"computer.commands\",\"batch_seq\":" + id + ",\"commands\":[{\"command_id\":\"c" + id + "\",\"command\":{\"type\":\"computer.sleep\",\"ms\":1}}]}"), 10L)
+  }
+  batch(10)
+  batch(12)
+  batch(11)
+  ht_ok(st.queue.contains_id("c11") && st.queue.contains_id("c12"), "both reordered batches")
+  let mut n = 13
+  st.snap.phase = "confirming"
+  st.snap.confirm_id = "pending"
+  while n < 523 {
+    batch(n)
+    n = n + 1
+  }
+  ht_ok(st.queue.paused, "queue paused")
+  ht_ok(st.snap.phase == "working" && st.snap.confirm_id == "", "overflow clears confirmation")
+  ht_ok(st.snap.paused_by_user && st.snap.activity == "Paused (queue full)", "overflow")
+  st.cleanup_buffers()
+}
+
+test "initial ICE retry retains prompt and servers exactly once" {
+  let st = HostState::new()
+  ht_ok(!st.retry_connect(1L), "no extra offer without ICE")
+  st.resume_ice = "[{}]"
+  st.initial_prompt = "task"
+  ht_ok(st.retry_connect(2L) && !st.resuming && st.reconnect_at == 3L, "fresh offer")
+  ht_ok(!st.retry_connect(4L) && st.initial_prompt == "task" && st.resume_ice != "", "bounded retry")
+  st.cleanup_buffers()
+}
+
+test "refresh rejection expires authorization but a transient error does not" {
+  let st = HostState::new()
+  for status in [401, 400] {
+    st.tokens = comma_skydive::OAuthTokens::{ sub: "", access_token: "old", refresh_token: "expired", email: "", account_id: "", expires_at_ms: 1L }
+    st.auth_status = "signed_in"
+    ht_ok(st.apply_refresh(503, "") is Err(_) && st.tokens.access_token != "", "transient")
+    let body = if status == 400 { "{\"error\":\"invalid_grant\"}" } else { "" }
+    ht_ok(st.apply_refresh(status, body) is Err(_) && st.tokens.refresh_token == "" && st.auth_status == "signed_out" && st.auth_error != "", "expired")
+  }
+  st.cleanup_buffers()
+}
+
+test "video freshness belongs to the written submission only" {
+  let st = HostState::new()
+  st.submit_frame(10L, 10L)
+  st.submit_frame(11L, 20L)
+  ht_ok(!st.observe_written(0L) && !st.fresh_frame(20L), "pending")
+  ht_ok(st.observe_written(4294967297L) && st.last_frame_mono_us == 10L && st.snap.frames_sent == 1L, "first")
+  st.submit_frame(12L, 30L)
+  ht_ok(st.observe_written(12884901890L) && st.last_frame_seq == 12L && st.snap.frames_sent == 2L, "replacement")
+  st.submit_frame(13L, 40L)
+  st.geom_gen = st.geom_gen + 1L
+  ht_ok(st.observe_written(17179869187L) && !st.fresh_frame(50L), "old screen")
+  st.cleanup_buffers()
+}
+
+test "monitor failure pauses even an idle live session" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  sd_os_stub_inject_user_input(16, 1L)
+  st.poll_takeover(2L)
+  ht_ok(st.snap.paused_by_user && st.queue.paused && st.snap.last_error != "", "paused")
+  st.cleanup_buffers()
+}
+
+test "releasing an already released key succeeds without a new input event" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  let _ = sd_os_release_all()
+  sd_os_stub_set_guardrail("secure".as_cstr())
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.release\",\"command_id\":\"r\",\"key\":\"a\"}"), 1L)
+  sd_os_stub_set_guardrail("".as_cstr())
+  ht_ok(st.dc_log.length() == 1 && st.dc_log[0].contains("succeeded"), "already released")
+  st.cleanup_buffers()
+}
+
+test "a bootstrap acknowledgement needs the matching submission" {
+  let st = HostState::new()
+  st.bootstrap_id = "first"
+  st.accept_text(ht_json("{\"submission_id\":\"other\",\"client_event_id\":\"\"}"))
+  ht_ok(st.bootstrap_id == "first", "unrelated")
+  st.accept_text(ht_json("{\"submission_id\":\"first\"}"))
+  ht_ok(st.bootstrap_id == "" && st.snap.activity == "Accepted", "acknowledged")
+  st.cleanup_buffers()
+}
+
+test "a busy video slot preserves both pending and written frames" {
+  let st = HostState::new()
+  st.finish_video_push(0, 10L, 100L)
+  let _ = st.observe_written(4294967297L)
+  st.finish_video_push(0, 11L, 200L)
+  st.finish_video_push(-3, 12L, 300L)
+  ht_ok(st.fresh_frame(301L) && st.last_frame_seq == 10L, "busy preserves freshness")
+  ht_ok(st.observe_written(8589934594L) && st.last_frame_seq == 11L && st.last_frame_mono_us == 200L, "pending frame completes")
+  st.finish_video_push(0, 13L, 400L)
+  st.finish_video_push(-1, 14L, 500L)
+  ht_ok(!st.fresh_frame(501L) && st.frames.length() == 0, "hard failure invalidates")
+  st.cleanup_buffers()
+}
+
+test "missing Accessibility takes precedence over monitor failure" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.dry_run = true
+  let calls : Array[Int] = []
+  let start = fn() {
+    calls.push(1)
+    -1
+  }
+  sd_os_stub_set_permissions(5U)
+  let allowed = st.check_session_permissions(false, start_monitor=start)
+  sd_os_stub_set_permissions(7U)
+  let panes = sd_os_test_pane("accessibility".as_cstr())
+  ht_ok(!allowed && panes == 1 && calls.length() == 0 && st.snap.last_error.contains("Accessibility"), "permission first")
+  st.running = true
+  ht_ok(!st.check_session_permissions(false, start_monitor=start) && calls.length() == 1 && st.dry_run, "monitor still required")
+  st.cleanup_buffers()
+}
+
+test "revocation during a resume offer preserves the sign-in error" {
+  let st = HostState::new()
+  for status in [401, 400] {
+    st.history_id = "history"
+    st.resuming = true
+    st.auth_status = "signed_in"
+    let body = if status == 400 { "{\"error\":\"invalid_grant\"}" } else { "" }
+    match post_with_refresh(fn() { Ok((401, "")) }, true, fn() { st.apply_refresh(status, body) }) {
+      Err(e) => st.signaling_failed(true, e)
+      Ok(_) => panic("expected refresh rejection")
+    }
+    ht_ok(st.reconnect_at == 0L && st.snap.phase == "error" && st.snap.last_error == st.auth_error && st.auth_error != "", "no retry after revocation")
+  }
+  st.auth_status = "signed_in"
+  st.history_id = "fresh"
+  st.resuming = true
+  st.signaling_failed(true, "network unavailable")
+  ht_ok(st.reconnect_attempts == 1 && st.reconnect_at > 0L, "transient failure still retries")
+  st.cleanup_buffers()
+}
+
+test "clearing confirmation restores the active phase without undoing pause" {
+  let st = HostState::new()
+  for voice in [false, true] {
+    st.snap.voice_mode = voice
+    st.snap.phase = "confirming"
+    st.snap.confirm_id = "review"
+    st.snap.paused_by_user = true
+    st.clear_confirm_fields()
+    ht_ok(st.snap.confirm_id == "" && st.snap.paused_by_user && st.snap.phase == (if voice { "listening" } else { "working" }), "no stale confirmation")
+  }
+  st.snap.phase = "done"
+  st.clear_confirm_fields()
+  ht_ok(st.snap.phase == "done", "terminal phase")
+  st.cleanup_buffers()
+}
+
+test "mouse up after takeover is a no-op on a protected desktop" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  let _ = sd_os_release_all()
+  sd_os_stub_set_guardrail("secure".as_cstr())
+  st.execute_computer_cmd(ht_json("{\"type\":\"computer.mouse_up\",\"command_id\":\"up\"}"), 1L)
+  sd_os_stub_set_guardrail("".as_cstr())
+  ht_ok(st.snap.last_error == "" && st.dc_log.length() == 1 && st.dc_log[0].contains("succeeded"), "already up")
+  st.cleanup_buffers()
+}
+
+test "Retry-After bounds, initial retry budget and Stop" (w : World) {
+  match ht_post(w, 7, false).0 {
+    Ok((503, _)) => ()
+    _ => panic("expected transient response")
+  }
+  ht_ok(retry_after_ms("0") == 1000L && retry_after_ms(" 7 ") == 7000L, "delay seconds")
+  ht_ok(retry_after_ms("999999999999999999") == 15000L && retry_after_ms("9s") == 0L, "cap and malformed")
+  for code in [429, 502, 503, 504] {
+    let st = HostState::new()
+    st.history_id = "archive"
+    st.initial_prompt = "task"
+    ht_ok(!st.retry_status(401, false, 100L, 0L), "not transient")
+    ht_ok(st.retry_status(code, false, 100L, 7000L) && st.reconnect_at == 7100L, "first retry")
+    ht_ok(!st.retry_status(code, false, 200L, 7000L), "bounded")
+    st.handle_cmd(w, comma_skydive::HostCmd::Stop)
+    ht_ok(st.reconnect_at == 0L, "cancel before retry")
+    st.cleanup_buffers()
+  }
+  let st = HostState::new()
+  st.history_id = "archive"
+  ht_ok(st.retry_status(503, true, 100L, 8000L) && st.reconnect_at == 8100L, "resume delay")
+  st.cleanup_buffers()
+}
+
+test "network change shortens ICE grace after debounce" {
+  if host_platform_name() == "linux" {
+    let st = HostState::new()
+    st.connected = true
+    st.history_id = "archive"
+    ht_ok(!st.resume_disconnected(4, 100L), "grace")
+    sd_os_stub_network_change()
+    ht_ok(!st.resume_disconnected(4, 200L) && !st.resume_disconnected(4, 699L), "debounce")
+    ht_ok(st.resume_disconnected(4, 700L) && st.reconnect_at == 700L, "fast resume")
+    st.cleanup_buffers()
+  }
+}
+
+test "poll pending idle capture and monitor actual audio write attempts" {
+  let st = HostState::new()
+  st.snap.phase = "working"
+  st.last_video_ms = 100L
+  ht_ok(!st.capture_due(120L, 2000L), "no new request")
+  st.capture_pending = true
+  ht_ok(st.capture_due(120L, 2000L), "poll on next tick")
+  for i in 0..<4 { ht_ok(!st.audio_failed(-2, i.to_int64()), "short failure") }
+  ht_ok(!st.audio_failed(0, 10000L), "successful write clears failures")
+  ht_ok(!st.audio_failed(1, 20000L) && !st.audio_failed(1, 24999L), "negotiation grace")
+  ht_ok(st.audio_failed(1, 25000L), "no write progress")
+  for i in 0..<4 { ht_ok(!st.audio_failed(-2, i.to_int64()), "consecutive errors") }
+  ht_ok(st.audio_failed(-2, 10L), "protect after five failures")
+  st.cleanup_buffers()
+}
+
+test "logout discards resume state" (w : World) {
+  let st = HostState::new()
+  st.resuming = true
+  st.reconnect_at = 500L
+  st.history_id = "history"
+  st.resume_ice = "ice"
+  st.pending_text.set("pending", ("event", "body"))
+  st.handle_cmd(w, comma_skydive::HostCmd::AuthLogout)
+  ht_ok(!st.resuming && st.reconnect_at == 0L && st.history_id == "" && st.resume_ice == "" && st.pending_text.length() == 0, "logout")
+  st.cleanup_buffers()
+}
+
+test "manual mute and follow up survive connection" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.capture_dc = true
+  st.snap.voice_mode = true
+  st.handle_cmd(w, comma_skydive::HostCmd::SetMic(false))
+  st.handle_cmd(w, comma_skydive::HostCmd::SendText("later", ""))
+  st.connected = true
+  st.handle_dc_json(ht_json("{\"type\":\"session.created\"}"), 1L)
+  ht_ok(!st.snap.mic_on && st.mic_wanted == Some(false), "mute")
+  ht_ok(st.pending_text.length() == 1 && st.dc_log[0].contains("later"), "follow up")
+  st.cleanup_buffers()
+}
+
+test "wait preserves physical takeover beyond quiet window" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.running = true
+  st.queue.delay("wait", 5000L, 1L)
+  sd_os_stub_inject_user_input(2, 100L)
+  st.poll_takeover(900L)
+  ht_ok(st.snap.paused_by_user, "waiting")
+  st.cleanup_buffers()
+}
+
+test "cancel running input only once" {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.schedule("a", 100L, ActionStep::Release(["shift"]))
+  st.held = true
+  st.focus_id = 10L
+  let msg = ht_json("{\"type\":\"computer.commands\",\"commands\":[{\"command_id\":\"a\",\"op\":\"cancelled\"}]}")
+  st.handle_dc_json(msg, 1L)
+  st.handle_dc_json(msg, 2L)
+  ht_ok(!st.held && st.focus_id == 0L && st.action is None && st.dc_log.length() == 1, "cancel")
+  st.cleanup_buffers()
+}
+
+test "account refresh preserves the session and switching removes its archive" (w : World) {
+  for account in ["", "team"] {
+    let st = HostState::new()
+    st.running = true
+    st.history_id = "old"
+    st.session_account_id = account
+    st.session_email = "lin@example.com"
+    st.archive.revision = 2L
+    st.handle_cmd(w, comma_skydive::HostCmd::AuthSet("new", "", account, 0L, "lin@example.com", ""))
+    ht_ok(st.running && st.archive.revision == 2L, "refresh")
+    st.handle_cmd(w, comma_skydive::HostCmd::AuthSet("other", "", "other", 0L, "han@example.com", ""))
+    ht_ok(!st.running && st.archive.is_empty() && st.session_account_id == "" && st.history_id == "", "isolate")
+    st.cleanup_buffers()
+  }
+}
+
+test "escape cancels backoff and pending signaling" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.reconnect_at = 500L
+  st.resuming = true
+  sd_os_stub_trigger_escape_stop()
+  st.poll_escape_stop()
+  ht_ok(!st.resuming && st.reconnect_at == 0L, "backoff")
+  sd_os_stub_trigger_escape_stop()
+  ht_ok(st.poll_cancel() && st.cancel_pending(), "offer")
+  st.deferred = ["{\"type\":\"auth_logout\"}"]
+  ht_ok(st.cancel_pending(), "logout")
+  sd_os_stub_trigger_escape_stop()
+  ht_ok(st.poll_cancel() && sd_os_take_escape_stop() != 0, "deferred logout takes priority")
+  st.cleanup_buffers()
+}
+
+test "remote cancellation replaces then clears the active confirmation" {
+  let st = HostState::new()
+  st.capture_dc = true
+  for id in ["one", "two"] {
+    let _ = st.queue.push(ht_json("{\"type\":\"computer.confirm\",\"command_id\":\"" + id + "\"}"), st.geom, 1L)
+  }
+  let _ = st.queue.pop(1L)
+  ht_ok(st.sync_confirm_snapshot(1L) && st.snap.confirm_id == "one", "first")
+  st.handle_dc_json(ht_json("{\"type\":\"computer.commands\",\"commands\":[{\"command_id\":\"one\",\"op\":\"cancelled\"}]}"), 2L)
+  ht_ok(st.snap.confirm_id == "two", "next")
+  st.handle_dc_json(ht_json("{\"type\":\"computer.commands\",\"commands\":[{\"command_id\":\"two\",\"op\":\"cancelled\"}]}"), 3L)
+  ht_ok(st.snap.confirm_id == "" && st.snap.phase != "confirming", "clear")
+  st.cleanup_buffers()
+}
+
+test "frame deadline starts without a buffer and excludes completed and mock tasks" {
+  let st = HostState::new()
+  st.snap.phase = "working"
+  ht_ok(!st.capture_stalled(100L) && !st.capture_stalled(10099L) && st.capture_stalled(10100L), "deadline")
+  st.snap.phase = "done"
+  ht_ok(!st.capture_stalled(10101L) && st.video_stalled == -1L, "done")
+  st.snap.phase = "working"
+  st.mock_mode = true
+  ht_ok(!st.capture_stalled(10102L) && !st.capture_stalled(20102L), "mock")
+  st.cleanup_buffers()
+}
+
+test "refresh learns the account id from the same email and then prefers the id" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.handle_cmd(w, comma_skydive::HostCmd::AuthSet("access", "refresh", "", 0L, "lin@example.com", ""))
+  // Bind the session without a network request.
+  st.signaling_url = "invalid"
+  st.start_session(w, "task", "medium", false, true)
+  st.running = true
+  st.archive.revision = 7L
+  let claims = "{\"email\":\"lin@example.com\",\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"team\"}}"
+  let body = "{\"access_token\":\"e30." + base64::url_encode_no_pad(claims.to_bytes()) + ".sig\"}"
+  ht_ok(st.apply_refresh(200, body) is Ok(_) && st.running && st.session_account_id == "team" && st.archive.revision == 7L, "learn id")
+  st.handle_cmd(w, comma_skydive::HostCmd::AuthSet("access", "", "other", 0L, "lin@example.com", ""))
+  ht_ok(!st.running && st.archive.is_empty(), "same email cannot override different ids")
+  st.cleanup_buffers()
+}
+
+test "refresh with matching subject preserves omitted identity but rejects conflict" (w : World) {
+  let st = HostState::new()
+  st.handle_cmd(w, comma_skydive::HostCmd::AuthSet("access", "refresh", "team", 0L, "lin@example.com", "user"))
+  st.session_account_id = "team"
+  st.session_email = "lin@example.com"
+  st.running = true
+  let jwt = "e30." + base64::url_encode_no_pad("{\"sub\":\"user\"}".to_bytes()) + ".sig"
+  ht_ok(st.apply_refresh(200, "{\"access_token\":\"" + jwt + "\"}") is Ok(_), "matching subject")
+  ht_ok(st.running && st.tokens.account_id == "team" && st.tokens.email == st.session_email, "retained")
+  ht_ok(st.apply_refresh(200, "{\"access_token\":\"" + jwt + "\",\"email\":\"other@example.com\"}") is Err(_), "conflict")
+  ht_ok(!st.running && st.tokens.access_token == "", "signed out")
+  st.cleanup_buffers()
+}
+
+test "revoked refresh discards all pending session data" {
+  for code in [401, 400] {
+    let st = HostState::new()
+    st.history_id = "old"
+    st.archive.revision = 5L
+    st.resuming = true
+    st.reconnect_at = 100L
+    st.resume_ice = "old"
+    st.pending_text.set("pending", ("event", "body"))
+    st.unsent_text = [("id", "waiting")]
+    let body = if code == 400 { "{\"error\":\"invalid_grant\"}" } else { "" }
+    ht_ok(st.apply_refresh(code, body) is Err(_), "reject")
+    ht_ok(st.history_id == "" && st.archive.is_empty() && st.resume_ice == "" && !st.resuming &&
+      st.reconnect_at == 0L && st.pending_text.length() == 0 && st.unsent_text.length() == 0, "discard")
+    st.cleanup_buffers()
+  }
+}
+
+test "a later voice start supersedes a previous manual mute on reconnect" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.history_id = "h"
+  st.handle_cmd(w, comma_skydive::HostCmd::SetMic(false))
+  st.snap.mic_on = true
+  ht_ok(st.schedule_resume(100L), "resume")
+  st.handle_dc_json(ht_json("{\"type\":\"session.created\",\"history\":\"h\",\"state_revision\":0}"), 150L)
+  ht_ok(st.snap.mic_on && st.mic_wanted == Some(true), "restore latest mic")
+  st.stop_session()
+  st.cleanup_buffers()
+}
+
+test "shutdown cancels a pending retry and clears the microphone request" (w : World) {
+  let st = HostState::new()
+  st.reconnect_at = 500L
+  st.mic_wanted = Some(false)
+  st.handle_cmd(w, comma_skydive::HostCmd::Shutdown)
+  ht_ok(st.shutdown && st.reconnect_at == 0L && st.mic_wanted is None, "shutdown")
+  st.cleanup_buffers()
+}
+
+test "follow-up retains the caller submission id through connection" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.running = true
+  st.capture_dc = true
+  match comma_skydive::parse_host_cmd("{\"type\":\"send_text\",\"submission_id\":\"12345678-1234-4234-8234-123456789abc\",\"text\":\"later\"}") {
+    Ok(cmd) => st.handle_cmd(w, cmd)
+    Err(e) => panic(e)
+  }
+  st.connected = true
+  st.handle_dc_json(ht_json("{\"type\":\"session.created\"}"), 1L)
+  ht_ok(st.dc_log[0].contains("12345678-1234-4234-8234-123456789abc"), "submission id")
+  st.cleanup_buffers()
+}
+
+test "follow-up queue overflow and a failed flush retain individual outcomes" (w : World) {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.running = true
+  for i in 0..<33 { st.handle_cmd(w, comma_skydive::HostCmd::SendText("body", i.to_string())) }
+  let last = ht_json(st.text_events[32])
+  ht_ok(st.unsent_text.length() == 32 && last.get_str("status") == Some("failed") &&
+    last.get_str("submission_id") == Some("32") && last.get_str("text") == Some("body"), "overflow")
+  ht_ok(ht_json(st.text_events[0]).get("text") is None, "no queued body")
+  st.unsent_text[0] = ("0", "")
+  st.connected = true
+  st.handle_dc_json(ht_json("{\"type\":\"session.created\"}"), 1L)
+  ht_ok(ht_json(st.text_events[33]).get_str("status") == Some("failed") &&
+    ht_json(st.text_events[34]).get_str("status") == Some("sent") && st.pending_text.length() == 31, "individual outcomes")
+  st.cleanup_buffers()
+}
+
+test "follow-ups reconcile once across a reconnect and never replay" {
+  if sd_platform_code() != 0 { return }
+  let st = HostState::new()
+  st.capture_dc = true
+  st.history_id = "history"
+  st.append_text("one", "a")
+  st.append_text("two", "b")
+  st.append_text("three", "c")
+  ht_ok(st.schedule_resume(1L), "resume")
+  // A successful start consumes the scheduled reconnect before session.created.
+  st.reconnect_at = 0L
+  st.running = true
+  st.resuming = false
+  st.session_created_seen = true
+  st.append_text("four", "d")
+  for _i in 0..<2 {
+    st.handle_dc_json(ht_json("{\"type\":\"input.accepted\",\"submission_ids\":[\"b\",\"b\"]}"), 2L)
+  }
+  st.handle_dc_json(ht_json("{\"type\":\"memory.update\",\"upsert_tasks\":[{\"id\":1,\"submission_id\":\"a\"}]}"), 3L)
+  ht_ok(st.pending_text.length() == 2 && st.text_events.length() == 6, "duplicate and out-of-order receipts")
+  st.handle_dc_json(ht_json("{\"type\":\"memory.update\",\"tasks\":[]}"), 4L)
+  ht_ok(st.pending_text.contains("d") && st.pending_text.length() == 1, "new append survives old snapshot")
+  ht_ok(ht_json(st.text_events[6]).get_str("text") == Some("three"), "missing history entry")
+  st.queue_text("e", "five")
+  st.reconnect_attempts = 3
+  st.finish_disconnected()
+  ht_ok(st.pending_text.length() == 0 && st.unsent_text.length() == 0 && st.dc_log.length() == 4, "no replay")
+  ht_ok(ht_json(st.text_events[8]).get_str("status") == Some("failed") &&
+    ht_json(st.text_events[9]).get_str("status") == Some("unconfirmed"), "different recovery")
+  st.cleanup_buffers()
+}
+
+test "delivery lifecycle: online done is not a disconnect" (w : World) {
+  for paused in [false, true] {
+    let st = HostState::new()
+    st.capture_dc = true
+    st.running = true
+    st.session_created_seen = true
+    st.snap.phase = "done"
+    st.snap.paused_by_user = paused
+    st.handle_cmd(w, comma_skydive::HostCmd::SendText("next", "id"))
+    st.snap.phase = "done"
+    st.emit_snapshot()
+    ht_ok(st.pending_text.contains("id") && st.text_events.length() == 1, "wait for receipt")
+    st.running = false
+    st.emit_snapshot()
+    ht_ok(st.pending_text.length() == 0 && st.text_events.length() == 2, "offline settles")
+    st.cleanup_buffers()
+  }
+}
+
+test "delivery lifecycle: empty submission id falls back to the event" {
+  let st = HostState::new()
+  st.capture_dc = true
+  st.pending_text.set("id", ("e", "body"))
+  st.accept_text(ht_json("{\"submission_id\":\"\",\"client_event_id\":\"e\"}"))
+  ht_ok(st.pending_text.length() == 0 && st.text_events.length() == 1, "event acknowledgement")
+  st.cleanup_buffers()
+}
+
+test "delivery lifecycle: direct success clears an earlier error" (w : World) {
+  for ready in [false, true] {
+    let st = HostState::new()
+    st.capture_dc = true
+    st.running = true
+    st.session_created_seen = ready
+    st.snap.last_error = "old"
+    st.handle_cmd(w, comma_skydive::HostCmd::SendText("next", "id"))
+    ht_ok(st.snap.last_error == "", "stale error")
+    st.cleanup_buffers()
+  }
 }

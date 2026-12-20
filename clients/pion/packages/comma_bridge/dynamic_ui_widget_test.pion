@@ -43,7 +43,7 @@ test "Generated UI: a chart of a version this client shows is its web view's car
 }
 
 test "Generated UI: a version above this client's level, or none, shows its summary; options stay the native card" {
-  for v in ["4", "0"] {
+  for v in ["5", "0"] {
     let r = dw_home(v, DW_CHART)
     debug_assert(dw_widget(r) is None, "no web view at version \{v}")
     debug_assert(said(r.b.model.chat.get(), "**Sales**\n\nSales by month"), "its summary at version \{v}")

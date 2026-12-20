@@ -9,9 +9,7 @@ defmodule SalixAgent.InternalSessionFormat3Legacy do
   require SalixAgent.InternalSession
 
   @doc """
-  Migrates a format-1 session to format 3. A handle in, a handle out; a state
-  map is admitted and exported around the kernel for the one-off tools that
-  still hold data.
+  Migrates a format-1 `InternalSession` handle to format 3 via the Lean kernel.
   """
   @spec normalize(InternalSession.t()) :: {:ok, InternalSession.t()} | {:error, term()}
   def normalize(session) when InternalSession.is_session(session),

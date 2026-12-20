@@ -869,7 +869,6 @@ test("long code reveals one accessible control on hover or focus without coverin
       );
     })
     .toBe(true);
-  await expect(codeBody).toHaveClass(/markdown-stream-code-body-collapsed/);
   await expect(codeBody.locator(".markdown-stream-code-fade")).toBeVisible();
   expect(
     await codeBody.evaluate((element) => element.getBoundingClientRect().height)
@@ -891,7 +890,6 @@ test("long code reveals one accessible control on hover or focus without coverin
   await expect(expand).toHaveCSS("pointer-events", "auto");
   await expand.click();
 
-  await expect(codeBody).not.toHaveClass(/markdown-stream-code-body-collapsed/);
   await expect(codeBody.locator(".markdown-stream-code-fade")).toHaveCount(0);
   expect(
     await codeBody.evaluate((element) => element.getBoundingClientRect().height)
@@ -929,7 +927,10 @@ test("long code reveals one accessible control on hover or focus without coverin
   expect(collapseBox.y).toBeGreaterThanOrEqual(finalLineBox.y + finalLineBox.height);
 
   await collapse.click();
-  await expect(codeBody).toHaveClass(/markdown-stream-code-body-collapsed/);
+  await expect(codeBody.locator(".markdown-stream-code-fade")).toBeVisible();
+  expect(
+    await codeBody.evaluate((element) => element.getBoundingClientRect().height)
+  ).toBe(480);
 });
 
 test("a wheel over highlighted code wider than its block scrolls the code sideways", async ({

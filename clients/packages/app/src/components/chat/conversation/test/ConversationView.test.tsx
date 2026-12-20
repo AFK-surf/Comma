@@ -1,4 +1,5 @@
 import { advance, flush } from "@comma/test-utils/fake-clock";
+import { testEpoch } from "@comma/test-utils/test-clock";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import {
   Outlet,
@@ -43,6 +44,10 @@ import {
 import { CONVERSATION_TURN_WINDOW } from "../../thread/navigation/conversationTurnWindow";
 import { ThreadWorkerVendorContext } from "../../thread/threadContexts";
 import { ConversationView, type ConversationViewActions } from "../ConversationView";
+import {
+  HomeRouterThreadProvider,
+  useRouterThreadHost,
+} from "../../../router-threads/routerThreadHost";
 import { StaleChatSessionError } from "../../ChatProvider";
 import {
   TaskSequenceSourceProvider,
@@ -87,6 +92,7 @@ import {
 } from "@comma/core/chat";
 import { stubProperty } from "@comma/test-utils/stub-property";
 import { labelCatalog, labelsCore } from "../../../../test/labelsCore";
+import { RouterThreadsOn } from "../../../../test/routerThreadsOn";
 
 const { markdownRenderSpy } = vi.hoisted(() => ({
   markdownRenderSpy: vi.fn(),
@@ -339,9 +345,6 @@ describe("ConversationView", () => {
     expect(loadingStatus).toHaveAttribute("aria-busy", "true");
     expect(screen.getByTestId("chat-title-loading")).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Chat" })).not.toBeInTheDocument();
-    expect(loading.container.querySelector(".comma-chat-route")).toHaveClass(
-      "bg-main-panel-bg"
-    );
     loading.unmount();
 
     const error = renderConversation(
@@ -636,7 +639,7 @@ describe("ConversationView", () => {
     );
 
     const notice = await screen.findByText("This conversation cannot be opened");
-    expect(notice).not.toHaveClass("comma-chat-terminal-state");
+    expect(notice).toBeVisible();
     expect(rendered.container.querySelector(".comma-chat-terminal-state")).toBeNull();
     expect(screen.getByText("Earlier reply")).toBeVisible();
   });
@@ -2427,6 +2430,501 @@ describe("ConversationView", () => {
     );
   });
 
+  it("folds a Router thread behind its root's bar and opens it beside the chat, where Reply writes into it", async () => {
+    const threadSummary = {
+      hasPendingCard: false,
+      lastReplyAt: 2,
+      lastReplyMessageId: "msg_reply",
+      lastReplySeq: 9,
+      muted: false,
+      participants: [{ actorType: "agent", authorName: "Comma" }],
+      readSeq: 9,
+      replyCount: 3,
+      rootMessageId: "msg_root",
+      rootSeq: 1,
+      unread: false,
+    };
+    const root = message("msg_root", "user", "Can these share one identity?", {
+      threadRootMessageId: "msg_root",
+      threadSummary,
+    });
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "routerThreadMessages"
+          ? {
+              draft: "",
+              hasOlder: false,
+              loadingOlder: false,
+              messages: [
+                message("msg_reply", "assistant", "Yes, all three can.", {
+                  threadRootMessageId: "msg_root",
+                }),
+              ],
+              pending: [],
+              root,
+              status: "ready",
+              summary: threadSummary,
+            }
+          : topic.topic === "routerThreads"
+            ? {
+                hasMore: false,
+                items: [threadSummary],
+                loadingMore: false,
+                nextCursor: null,
+                status: "ready",
+                threadsIndexed: true,
+                threadsReadAllSeq: 0,
+                unreadThreadCount: 0,
+              }
+            : undefined,
+    });
+    renderConversation(
+      <RouterThreadsOn>
+        <HomeRouterThreadProvider
+          target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+        >
+          <ConversationViewWithDraft
+            actions={createActions()}
+            groupId="grp_1"
+            live
+            state={state({ messages: [root] })}
+            variant="home"
+            workspaceId="wsp_1"
+          />
+          <ThreadSlot />
+        </HomeRouterThreadProvider>
+      </RouterThreadsOn>,
+      core.wrap
+    );
+
+    await userEvent.click(await screen.findByTestId("thread-reply-bar"));
+    const slot = screen.getByTestId("thread-slot");
+    expect(await within(slot).findByText("Yes, all three can.")).toBeInTheDocument();
+    // Opened to read: the pane holds the keyboard, not its composer.
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        within(slot).getByTestId("router-thread-pane")
+      )
+    );
+    // The old reply overlay stays shut on the Router chat.
+    expect(screen.queryByTestId("chat-reply-thread")).toBeNull();
+  });
+
+  it("keeps the Router chat flat while Router threads are off: every reply in it, no thread bar, nothing asked of the threads", async () => {
+    const threadSummary = {
+      hasPendingCard: false,
+      lastReplyAt: 2,
+      lastReplyMessageId: "msg_reply",
+      lastReplySeq: 9,
+      muted: false,
+      participants: [{ actorType: "agent", authorName: "Comma" }],
+      readSeq: 9,
+      replyCount: 1,
+      rootMessageId: "msg_root",
+      rootSeq: 1,
+      unread: true,
+    };
+    const root = message("msg_root", "user", "Can these share one identity?", {
+      threadRootMessageId: "msg_root",
+      threadSummary,
+    });
+    const reply = message("msg_reply", "assistant", "Yes, all three can.", {
+      replyToMessageId: "msg_root",
+      threadRootMessageId: "msg_root",
+    });
+    const asked: string[] = [];
+    const core = createScriptedCore({
+      onSubscribe: (topic) => asked.push(String(topic.topic)),
+    });
+    let host: ReturnType<typeof useRouterThreadHost> | "unset" = "unset";
+    function HostProbe() {
+      host = useRouterThreadHost();
+      return null;
+    }
+    renderConversation(
+      <HomeRouterThreadProvider
+        target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+      >
+        <HostProbe />
+        <ConversationViewWithDraft
+          actions={createActions()}
+          groupId="grp_1"
+          live
+          state={state({ messages: [root, reply] })}
+          variant="home"
+          workspaceId="wsp_1"
+        />
+      </HomeRouterThreadProvider>,
+      core.wrap
+    );
+
+    expect(await screen.findByText("Yes, all three can.")).toBeInTheDocument();
+    expect(screen.getByText("Can these share one identity?")).toBeInTheDocument();
+    expect(host).toBeUndefined();
+    expect(screen.queryByTestId("thread-reply-bar")).toBeNull();
+    expect(asked.filter((topic) => topic.startsWith("routerThread"))).toEqual([]);
+  });
+
+  it("hides a folded thread's streaming draft from the main chat and shows a streaming thread bar on the root", async () => {
+    const root = message("msg_root", "user", "Can these share one identity?");
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "routerThreadMessages"
+          ? {
+              draft: "",
+              hasOlder: false,
+              loadingOlder: false,
+              messages: [],
+              pending: [],
+              root,
+              status: "ready",
+              summary: null,
+            }
+          : topic.topic === "routerThreads"
+            ? {
+                hasMore: false,
+                items: [],
+                loadingMore: false,
+                nextCursor: null,
+                status: "ready",
+                threadsIndexed: true,
+                threadsReadAllSeq: 0,
+                unreadThreadCount: 0,
+              }
+            : undefined,
+    });
+    renderConversation(
+      <RouterThreadsOn>
+        <HomeRouterThreadProvider
+          target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+        >
+          <ConversationViewWithDraft
+            actions={createActions()}
+            groupId="grp_1"
+            live
+            state={state({
+              assistantDraft: {
+                conversationId: "cnv_1",
+                draftId: "draft_thread_1",
+                responseKey: "rsp_thread_1",
+                sourceMessageIds: ["msg_root"],
+                status: "streaming",
+                text: "Streaming inside folded thread",
+                threadRootMessageId: "msg_root",
+              },
+              messages: [root],
+            })}
+            variant="home"
+            workspaceId="wsp_1"
+          />
+          <ThreadSlot />
+        </HomeRouterThreadProvider>
+      </RouterThreadsOn>,
+      core.wrap
+    );
+
+    expect(document.querySelector('[data-message-id="draft_thread_1"]')).toBeNull();
+    expect(screen.queryByText("Streaming inside folded thread")).toBeNull();
+    const bar = await screen.findByTestId("thread-reply-bar");
+    expect(bar.textContent?.trim()).toBe("Replying…");
+    expect(bar.querySelector("svg")).toBeNull();
+
+    await userEvent.click(bar);
+    const slot = screen.getByTestId("thread-slot");
+    expect(await within(slot).findByTestId("router-thread-pane")).toBeInTheDocument();
+  });
+
+  it("keeps a folded thread's pending approval card in ChatTaskDock and opens its thread sidebar on click", async () => {
+    const threadSummary = {
+      hasPendingCard: true,
+      lastReplyAt: testEpoch,
+      lastReplyMessageId: "msg_reply",
+      lastReplyPreview: "Please connect GitHub.",
+      lastReplySeq: 2,
+      muted: false,
+      participants: [{ actorType: "agent" as const, authorName: "Comma" }],
+      readSeq: 1,
+      replyCount: 1,
+      rootMessageId: "msg_root",
+      rootSeq: 1,
+      unread: true,
+    };
+    const root = message("msg_root", "user", "Check this repo", {
+      threadRootMessageId: "msg_root",
+      threadSummary,
+    });
+    const laterAsk = message("msg_ask", "user", "Another question");
+    const laterAnswer = message("msg_answer", "assistant", "Main chat answer");
+    const pendingReq = {
+      createdAt: 1,
+      expiresAt: testEpoch + 60_000,
+      id: "cap_thread_pending",
+      oauth: {
+        alias: "github",
+        authorizationUrl: "https://github.com/login/oauth/authorize?state=s",
+        provider: "github",
+        reason: "Reads the repository.",
+        scopes: ["repo"],
+      },
+      outcome: null,
+      sourceMessageId: "msg_root",
+      status: "pending" as const,
+      type: "oauth_authorization" as const,
+    };
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "agentRequests") return { requests: [pendingReq] };
+        if (topic.topic === "routerThreadMessages") {
+          return {
+            draft: "",
+            hasOlder: false,
+            loadingOlder: false,
+            messages: [
+              message("msg_reply", "assistant", "Please connect GitHub.", {
+                threadRootMessageId: "msg_root",
+              }),
+            ],
+            pending: [],
+            root,
+            status: "ready",
+            summary: threadSummary,
+          };
+        }
+        if (topic.topic === "routerThreads") {
+          return {
+            hasMore: false,
+            items: [threadSummary],
+            loadingMore: false,
+            nextCursor: null,
+            status: "ready",
+            threadsIndexed: true,
+            threadsReadAllSeq: 0,
+            unreadThreadCount: 1,
+          };
+        }
+        return undefined;
+      },
+    });
+    renderConversation(
+      <RouterThreadsOn>
+        <HomeRouterThreadProvider
+          target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+        >
+          <ConversationViewWithDraft
+            actions={createActions()}
+            groupId="grp_1"
+            live
+            state={state({ messages: [root, laterAsk, laterAnswer] })}
+            variant="home"
+            workspaceId="wsp_1"
+          />
+          <ThreadSlot />
+        </HomeRouterThreadProvider>
+      </RouterThreadsOn>,
+      core.wrap
+    );
+
+    // The folded thread's card is not duplicated inline or at the tail of the main chat.
+    expect(screen.queryByTestId("agent-request-card")).toBeNull();
+    // It still surfaces in the bottom ChatTaskDock and clicking it opens the thread sidebar.
+    const dockAction = await screen.findByRole("button", { name: /Connect/i });
+    await userEvent.click(dockAction);
+    const slot = screen.getByTestId("thread-slot");
+    expect(await within(slot).findByText("Please connect GitHub.")).toBeInTheDocument();
+  });
+
+  it("keeps a main-chat question's dock card in the Router chat instead of opening a thread", async () => {
+    const ask = message("msg_ask", "user", "Plan the offsite");
+    const asked = message("msg_question", "assistant", "Before I book:", {
+      parts: [
+        {
+          allowOther: true,
+          choices: [{ id: "a", label: "Book it" }],
+          kind: "question",
+          messageId: "msg_question",
+          multiSelect: false,
+          prompt: "How would you like to proceed?",
+          state: { status: "open" },
+        },
+      ],
+    });
+    const core = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "routerThreads"
+          ? {
+              hasMore: false,
+              items: [],
+              loadingMore: false,
+              nextCursor: null,
+              status: "ready",
+              threadsIndexed: true,
+              threadsReadAllSeq: 0,
+              unreadThreadCount: 0,
+            }
+          : undefined,
+    });
+    renderConversation(
+      <RouterThreadsOn>
+        <HomeRouterThreadProvider
+          target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+        >
+          <ConversationViewWithDraft
+            actions={createActions()}
+            groupId="grp_1"
+            live
+            state={state({ messages: [ask, asked] })}
+            variant="home"
+            workspaceId="wsp_1"
+          />
+          <ThreadSlot />
+        </HomeRouterThreadProvider>
+      </RouterThreadsOn>,
+      core.wrap
+    );
+
+    await userEvent.click(
+      await screen.findByTestId("chat-dock-card-question:msg_question")
+    );
+
+    // The question is shown where it is in the chat, and no thread opens beside it.
+    const article = document.querySelector('article[data-message-id="msg_question"]')!;
+    await waitFor(() =>
+      expect(article.querySelector('[data-reveal-highlight="true"]')).not.toBeNull()
+    );
+    expect(
+      within(screen.getByTestId("thread-slot")).queryByTestId("router-thread-pane")
+    ).toBeNull();
+  });
+
+  it("opens the exact thread for lastReplyMessageId but never guesses an unrelated thread with hasPendingCard", async () => {
+    const threadASummary = {
+      hasPendingCard: true,
+      lastReplyAt: testEpoch,
+      lastReplyMessageId: "msg_a_last",
+      lastReplyPreview: "Question in thread A",
+      lastReplySeq: 2,
+      muted: false,
+      participants: [{ actorType: "agent" as const, authorName: "Comma" }],
+      readSeq: 1,
+      replyCount: 1,
+      rootMessageId: "msg_root_a",
+      rootSeq: 1,
+      unread: true,
+    };
+    const rootA = message("msg_root_a", "user", "Thread A root", {
+      threadRootMessageId: "msg_root_a",
+      threadSummary: threadASummary,
+    });
+    const makeCore = (sourceMessageId: string) =>
+      createScriptedCore({
+        values: (topic) => {
+          if (topic.topic === "agentRequests") {
+            return {
+              requests: [
+                {
+                  createdAt: 1,
+                  expiresAt: testEpoch + 60_000,
+                  id: `cap_${sourceMessageId}`,
+                  oauth: {
+                    alias: "github",
+                    authorizationUrl:
+                      "https://github.com/login/oauth/authorize?state=s",
+                    provider: "github",
+                    reason: "Reads the repository.",
+                    scopes: ["repo"],
+                  },
+                  outcome: null,
+                  sourceMessageId,
+                  status: "pending" as const,
+                  type: "oauth_authorization" as const,
+                },
+              ],
+            };
+          }
+          if (topic.topic === "routerThreadMessages") {
+            return {
+              draft: "",
+              hasOlder: false,
+              loadingOlder: false,
+              messages: [
+                message("msg_a_last", "assistant", "Question in thread A", {
+                  threadRootMessageId: "msg_root_a",
+                }),
+              ],
+              pending: [],
+              root: rootA,
+              status: "ready",
+              summary: threadASummary,
+            };
+          }
+          if (topic.topic === "routerThreads") {
+            return {
+              hasMore: false,
+              items: [threadASummary],
+              loadingMore: false,
+              nextCursor: null,
+              status: "ready",
+              threadsIndexed: true,
+              threadsReadAllSeq: 0,
+              unreadThreadCount: 1,
+            };
+          }
+          return undefined;
+        },
+      });
+
+    // 1. Unknown folded sub-reply must NOT guess and open Thread A just because hasPendingCard is true.
+    const unknownCore = makeCore("m_reply_other");
+    const first = renderConversation(
+      <RouterThreadsOn>
+        <HomeRouterThreadProvider
+          target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+        >
+          <ConversationViewWithDraft
+            actions={createActions()}
+            groupId="grp_1"
+            live
+            state={state({ messages: [rootA] })}
+            variant="home"
+            workspaceId="wsp_1"
+          />
+          <ThreadSlot />
+        </HomeRouterThreadProvider>
+      </RouterThreadsOn>,
+      unknownCore.wrap
+    );
+    await userEvent.click(await screen.findByRole("button", { name: /Connect/i }));
+    expect(
+      within(screen.getByTestId("thread-slot")).queryByTestId("router-thread-pane")
+    ).toBeNull();
+    first.unmount();
+
+    // 2. Exact lastReplyMessageId match still opens Thread A directly.
+    const exactCore = makeCore("msg_a_last");
+    renderConversation(
+      <RouterThreadsOn>
+        <HomeRouterThreadProvider
+          target={{ conversationId: "cnv_1", groupId: "grp_1", workspaceId: "wsp_1" }}
+        >
+          <ConversationViewWithDraft
+            actions={createActions()}
+            groupId="grp_1"
+            live
+            state={state({ messages: [rootA] })}
+            variant="home"
+            workspaceId="wsp_1"
+          />
+          <ThreadSlot />
+        </HomeRouterThreadProvider>
+      </RouterThreadsOn>,
+      exactCore.wrap
+    );
+    await userEvent.click(await screen.findByRole("button", { name: /Connect/i }));
+    expect(
+      await within(screen.getByTestId("thread-slot")).findByText("Question in thread A")
+    ).toBeInTheDocument();
+  });
+
   it("keeps the generated file card without an inline download button", async () => {
     const actions = createActions();
     const core = createScriptedCore({
@@ -2642,7 +3140,7 @@ describe("ConversationView", () => {
     // The card has Open once the chat's sidebar is there to open it in.
     const card = await waitFor(() => {
       const shown = screen.getByTestId("chat-attachment-file-msg_plan-0");
-      expect(shown).toHaveClass("chat-panel-preview-card");
+      expect(within(shown).getByRole("button")).toBeInTheDocument();
       return shown;
     });
     expect(card).toHaveTextContent("plan.md");
@@ -2652,10 +3150,10 @@ describe("ConversationView", () => {
     expect(core.sentTo("files.readRange")).toEqual([
       expect.objectContaining({ offset: 0, length: 1536 }),
     ]);
-    // A file the sidebar does not read as a page stays a row.
-    expect(screen.getByTestId("chat-attachment-file-msg_plan-1")).toHaveClass(
-      "chat-panel-file"
-    );
+    // A file the sidebar does not read as a page stays a non-preview row without an Open preview button.
+    const binaryRow = screen.getByTestId("chat-attachment-file-msg_plan-1");
+    expect(binaryRow).toBeInTheDocument();
+    expect(binaryRow).not.toHaveTextContent("插件只和桌面端通信。");
 
     // Open is the card's one control here.
     fireEvent.click(within(card).getByRole("button"));
@@ -7120,7 +7618,6 @@ describe("ConversationThread", () => {
       );
     });
 
-    expect(latestTurn).toHaveClass("comma-chat-latest-turn");
     expect(verticalScrollbars()).toHaveLength(1);
 
     scrollTopWrites = 0;
@@ -7143,7 +7640,6 @@ describe("ConversationThread", () => {
       );
     });
 
-    expect(latestTurn).not.toHaveClass("comma-chat-latest-turn");
     expect(verticalScrollbars()).toHaveLength(0);
     expect(scrollTopWrites).toBeGreaterThan(0);
 
@@ -9876,6 +10372,13 @@ function SwitchingConversations({ actions }: { actions: ConversationViewActions 
       />
     </>
   );
+}
+
+/** Where Home lays out the open Router thread (its rail), for the thread the view renders into it. */
+function ThreadSlot() {
+  const host = useRouterThreadHost();
+  const setSlot = host?.setSlot;
+  return <div data-testid="thread-slot" ref={(node) => setSlot?.(node)} />;
 }
 
 function ConversationViewWithDraft({

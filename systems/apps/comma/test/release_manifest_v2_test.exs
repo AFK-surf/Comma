@@ -14,7 +14,8 @@ defmodule Comma.ReleaseManifestV2Test do
     assert Enum.sort(Enum.map(manifest["steps"], & &1["id"])) ==
              Enum.sort(Enum.map(Manifest.source_inventory(), & &1["id"]))
 
-    assert Manifest.manifest_digest() == Manifest.manifest_digest()
+    assert Regex.match?(~r/^sha256:[0-9a-f]{64}$/, Manifest.manifest_digest())
+    assert Manifest.manifest_digest() == Manifest.manifest_digest(manifest)
   end
 
   test "shared Postgres source versions add no collision beyond the audited legacy ledger" do
@@ -216,6 +217,21 @@ defmodule Comma.ReleaseManifestV2Test do
     assert Enum.all?(manifest["steps"], &(&1["safety"]["rollbackStrategy"] == "none"))
   end
 
+  test "expand steps require the none rollback strategy" do
+    manifest = Manifest.manifest()
+    inventory = Manifest.source_inventory()
+    index = Enum.find_index(manifest["steps"], &(&1["phase"] == "expand"))
+    step_id = get_in(manifest, ["steps", Access.at(index), "id"])
+    path = ["steps", Access.at(index), "safety", "rollbackStrategy"]
+
+    for strategy <- ["compensating", "reversible_manual"] do
+      assert {:error, {^step_id, :break_glass_rollback_requires_non_expand_phase}} =
+               manifest |> put_in(path, strategy) |> Manifest.validate(inventory)
+    end
+
+    assert :ok = manifest |> put_in(path, "none") |> Manifest.validate(inventory)
+  end
+
   test "non-transactional Ecto and ClickHouse steps require idempotent repair contracts" do
     manifest = Manifest.manifest()
 
@@ -321,65 +337,18 @@ defmodule Comma.ReleaseManifestV2Test do
              Manifest.validate(reordered)
   end
 
-  test "partial apply, repair, postcondition, and forward-fix decisions are deterministic" do
-    step =
-      Enum.find(
-        Manifest.manifest()["steps"],
-        &(&1["id"] == "analytics-20260623000003")
-      )
-
-    postcondition_results = Map.new(step["postconditions"], &{&1, true})
-
-    assert {:ok, :complete} = Manifest.diagnose(step["id"], true, postcondition_results)
-
-    assert {:error, :ledger_postcondition_drift} =
-             Manifest.diagnose(
-               step["id"],
-               true,
-               Map.new(step["postconditions"], &{&1, false})
-             )
-
-    [first | _] = step["postconditions"]
-    partial = Map.new(step["postconditions"], &{&1, &1 == first})
-
-    assert {:ok, {:repair_partial_apply, repair}} =
-             Manifest.diagnose(step["id"], false, partial)
-
-    assert repair == step["repair"]
-
-    assert {:ok, {:retry_exact_version, ^repair}} =
-             Manifest.diagnose(
-               step["id"],
-               false,
-               Map.new(step["postconditions"], &{&1, false})
-             )
-
-    assert {:error, :automatic_down_forbidden} = Manifest.rollback_contract(step["id"])
-
-    assert {:error, :postcondition_set_drift} =
-             Manifest.diagnose(
-               step["id"],
-               false,
-               Map.put(postcondition_results, "unknown", true)
-             )
-  end
-
-  test "a new step's timeout fits the release Job step budget" do
+  test "every step's timeout fits the release Job step budget" do
     manifest = Manifest.manifest()
-    guarded = Manifest.guarded_since_version()
-    over = put_in(manifest, ["steps", Access.at(0), "version"], guarded)
 
     assert {:error, {"comma-20260722000001", :timeout_exceeds_release_job_step_budget}} =
-             over
+             manifest
              |> put_in(["steps", Access.at(0), "execution", "timeoutSeconds"], 1_801)
              |> Manifest.validate(Manifest.source_inventory())
 
-    refute match?(
-             {:error, {_id, :timeout_exceeds_release_job_step_budget}},
-             over
+    assert :ok =
+             manifest
              |> put_in(["steps", Access.at(0), "execution", "timeoutSeconds"], 1_800)
              |> Manifest.validate(Manifest.source_inventory())
-           )
   end
 
   describe "migration index rules" do

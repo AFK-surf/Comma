@@ -162,7 +162,7 @@ export class Admin {
   }
 
   private async answer(r: Request): Promise<Answer> {
-    // A viewer reads: no message sent, nothing changed (previews included).
+    // A viewer reads this station's own surfaces: no message sent, nothing changed.
     if (readOnly(r.viewer) && !readOnlyMay(r)) return error(403, "read-only members cannot change this station");
     // A desktop computer's device-mesh request is scoped to one Workspace instance (`r.host`): threads, sessions and
     // jobs not owned by `r.host` (including unscoped machine-local ones) are invisible here.
@@ -187,10 +187,15 @@ export class Admin {
         if (job === null || this.deps.store.sessionHostOf(job.sessionKey) !== r.host) return error(404, `no job ${id}`);
       }
     }
-    // A web service on this machine, through its preview's path: any method, its answer as it comes.
+    // A web service on this machine, through its preview's path: any method, its answer as it comes. It is not
+    // one of the station's read surfaces: a read-only member reaches none of this machine's services (a GET can
+    // change what it reaches — a dev server, a database console — and the ports were never registered), and a
+    // preview serves only unprivileged ports, the ones its services fork.
     const preview = previewTarget(r.path);
     if (preview !== null) {
+      if (readOnly(r.viewer)) return error(403, "read-only members cannot reach this machine's services");
       const [port, target] = preview;
+      if (port < 1024) return error(403, `previews serve unprivileged ports, not ${port}`);
       const headers = Object.entries(r.headers).map(([k, v]): [string, string] => [k.toLowerCase(), v]);
       const answer = await proxyPreview(r.method, headers, r.body.length > 0 ? r.body : null, port, target + (r.search ?? ""), r.lang);
       const joined: Record<string, string> = {};

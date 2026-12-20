@@ -520,5 +520,529 @@ defmodule SalixAgent.LarkSuiteOAuthAndHttpIsolationTest do
       assert response["status"] == 200
       assert response["body"]["auth"] == "Bearer tok-secret-#{provider}"
     end
+
+    test "#{provider}: OAuthCredentials.resolve_for_call/3 enforces require_directory_email_match fail-closed on #{provider}-member",
+         %{ctx: ctx, group_id: group_id} do
+      provider = @provider
+      owner = SalixAgent.Principal.encode!({:comma_user, "usr_lin"})
+
+      # Simulate an unavailable org policy via a team workspace missing org_id:
+      # resolve_for_call/3 (used by web.http_request) must refuse unverified member tokens.
+      defmodule :"Elixir.SalixAgent.LarkSuiteOAuthAndHttpIsolationTest.UnavailableTeamWs_#{provider}" do
+        def get_by_group(gid) do
+          if gid == :persistent_term.get({__MODULE__, :gid}),
+            do: {:ok, %{"kind" => "team"}},
+            else: {:error, :not_found}
+        end
+      end
+
+      ws_mod =
+        :"Elixir.SalixAgent.LarkSuiteOAuthAndHttpIsolationTest.UnavailableTeamWs_#{provider}"
+
+      :persistent_term.put({ws_mod, :gid}, group_id)
+      SystemsRuntime.put_env(:salix_agent, :workspaces_mod, ws_mod)
+
+      on_exit(fn -> :persistent_term.erase({ws_mod, :gid}) end)
+
+      unverified_conn = "conn-unverified-#{provider}"
+
+      :ok =
+        SalixStore.OAuth.put(unverified_conn, %{
+          "connection_id" => unverified_conn,
+          "provider" => provider,
+          "access_token" => "tok-unverified-#{provider}",
+          "owner" => owner,
+          "verification_method" => "browser_oauth",
+          "status" => "active"
+        })
+
+      FakeStore.put_state(
+        Map.put(FakeStore.get_state(), :bindings, [
+          %{
+            "provider" => provider,
+            "alias" => "#{provider}-member",
+            "connection_id" => unverified_conn,
+            "owner" => owner,
+            "enabled" => true,
+            "status" => "active"
+          }
+        ])
+      )
+
+      entries = [
+        %{
+          "env_var" => "TOKEN",
+          "provider" => provider,
+          "alias" => "#{provider}-member",
+          "value" => "access_token"
+        }
+      ]
+
+      assert {:error, msg} =
+               SalixAgent.OAuthCredentials.resolve_for_call(ctx, ctx.agent_id, entries)
+
+      assert msg =~ "directory-email-verified"
+    end
+  end
+
+  defmodule PersonalWorkspaceStub do
+    def get_by_group(gid) do
+      if gid == :persistent_term.get({__MODULE__, :gid}, nil),
+        do: {:ok, %{"kind" => "standard", "status" => "active"}},
+        else: {:error, :not_found}
+    end
+
+    def sole_owner_user_id(gid) do
+      if gid == :persistent_term.get({__MODULE__, :gid}, nil),
+        do: {:ok, "usr_lin"},
+        else: {:error, :not_found}
+    end
+  end
+
+  test "personal WS skips egress proxy and IM write blocks", %{ctx: ctx, group_id: group_id} do
+    owner = SalixAgent.Principal.encode!({:comma_user, "usr_lin"})
+    :persistent_term.put({PersonalWorkspaceStub, :gid}, group_id)
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, PersonalWorkspaceStub)
+    on_exit(fn -> :persistent_term.erase({PersonalWorkspaceStub, :gid}) end)
+
+    plug = fn conn, _opts ->
+      auth_header = Plug.Conn.get_req_header(conn, "authorization") |> List.first()
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(200, Jason.encode!(%{"ok" => true, "auth" => auth_header}))
+    end
+
+    server =
+      start_supervised!({Bandit, plug: plug, ip: {127, 0, 0, 1}, port: 0},
+        id: :bandit_personal_im_writes
+      )
+
+    {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+    SystemsRuntime.put_env(:salix_agent, :http_request_allow_private_hosts, true)
+
+    for {provider, alias_name, scopes, raw_token, official_host, write_path} <- [
+          {"feishu", "feishu-member", ["im:message", "im:message.send_as_user"], "u-pers-feishu",
+           "open.feishu.cn", "/open-apis/im/v1/messages"},
+          {"lark", "lark-member", ["im:message", "im:message.send_as_user"], "u-pers-lark",
+           "open.larksuite.com", "/open-apis/im/v1/messages"},
+          {"slack", "slack", ["channels:read", "chat:write"], "xoxp-pers-slack", "slack.com",
+           "/api/chat.postMessage"}
+        ] do
+      conn_id = "conn-pers-#{provider}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      :ok =
+        SalixStore.OAuth.put(conn_id, %{
+          "connection_id" => conn_id,
+          "provider" => provider,
+          "owner" => owner,
+          "access_token" => raw_token,
+          "slack_user_token" => raw_token,
+          "scopes" => scopes,
+          "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+          "status" => "active"
+        })
+
+      FakeStore.put_state(
+        Map.put(FakeStore.get_state(), :bindings, [
+          %{
+            "binding_id" => "ob-pers-#{provider}",
+            "provider" => provider,
+            "alias" => alias_name,
+            "connection_id" => conn_id,
+            "owner" => owner,
+            "enabled" => true,
+            "status" => "active"
+          }
+        ])
+      )
+
+      entries = [
+        %{
+          "env_var" => "TOKEN",
+          "provider" => provider,
+          "alias" => alias_name,
+          "value" => "access_token"
+        }
+      ]
+
+      # Raw token returned with NO cpx1. proxy token or *_API_BASE_URL injection.
+      assert {:ok, resolved, [^raw_token]} =
+               SalixAgent.OAuthCredentials.resolve_for_command(ctx, ctx.agent_id, entries)
+
+      assert resolved["TOKEN"] == raw_token
+      refute Map.has_key?(resolved, "#{String.upcase(provider)}_API_BASE_URL")
+
+      # Rogue host, plain HTTP, and via_tailnet remain strictly rejected.
+      assert_raise RuntimeError, ~r/cannot be sent to host evil\.example\.com/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "https://evil.example.com#{write_path}",
+            "credential_env" => entries
+          },
+          ctx
+        )
+      end
+
+      assert_raise RuntimeError, ~r/requires https/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "http://#{official_host}#{write_path}",
+            "credential_env" => entries
+          },
+          ctx
+        )
+      end
+
+      assert_raise RuntimeError, ~r/cannot be sent over via_tailnet or tailcat/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "https://#{official_host}#{write_path}",
+            "via_tailnet" => true,
+            "credential_env" => entries
+          },
+          ctx
+        )
+      end
+
+      # With explicit local override, IM write POST succeeds with the raw token.
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
+        provider => %{"api_url" => "http://127.0.0.1:#{port}#{write_path}"}
+      })
+
+      response =
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "http://127.0.0.1:#{port}#{write_path}",
+            "headers" => %{"authorization" => "Bearer ${TOKEN}"},
+            "credential_env" => entries
+          },
+          ctx
+        )
+        |> Jason.decode!()
+
+      assert response["status"] == 200
+      assert response["body"]["auth"] == "Bearer #{raw_token}"
+    end
+  end
+
+  defmodule TeamSoleOwnerWorkspaceStub do
+    def get_by_group(gid) do
+      if gid == :persistent_term.get({__MODULE__, :gid}, nil),
+        do: {:ok, %{"kind" => "team", "status" => "active"}},
+        else: {:error, :not_found}
+    end
+
+    def sole_owner_user_id(gid) do
+      if gid == :persistent_term.get({__MODULE__, :gid}, nil),
+        do: {:ok, "usr_lin"},
+        else: {:error, :not_found}
+    end
+  end
+
+  defmodule VerifiedOwnerPortStub do
+    def personal_provider_user_owner?(_group_id, connect_id, subject_id, owner_user_id) do
+      owner_user_id == "usr_lin" and
+        {connect_id, subject_id} in [{"imc_wx", "wx_owner"}, {"imc_tg", "tg_owner"}]
+    end
+  end
+
+  defmodule TaskOAuthRequesterWithContextStub do
+    def oauth_requester(%{task_requester: person}) when is_binary(person), do: {:ok, person}
+    def oauth_requester(_), do: {:error, :requester_required}
+
+    def oauth_requester_context(%{task_requester: person, task_source_refs: refs})
+        when is_binary(person) and is_map(refs),
+        do: {:ok, person, refs}
+
+    def oauth_requester_context(_), do: {:error, :requester_required}
+  end
+
+  defmodule TaskOAuthRequesterLegacyStub do
+    def oauth_requester(%{task_requester: person}) when is_binary(person), do: {:ok, person}
+    def oauth_requester(_), do: {:error, :requester_required}
+  end
+
+  test "personal WS resolves owner OAuth from external IM", %{ctx: ctx, group_id: group_id} do
+    owner = SalixAgent.Principal.encode!({:comma_user, "usr_lin"})
+    :persistent_term.put({PersonalWorkspaceStub, :gid}, group_id)
+    :persistent_term.put({TeamSoleOwnerWorkspaceStub, :gid}, group_id)
+    prev_port = SystemsRuntime.get_env(:salix_agent, :personal_im_send_mod)
+    prev_req = SystemsRuntime.get_env(:salix_agent, :task_oauth_requester_mod)
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, PersonalWorkspaceStub)
+    SystemsRuntime.put_env(:salix_agent, :personal_im_send_mod, VerifiedOwnerPortStub)
+
+    on_exit(fn ->
+      :persistent_term.erase({PersonalWorkspaceStub, :gid})
+      :persistent_term.erase({TeamSoleOwnerWorkspaceStub, :gid})
+
+      if prev_port,
+        do: SystemsRuntime.put_env(:salix_agent, :personal_im_send_mod, prev_port),
+        else: SystemsRuntime.delete_env(:salix_agent, :personal_im_send_mod)
+
+      if prev_req,
+        do: SystemsRuntime.put_env(:salix_agent, :task_oauth_requester_mod, prev_req),
+        else: SystemsRuntime.delete_env(:salix_agent, :task_oauth_requester_mod)
+    end)
+
+    wechat_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person,
+         %{
+           "provider" => "wechat",
+           "source_actor_type" => "provider_user",
+           "provider_context" => %{"wechat_id" => "wx_owner"},
+           "principal_ref" => %{"connect_id" => "imc_wx", "subject_id" => "wx_owner"}
+         }, nil}
+      )
+
+    nil_ctx = Map.put(ctx, :acting, :none)
+
+    group_chat_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person,
+         %{
+           "provider" => "telegram",
+           "source_actor_type" => "provider_user",
+           "provider_context" => %{"chat_type" => "group"},
+           "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "tg_stranger"}
+         }, nil}
+      )
+
+    stranger_dm_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person,
+         %{
+           "provider" => "telegram",
+           "source_actor_type" => "provider_user",
+           "provider_context" => %{"chat_type" => "private"},
+           "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "tg_stranger"}
+         }, nil}
+      )
+
+    owner_tg_no_chat_type_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person,
+         %{
+           "provider" => "telegram",
+           "source_actor_type" => "provider_user",
+           "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "tg_owner"}
+         }, nil}
+      )
+
+    stranger_ctx =
+      Map.put(
+        ctx,
+        :acting,
+        {:person,
+         %{
+           "provider" => "internal",
+           "principal_ref" => %{"kind" => "comma_user", "subject_id" => "usr_stranger"}
+         }, nil}
+      )
+
+    for provider <- ~w(feishu lark) do
+      alias_name = "#{provider}-member"
+      token = "u-wx-#{provider}"
+      conn_id = "conn-wx-#{provider}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      :ok =
+        SalixStore.OAuth.put(conn_id, %{
+          "connection_id" => conn_id,
+          "provider" => provider,
+          "owner" => owner,
+          "access_token" => token,
+          "scopes" => ["im:message", "im:message.send_as_user"],
+          "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+          "status" => "active"
+        })
+
+      FakeStore.put_state(
+        Map.put(FakeStore.get_state(), :bindings, [
+          %{
+            "binding_id" => "ob-wx-#{provider}",
+            "provider" => provider,
+            "alias" => alias_name,
+            "connection_id" => conn_id,
+            "owner" => owner,
+            "enabled" => true,
+            "status" => "active"
+          }
+        ])
+      )
+
+      entries = [
+        %{
+          "env_var" => "TOKEN",
+          "provider" => provider,
+          "alias" => alias_name,
+          "value" => "access_token"
+        }
+      ]
+
+      # Personal sole-owner Workspace allows provider_user turns.
+      SystemsRuntime.put_env(:salix_agent, :workspaces_mod, PersonalWorkspaceStub)
+
+      listed = OAuth.list_oauth_credentials(%{}, wechat_ctx) |> Jason.decode!()
+      assert Enum.any?(listed["credentials"], &(&1["alias"] == alias_name and &1["usable"]))
+
+      assert {:ok, %{"TOKEN" => ^token}, [^token]} =
+               SalixAgent.OAuthCredentials.resolve_for_command(
+                 wechat_ctx,
+                 wechat_ctx.agent_id,
+                 entries
+               )
+
+      # nil, group-chat, stranger DM, missing chat_type, and foreign comma_user stay rejected.
+      for denied_ctx <- [
+            nil_ctx,
+            group_chat_ctx,
+            stranger_dm_ctx,
+            owner_tg_no_chat_type_ctx,
+            stranger_ctx
+          ] do
+        denied_list = OAuth.list_oauth_credentials(%{}, denied_ctx) |> Jason.decode!()
+
+        assert Enum.any?(
+                 denied_list["credentials"],
+                 &(&1["alias"] == alias_name and not &1["usable"])
+               )
+
+        assert {:error, msg} =
+                 SalixAgent.OAuthCredentials.resolve_for_command(
+                   denied_ctx,
+                   denied_ctx.agent_id,
+                   entries
+                 )
+
+        assert msg =~ "belongs to another person"
+      end
+
+      {:person, group_chat_origin, nil} = group_chat_ctx.acting
+
+      refute SalixAgent.OAuthCredentials.usable_by?(
+               %{"owner" => owner},
+               "provider_user|imc_tg|tg_stranger",
+               group_id,
+               acting_origin: group_chat_origin
+             )
+
+      refute SalixAgent.OAuthCredentials.usable_by?(
+               %{"owner" => owner},
+               "provider_user|imc_wx|wx_owner",
+               group_id,
+               acting_origin: nil
+             )
+
+      # Worker task_oauth_requester_mod with oauth_requester_context/1 vs legacy oauth_requester/1.
+      SystemsRuntime.put_env(
+        :salix_agent,
+        :task_oauth_requester_mod,
+        TaskOAuthRequesterWithContextStub
+      )
+
+      worker_base = Map.merge(ctx, %{acting: :none, role: "worker"})
+
+      worker_wx_ok =
+        Map.merge(worker_base, %{
+          task_requester: "provider_user|imc_wx|wx_owner",
+          task_source_refs: %{
+            "origin_chat" => %{"provider" => "wechat", "scope_id" => "wx_owner"}
+          }
+        })
+
+      worker_tg_ok =
+        Map.merge(worker_base, %{
+          task_requester: "provider_user|imc_tg|tg_owner",
+          task_source_refs: %{
+            "origin_chat" => %{"provider" => "telegram", "chat_type" => "private"}
+          }
+        })
+
+      worker_group_denied =
+        Map.merge(worker_base, %{
+          task_requester: "provider_user|imc_tg|tg_owner",
+          task_source_refs: %{
+            "origin_chat" => %{"provider" => "telegram", "chat_type" => "group"}
+          }
+        })
+
+      worker_missing_origin_denied =
+        Map.merge(worker_base, %{
+          task_requester: "provider_user|imc_wx|wx_owner",
+          task_source_refs: %{}
+        })
+
+      assert {:ok, %{"TOKEN" => ^token}, [^token]} =
+               SalixAgent.OAuthCredentials.resolve_for_command(
+                 worker_wx_ok,
+                 worker_wx_ok.agent_id,
+                 entries
+               )
+
+      assert {:ok, %{"TOKEN" => ^token}, [^token]} =
+               SalixAgent.OAuthCredentials.resolve_for_command(
+                 worker_tg_ok,
+                 worker_tg_ok.agent_id,
+                 entries
+               )
+
+      for bad_worker <- [worker_group_denied, worker_missing_origin_denied] do
+        assert {:error, msg} =
+                 SalixAgent.OAuthCredentials.resolve_for_command(
+                   bad_worker,
+                   bad_worker.agent_id,
+                   entries
+                 )
+
+        assert msg =~ "belongs to another person"
+      end
+
+      SystemsRuntime.put_env(
+        :salix_agent,
+        :task_oauth_requester_mod,
+        TaskOAuthRequesterLegacyStub
+      )
+
+      assert {:error, msg} =
+               SalixAgent.OAuthCredentials.resolve_for_command(
+                 worker_wx_ok,
+                 worker_wx_ok.agent_id,
+                 entries
+               )
+
+      assert msg =~ "belongs to another person"
+
+      # Team Workspaces remain closed to external provider_user turns.
+      SystemsRuntime.put_env(:salix_agent, :workspaces_mod, TeamSoleOwnerWorkspaceStub)
+
+      team_list = OAuth.list_oauth_credentials(%{}, wechat_ctx) |> Jason.decode!()
+
+      assert Enum.any?(
+               team_list["credentials"],
+               &(&1["alias"] == alias_name and not &1["usable"])
+             )
+
+      assert {:error, msg} =
+               SalixAgent.OAuthCredentials.resolve_for_command(
+                 wechat_ctx,
+                 wechat_ctx.agent_id,
+                 entries
+               )
+
+      assert msg =~ "belongs to another person"
+    end
   end
 end

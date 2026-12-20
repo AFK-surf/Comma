@@ -144,6 +144,6 @@ KUBECONFIG="${kubeconfig}" \
   COMMA_RELEASE_E2E_RESTART_CONTAINER="${container}" \
   COMMA_RELEASE_E2E_KUBECONFIG="${kubeconfig}" \
   COMMA_HELM_BIN="${helm_bin}" \
-  GOCACHE="/tmp/comma-release-go-cache" \
+  GOCACHE="${GOCACHE:-/tmp/comma-release-go-cache}" \
   go test -C systems/ops/comma-release ./release \
     -run "^(${tests})\$" -count=1 -timeout=15m -v

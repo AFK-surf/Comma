@@ -57,7 +57,7 @@ final class CommaStore {
     /// The workspace's models, which the router chat's @ menu offers to start a Task with.
     let mentionModels = MentionModelsModel()
     /// The router chat ("Comma"), its visibility and unread replies.
-    let router = RouterChatModel()
+    let router: RouterChatModel
     /// Pending notification tap into Inbox (an incoming task request or collaboration invitation).
     private(set) var pendingInboxRoute: (id: Int, target: InboxDeepLink)?
     /// The notice over the app; iPhone and iPad draw it (`ToastStage`).
@@ -159,6 +159,7 @@ final class CommaStore {
         self.localFiles = localFiles
         self.apple = apple
         self.workspacePreferences = workspacePreferences
+        router = RouterChatModel(preferences: workspacePreferences)
     }
 
     convenience init(configuration: AppConfiguration, runtime: CoreRuntime, workspacePreferences: UserDefaults = .standard) {

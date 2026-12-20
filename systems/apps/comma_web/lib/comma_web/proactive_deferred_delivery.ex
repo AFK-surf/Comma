@@ -234,15 +234,29 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
     summary = sanitize_closure_text(args["closure_text"] || "", 240)
     url = args["url"]
 
+    inlined? = subject != "" and is_binary(url) and String.starts_with?(url, "https://")
+
+    linked_subject =
+      cond do
+        inlined? ->
+          Proactive.link(subject, url)
+
+        subject != "" ->
+          subject
+
+        true ->
+          ""
+      end
+
     body =
       case locale do
         "zh-CN" ->
           cond do
-            subject != "" and summary != "" ->
-              "之前提醒过的「#{subject}」已经解决或关闭（#{summary}），无需再处理。"
+            linked_subject != "" and summary != "" ->
+              "之前提醒过的 #{linked_subject} 已经解决或关闭（#{summary}），无需再处理。"
 
-            subject != "" ->
-              "之前提醒过的「#{subject}」已经解决或关闭，无需再处理。"
+            linked_subject != "" ->
+              "之前提醒过的 #{linked_subject} 已经解决或关闭，无需再处理。"
 
             summary != "" ->
               "之前提醒过的事项已解决（#{summary}），无需再处理。"
@@ -253,11 +267,11 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
 
         _ ->
           cond do
-            subject != "" and summary != "" ->
-              "Update on \"#{subject}\": this is now resolved (#{summary}), so no action is needed."
+            linked_subject != "" and summary != "" ->
+              "Update on #{linked_subject}: this is now resolved (#{summary}), so no action is needed."
 
-            subject != "" ->
-              "Update on \"#{subject}\": this is now resolved, so no action is needed."
+            linked_subject != "" ->
+              "Update on #{linked_subject}: this is now resolved, so no action is needed."
 
             summary != "" ->
               "Update: the previously flagged matter is now resolved (#{summary}), so no action is needed."
@@ -267,7 +281,7 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
           end
       end
 
-    Proactive.message(body, subject, url)
+    if inlined?, do: body, else: Proactive.message(body, subject, url)
   end
 
   defp sanitize_closure_text(text, max_graphemes) when is_binary(text) do

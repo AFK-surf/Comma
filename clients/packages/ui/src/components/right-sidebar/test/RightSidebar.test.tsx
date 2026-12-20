@@ -344,7 +344,7 @@ describe("RightSidebar", () => {
     render(<TabMenuHarness onTabPinnedChange={handlePinnedChange} />);
 
     const pinned = screen.getByRole("tab", { name: "Pinned" });
-    expect(pinned.querySelector(".truncate")).toHaveClass("sr-only");
+    expect(pinned).toHaveAccessibleName("Pinned");
     expect(
       screen.queryByRole("button", { name: "Close Pinned" })
     ).not.toBeInTheDocument();

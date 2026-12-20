@@ -264,10 +264,23 @@ defmodule SalixAgent.Loops do
         "elf_path" => path,
         "config" => config,
         # The person this Loop acts for, recorded at creation because at run
-        # time there is no activation to ask. The column keeps its stored name.
+        # time there is no activation to ask. Verified personal-Workspace owner
+        # 1:1 DM turns stamp `"comma_user|<owner_uid>"` via
+        # `verified_personal_owner_principal/1`; group chats, stranger DMs, and
+        # Team/CFT turns return `nil` there and fall through to
+        # `Principal.creator/1` and then `verified_sole_owner_principal/1` (for
+        # verified sole-owner Router turns such as owner-requested `agent_task`
+        # reports or mixed batches). Unverified, `proactive_handoff`, or
+        # external-origin turns keep `nil` and grant no authority. The column
+        # keeps its stored name.
         "ifc" =>
           %{}
-          |> put_present("creator", SalixAgent.Principal.creator(ctx))
+          |> put_present(
+            "creator",
+            SalixAgent.Tools.PersonalIMSend.verified_personal_owner_principal(ctx) ||
+              SalixAgent.Principal.creator(ctx) ||
+              SalixAgent.Tools.PersonalIMSend.verified_sole_owner_principal(ctx)
+          )
           # The chat it was asked in, for the CFT dashboard (`SalixAgent.OriginChat`).
           |> put_present("origin_chat", SalixAgent.OriginChat.from_ctx(ctx))
           |> then(&if(read_only, do: Map.put(&1, "read_only", true), else: &1))
@@ -1020,34 +1033,48 @@ defmodule SalixAgent.Loops do
 
   defp next_window(_trigger, _after_ms, _now), do: {:error, :no_timed_trigger}
 
+  @max_recorded_run_sources 32
+
   @doc """
   Count one run: a wake that `agent.notify` newly delivered as `source`. The
-  same source counts once even when the guest repeats the call. The run that
-  reaches `max_runs` is counted and ends the Loop.
+  same source counts once even when the guest repeats the call after another
+  intervening wake. The run that reaches `max_runs` is counted and ends the
+  Loop.
   """
   @spec record_run(String.t(), integer(), String.t()) :: :ok | {:error, term()}
   def record_run(loop_id, incarnation, source) do
     now = now_ms()
 
-    Store.update(loop_id, fn current ->
-      cond do
-        current["incarnation"] != incarnation ->
-          {:error, :stale_incarnation}
+    retry_store_unavailable(fn ->
+      store().update(loop_id, fn current ->
+        ifc = current["ifc"] || %{}
 
-        current["last_run_source"] == source ->
-          {:unchanged, current}
+        recent =
+          [current["last_run_source"] | List.wrap(ifc["run_sources"])]
+          |> Enum.reject(&is_nil/1)
+          |> Enum.uniq()
 
-        true ->
-          runs = (current["run_count"] || 0) + 1
+        cond do
+          current["incarnation"] != incarnation ->
+            {:error, :stale_incarnation}
 
-          {:ok,
-           Map.merge(current, %{
-             "run_count" => runs,
-             "last_run_at" => now,
-             "last_run_source" => source,
-             "updated_at" => now
-           })}
-      end
+          source in recent ->
+            {:unchanged, current}
+
+          true ->
+            runs = (current["run_count"] || 0) + 1
+            updated_recent = Enum.take([source | recent], @max_recorded_run_sources)
+
+            {:ok,
+             Map.merge(current, %{
+               "run_count" => runs,
+               "last_run_at" => now,
+               "last_run_source" => source,
+               "ifc" => Map.put(ifc, "run_sources", updated_recent),
+               "updated_at" => now
+             })}
+        end
+      end)
     end)
     |> case do
       {:ok, %{"max_runs" => max, "run_count" => runs, "status" => "active"}}
@@ -1550,13 +1577,27 @@ defmodule SalixAgent.Loops do
     :ok
   end
 
+  @doc """
+  Check that `incarnation` is still the active row's current one, distinguishing
+  a real incarnation/status mismatch (`:stale_incarnation`) from a transient
+  store outage (`:unavailable`).
+  """
+  @spec check_incarnation(String.t(), integer()) :: :ok | {:error, :stale_incarnation | term()}
+  def check_incarnation(loop_id, incarnation) do
+    retry_store_unavailable(fn ->
+      case store().get(loop_id) do
+        {:ok, %{"incarnation" => ^incarnation, "status" => "active"}} -> :ok
+        {:ok, _other} -> {:error, :stale_incarnation}
+        {:error, :not_found} -> {:error, :stale_incarnation}
+        {:error, reason} -> {:error, reason}
+      end
+    end)
+  end
+
   @doc "Whether `incarnation` is still the row's current one."
   @spec current_incarnation?(String.t(), integer()) :: boolean()
   def current_incarnation?(loop_id, incarnation) do
-    case Store.get(loop_id) do
-      {:ok, %{"incarnation" => ^incarnation, "status" => "active"}} -> true
-      _ -> false
-    end
+    check_incarnation(loop_id, incarnation) == :ok
   end
 
   @spec put_checkpoint(String.t(), integer(), term()) :: :ok | {:error, term()}
@@ -1669,7 +1710,9 @@ defmodule SalixAgent.Loops do
   defp admit_window(loop_id, incarnation, budget) do
     now = now_ms()
 
-    Store.update(loop_id, fn current ->
+    # Budget increments are not idempotent when a commit ack is lost as
+    # `:unavailable`, so surface store unavailability rather than blind-retrying.
+    store().update(loop_id, fn current ->
       cond do
         current["incarnation"] != incarnation ->
           {:error, :stale_incarnation}

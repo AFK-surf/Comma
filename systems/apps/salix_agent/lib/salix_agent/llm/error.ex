@@ -143,8 +143,24 @@ defmodule SalixAgent.LLM.Error do
   @doc "Return an account-level failure reason and its optional retry delay."
   @spec account_provider_error(map()) :: {:ok, String.t(), pos_integer() | nil} | :none
   def account_provider_error(%{"error_class" => "billing_unavailable"} = meta) do
-    reason = to_string(meta["reason"] || "billing_unavailable")
-    {:ok, reason, provider_retry_after_ms(meta)}
+    raw_reason = to_string(meta["reason"] || "billing_unavailable")
+    retry_after_ms = provider_retry_after_ms(meta)
+
+    reason =
+      cond do
+        raw_reason == "provider_quota_exhausted" and
+            SalixAgent.AccountPool.subscription_pool_funding?(meta["funding"]) ->
+          "subscription_quota_exhausted"
+
+        raw_reason == "model_unavailable" and
+            match?(%{"source" => "platform"}, meta["funding"]) ->
+          "platform_model_unavailable"
+
+        true ->
+          raw_reason
+      end
+
+    {:ok, reason, retry_after_ms}
   end
 
   def account_provider_error(%{} = meta) do
@@ -172,7 +188,11 @@ defmodule SalixAgent.LLM.Error do
         end
 
       provider_quota_exhausted?(meta) ->
-        {:ok, "provider_quota_exhausted", nil}
+        if SalixAgent.AccountPool.subscription_pool_funding?(meta["funding"]) do
+          {:ok, "subscription_quota_exhausted", nil}
+        else
+          {:ok, "provider_quota_exhausted", nil}
+        end
 
       true ->
         :none

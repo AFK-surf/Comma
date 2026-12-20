@@ -127,12 +127,36 @@ defmodule CommaWeb.Proactive do
   that already names the link keeps it once.
   """
   def message(text, title, url) when is_binary(url) and url != "" do
-    if String.contains?(text, url),
+    if contains_url?(text, url),
       do: text,
       else: text <> "\n\n" <> link(title, url)
   end
 
   def message(text, _title, _url), do: text
+
+  @md_or_http_url_re ~r/\[(?:\\.|[^\]\\])*\]\((https?:\/\/(?:\\.|[^\s()\\]|\([^\s()]*\))+)\)|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/u
+
+  defp contains_url?(text, url) when is_binary(text) and is_binary(url) do
+    expected =
+      MapSet.new([
+        url,
+        link_target(url),
+        url |> String.replace(" ", "%20") |> String.replace(")", "%29")
+      ])
+
+    @md_or_http_url_re
+    |> Regex.scan(text)
+    |> Enum.any?(fn
+      [_, md_target] when md_target != "" ->
+        MapSet.member?(expected, md_target)
+
+      [_, "", bare_url] when bare_url != "" ->
+        MapSet.member?(expected, Comma.ProactiveText.strip_trailing_url_punct(bare_url))
+
+      _ ->
+        false
+    end)
+  end
 
   @doc "A Markdown link to a source, or its escaped title when it has no URL."
   def link(title, url) when is_binary(url) and url != "",
@@ -151,7 +175,12 @@ defmodule CommaWeb.Proactive do
     Regex.replace(~r/[\\\[\]]/u, label, fn mark -> "\\" <> mark end)
   end
 
-  defp link_target(url), do: url |> String.replace(" ", "%20") |> String.replace(")", "%29")
+  defp link_target(url) do
+    url
+    |> String.replace(" ", "%20")
+    |> String.replace("(", "%28")
+    |> String.replace(")", "%29")
+  end
 
   def scope(ctx) do
     principal = SalixAgent.Principal.from_origin(SalixStore.ActingPerson.origin(ctx))

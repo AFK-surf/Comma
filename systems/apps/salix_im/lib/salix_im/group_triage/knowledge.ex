@@ -4,15 +4,16 @@ defmodule SalixIM.GroupTriage.Knowledge do
   shared `triage_context_entries` and dedicated `triage_channel_context_entries`
   stores (`SalixStore.TriageProductRuntime`).
 
-  * Read side: queries active `project`-scoped entries from `triage_context_entries`
-    across all participating chats and DMs (and, when an authorized channel
-    snapshot is provided, falls back to legacy `channel`-scoped `project_fact`
-    and `decision` entries in `triage_channel_context_entries` only for
-    `(kind, subject)` topics without an active `project` row; SQL-filtered before
-    `LIMIT`, excluding `person` and `follow_up` entries). Fails closed when the
+  * Read side: queries active `project`-scoped `project_fact`, `decision`, and
+    `follow_up` entries from `triage_context_entries` across all participating
+    chats and DMs (and, when an authorized channel snapshot is provided, falls
+    back to legacy `channel`-scoped `project_fact` and `decision` entries in
+    `triage_channel_context_entries` only for `(kind, subject)` topics without
+    an active `project` row; SQL-filtered before `LIMIT`, excluding `person`
+    entries). Fails closed when the
     connect is disabled, `knowledge_resync_pending: true`, or its epoch rotates,
     and drops any entry whose subject, value, or concatenated `"subject: value"`
-    triggers `SalixIM.CredentialRedaction` credential detection.
+    triggers `SalixStore.CredentialRedaction` credential detection.
   * Write side: grounds `context_candidates` strictly against the message IDs
     actually passed to the evaluator (`batch.messages_json`), withholds
     standalone `Bearer` spans via `CredentialRedaction.withhold_bearer_credentials/1`,
@@ -25,9 +26,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
     verifies `:triage` voice, non-operator group status, matching live
     `resolve_scope/2`, and a fresh S3 connect epoch. Group triage persists
     uniformly into workspace `triage_context_entries` (`knowledge_scope: "project"`,
-    preserving channel provenance in `source_refs` / `source_attribution`), while
-    explicit `channel:` writes to `triage_channel_context_entries` remain gated
-    by `channel_context_writes_enabled?/0`. Under `subject_key`,
+    preserving channel provenance in `source_refs` / `source_attribution`). Under `subject_key`,
     `inferred`/`unattributed` candidates return `not_retained`, `explicit`
     non-conflicting candidates activate automatically, matching active values
     reinforce idempotently without bumping `updated_at`, and conflicting
@@ -39,11 +38,12 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
   require Logger
 
-  alias SalixIM.{CredentialRedaction, GroupTriage, ProviderConnects}
+  alias SalixIM.{GroupTriage, ProviderConnects}
   alias SalixIM.Ports.GroupTriageScope
-  alias SalixStore.TriageProductRuntime
+  alias SalixStore.{CredentialRedaction, TriageProductRuntime}
 
   @context_kinds ~w(project_fact decision)
+  @read_kinds ~w(project_fact decision follow_up)
   @context_confidences ~w(explicit inferred)
   @read_scopes ~w(project)
   @channel_read_scopes ~w(project channel)
@@ -132,10 +132,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
     _kind, _reason -> :none
   end
 
-  @spec channel_context_writes_enabled?() :: boolean()
-  def channel_context_writes_enabled?, do: TriageProductRuntime.channel_context_writes_enabled?()
-
-  @doc "Projects active `project` (and authorized `channel`) `project_fact` and `decision` entries for `batch`."
+  @doc "Projects active `project` (`project_fact`, `decision`, `follow_up`) and authorized `channel` (`project_fact`, `decision`) entries for `batch`."
   @spec read_for_batch(term(), map(), keyword()) :: [map()]
   def read_for_batch(scope, batch, opts \\ [])
 
@@ -165,7 +162,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
            [
              query: query,
              limit: @max_knowledge_entries,
-             kinds: @context_kinds,
+             kinds: @read_kinds,
              knowledge_scopes: scopes
            ] ++ read_opts
          ) do
@@ -544,7 +541,6 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
   @doc """
   Best-effort persists validated `context_candidates` into `triage_context_entries`
-  (non-channel) or `triage_channel_context_entries` (when `channel:` is supplied)
   after batch lease ownership has been confirmed.
   """
   @spec persist(term(), map(), [map()], keyword()) :: :ok
@@ -557,38 +553,25 @@ defmodule SalixIM.GroupTriage.Knowledge do
         opts
       )
       when is_binary(project_id) and is_binary(agent_id) and is_binary(batch_id) do
-    channel = Keyword.get(opts, :channel)
+    writer =
+      case Keyword.get(opts, :context_writer) do
+        fun when is_function(fun, 5) ->
+          fun
 
-    cond do
-      is_map(channel) and not channel_context_writes_enabled?() ->
+        fun when is_function(fun, 4) ->
+          fn p, a, b, c, _o -> fun.(p, a, b, c) end
+
+        nil ->
+          &TriageProductRuntime.record_group_triage_context/5
+      end
+
+    case writer.(project_id, agent_id, batch_id, candidates, []) do
+      {:ok, _summary} ->
         :ok
 
-      true ->
-        writer =
-          case Keyword.get(opts, :context_writer) do
-            fun when is_function(fun, 5) ->
-              fun
-
-            fun when is_function(fun, 4) ->
-              fn p, a, b, c, _o -> fun.(p, a, b, c) end
-
-            nil ->
-              &TriageProductRuntime.record_group_triage_context/5
-          end
-
-        write_opts = if is_map(channel), do: [channel: channel], else: []
-
-        case writer.(project_id, agent_id, batch_id, candidates, write_opts) do
-          {:ok, _summary} ->
-            :ok
-
-          {:error, reason} when reason in [:authority_stale, :channel_writes_disabled] ->
-            :ok
-
-          {:error, reason} ->
-            Logger.warning("group_triage_context_write_failed reason=#{inspect(reason)}")
-            :ok
-        end
+      {:error, reason} ->
+        Logger.warning("group_triage_context_write_failed reason=#{inspect(reason)}")
+        :ok
     end
   rescue
     exception ->
@@ -601,7 +584,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   def persist(_scope, _batch, _candidates, _opts), do: :ok
 
   defp shareable_entry?(%{kind: kind, payload: %{"knowledge_scope" => "project"}}, _channel)
-       when kind in @context_kinds,
+       when kind in @read_kinds,
        do: true
 
   defp shareable_entry?(
@@ -630,18 +613,48 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp quoted_text(%{"reply_to" => %{"text" => quoted}}), do: text(quoted)
   defp quoted_text(_message), do: ""
 
-  defp project_entry(%{kind: kind, payload: %{} = payload}) do
+  defp project_entry(%{kind: kind, payload: %{} = payload} = entry) do
     subject = text(payload["subject"])
     value = text(payload["value"])
 
     if within_chars?(subject, @max_context_subject_chars) and
          within_chars?(value, @max_context_value_chars) and
-         credential_clean?(subject, value),
-       do: [%{"kind" => kind, "subject" => subject, "value" => value}],
-       else: []
+         credential_clean?(subject, value) do
+      base = %{"kind" => kind, "subject" => subject, "value" => value}
+      ts = entry[:updated_at]
+
+      base =
+        if is_integer(ts) and ts > 0,
+          do: Map.put(base, "updated_at", format_updated_at(ts)),
+          else: base
+
+      base =
+        case entry[:next_check_at] do
+          %DateTime{} = dt ->
+            Map.put(
+              base,
+              "next_check_at",
+              dt |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+            )
+
+          _ ->
+            base
+        end
+
+      [base]
+    else
+      []
+    end
   end
 
   defp project_entry(_entry), do: []
+
+  defp format_updated_at(ms),
+    do:
+      ms
+      |> DateTime.from_unix!(:millisecond)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
 
   # The write limits, counted as the write side counts them.
   defp within_chars?(field, max_chars) do
@@ -805,7 +818,12 @@ defmodule SalixIM.GroupTriage.Knowledge do
       next_check_at_ms: public_datetime_ms(entry[:next_check_at]),
       resolved_at_ms: public_datetime_ms(entry[:resolved_at]),
       resolved_reason:
-        public_member(payload["resolved_reason"], ["evidenced_completion", "reminder_delivered"]),
+        public_member(payload["resolved_reason"], [
+          "evidenced_completion",
+          "reminder_delivered",
+          "obsolete",
+          "cancelled"
+        ]),
       stopped_at_ms: public_datetime_ms(entry[:stopped_at]),
       stopped_reason:
         if(entry[:state] == :stopped, do: public_string(payload["resolved_reason"])),

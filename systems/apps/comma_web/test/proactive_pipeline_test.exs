@@ -74,32 +74,275 @@ defmodule CommaWeb.ProactivePipelineTest do
         "arrivedAt" => DateTime.add(@now, -300, :second)
       }
 
-      ports = %{
-        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
-        decide: fn _args, "proactive_pregate", _deadline ->
-          send(test_pid, :pregate_called)
+      for answer <- [
+            %{
+              "answers" => %{
+                "decision" => %{
+                  "choice" => "briefing",
+                  "probabilities_bp" => %{
+                    "briefing" => 9_400,
+                    "resolved" => 100,
+                    "interrupt" => 50,
+                    "ask" => 150,
+                    "signal" => 200,
+                    "unclear" => 100
+                  }
+                }
+              }
+            },
+            %{
+              "answers" => %{
+                "decision" => %{
+                  "choice" => "briefing",
+                  "probabilities_bp" => %{
+                    "briefing" => 4_500,
+                    "resolved" => 3_500,
+                    "interrupt" => 499,
+                    "ask" => 501,
+                    "signal" => 500,
+                    "unclear" => 500
+                  }
+                }
+              }
+            },
+            # gate: "escalate" is calibration-only; decision governs local quiet settlement
+            %{
+              "answers" => %{
+                "gate" => %{
+                  "choice" => "escalate",
+                  "probabilities_bp" => %{"quiet" => 100, "escalate" => 9_900}
+                },
+                "decision" => %{
+                  "choice" => "briefing",
+                  "probabilities_bp" => %{
+                    "briefing" => 9_200,
+                    "resolved" => 400,
+                    "interrupt" => 100,
+                    "ask" => 100,
+                    "signal" => 100,
+                    "unclear" => 100
+                  }
+                }
+              }
+            }
+          ] do
+        ports = %{
+          clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+          decide: fn _args, "proactive_pregate", _deadline ->
+            send(test_pid, :pregate_called)
+            {:ok, answer}
+          end,
+          llm: fn _input, _opts ->
+            flunk("LLM must not be called when pregate settles quiet")
+          end
+        }
 
-          {:ok,
-           %{
-             "answers" => %{
-               "gate" => %{"choice" => "quiet", "probabilities_bp" => %{"quiet" => 9_400}}
-             }
-           }}
-        end,
-        llm: fn _input, _opts ->
-          flunk("LLM must not be called when pregate settles quiet")
-        end
+        result = Pipeline.run([matter], %{statements: []}, ports)
+
+        assert_received :pregate_called
+        assert result.fast_passes == []
+
+        assert [{_m, {:ok, {:settle_local, "briefing", %{"role" => "reference"}}}}] =
+                 result.screened
+
+        assert [%{stage: :jev_pregate}] = result.meta
+      end
+    end
+
+    test "Jev pre-gate escalates on interrupt ceiling, unclear mass, missing keys, or malformed answers" do
+      matter = %{
+        "id" => "escalate-1",
+        "sourceId" => "src-gmail",
+        "toolkit" => "gmail",
+        "url" => "https://mail.google.example/m/escalate1",
+        "title" => "Production deployment update",
+        "excerpt" => "Checking whether anything still needs sign-off.",
+        "relationship" => "awaiting_your_reply",
+        "arrivedAt" => DateTime.add(@now, -300, :second)
       }
 
-      result = Pipeline.run([matter], %{statements: []}, ports)
+      escalate_answers = [
+        # interrupt == 500 ceiling reached despite briefing + resolved >= 8_000
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "briefing",
+              "probabilities_bp" => %{
+                "briefing" => 8_500,
+                "resolved" => 500,
+                "interrupt" => 500,
+                "ask" => 200,
+                "signal" => 200,
+                "unclear" => 100
+              }
+            }
+          }
+        },
+        # high-confidence unclear must never be summed into silent mass
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "unclear",
+              "probabilities_bp" => %{
+                "briefing" => 3_000,
+                "resolved" => 0,
+                "unclear" => 6_500,
+                "interrupt" => 0,
+                "ask" => 250,
+                "signal" => 250
+              }
+            }
+          }
+        },
+        # missing interrupt key must fail-open, never default to 0
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "briefing",
+              "probabilities_bp" => %{"briefing" => 9_500, "resolved" => 500}
+            }
+          }
+        },
+        # missing unclear key must fail-open even when briefing + resolved >= 8_000
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "briefing",
+              "probabilities_bp" => %{
+                "briefing" => 9_000,
+                "resolved" => 500,
+                "interrupt" => 0,
+                "ask" => 250,
+                "signal" => 250
+              }
+            }
+          }
+        },
+        # non-silent choice ("unclear") must fail-open even if briefing >= 8_000
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "unclear",
+              "probabilities_bp" => %{
+                "briefing" => 9_000,
+                "resolved" => 500,
+                "interrupt" => 0,
+                "ask" => 200,
+                "signal" => 200,
+                "unclear" => 100
+              }
+            }
+          }
+        },
+        # malformed / out-of-range / legacy gate-only answers fail-open
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "briefing",
+              "probabilities_bp" => %{"briefing" => 8_000, "resolved" => 2_500, "interrupt" => 0}
+            }
+          }
+        },
+        %{
+          "answers" => %{
+            "decision" => %{
+              "choice" => "briefing",
+              "probabilities_bp" => %{"briefing" => "9000", "resolved" => 0, "interrupt" => 0}
+            }
+          }
+        },
+        %{
+          "answers" => %{
+            "gate" => %{"choice" => "quiet", "probabilities_bp" => %{"quiet" => 9_800}}
+          }
+        }
+      ]
 
-      assert_received :pregate_called
-      assert result.fast_passes == []
+      for answer <- escalate_answers do
+        test_pid = self()
 
-      assert [{_m, {:ok, {:settle_local, "briefing", %{"role" => "reference"}}}}] =
-               result.screened
+        ports = %{
+          clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+          decide: fn _args, "proactive_pregate", _deadline ->
+            {:ok, answer}
+          end,
+          llm: fn _input, _opts ->
+            send(test_pid, :llm_called)
 
-      assert [%{stage: :jev_pregate}] = result.meta
+            {:ok,
+             %{
+               "id" => "escalate-1",
+               "decision" => "briefing",
+               "role" => "reference",
+               "link" => "subscribed",
+               "code" => false,
+               "cost" => "",
+               "due" => nil,
+               "reversible" => true,
+               "repeats" => false,
+               "continues" => nil,
+               "reason" => "LLM confirmed passive update",
+               "message" => nil
+             }}
+          end
+        }
+
+        result = Pipeline.run([matter], %{statements: []}, ports)
+        assert_received :llm_called
+        assert [%{stage: :llm_screen}] = result.meta
+      end
+    end
+
+    test "pregate_request with maxed-out state passes SalixAgent.Decide.validate/1" do
+      matter = %{
+        "id" => "max-1",
+        "sourceId" => "src-gmail",
+        "toolkit" => "gmail",
+        "relationship" => "awaiting_your_reply",
+        "title" => String.duplicate("T", 300),
+        "excerpt" => String.duplicate("E", 800),
+        "url" => "https://mail.google.example/" <> String.duplicate("u", 320),
+        "context" => %{"text" => String.duplicate("B", 1_000)},
+        "linked" =>
+          for i <- 1..3 do
+            %{
+              "kind" => "web_page",
+              "url" => "https://example.test/#{i}/" <> String.duplicate("p", 180),
+              "title" => String.duplicate("W", 150),
+              "text" => String.duplicate("X", 300)
+            }
+          end
+      }
+
+      statements =
+        for i <- 1..15 do
+          %{
+            "text" =>
+              "About you · duty: Owns release verification for service #{i} " <>
+                String.duplicate("d", 120) <> " · 2026-12-10"
+          }
+        end
+
+      notebook =
+        for s <- 1..4 do
+          "## Section #{s}\n" <>
+            Enum.map_join(1..3, "\n", fn i ->
+              "- Open item #{s}.#{i} " <> String.duplicate("n", 150)
+            end)
+        end
+        |> Enum.join("\n\n")
+
+      standing_memory =
+        for i <- 1..8 do
+          %{
+            "kind" => "preference",
+            "pinned" => true,
+            "text" => "Rule #{i} " <> String.duplicate("m", 140)
+          }
+        end
+
+      request = ProactiveCheck.pregate_request(matter, statements, notebook, standing_memory)
+      assert :ok == SalixAgent.Decide.validate(request)
     end
 
     test "meeting_prep bypasses Decide pregate and classifies into prep pool" do

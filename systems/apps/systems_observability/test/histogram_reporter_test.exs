@@ -15,14 +15,19 @@ defmodule SystemsObservability.HistogramReporterTest do
     reporter = start_reporter(max_series: 8)
 
     emit("ok", 1.0)
-    initial = HistogramReporter.stats(reporter)
+
+    %{series_table: series_table, shard_table: shard_table} =
+      GenServer.call(reporter, :scrape_config)
+
+    initial_series = SystemsRuntime.ETS.info(series_table, :size)
+    initial_shards = SystemsRuntime.ETS.info(shard_table, :size)
 
     Enum.each(1..100_000, fn _ -> emit("ok", 1.0) end)
 
-    assert HistogramReporter.stats(reporter) == initial
-    assert initial.series == 1
-    assert initial.shard_entries == 16
-    assert initial.dropped_updates == 0
+    assert SystemsRuntime.ETS.info(series_table, :size) == initial_series
+    assert SystemsRuntime.ETS.info(shard_table, :size) == initial_shards
+    assert initial_series == 1
+    assert initial_shards == 16
 
     scrape = HistogramReporter.scrape(reporter)
 
@@ -33,17 +38,11 @@ defmodule SystemsObservability.HistogramReporterTest do
              ~s(test_bounded_duration_seconds_bucket{outcome="ok",le="1.0"} 100001)
   end
 
-  test "series saturation is bounded and observable" do
+  test "series saturation drops overflow series while keeping existing series" do
     reporter = start_reporter(max_series: 1)
 
     emit("ok", 1.0)
     emit("overflow", 2.0)
-
-    stats = HistogramReporter.stats(reporter)
-    assert stats.series == 1
-    assert stats.shard_entries == 16
-    assert stats.series_limit == 1
-    assert stats.dropped_series == 1
 
     scrape = HistogramReporter.scrape(reporter)
     assert scrape =~ ~s(outcome="ok")
@@ -54,8 +53,7 @@ defmodule SystemsObservability.HistogramReporterTest do
     reporter = start_reporter(max_series: 8)
 
     emit(%{secret: "hostile"}, 1.0)
-
-    assert %{invalid_events: 1, series: 0} = HistogramReporter.stats(reporter)
+    refute HistogramReporter.scrape(reporter) =~ "hostile"
 
     emit("ok", 1.0)
 

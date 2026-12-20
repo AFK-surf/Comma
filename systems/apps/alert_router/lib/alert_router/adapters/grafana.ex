@@ -82,7 +82,7 @@ defmodule AlertRouter.Adapters.Grafana do
            observed_at: ended_at || started_at,
            evidence_values:
              Helpers.compact_string_map([
-               {"observed", observed_value(alert["values"])},
+               {"observed", observed_value(alert["values"], labels)},
                {"threshold", Helpers.optional_string(labels, "threshold")},
                {"duration", Helpers.optional_string(labels, "duration")}
              ]),
@@ -171,8 +171,16 @@ defmodule AlertRouter.Adapters.Grafana do
   defp optional_same_origin_link(value, source_account),
     do: same_origin_link(value, source_account)
 
-  defp observed_value(values) do
-    Enum.find_value(["observed", "reducer", "A"], &value_as_string(values, &1))
+  defp observed_value(values, labels) do
+    case Enum.find_value(["observed", "reducer", "A"], &value_as_string(values, &1)) do
+      nil ->
+        if is_map(labels) and labels["alertname"] == "DatasourceNoData",
+          do: "无数据（DatasourceNoData）",
+          else: nil
+
+      value ->
+        value
+    end
   end
 
   defp value_as_string(values, key) when is_map(values) do

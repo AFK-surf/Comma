@@ -315,6 +315,7 @@ defmodule SalixAgent.ToolCallProvenance do
       |> Enum.filter(&person?/1)
       |> Enum.map(& &1["source_message_id"])
       |> Enum.filter(&present?/1)
+      |> selectable_ids(context)
       |> Enum.uniq()
       |> Enum.take(10)
 
@@ -345,6 +346,13 @@ defmodule SalixAgent.ToolCallProvenance do
       _ ->
         unnamed_person_guidance() <> " (" <> reason <> ")"
     end
+  end
+
+  # A CMFT call may select only the people its token signs.
+  defp selectable_ids(ids, context) do
+    if Map.has_key?(context, :requester_source_message_ids),
+      do: Enum.filter(ids, &(&1 in authority_ids(context))),
+      else: ids
   end
 
   defp maybe_append_task_own_work_hint(guidance, call, context) do
@@ -426,6 +434,12 @@ defmodule SalixAgent.ToolCallProvenance do
               (not is_nil(source) or present?(value(call, :acting_source_message_id))) ->
             {:error, "task_source_conflict"}
 
+          # Nested in a call bound to a person (`script.run`), `own_work` would
+          # keep that person's identity on the Router's own Task.
+          own_work? and Map.get(context, :acting_bound) == true and
+              match?({:person, _, _}, SalixStore.ActingPerson.get(context)) ->
+            {:error, "acting_source_required"}
+
           not is_nil(source) ->
             select_human(context, origins, source)
 
@@ -436,6 +450,9 @@ defmodule SalixAgent.ToolCallProvenance do
             # `source_message_id`. A person's message in the same activation
             # does not admit a Task that names none.
             {:error, "proactive_handoff_not_delegation"}
+
+          not own_work? and mixed_unnamed_task?(call, context, origins) ->
+            {:error, "acting_source_required"}
 
           true ->
             {:ok, context}
@@ -460,6 +477,39 @@ defmodule SalixAgent.ToolCallProvenance do
       true ->
         {:ok, context}
     end
+  end
+
+  # A CMFT Router call's token signs one person, but its batch may also hold
+  # inputs that are no person's (a schedule, with or without an origin),
+  # another person's, or more inputs than `_meta` listed. A Task that names no
+  # source would then be created for the signed person and post its card in
+  # their thread. It must name the person's message or be `own_work: true`.
+  defp mixed_unnamed_task?(call, context, origins) do
+    Map.has_key?(context, :requester_source_message_ids) and
+      value(context, :role) == "router" and
+      not present?(value(call, :acting_source_message_id)) and
+      acting_human?(context) and
+      (value(context, :source_message_ids_truncated) == true or
+         distinct_people(Enum.filter(origins, &person?/1)) > 1 or
+         not_person_input?(context, origins))
+  end
+
+  # The call acts for a person's own message, not for a schedule or Loop that
+  # acts for the person who delegated it.
+  defp acting_human?(context) do
+    case SalixStore.ActingPerson.get(context) do
+      {:person, origin, _source} -> person?(origin)
+      _ -> false
+    end
+  end
+
+  defp not_person_input?(context, origins) do
+    person_ids = for origin <- origins, person?(origin), do: origin["source_message_id"]
+
+    context
+    |> value(:admitted_source_message_ids)
+    |> normalize_ids()
+    |> Enum.any?(&(&1 not in person_ids))
   end
 
   defp station_conversation?(id) when is_binary(id),

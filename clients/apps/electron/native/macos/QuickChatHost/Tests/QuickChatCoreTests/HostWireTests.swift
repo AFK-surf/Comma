@@ -83,8 +83,6 @@ struct HostWireTests {
         #expect(try encode(.cuaWarm(epoch: 3, draft: "")) == ["type": "cuaWarm", "epoch": 3])
         #expect(try encode(.cuaWarm(epoch: 3, draft: "Open")) ==
             ["type": "cuaWarm", "epoch": 3, "draft": "Open"])
-        #expect(try encode(.cuaStop(epoch: 3, keepListening: true)) ==
-            ["type": "cuaStop", "epoch": 3, "keepListening": true])
         #expect(try encode(.cuaStop(epoch: 3)) == ["type": "cuaStop", "epoch": 3])
         #expect(try encode(.cuaOpenTask(taskId: "t1")) == ["type": "cuaOpenTask", "taskId": "t1"])
         #expect(try encode(.cuaDismiss(epoch: 3)) == ["type": "cuaDismiss", "epoch": 3])

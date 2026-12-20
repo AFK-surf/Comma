@@ -93,28 +93,17 @@ defmodule SalixAgent.ProjectKnowledgeContext do
   end
 
   defp safe_retrieve(provider, agent_id, question, session_id) do
-    started_at = SystemsClock.monotonic_time()
-
     task =
       SystemsRuntime.Task.async(fn ->
         invoke_provider(provider, agent_id, question, session_id)
       end)
 
-    result =
-      case SystemsClock.yield(task, provider_timeout_ms()) ||
-             SystemsRuntime.Task.shutdown(task, :brutal_kill) do
-        {:ok, result} -> result
-        {:exit, reason} -> provider_failure(:exit, reason)
-        nil -> {:error, :provider_timeout}
-      end
-
-    SystemsRuntime.Telemetry.execute(
-      [:salix, :project_knowledge, :retrieve, :stop],
-      %{duration: SystemsClock.monotonic_time() - started_at},
-      %{outcome: provider_outcome(result)}
-    )
-
-    result
+    case SystemsClock.yield(task, provider_timeout_ms()) ||
+           SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, reason} -> provider_failure(:exit, reason)
+      nil -> {:error, :provider_timeout}
+    end
   end
 
   defp invoke_provider(provider, agent_id, question, session_id) do
@@ -146,11 +135,6 @@ defmodule SalixAgent.ProjectKnowledgeContext do
       _ -> @default_provider_timeout_ms
     end
   end
-
-  defp provider_outcome({:ok, _result}), do: :ok
-  defp provider_outcome(:none), do: :none
-  defp provider_outcome({:error, :provider_timeout}), do: :timeout
-  defp provider_outcome(_result), do: :error
 
   # The activation's user question. Which messages belong to this activation,
   # and which identity each of them carries, is a walk of the transcript, so

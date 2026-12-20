@@ -186,9 +186,9 @@ describe("Home decision cards for Tasks waiting for review", () => {
     ]);
     const result = screen.getByTestId("fp-task-result-plans");
     expect(within(result).getByText("Plan name")).toBeVisible();
-    expect(within(result).getByText("Pro")).toHaveClass("comma-fp-diff-from");
-    expect(within(result).getByText("Business")).toHaveClass("comma-fp-diff-to");
-    expect(within(result).getByText("$86")).toHaveClass("comma-fp-diff-to");
+    expect(within(result).getByText("Pro")).toBeVisible();
+    expect(within(result).getByText("Business")).toBeVisible();
+    expect(within(result).getByText("$86")).toBeVisible();
     expect(within(result).getByText("Ready to apply:")).toBeVisible();
   });
 

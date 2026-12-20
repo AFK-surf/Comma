@@ -294,6 +294,8 @@ pub enum Effect {
   QuickChat(QuickChatFx)
   // Remote Agent Browser commands to the host/core (agent_browser.pion).
   AgentBrowser(AgentBrowserFx)
+  // What Router Chat threads ask of the core (router_threads.pion).
+  RouterThreads(RtFx)
 }
 
 ///|
@@ -481,6 +483,8 @@ pub enum AppAction {
   NoticeOpened(String)
   // The host's live Inbox (its rows, the unread ones, its next page): the Inbox shows it instead of the tasks.
   InboxLoaded(InboxFeed)
+  // Who last spoke in the Inbox's Tasks together, and what (`latestCollabMessage`): their rows read it.
+  InboxTaskSaid(Array[InboxTaskSaid])
   // Rows taken out of the Inbox (they come back at their next change).
   DeleteInbox(Array[String])
   // The Inbox's next page asked for (`inbox_more` counts the asks; the host reads it).
@@ -628,6 +632,8 @@ pub enum AppAction {
   Rich(RichCardAct)
   // Remote Agent Browser (agent_browser.pion).
   AgentBrowser(AgentBrowserAct)
+  // Router Chat threads on Home (router_threads.pion).
+  RouterThreads(RtAct)
 }
 
 ///|
@@ -713,6 +719,8 @@ pub struct AppModel {
   inbox_unread_only : signals::Signal[Bool]
   inbox_unread : signals::Signal[Array[String]]
   inbox_hidden_sent : signals::Signal[Array[(String, Int64)]]
+  // Who last spoke in each of the Inbox's Tasks together (`latestCollabMessage`, inbox_threads.pion).
+  inbox_task_said : signals::Signal[Array[InboxTaskSaid]]
   joined_grant_times : signals::Signal[Array[(String, Int64)]]
   palette : signals::Signal[Option[Palette]]
   sidebar_width : signals::Signal[Double]
@@ -943,6 +951,8 @@ pub struct AppModel {
   quick_chat : QuickChatModel
   // Whether the New Task dialog is open (isolated Bool so overlay observers never subscribe to draft edits).
   new_task_open : signals::Signal[Bool]
+  // Router Chat threads on Home (router_threads.pion).
+  rt : RouterThreadsModel
 }
 
 ///|
@@ -1015,6 +1025,7 @@ pub fn AppModel::new(
     inbox_unread_only: signals::signal(false),
     inbox_unread: signals::signal(unread),
     inbox_hidden_sent: signals::signal([]),
+    inbox_task_said: signals::signal([]),
     joined_grant_times: signals::signal([]),
     palette: signals::signal(None),
     sidebar_width: signals::signal(chat_sidebar_default_width),
@@ -1156,7 +1167,9 @@ pub fn AppModel::new(
     onboarding_handoff_rev: signals::signal(0),
     quick_chat: QuickChatModel::new(),
     new_task_open: signals::signal(false),
+    rt: RouterThreadsModel::new(),
   }
+  m.rt_watch_route()
   m.refold()
   m
 }
@@ -1266,18 +1279,37 @@ pub fn AppModel::home_greet_width(self : AppModel) -> Double {
   }
 }
 
+///|
+/// The width a reader dragged Home's Router thread to on this device (homeThreadWidth.ts `readHomeThreadWidth`): kept
+/// as `homeThreadWidth`, as Greeting's is; within [320, 640], else 380. The rail and the drawer share it; Home's folds
+/// still hold the thread's 380 floor beside the chat's 393.
+pub fn AppModel::home_thread_width(self : AppModel) -> Double {
+  normalize_home_thread_width(self.pref(home_thread_width_pref, ""))
+}
+
 // (Home's folds for the width now: 3-column Home — Greet | Router Chat | Decision Desk)
 fn AppModel::refold(self : AppModel) -> Unit {
   let prev = signals::untracked(fn() { self.folds.get() })
   let w = signals::untracked(fn() { self.route_width() })
-  let next = resolve_rail_folds(
-    prev,
-    w,
-    greet_width=signals::untracked(fn() { self.home_greet_width() }),
-    greet_collapsed=signals::untracked(fn() { self.pref_on(home_greet_collapsed_pref, false) }),
-    tasks_collapsed=signals::untracked(fn() { self.pref_on(home_desk_collapsed_pref, false) }),
-    tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }),
-  )
+  // (Home's thread takes the trailing rail beside the chat, Greeting yielding first; it holds its whole width or leaves
+  // the layout as a drawer over the chat: HomeFirstPrinciples.tsx `tasksFirst`, `tasksMinWidth`)
+  let threads = signals::untracked(fn() { self.rt_enabled() })
+  let thread_open = self.rt.open.untracked() != None
+  let greet_width = signals::untracked(fn() { self.home_greet_width() })
+  let greet_collapsed = signals::untracked(fn() { self.pref_on(home_greet_collapsed_pref, false) })
+  // (without threads Home folds as before them, its thresholds untouched)
+  let next = if threads {
+    resolve_thread_rail_folds(prev, w, greet_width~, greet_collapsed~, tasks_collapsed=!thread_open, tasks_first=true, tasks_min_width=home_thread_sidebar_width)
+  } else {
+    resolve_rail_folds(
+      prev,
+      w,
+      greet_width~,
+      greet_collapsed~,
+      tasks_collapsed=signals::untracked(fn() { self.pref_on(home_desk_collapsed_pref, false) }),
+      tasks_first=signals::untracked(fn() { self.right_sidebar_open.get() }),
+    )
+  }
   if next != prev {
     self.folds.set(next)
   }
@@ -1712,7 +1744,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       // the keys, nothing where none is open (TaskSequenceNavigator: `shown`); Cmd or Ctrl+F its find, as a Task's)
       let plain = !press.meta && !press.control && !press.alt && !press.shift
       match signals::untracked(fn() { self.route.get() }) {
-        Route::InboxOpen(open) =>
+        Route::InboxOpen(open) if inbox_thread_of(open) is None =>
           if !bg_blocked {
             if press.code == "KeyF" && (press.meta || press.control) && !press.alt && !press.shift {
               return self.apply_more(MoreAct::SearchOpen(open))
@@ -1722,6 +1754,25 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             }
           }
         _ => ()
+      }
+      // (Home's Router thread open: M and K step through the threads, R puts the keyboard in its composer, Escape closes
+      // it, while no field, dialog or the floating Router holds the keys (RouterThreadPane.tsx's keys))
+      // (the Inbox's thread likewise: M and K through the threads its list shows, Escape back to the list alone)
+      let thread_here = signals::untracked(fn() { self.rt_enabled() }) && ((signals::untracked(fn() { self.route.get() }) == Route::Home && self.rt.open.untracked() != None) || signals::untracked(fn() { self.rt_inbox_root() }) != "")
+      if !bg_blocked && plain && !typing && thread_here && signals::untracked(fn() { self.keys.get() }) == keys_idle {
+        let took = press.code == "KeyM" || press.code == "KeyK" || press.code == "KeyR" || press.code == "Escape"
+        if took {
+          self.rt.keyed.set(self.rt.keyed.untracked() + 1)
+        }
+        if press.code == "KeyM" {
+          return self.apply_rt(RtAct::Step(1))
+        } else if press.code == "KeyK" {
+          return self.apply_rt(RtAct::Step(-1))
+        } else if press.code == "KeyR" {
+          return self.apply_rt(RtAct::Compose)
+        } else if press.code == "Escape" {
+          return self.apply_rt(RtAct::Close)
+        }
       }
       // (a Task open: K and M its neighbours on the board (TaskSequenceNavigator), Cmd/Ctrl+F its find bar)
       match self.task_key(press, typing, bg_blocked) {
@@ -2006,6 +2057,14 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::AddAccount => [Effect::Settings(SettingsCmd::AddAccount)]
     AppAction::AccountSwitched(uid) => {
+      // (nothing of the last account's Router threads stays; the first account signed in keeps a link it was opened with)
+      let was = self.user_id.untracked()
+      if was != "" && was != uid {
+        self.rt_signed_out()
+        // (the Inbox's filters are the account's: the next one starts with none)
+        self.inbox_filters.set(inbox_unfiltered())
+        self.inbox_unread_only.set(false)
+      }
       // P1-5: Direct SignedIn(A) -> SignedIn(B) switch clears A's onboarding & assistant state BEFORE publishing B's user_id
       // so reactive onboarding triggers observe onboarding == None for B.
       self.more.onboarding.set(None)
@@ -2093,7 +2152,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if !signals::untracked(fn() { self.prefs_ready.get() }) {
         self.prefs_ready.set(true)
       }
-      none
+      // (a thread's place in the Inbox taken before this device's settings were known: kept only with threads on)
+      if !signals::untracked(fn() { self.rt_enabled() }) {
+        self.rt_inbox_unroute()
+      }
+      // (a Router thread a notification asked for before this device's settings were known)
+      self.rt_link_held()
     }
     AppAction::SignedIn => {
       self.login.set(LoginStage::SignedIn)
@@ -2125,6 +2189,9 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       fx
     }
     AppAction::SignedOut => {
+      if self.user_id.untracked() != "" {
+        self.rt_signed_out()
+      }
       self.more.forget(true)
       self.mac.forget(true)
       self.quick_chat.forget()
@@ -2166,6 +2233,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.thread_titles.set([])
       self.account.set(Account::{ name: "", email: "", workspace: "" })
       self.inbox_feed.set(None)
+      self.inbox_task_said.set([])
       self.inbox_unread.set([])
       self.router_unread.set(0L)
       self.home_chat.set("")
@@ -2247,6 +2315,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.threads.set([])
       self.thread_titles.set([])
       self.inbox_feed.set(None)
+      self.inbox_task_said.set([])
       self.inbox_unread.set([])
       self.router_unread.set(0L)
       self.home_chat.set("")
@@ -2418,10 +2487,17 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SetInboxFilters(f) => {
       self.inbox_filters.set(f)
+      // (a filter of All's changed: the thread held under the last one is let go)
+      if self.rt.held.untracked() != None {
+        self.rt.held.set(None)
+      }
+      self.rt_hold()
       none
     }
     AppAction::SetInboxUnreadOnly(on) => {
+      let was = signals::untracked(fn() { self.rt_inbox_filter() })
       self.inbox_unread_only.set(on)
+      self.rt_refiltered(was)
       none
     }
     AppAction::MarkRead(id) => {
@@ -2827,6 +2903,19 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.set_settings_tab(None)
       self.dispatch(AppAction::Navigate(Route::InboxOpen(inbox_request_id(id.slice(REQUEST_NOTICE.length(), id.length())))))
     }
+    AppAction::NoticeOpened(id) if id.starts_with("/?") => {
+      // (a reply in a Router thread: that thread opened in Home once Home shows its workspace (MessageNotificationSync.tsx
+      // `threadRootMessageId`), or, with threads off by now, the Router's chat as any other's notification)
+      match parse_router_thread_link(id) {
+        Some(l) =>
+          if signals::untracked(fn() { self.rt_enabled() }) || !self.prefs_ready.untracked() {
+            self.apply_rt(RtAct::Link(l))
+          } else {
+            self.apply(AppAction::NoticeOpened(router_notice_opens(l.workspace)))
+          }
+        None => none
+      }
+    }
     AppAction::NoticeOpened(id) => {
       self.set_settings_tab(None)
       // (a Router message's notification, in the message's workspace (MessageNotificationSync.tsx): Settings closed, the
@@ -2853,6 +2942,12 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       self.mark(id, false)
       self.go(Route::InboxOpen(id))
+      none
+    }
+    AppAction::InboxTaskSaid(said) => {
+      if signals::untracked(fn() { self.inbox_task_said.get() }) != said {
+        self.inbox_task_said.set(said)
+      }
       none
     }
     AppAction::InboxLoaded(f) => {
@@ -3128,6 +3223,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::More(x) => self.apply_more(x)
     AppAction::Rich(x) => self.apply_rich(x)
     AppAction::QuickChat(x) => self.apply_quick_chat(x)
+    AppAction::RouterThreads(x) => self.apply_rt(x)
   }
 }
 

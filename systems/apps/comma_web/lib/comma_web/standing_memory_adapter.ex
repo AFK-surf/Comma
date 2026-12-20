@@ -37,7 +37,8 @@ defmodule CommaWeb.StandingMemoryAdapter do
                privacy_group?: false,
                enabled?: enabled?,
                org_disabled?: org_disabled?,
-               binding_version: StandingMemory.effective_binding_version(workspace)
+               binding_version: StandingMemory.effective_binding_version(workspace),
+               workspace_kind: workspace.kind
              }}
 
           {:error, :standing_memory_unavailable} ->
@@ -78,7 +79,8 @@ defmodule CommaWeb.StandingMemoryAdapter do
              privacy_group?: false,
              enabled?: enabled?,
              org_disabled?: org_disabled?,
-             binding_version: StandingMemory.effective_binding_version(workspace)
+             binding_version: StandingMemory.effective_binding_version(workspace),
+             workspace_kind: workspace.kind
            }, memory}
         else
           {:error, _reason} ->
@@ -99,6 +101,16 @@ defmodule CommaWeb.StandingMemoryAdapter do
 
   def eligibility_with_memory(_tenant_id, _group_id, _agent_id),
     do: {:ok, StandingMemoryPort.ineligible(), nil}
+
+  @impl true
+  def personal_provider_user_owner?(group_id, connect_id, subject_id, owner_user_id) do
+    CommaWeb.PersonalIMSendAdapter.personal_provider_user_owner?(
+      group_id,
+      connect_id,
+      subject_id,
+      owner_user_id
+    )
+  end
 
   defp resolve_workspace(tenant_id, group_id) do
     case Groups.get(group_id) do

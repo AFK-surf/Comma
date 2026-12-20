@@ -993,28 +993,10 @@ defmodule SalixIM.ConversationMessage do
   defp serialized_content_block?(_block), do: false
 
   defp emit_agent_text_marker_rejected(markers) do
-    SystemsRuntime.Telemetry.execute(
-      [:salix_im, :conversation_message, :agent_text_marker],
-      %{count: length(markers)},
-      %{
-        component: "salix_im",
-        operation: "agent_text_marker",
-        outcome: "rejected",
-        marker_kinds: markers |> Enum.map(&agent_text_marker_kind/1) |> Enum.uniq()
-      }
-    )
-
     Logger.warning(
       "salix_im rejected agent Message text with #{length(markers)} raw inline Task marker " <>
         "line(s); the sender must reference the Task with a structured conversation_ref block"
     )
-  end
-
-  defp agent_text_marker_kind(marker) do
-    marker
-    |> String.trim_leading("{comma:")
-    |> String.split("/", parts: 2)
-    |> hd()
   end
 
   defp coerce_text_block(%{"text" => text} = block) when is_binary(text) do

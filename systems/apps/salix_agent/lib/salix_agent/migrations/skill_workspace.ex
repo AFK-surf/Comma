@@ -142,13 +142,20 @@ defmodule SalixAgent.Migrations.SkillWorkspace do
 
   defp migration_context(agent_id) do
     case AgentRuntimeConfig.resolve(agent_id) do
-      {:ok, %{tenant_id: tenant_id, group_id: group_id}}
+      {:ok, %{tenant_id: tenant_id, group_id: group_id} = runtime}
       when is_binary(group_id) and group_id != "" ->
-        {:ok, %{agent_id: agent_id, tenant_id: tenant_id, group_id: group_id},
+        {policies, _scope} =
+          SalixAgent.PolicyDecoder.resolve_agent_policies(Map.put(runtime, :agent_id, agent_id))
+
+        {:ok,
+         Map.merge(policies, %{agent_id: agent_id, tenant_id: tenant_id, group_id: group_id}),
          %{"layer" => "group", "id" => group_id}}
 
-      {:ok, %{tenant_id: tenant_id}} ->
-        {:ok, %{agent_id: agent_id, tenant_id: tenant_id},
+      {:ok, %{tenant_id: tenant_id} = runtime} ->
+        {policies, _scope} =
+          SalixAgent.PolicyDecoder.resolve_agent_policies(Map.put(runtime, :agent_id, agent_id))
+
+        {:ok, Map.merge(policies, %{agent_id: agent_id, tenant_id: tenant_id}),
          %{"layer" => "agent", "id" => agent_id}}
 
       {:error, _} ->

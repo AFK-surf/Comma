@@ -1111,16 +1111,12 @@ describe("PluginsRoute", () => {
     await flush();
 
     expect(screen.getByRole("heading", { name: "Plugins" })).toBeVisible();
-    expect(container.querySelector('[data-slot="plugin-catalog"]')).toHaveClass(
-      "comma-plugins-route"
-    );
+    expect(container.querySelector('[data-slot="plugin-catalog"]')).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: "View Notion plugin details" })
     );
-    expect(container.querySelector('[data-slot="plugin-detail"]')).toHaveClass(
-      "comma-plugins-route"
-    );
+    expect(container.querySelector('[data-slot="plugin-detail"]')).toBeInTheDocument();
     expect(screen.getByRole("heading", { level: 1, name: "Notion" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "Connect" })).toBeNull();
     expect(

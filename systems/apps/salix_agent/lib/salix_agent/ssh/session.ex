@@ -5,7 +5,7 @@ defmodule SalixAgent.SSH.Session do
 
   The process owns the connection and the shell channel. Remote output goes
   into a bounded byte ring (`SalixAgent.SSH.Output`) for `ssh.read` and
-  through a VT100 emulator (`SalixVerifiedKernel.Terminal`, in Lean) for
+  through a VT100 emulator (`SalixVerifiedKernel.Terminal`) for
   `ssh.screen`. The
   SSH window is refilled only after the emulator has processed a chunk, so a
   flood of output slows the remote side instead of this node.

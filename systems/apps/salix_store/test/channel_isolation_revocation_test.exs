@@ -2,21 +2,13 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
   use SystemsClock.Case, async: false
 
   alias SalixStore.{
-    CutoverMarkers,
+    Crypto,
     Repo,
     SlackGroupTriage,
     TriageProductRuntime
   }
 
   setup do
-    :ok =
-      CutoverMarkers.record("channel_context_table_v1", %{
-        "phase" => "complete",
-        "failed" => 0,
-        "backfill_complete" => true,
-        "families_completed" => ["lark_suite", "slack"]
-      })
-
     on_exit(fn ->
       Repo.query!(
         "DELETE FROM triage_channel_context_entries WHERE project_id LIKE 'ch-iso-%' OR tenant_id LIKE 'ch-iso-%'"
@@ -29,10 +21,6 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
       Repo.query!("DELETE FROM slack_group_triage_batches WHERE tenant_id LIKE 'ch-iso-%'")
       Repo.query!("DELETE FROM slack_group_triage_chats WHERE tenant_id LIKE 'ch-iso-%'")
       Repo.query!("DELETE FROM slack_group_triage_sources WHERE tenant_id LIKE 'ch-iso-%'")
-
-      Repo.query!(
-        "DELETE FROM salix_cutover_markers WHERE name IN ('channel_context_protocol_v1', 'channel_context_table_v1')"
-      )
     end)
 
     :ok
@@ -69,6 +57,55 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
     }
   end
 
+  defp insert_legacy_channel_entry!(project_id, bind, subject, value, source_ref, ts_ms) do
+    entry_id = uid("legacy-ch")
+    {lp, sp} = if bind.provider == "slack", do: {nil, "slack"}, else: {bind.provider, nil}
+
+    payload = %{
+      "knowledge_scope" => "channel",
+      "channel_key" => bind.channel_key,
+      "connect_id" => bind.connect_id,
+      "authority_generation" => bind.authority_generation,
+      "subject" => subject,
+      "value" => value,
+      "source_refs" => [source_ref],
+      "source_attribution" => [
+        %{
+          "source_ref" => source_ref,
+          "actor_id" => "#{bind.provider}:U1",
+          "message_ts" => ts_ms,
+          "ts_verified" => true
+        }
+      ]
+    }
+
+    Repo.query!(
+      """
+      INSERT INTO triage_channel_context_entries
+        (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider,
+         connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload)
+      VALUES ($1,$2,$3,'agent-1',$4,$5,$6,$7,$8,$9,'decision',$10,$11,$12,'active',$13)
+      """,
+      [
+        entry_id,
+        bind.tenant_id,
+        project_id,
+        bind.provider,
+        lp,
+        sp,
+        bind.connect_id,
+        bind.chat_id,
+        bind.authority_generation,
+        Crypto.hex(["legacy-subj", bind.channel_key, subject]),
+        Crypto.hex(["legacy-val", entry_id, value]),
+        Crypto.hex(["legacy-ev", entry_id, source_ref]),
+        payload
+      ]
+    )
+
+    entry_id
+  end
+
   defp raw_entry(project_id, entry_id) do
     %{rows: [[state, payload, resolved_at]]} =
       Repo.query!(
@@ -79,7 +116,7 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
     %{state: state, payload: payload, resolved_at: resolved_at}
   end
 
-  test "same-project two channels: same (kind, subject) isolation, reinforcement, unilateral supersede, unilateral revoke, 3 read paths, and legacy shadowing" do
+  test "same-project two channels: read fallback, project precedence, cross-channel isolation, unilateral revoke, and 3 read paths" do
     tenant = uid("ch-iso-ten")
     proj = uid("ch-iso-proj")
     conn = uid("con")
@@ -151,54 +188,37 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
       [explicit_proj_id]
     )
 
-    # Two channels write different values for the exact same (kind, subject) "发布窗口"
-    assert {:ok, %{"entries" => [%{"entry_id" => id_a1, "disposition" => "created"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-a1",
-               [candidate("发布窗口", "Alpha周二发版", "slack://T/C_ALPHA/1", t0_ms + 10_000)],
-               channel: bind_a
-             )
+    # Legacy channel rows in Channel A and Channel B for the same (kind, subject) "发布窗口"
+    id_a2 =
+      insert_legacy_channel_entry!(
+        proj,
+        bind_a,
+        "发布窗口",
+        "Alpha改为周三发版",
+        "slack://T/C_ALPHA/4",
+        t0_ms + 20_000
+      )
 
-    assert {:ok, %{"entries" => [%{"entry_id" => id_b1, "disposition" => "created"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-b1",
-               [candidate("发布窗口", "Beta周四发版", "slack://T/C_BETA/1", t0_ms + 10_000)],
-               channel: bind_b
-             )
+    id_b1 =
+      insert_legacy_channel_entry!(
+        proj,
+        bind_b,
+        "发布窗口",
+        "Beta周四发版",
+        "slack://T/C_BETA/1",
+        t0_ms + 10_000
+      )
 
-    # Channel A also writes same subject as explicit_proj_id -> must NOT shadow visibility="project"
-    assert {:ok, %{"entries" => [%{"entry_id" => id_a_comp, "disposition" => "created"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-ac",
-               [candidate("合规策略", "Alpha补充策略", "slack://T/C_ALPHA/2", t0_ms + 12_000)],
-               channel: bind_a
-             )
-
-    # Same-value reinforcement in channel A (zero collision with B)
-    assert {:ok, %{"entries" => [%{"entry_id" => ^id_a1, "disposition" => "reinforced"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-a2",
-               [candidate("发布窗口", "Alpha周二发版", "slack://T/C_ALPHA/3", t0_ms + 15_000)],
-               channel: bind_a
-             )
-
-    # Unilateral supersede in channel A -> channel B untouched
-    assert {:ok, %{"entries" => [%{"entry_id" => id_a2, "disposition" => "superseded"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-a3",
-               [candidate("发布窗口", "Alpha改为周三发版", "slack://T/C_ALPHA/4", t0_ms + 20_000)],
-               channel: bind_a
-             )
+    # Channel A also has a legacy row with the same subject as explicit_proj_id
+    id_a_comp =
+      insert_legacy_channel_entry!(
+        proj,
+        bind_a,
+        "合规策略",
+        "Alpha补充策略",
+        "slack://T/C_ALPHA/2",
+        t0_ms + 12_000
+      )
 
     # Verify all 3 main read paths:
     # (1) channel == nil (general project read) excludes ALL channel rows
@@ -218,14 +238,15 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
     # (2) Channel A read sees active project rows taking precedence over same-subject legacy
     # channel rows (no conflicting duplicate rows), and channel rows only fill subjects without
     # an active project row (and never leak across channels).
-    assert {:ok, %{"entries" => [%{"entry_id" => id_a_only, "disposition" => "created"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-a-only",
-               [candidate("频道专属待办", "仅Alpha有此旧行", "slack://T/C_ALPHA/5", t0_ms + 22_000)],
-               channel: bind_a
-             )
+    id_a_only =
+      insert_legacy_channel_entry!(
+        proj,
+        bind_a,
+        "频道专属待办",
+        "仅Alpha有此旧行",
+        "slack://T/C_ALPHA/5",
+        t0_ms + 22_000
+      )
 
     for read_opts <- [
           [
@@ -305,22 +326,11 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
              )
   end
 
-  defp wait_for_pg_blocker(waiter_pid, blocker_pid, remaining \\ 2_000) when remaining > 0 do
-    sql =
-      "SELECT 1 FROM pg_locks l WHERE l.pid = $1 AND NOT l.granted AND l.locktype = 'transactionid' AND $2 = ANY(pg_blocking_pids($1)) LIMIT 1"
-
-    case Repo.query!(sql, [waiter_pid, blocker_pid]).rows do
-      [[1]] -> :blocked
-      [] -> wait_for_pg_blocker(waiter_pid, blocker_pid, remaining - 1)
-    end
-  end
-
-  test "pause and resume reject stale generation and paused-window evidence" do
+  test "pause, resume, and retirement advance authority_generation, resolve legacy rows, and block late upsert" do
     tenant = uid("ch-iso-ten")
     proj = uid("ch-iso-proj")
     conn = uid("con")
     t0 = ~U[2026-01-03 00:00:00.000000Z]
-    t0_ms = DateTime.to_unix(t0, :millisecond)
 
     assert {:ok, _} =
              SlackGroupTriage.upsert_source(
@@ -350,56 +360,11 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
                now: t0
              )
 
-    snap_gen1 = binding(tenant, "slack", conn, "C_RACE", ch1.authority_generation)
-    parent = self()
+    assert ch1.authority_generation == 1
     t1 = ~U[2026-01-03 01:00:00.000000Z]
 
-    # Concurrent 2-connection barrier: in-flight gen=1 write blocks on uncommitted revoke and fails closed.
-    t_revoke =
-      Task.async(fn ->
-        Repo.transaction(fn ->
-          %{rows: [[pg_pid]]} = Repo.query!("SELECT pg_backend_pid()")
-
-          {:ok, _} =
-            SlackGroupTriage.set_chat_enabled(tenant, "slack", conn, "C_RACE", false, now: t1)
-
-          send(parent, {:revoke_locked, pg_pid})
-          receive do: (:release_revoke -> :ok)
-          pg_pid
-        end)
-      end)
-
-    try do
-      revoke_pg_pid = receive do: ({:revoke_locked, pid} -> pid)
-
-      t_write =
-        Task.async(fn ->
-          Repo.checkout(fn ->
-            %{rows: [[pg_pid]]} = Repo.query!("SELECT pg_backend_pid()")
-            send(parent, {:write_started, pg_pid})
-
-            res =
-              TriageProductRuntime.record_group_triage_context(
-                proj,
-                "agent-1",
-                "b-race",
-                [candidate("竞态主题", "旧快照写入", "slack://T/C_RACE/1", t0_ms + 50_000)],
-                channel: snap_gen1
-              )
-
-            {pg_pid, res}
-          end)
-        end)
-
-      write_pg_pid = receive do: ({:write_started, pid} -> pid)
-      assert revoke_pg_pid != write_pg_pid
-      assert :blocked == wait_for_pg_blocker(write_pg_pid, revoke_pg_pid)
-      send(t_revoke.pid, :release_revoke)
-      assert {:ok, ^revoke_pg_pid} = Task.await(t_revoke, :infinity)
-      assert {^write_pg_pid, {:error, :authority_stale}} = Task.await(t_write, :infinity)
-    after
-      send(t_revoke.pid, :release_revoke)
-    end
+    assert {:ok, _} =
+             SlackGroupTriage.set_chat_enabled(tenant, "slack", conn, "C_RACE", false, now: t1)
 
     # Re-enable chat -> gen=2, min_evidence_at_ms = t2
     t2 = ~U[2026-01-03 02:00:00.000000Z]
@@ -414,43 +379,25 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
     assert ch2.authority_generation == 2
     assert ch2.min_evidence_at_ms == t2_ms
 
-    # Old gen=1 snapshot is still rejected
-    assert {:error, :authority_stale} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-old-gen",
-               [candidate("竞态主题", "旧gen", "slack://T/C_RACE/2", t2_ms + 1_000)],
-               channel: snap_gen1
-             )
-
-    # New gen=2 snapshot with paused-window evidence (ts <= min_evidence_at_ms) is rejected as stale_ignored
     snap_gen2 = binding(tenant, "slack", conn, "C_RACE", 2)
 
-    assert {:ok, %{"active_count" => 0, "entries" => [%{"disposition" => "stale_ignored"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-paused-ev",
-               [candidate("竞态主题", "暂停期证据", "slack://T/C_RACE/3", t2_ms)],
-               channel: snap_gen2
-             )
+    fresh_id =
+      insert_legacy_channel_entry!(
+        proj,
+        snap_gen2,
+        "竞态主题",
+        "恢复后遗留行",
+        "slack://T/C_RACE/4",
+        t2_ms + 1_000
+      )
 
-    # New gen=2 snapshot with post-resume evidence (ts > min_evidence_at_ms) succeeds
-    assert {:ok,
-            %{
-              "active_count" => 1,
-              "entries" => [%{"entry_id" => fresh_id, "disposition" => "created"}]
-            }} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "agent-1",
-               "b-fresh-ev",
-               [candidate("竞态主题", "恢复后新证据", "slack://T/C_RACE/4", t2_ms + 1_000)],
-               channel: snap_gen2
-             )
+    snap_gen1 = binding(tenant, "slack", conn, "C_RACE", 1)
+    assert {:ok, []} = TriageProductRuntime.list_active_context(proj, channel: snap_gen1)
 
-    # Permanent retirement resolves active rows and blocks late upsert (including empty-row ghost tombstone).
+    assert {:ok, [%{entry_id: ^fresh_id}]} =
+             TriageProductRuntime.list_active_context(proj, channel: snap_gen2)
+
+    # Permanent retirement resolves active legacy rows and blocks late upsert (including empty-row ghost tombstone).
     t3 = ~U[2026-01-03 03:00:00.000000Z]
     assert :ok = SlackGroupTriage.retire_source(tenant, "slack", conn, group_id: "grp-1", now: t3)
     assert raw_entry(proj, fresh_id).state == "resolved"
@@ -599,28 +546,52 @@ defmodule SalixStore.ChannelIsolationRevocationTest do
              )
 
     # Single-row delete of superseded successor is rejected by ON DELETE NO ACTION self-FK
-    bind = binding(tenant, "slack", conn, "C_NEG", ch.authority_generation)
-    t0 = ch.min_evidence_at_ms
+    id2 = uid("e-succ")
+    id1 = uid("e-pred")
+    sk = Crypto.hex(["neg-subj", "S1"])
 
-    assert {:ok, %{"entries" => [%{"entry_id" => id1}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "a1",
-               "b1",
-               [candidate("S1", "V1", "slack://T/C_NEG/1", t0 + 1_000)],
-               channel: bind
+    assert {:ok, _} =
+             Repo.query(
+               """
+               INSERT INTO triage_channel_context_entries
+                 (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider,
+                  connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload)
+               VALUES ($1,$2,$3,'a1','slack',NULL,'slack',$4,'C_NEG',$5,'decision',$6,$7,$8,'active',$9)
+               """,
+               [
+                 id2,
+                 tenant,
+                 proj,
+                 conn,
+                 ch.authority_generation,
+                 sk,
+                 Crypto.hex(["neg-v2"]),
+                 Crypto.hex(["neg-e2"]),
+                 Map.put(valid_payload, "value", "V2")
+               ]
              )
 
-    assert {:ok, %{"entries" => [%{"entry_id" => id2, "disposition" => "superseded"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               proj,
-               "a1",
-               "b2",
-               [candidate("S1", "V2", "slack://T/C_NEG/2", t0 + 2_000)],
-               channel: bind
+    assert {:ok, _} =
+             Repo.query(
+               """
+               INSERT INTO triage_channel_context_entries
+                 (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider,
+                  connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload, superseded_by)
+               VALUES ($1,$2,$3,'a1','slack',NULL,'slack',$4,'C_NEG',$5,'decision',$6,$7,$8,'superseded',$9,$10)
+               """,
+               [
+                 id1,
+                 tenant,
+                 proj,
+                 conn,
+                 ch.authority_generation,
+                 sk,
+                 Crypto.hex(["neg-v1"]),
+                 Crypto.hex(["neg-e1"]),
+                 Map.put(valid_payload, "value", "V1"),
+                 id2
+               ]
              )
-
-    assert id1 != id2
 
     assert {:error, %Postgrex.Error{postgres: %{code: :foreign_key_violation}}} =
              Repo.query("DELETE FROM triage_channel_context_entries WHERE entry_id = $1", [id2])

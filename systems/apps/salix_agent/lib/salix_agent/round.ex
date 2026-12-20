@@ -951,6 +951,7 @@ defmodule SalixAgent.Round do
       session_id: session_id,
       tenant_id: session_config.tenant_id,
       group_id: session_config.group_id,
+      tool_disclosure: session_config.tool_disclosure,
       model_supports_images: images?,
       async_result_resolver: fn seq ->
         resolve_async_result_for_request(context.agent_id, session_id, session, seq)

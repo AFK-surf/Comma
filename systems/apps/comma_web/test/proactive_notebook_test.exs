@@ -806,4 +806,139 @@ defmodule CommaWeb.ProactiveNotebookTest do
       assert brief =~ "Approved invoice](https://example.com/inv) — #{expected_handled}"
     end
   end
+
+  test "renders active muted and brief_only scope rules in Watching without leaking raw Slack IDs and reads real assessment suppression flags" do
+    rules = %{
+      "slack_channel:C0BAJ7A71H8" => %{
+        "mode" => "brief_only",
+        "label" => "#comma-app",
+        "updated_at" => @now - 1_000
+      },
+      "slack_channel:C0RAWID9999" => %{
+        "mode" => "muted",
+        "label" => "#ops (C0RAWID9999)",
+        "updated_at" => @now - 2_000
+      },
+      "slack_channel:C0MARKUP999" => %{
+        "mode" => "muted",
+        "label" => "<#C0MARKUP999|release-ops>",
+        "updated_at" => "legacy-non-int"
+      },
+      "slack_channel:C0ALLCAPS99" => %{
+        "mode" => "brief_only",
+        "label" => "#DATABASE",
+        "updated_at" => @now - 2_500
+      },
+      "mail_sender:developer@cue.surf" => %{
+        "mode" => "muted",
+        "label" => "developer@cue.surf",
+        "updated_at" => @now - 3_000
+      }
+    }
+
+    # Add 10 extra rules (total 15 > @section_limit 12) to verify overflow count line.
+    overflow_rules =
+      for i <- 1..10, into: rules do
+        {"mail_sender:extra#{i}@example.com",
+         %{
+           "mode" => "muted",
+           "label" => "extra#{i}@example.com",
+           "updated_at" => @now - 10_000 - i
+         }}
+      end
+
+    judged = [
+      %MemberSourceItem{
+        title: "Muted alert",
+        url: "https://example.com/m",
+        attention: %{
+          "outcome" => "quiet",
+          "role" => "reference",
+          "reason" => "Muted by owner scope rule (#ops)",
+          "assessment" => %{"quietReason" => "scope_muted", "scope_muted" => true},
+          "at" => @now
+        }
+      },
+      %MemberSourceItem{
+        title: "Brief-only digest",
+        url: "https://example.com/b",
+        attention: %{
+          "outcome" => "quiet",
+          "role" => "reference",
+          "reason" => "Downgraded to daily brief by owner scope rule (#comma-app)",
+          "assessment" => %{"quietReason" => "scope_brief_only", "scope_brief_only" => true},
+          "at" => @now
+        }
+      },
+      %MemberSourceItem{
+        title: "Brief-only already in briefing",
+        url: "https://example.com/b-in",
+        attention: %{
+          "outcome" => "quiet",
+          "role" => "reference",
+          "reason" => "Downgraded to daily brief by owner scope rule (#comma-app)",
+          "assessment" => %{"quietReason" => "scope_brief_only", "scope_brief_only" => true},
+          "at" => @now
+        }
+      }
+    ]
+
+    briefing = %{
+      at: @now,
+      items: [
+        %{"title" => "Brief-only already in briefing", "url" => "https://example.com/b-in"}
+      ]
+    }
+
+    en =
+      ProactiveNotebook.render(
+        facts(%{locale: "en", scope_rules: overflow_rules, judged: judged, briefing: briefing})
+      )
+
+    zh =
+      ProactiveNotebook.render(
+        facts(%{locale: "zh-CN", scope_rules: overflow_rules, judged: judged, briefing: briefing})
+      )
+
+    en_watch = section(en, "Watching")
+    assert en_watch =~ "Rule: #comma-app — daily brief only"
+    assert en_watch =~ "Rule: #DATABASE — daily brief only"
+    assert en_watch =~ "Rule: developer@cue.surf — muted (no interruptions)"
+    assert en_watch =~ "Rule: Slack channel — muted (no interruptions)"
+    assert en_watch =~ "3 more scope rules not shown"
+    refute en_watch =~ "C0BAJ7A71H8"
+    refute en_watch =~ "C0RAWID9999"
+    refute en_watch =~ "C0MARKUP999"
+
+    # Also verify <#C...|name> directly when inside the top 12 rules.
+    en_markup =
+      ProactiveNotebook.render(facts(%{locale: "en", scope_rules: rules}))
+      |> section("Watching")
+
+    assert en_markup =~ "Rule: #release-ops — muted (no interruptions)"
+    refute en_markup =~ "C0MARKUP999"
+
+    en_quiet = section(en, "Did not interrupt you")
+    assert en_quiet =~ "Muted alert](https://example.com/m) — muted by your scope rule"
+
+    assert en_quiet =~
+             "Brief-only digest](https://example.com/b) — routed to your daily brief by your scope rule"
+
+    assert en_quiet =~
+             "Brief-only already in briefing](https://example.com/b-in) — in the latest briefing"
+
+    zh_watch = section(zh, "我在盯着")
+    assert zh_watch =~ "规则：#comma-app — 仅放每日晨报"
+    assert zh_watch =~ "规则：developer@cue.surf — 已静音（不再主动提醒）"
+    assert zh_watch =~ "规则：Slack 频道 — 已静音（不再主动提醒）"
+    assert zh_watch =~ "另有 3 条规则未展开"
+    refute zh_watch =~ "C0BAJ7A71H8"
+    refute zh_watch =~ "C0RAWID9999"
+    refute zh_watch =~ "C0MARKUP999"
+
+    zh_quiet = section(zh, "没打扰你的")
+    assert zh_quiet =~ "Muted alert](https://example.com/m) — 按你的静音规则已忽略"
+    assert zh_quiet =~ "Brief-only digest](https://example.com/b) — 按你的规则收入每日晨报"
+    assert zh_quiet =~ "Brief-only already in briefing](https://example.com/b-in) — 在最新简报里"
+  end
 end

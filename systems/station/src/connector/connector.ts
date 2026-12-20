@@ -634,10 +634,11 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
   const dispatchSession = (session: Session, id: string, method: string, params: Record<string, unknown> = {}): Effect.Effect<unknown, Error> =>
     Effect.suspend(() => {
       // The scope gate precedes every method: a read-only connector serves read_ref, a read-only device also reads
-      // its files unless its access is off, and access itself stays manageable. client_mcp reaches only Main,
-      // which allows the Mac apps the user turned on in Plugins; like a read, it stops when access is off. What Salix says
-      // for the mesh (station_mesh) reaches a device that asked for it, whatever its access: a revocation must get there.
-      const deviceRead = cfg.deviceMode && (method === "device_access" || (method === "station_mesh" && meshAsked()) || (["read", "list", "stat", "read_stream", "find_files", "client_mcp"].includes(method) && deviceAccessLevel() !== "off"));
+      // its files unless its access is off, and access itself stays manageable. client_mcp reaches Main, which can run
+      // code on this computer (the Mac apps), so a read-only device never reaches it; like a read, it stops when access
+      // is off. What Salix says for the mesh (station_mesh) reaches a device that asked for it, whatever its access: a
+      // revocation must get there.
+      const deviceRead = cfg.deviceMode && (method === "device_access" || (method === "station_mesh" && meshAsked()) || (["read", "list", "stat", "read_stream", "find_files"].includes(method) && deviceAccessLevel() !== "off"));
       if (method !== "read_ref" && !deviceRead && scope === SCOPE_LOCAL_FILE_READ) {
         return Effect.fail(new Error(`method "${method}" is not permitted for a ${SCOPE_LOCAL_FILE_READ} station`));
       }
@@ -924,7 +925,6 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
         capabilities.device_access = true;
         capabilities.access = deviceAccessLevel();
         capabilities.lan_gateway = lanGatewayCapability();
-        capabilities.client_mcp = clientMcpServers();
       }
       return { type: "metadata", capabilities, skills: [], system_info: deviceSystemInfo(), connector_health: connectorHealth() };
     }

@@ -193,8 +193,12 @@ export class ChatCoordinator implements ChatProvider {
     return this.#sends.uploadDetached(groupId, file);
   }
 
-  sendDetachedMessage(target: ChatTarget, text: string): Effect.Effect<void, Error> {
-    return this.#sends.sendDetached(target, text);
+  sendDetachedMessage(
+    target: ChatTarget,
+    text: string,
+    replyToMessageId?: string
+  ): Effect.Effect<void, Error> {
+    return this.#sends.sendDetached(target, text, replyToMessageId);
   }
 
   sendRequest(

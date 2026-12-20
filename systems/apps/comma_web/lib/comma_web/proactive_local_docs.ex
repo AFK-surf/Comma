@@ -73,18 +73,12 @@ defmodule CommaWeb.ProactiveLocalDocs do
            ) do
       :ok
     else
-      _ ->
-        emit_redis_error(:stage_intent)
-        {:error, :stage_failed}
+      _ -> {:error, :stage_failed}
     end
   rescue
-    _ ->
-      emit_redis_error(:stage_intent)
-      {:error, :stage_failed}
+    _ -> {:error, :stage_failed}
   catch
-    _, _ ->
-      emit_redis_error(:stage_intent)
-      {:error, :stage_failed}
+    _, _ -> {:error, :stage_failed}
   end
 
   @doc """
@@ -97,7 +91,6 @@ defmodule CommaWeb.ProactiveLocalDocs do
 
     case redis_conn() do
       nil ->
-        emit_redis_error(:get_intent)
         :not_found
 
       conn ->
@@ -113,18 +106,13 @@ defmodule CommaWeb.ProactiveLocalDocs do
             :not_found
 
           _ ->
-            emit_redis_error(:get_intent)
             :not_found
         end
     end
   rescue
-    _ ->
-      emit_redis_error(:get_intent)
-      :not_found
+    _ -> :not_found
   catch
-    _, _ ->
-      emit_redis_error(:get_intent)
-      :not_found
+    _, _ -> :not_found
   end
 
   @doc "Deletes an on-demand intent metadata key from shared Redis."
@@ -158,7 +146,6 @@ defmodule CommaWeb.ProactiveLocalDocs do
 
     case redis_conn() do
       nil ->
-        emit_redis_error(:acquire_flight)
         {:error, :unavailable}
 
       conn ->
@@ -173,13 +160,9 @@ defmodule CommaWeb.ProactiveLocalDocs do
         end
     end
   rescue
-    _ ->
-      emit_redis_error(:acquire_flight)
-      {:error, :unavailable}
+    _ -> {:error, :unavailable}
   catch
-    _, _ ->
-      emit_redis_error(:acquire_flight)
-      {:error, :unavailable}
+    _, _ -> {:error, :unavailable}
   end
 
   @doc "Atomically releases a cross-pod intent flight lock if owned by `token`."
@@ -222,18 +205,12 @@ defmodule CommaWeb.ProactiveLocalDocs do
            ) do
       Map.put(args, "context_token", token)
     else
-      _ ->
-        emit_redis_error(:stage)
-        args
+      _ -> args
     end
   rescue
-    _ ->
-      emit_redis_error(:stage)
-      args
+    _ -> args
   catch
-    _, _ ->
-      emit_redis_error(:stage)
-      args
+    _, _ -> args
   end
 
   defp pop_entry(kind, root_key, evidence_rev, token) do
@@ -241,7 +218,6 @@ defmodule CommaWeb.ProactiveLocalDocs do
 
     case redis_conn() do
       nil ->
-        emit_redis_error(:take)
         :error
 
       conn ->
@@ -253,18 +229,13 @@ defmodule CommaWeb.ProactiveLocalDocs do
             :error
 
           _ ->
-            emit_redis_error(:take)
             :error
         end
     end
   rescue
-    _ ->
-      emit_redis_error(:take)
-      :error
+    _ -> :error
   catch
-    _, _ ->
-      emit_redis_error(:take)
-      :error
+    _, _ -> :error
   end
 
   defp redis_conn do
@@ -359,14 +330,6 @@ defmodule CommaWeb.ProactiveLocalDocs do
   end
 
   defp unseal_with_status(_, _, _), do: :error
-
-  defp emit_redis_error(operation) do
-    SystemsRuntime.Telemetry.execute(
-      [:comma, :proactive_local_docs, :redis, :error],
-      %{count: 1},
-      %{operation: operation}
-    )
-  end
 
   def check_output(draft, %{"local_docs" => [_ | _] = docs} = read) do
     html = if draft[:artifact_kind] == "demo", do: draft.artifact_bytes

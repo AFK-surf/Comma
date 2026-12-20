@@ -119,15 +119,6 @@ defmodule BridgeForTeams.Application do
         |> Keyword.get(:enabled, true),
         BridgeForTeams.OwnerNotifications.Worker
       )
-      |> maybe_add(
-        SystemsRuntime.get_env(
-          :bridge_for_teams_core,
-          BridgeForTeams.ChannelContextBackfill,
-          []
-        )
-        |> Keyword.get(:enabled, true),
-        BridgeForTeams.ChannelContextBackfill
-      )
 
     opts = [strategy: :one_for_one, name: BridgeForTeams.Supervisor]
     SystemsRuntime.Supervisor.start_link(children, opts)

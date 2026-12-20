@@ -140,8 +140,13 @@ pub fn inbox_joined_of(id : String) -> Option[String] {
 /// Whether the rail's Inbox carries its dot (SidebarChrome.tsx `useInboxTabUnread`): a request waits for the owner
 /// (`useInboxRequestRows`: one pending, or an accepted company request whose reply waits for review), or a Task the
 /// Inbox lists is unread (`inboxHasUnread`: never one it no longer lists). Nothing else: an invitation to a Task
-/// together, a sent request or a join puts no dot there.
+/// together, a sent request or a join puts no dot there. With Router threads on, a thread of the Router chat with an
+/// unread reply too (SidebarChrome.tsx `tasksUnread || threadsUnread`, `useInboxThreadsUnread`): its replies show only
+/// in the Inbox.
 pub fn AppModel::inbox_tab_unread(self : AppModel) -> Bool {
+  if self.rt_enabled() && self.rt_inbox_unread() {
+    return true
+  }
   match self.settings_feed.get().incoming_requests {
     Some(rs) => if inbox_request_rows(rs).length() > 0 { return true }
     None => ()

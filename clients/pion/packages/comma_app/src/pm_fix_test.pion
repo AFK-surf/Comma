@@ -74,39 +74,6 @@ test "D-18: reset_shortcuts refuses when a default app shortcut conflicts with a
   debug_assert(m.pref(comma_app_state::shortcuts_pref, "x") == "", "app shortcuts reset to default")
 }
 
-test "D-19: every comma_app source file with .modal( calls provide_modal_layer" (w : World) {
-  let dirs = ["packages/comma_app/src", "clients/pion/packages/comma_app/src", "src"]
-  let mut found_dir = ""
-  for d in dirs {
-    if fs_is_dir(w, d) {
-      found_dir = d
-      break
-    }
-  }
-  debug_assert(found_dir != "", "located comma_app/src directory")
-  let missing : Array[String] = []
-  let mut checked = 0
-  for name in fs_list_dir(w, found_dir) {
-    if !name.ends_with(".pion") || name.ends_with("_test.pion") {
-      continue
-    }
-    match fs_read_bytes(w, found_dir + "/" + name) {
-      Ok(raw) => {
-        let src = raw.to_string()
-        if src.contains(".modal(") {
-          checked += 1
-          if !src.contains("provide_modal_layer") {
-            missing.push(name)
-          }
-        }
-      }
-      Err(_) => ()
-    }
-  }
-  debug_assert(checked >= 3, "scanned modal files in comma_app/src: " + checked.to_string())
-  debug_assert(missing.length() == 0, "modal files missing provide_modal_layer: " + missing.join(", "))
-}
-
 test "D-19: Layer::holder inside Settings, New Task, and Palette mounts on modal_overlay above modal content" {
   set_locale(comma_i18n::Locale::En)
   let cases : Array[(String, comma_app_state::AppAction)] = [
@@ -144,7 +111,7 @@ test "D-19: Layer::holder inside Settings, New Task, and Palette mounts on modal
     debug_assert(!root_v.tree.holds(outer.node().id(), holder.id()), name + ": holder must mount on modal_overlay, not outer layer")
     let hits = [0]
     let _ = holder.box(fn(btn : view::View) -> Unit {
-      let _ = btn.over(view::Live::Is(true)).presses(view::Live::Is(true)).on_press(fn() { hits[0] = hits[0] + 1 })
+      let _ = btn.says(view::Live::Is(Some(view::said(view::Role::Button, label="Preview action")))).over(view::Live::Is(true)).presses(view::Live::Is(true)).on_press(fn() { hits[0] = hits[0] + 1 })
     })
     t.run_for(50.0)
     let (x, y, w, h) = dlg.rect

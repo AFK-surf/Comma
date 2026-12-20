@@ -148,12 +148,54 @@ defmodule Comma.ProactiveTrUsage do
     max(daily_wait, bucket_wait)
   end
 
+  @doc """
+  Atomically reserves one draft budget slot (`"prd"`, `"image"`, or `"demo"`)
+  under the owner's advisory lock and returns `{:ok, usage_id}` so callers can
+  release the reservation if one-shot intent state expired before generation.
+  """
+  def reserve_draft(owner, workspace_id, "prd", root_key, _evidence_rev, %DateTime{} = now)
+      when is_binary(owner) and is_binary(workspace_id) do
+    admit_returning_id(owner, now, &decide_prd(&1, workspace_id, root_key))
+  end
+
+  def reserve_draft(owner, workspace_id, "image", root_key, evidence_rev, %DateTime{} = now)
+      when is_binary(owner) and is_binary(workspace_id) and is_binary(root_key) and
+             is_binary(evidence_rev) do
+    admit_returning_id(
+      owner,
+      now,
+      &decide_artifact(
+        &1,
+        workspace_id,
+        "draft_image",
+        @daily_image_drafts,
+        root_key,
+        evidence_rev
+      )
+    )
+  end
+
+  def reserve_draft(owner, workspace_id, "demo", root_key, evidence_rev, %DateTime{} = now)
+      when is_binary(owner) and is_binary(workspace_id) and is_binary(root_key) and
+             is_binary(evidence_rev) do
+    admit_returning_id(
+      owner,
+      now,
+      &decide_artifact(&1, workspace_id, "draft_demo", @daily_demo_drafts, root_key, evidence_rev)
+    )
+  end
+
+  @doc "Deletes a previously reserved draft usage row for `owner`."
+  def release_reservation(owner, usage_id) when is_binary(owner) and is_binary(usage_id) do
+    {count, _} =
+      from(u in Usage, where: u.id == ^usage_id and u.owner_user_id == ^owner)
+      |> Repo.delete_all()
+
+    count
+  end
+
   def admit(owner, workspace_id, :draft, root_key, %DateTime{} = now) do
-    admit(owner, now, fn rows ->
-      if Enum.count(rows, &(&1.kind in @draft_kinds)) >= @daily_drafts,
-        do: {:error, :daily_budget_exhausted},
-        else: {:ok, %{workspace_id: workspace_id, kind: "draft", root_key: root_key}}
-    end)
+    admit(owner, now, &decide_prd(&1, workspace_id, root_key))
   end
 
   @doc "Atomically reserves one silent image draft (<=2/24h, combined <=5/24h, once per evidence)."
@@ -185,28 +227,36 @@ defmodule Comma.ProactiveTrUsage do
         )
 
   defp admit_artifact(owner, workspace_id, kind, cap, root_key, evidence_rev, now) do
-    admit(owner, now, fn rows ->
-      cond do
-        Enum.any?(
-          rows,
-          &(&1.kind == kind and &1.root_key == root_key and &1.evidence_rev == evidence_rev)
-        ) ->
-          {:error, :already_dispatched}
+    admit(owner, now, &decide_artifact(&1, workspace_id, kind, cap, root_key, evidence_rev))
+  end
 
-        Enum.count(rows, &(&1.kind in @draft_kinds)) >= @daily_drafts or
-            Enum.count(rows, &(&1.kind == kind)) >= cap ->
-          {:error, :daily_budget_exhausted}
+  defp decide_prd(rows, workspace_id, root_key) do
+    if Enum.count(rows, &(&1.kind in @draft_kinds)) >= @daily_drafts,
+      do: {:error, :daily_budget_exhausted},
+      else: {:ok, %{workspace_id: workspace_id, kind: "draft", root_key: root_key}}
+  end
 
-        true ->
-          {:ok,
-           %{
-             workspace_id: workspace_id,
-             kind: kind,
-             root_key: root_key,
-             evidence_rev: evidence_rev
-           }}
-      end
-    end)
+  defp decide_artifact(rows, workspace_id, kind, cap, root_key, evidence_rev) do
+    cond do
+      Enum.any?(
+        rows,
+        &(&1.kind == kind and &1.root_key == root_key and &1.evidence_rev == evidence_rev)
+      ) ->
+        {:error, :already_dispatched}
+
+      Enum.count(rows, &(&1.kind in @draft_kinds)) >= @daily_drafts or
+          Enum.count(rows, &(&1.kind == kind)) >= cap ->
+        {:error, :daily_budget_exhausted}
+
+      true ->
+        {:ok,
+         %{
+           workspace_id: workspace_id,
+           kind: kind,
+           root_key: root_key,
+           evidence_rev: evidence_rev
+         }}
+    end
   end
 
   @doc """
@@ -275,6 +325,13 @@ defmodule Comma.ProactiveTrUsage do
   def seen?(_owner, _root_key, _evidence_rev, _now), do: false
 
   defp admit(owner, now, decide) do
+    case admit_returning_id(owner, now, decide) do
+      {:ok, _id} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp admit_returning_id(owner, now, decide) do
     result =
       Repo.transaction(fn ->
         Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
@@ -293,8 +350,10 @@ defmodule Comma.ProactiveTrUsage do
 
         case decide.(rows) do
           {:ok, attrs} ->
-            Repo.insert!(struct(Usage, Map.merge(attrs, %{owner_user_id: owner, used_at: now})))
-            :ok
+            row =
+              Repo.insert!(struct(Usage, Map.merge(attrs, %{owner_user_id: owner, used_at: now})))
+
+            row.id
 
           {:error, reason} ->
             Repo.rollback(reason)
@@ -302,7 +361,7 @@ defmodule Comma.ProactiveTrUsage do
       end)
 
     case result do
-      {:ok, :ok} -> :ok
+      {:ok, id} -> {:ok, id}
       {:error, reason} -> {:error, reason}
     end
   end

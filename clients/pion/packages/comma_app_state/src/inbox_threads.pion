@@ -1,0 +1,785 @@
+// The Inbox's Router threads (bc46b027b2 inbox/threads/inboxSection.ts, InboxThreads.tsx, inboxRouterTarget.ts,
+// InboxRoute.tsx; inbox/inboxRowContext.ts): with Router threads on (Debug › Router threads), the Inbox lists All
+// (the Tasks with their requests and the Router chat's threads, by when each came), Tasks, or Threads; a thread opens
+// beside the list as Home's does (`Route::InboxOpen(inbox_thread_id(root))`), M and K stepping through what the list
+// shows. Under Unread only the open thread keeps its place in the list while it is open (`HeldThread`). The section,
+// the Threads platform filter and the held thread last the session (`inboxSection.ts`), never another account's or
+// workspace's. And how a row reads around its title (`inboxRowContext.ts`): a Task someone spoke in, a thread's latest
+// reply over its first words.
+
+///|
+/// The Inbox's lists (`InboxSection`): everything by when it came (the default), the Tasks with their requests and
+/// invitations, or the Router chat's threads.
+#derive(Eq)
+pub enum InboxSection {
+  InboxAll
+  InboxTasks
+  InboxThreads
+}
+
+///|
+/// A thread of the Router chat as the Inbox lists it (`ChatThreadSummary`): its bar (root, replies, when, read,
+/// unread, muted, a card waiting), its first words and its latest reply's, where its root came from ("" Comma) and the
+/// Task it made ("" none).
+#derive(Eq)
+pub struct InboxThread {
+  pub bar : ThreadBar
+  pub root_preview : String
+  pub last_reply_preview : String
+  pub platform : String
+  pub task_title : String
+}
+
+///|
+/// One of the core's thread lists as the Inbox follows it (`useRouterThreadList`): its read (`loading`, `ready`,
+/// `error`; "" not followed), its threads newest reply first, whether more are there and are being read.
+#derive(Eq)
+pub struct InboxThreadList {
+  pub status : String
+  pub items : Array[InboxThread]
+  pub has_more : Bool
+  pub loading_more : Bool
+}
+
+///|
+/// No list followed.
+pub let inbox_threads_none : InboxThreadList = InboxThreadList::{ status: "", items: [], has_more: false, loading_more: false }
+
+///|
+/// The thread open beside the Unread only list, in the Router chat (its target key) and platform it was opened under
+/// (`HeldThread`): the list keeps it while it is open, though reading it took it out of the core's list.
+#derive(Eq)
+pub struct HeldThread {
+  pub target : String
+  pub platform : String
+  pub thread : InboxThread
+}
+
+///|
+/// The Inbox row id of a Router thread (`/inbox/thread/$rootMessageId`): what `Route::InboxOpen` holds while it is
+/// open beside the list.
+pub fn inbox_thread_id(root : String) -> String {
+  "router-thread:" + root
+}
+
+///|
+/// The thread's root an Inbox row id stands for; None for a Task's, a request's or an invitation's.
+pub fn inbox_thread_of(id : String) -> Option[String] {
+  let prefix = "router-thread:"
+  if id.starts_with(prefix) && id.length() > prefix.length() {
+    Some(id.slice(prefix.length(), id.length()).to_string())
+  } else {
+    None
+  }
+}
+
+///|
+/// The platforms a thread can come from, as the Threads filter offers them (`THREAD_PLATFORMS`: the Task origins but
+/// requests, Linear and Monoid).
+pub fn inbox_thread_platforms() -> Array[String] {
+  let out : Array[String] = []
+  for k in task_origin_keys {
+    if k != "task_request" && k != "linear" && k != "monoid" {
+      out.push(k)
+    }
+  }
+  out
+}
+
+///|
+/// A thread's platform as the Inbox's platform filter names it (`threadPlatformKey`): where its root came from, Comma
+/// when nowhere else, `inbox_no_platform` for one the filter does not know.
+pub fn inbox_thread_platform_key(t : InboxThread) -> String {
+  let k = ascii_lower(t.platform.trim(" \t\r\n").to_string())
+  let key = if k == "" { "comma" } else { k }
+  if task_origin_keys.contains(key) { key } else { inbox_no_platform }
+}
+
+// (`newestReplyFirst`: the core's order, latest reply first, then the root id descending)
+fn inbox_newer(a : InboxThread, b : InboxThread) -> Bool {
+  if a.bar.last_reply_at_ms != b.bar.last_reply_at_ms {
+    a.bar.last_reply_at_ms > b.bar.last_reply_at_ms
+  } else {
+    a.bar.root > b.bar.root
+  }
+}
+
+// (the route as the Inbox's threads read it, made once with the model)
+fn AppModel::rt_watch_route(self : AppModel) -> Unit {
+  self.rt.inbox_root_said = Some(signals::computed(fn(_was : Option[String]) {
+    match self.route.get() {
+      Route::InboxOpen(id) =>
+        match inbox_thread_of(id) {
+          Some(r) => r
+          None => ""
+        }
+      _ => ""
+    }
+  }))
+  self.rt.section_said = Some(signals::computed(fn(_was : Option[InboxSection]) { self.rt_section_now() }))
+  self.rt.on_inbox_said = Some(signals::computed(fn(_was : Option[Bool]) {
+    match self.route.get() {
+      Route::Place(Nav::Inbox) | Route::InboxOpen(_) => true
+      _ => false
+    }
+  }))
+  // (each changes only as a person opens, steps or leaves: a low-frequency broadcast many of a page's parts read)
+  match (self.rt.inbox_root_said, self.rt.section_said, self.rt.on_inbox_said) {
+    (Some(a), Some(b), Some(c)) => {
+      a.set_broadcast(true)
+      b.set_broadcast(true)
+      c.set_broadcast(true)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The thread open in the Inbox (its root), "" none.
+pub fn AppModel::rt_inbox_root(self : AppModel) -> String {
+  match self.rt.inbox_root_said {
+    Some(c) => c.get()
+    None => ""
+  }
+}
+
+///|
+/// The thread the Inbox's pane shows as Home's sidebar would (`focusRequest={{ intent: "browse", seq: 1 }}`): the open
+/// one, browsing; None while none is open there.
+pub fn AppModel::rt_inbox_shown(self : AppModel) -> Option[ThreadOpen] {
+  let root = self.rt_inbox_root()
+  if root == "" || !self.rt_enabled() {
+    None
+  } else {
+    Some(ThreadOpen::{ root, intent: ThreadIntent::ThreadBrowse, message: "", seq: 1 })
+  }
+}
+
+///|
+/// The thread followed in the core for the pane shown now: the Inbox's on the Inbox, else Home's (open or leaving).
+pub fn AppModel::rt_followed(self : AppModel) -> String {
+  let inbox = self.rt_inbox_root()
+  if inbox != "" {
+    return inbox
+  }
+  match self.rt_shown() {
+    Some(o) => o.root
+    None => ""
+  }
+}
+
+///|
+/// Whether the Inbox is shown (its list, with or without something open beside it).
+pub fn AppModel::rt_on_inbox(self : AppModel) -> Bool {
+  match self.rt.on_inbox_said {
+    Some(c) => c.get()
+    None => false
+  }
+}
+
+///|
+/// The section the Inbox shows (InboxRoute.tsx `shownSection`): the one chosen, unless what is open beside the list is
+/// not in it (a thread under Tasks shows Threads; a Task under Threads, All). Without Router threads there is no
+/// section: All.
+pub fn AppModel::rt_section(self : AppModel) -> InboxSection {
+  match self.rt.section_said {
+    Some(c) => c.get()
+    None => self.rt_section_now()
+  }
+}
+
+fn AppModel::rt_section_now(self : AppModel) -> InboxSection {
+  let s = self.rt.inbox_section.get()
+  if !self.rt_enabled() {
+    return InboxSection::InboxAll
+  }
+  match self.route.get() {
+    Route::InboxOpen(id) =>
+      if inbox_thread_of(id) is Some(_) {
+        if s == InboxSection::InboxTasks { InboxSection::InboxThreads } else { s }
+      } else if s == InboxSection::InboxThreads {
+        InboxSection::InboxAll
+      } else {
+        s
+      }
+    _ => s
+  }
+}
+
+///|
+/// What the Inbox's thread list is read with (`useInboxThreadRows` `filter`): Unread only (the Inbox's one toggle for
+/// every section) and, under Threads, its own platform ("" all).
+pub fn AppModel::rt_inbox_filter(self : AppModel) -> (Bool, String) {
+  let platform = if self.rt_section() == InboxSection::InboxThreads { self.rt.inbox_platform.get() } else { "" }
+  (self.inbox_unread_only.get(), platform)
+}
+
+///|
+/// Whether the Inbox's Task-only filters (status, request, schedule) are on (`narrowsTasksOnly`): they leave the
+/// threads out of All, as they do the requests.
+pub fn AppModel::rt_inbox_narrowed(self : AppModel) -> Bool {
+  let f = self.inbox_filters.get()
+  f.chosen(inbox_by_status) is Some(_) || f.chosen(inbox_by_request) is Some(_) || f.chosen(inbox_by_schedule) is Some(_)
+}
+
+///|
+/// The Inbox's thread list as the core reads it with `rt_inbox_filter`, the open thread held in it under Unread only
+/// (`useInboxThreadItems`): it shows as the thread is now (its pane's bar, as the pane reads it), in the list's order.
+pub fn AppModel::rt_inbox_items(self : AppModel) -> Array[InboxThread] {
+  let items = self.rt.inbox_list.get().items
+  let open = self.rt_inbox_root()
+  match self.rt_held_here(open) {
+    Some(h) => {
+      for t in items {
+        if t.bar.root == open {
+          return items
+        }
+      }
+      // (as the thread is now: its detail's summary as the pane reads it (`detail?.summary ?? held.summary`))
+      let now = match self.rt.inbox_detail.get() {
+        Some(d) if d.bar.root == open => d
+        _ =>
+          match self.rt.pane.get() {
+            Some(p) if p.root_id == open =>
+              match p.bar {
+                Some(b) => InboxThread::{ ..h.thread, bar: b }
+                None => h.thread
+              }
+            _ => h.thread
+          }
+      }
+      let out : Array[InboxThread] = []
+      let mut put = false
+      for t in items {
+        if !put && inbox_newer(now, t) {
+          out.push(now)
+          put = true
+        }
+        out.push(t)
+      }
+      if !put {
+        out.push(now)
+      }
+      out
+    }
+    None => items
+  }
+}
+
+// (the held thread while it is the one open, under Unread only, in the Router chat and platform it was held in)
+fn AppModel::rt_held_here(self : AppModel, open : String) -> Option[HeldThread] {
+  let (unread_only, platform) = self.rt_inbox_filter()
+  let target = self.rt.target.get()
+  match self.rt.held.get() {
+    Some(h) if unread_only && open != "" && target != "" && h.target == target && h.platform == platform && h.thread.bar.root == open => Some(h)
+    _ => None
+  }
+}
+
+///|
+/// The Router chat's threads as the Inbox's section lists them (`useInboxThreadRows`): none under Tasks or where its
+/// Task-only filters are on; under Threads the list by the Threads platform filter; under All the same list narrowed
+/// by the Inbox's own platform filter.
+pub fn AppModel::rt_inbox_rows(self : AppModel) -> Array[InboxThread] {
+  if !self.rt_enabled() {
+    return []
+  }
+  let section = self.rt_section()
+  if section == InboxSection::InboxTasks || (section == InboxSection::InboxAll && self.rt_inbox_narrowed()) {
+    return []
+  }
+  let items = self.rt_inbox_items()
+  if section == InboxSection::InboxAll {
+    match self.inbox_filters.get().chosen(inbox_by_platform) {
+      Some(chosen) => {
+        let out : Array[InboxThread] = []
+        for t in items {
+          if chosen.contains(inbox_thread_platform_key(t)) {
+            out.push(t)
+          }
+        }
+        return out
+      }
+      None => ()
+    }
+  }
+  items
+}
+
+///|
+/// Whether a thread of the Router chat has a reply the reader has not read (a muted one does not count): the Threads
+/// tab's dot (`useInboxThreadsUnread`).
+pub fn AppModel::rt_inbox_unread(self : AppModel) -> Bool {
+  self.rt.inbox_unread.get()
+}
+
+///|
+/// How many of the loaded threads each platform has, under All, for the Inbox's platform filter to count beside the
+/// Tasks (`platformCounts`).
+pub fn AppModel::rt_inbox_platform_counts(self : AppModel) -> Array[(String, Int)] {
+  let out : Array[(String, Int)] = []
+  if !self.rt_enabled() || self.rt_section() != InboxSection::InboxAll {
+    return out
+  }
+  for t in self.rt.inbox_all.get().items {
+    let k = inbox_thread_platform_key(t)
+    let mut at = -1
+    for i, x in out {
+      if x.0 == k {
+        at = i
+      }
+    }
+    if at < 0 {
+      out.push((k, 1))
+    } else {
+      out[at] = (k, out[at].1 + 1)
+    }
+  }
+  out
+}
+
+///|
+/// The threads the filters hide (`hiddenCount`): under All the loaded threads not listed; under Threads those its
+/// platform filter hides (unread ones under Unread only); none else.
+pub fn AppModel::rt_inbox_hidden(self : AppModel) -> Int {
+  if !self.rt_enabled() {
+    return 0
+  }
+  let section = self.rt_section()
+  let platform_filtered = section == InboxSection::InboxThreads && self.rt.inbox_platform.get() != ""
+  if section != InboxSection::InboxAll && !platform_filtered {
+    return 0
+  }
+  let shown : Array[String] = []
+  for t in self.rt_inbox_rows() {
+    shown.push(t.bar.root)
+  }
+  let unread_only = self.inbox_unread_only.get()
+  let mut n = 0
+  for t in self.rt.inbox_all.get().items {
+    if !shown.contains(t.bar.root) && (section == InboxSection::InboxAll || !unread_only || t.bar.unread) {
+      n += 1
+    }
+  }
+  n
+}
+
+///|
+/// Where the open thread is among the rows the Inbox lists (its index, the count; -1 when it is not there).
+pub fn AppModel::rt_inbox_position(self : AppModel) -> (Int, Int) {
+  let root = self.rt_inbox_root()
+  let rows = self.rt_inbox_rows()
+  let mut at = -1
+  for i, t in rows {
+    if t.bar.root == root {
+      at = i
+      break
+    }
+  }
+  (at, rows.length())
+}
+
+// (the held thread brought up to date: under Unread only, the open thread while the list holds it; let go once it is
+// not the open one, the filter or the Router chat changed, `useLayoutEffect` in `useInboxThreadItems`)
+fn AppModel::rt_hold(self : AppModel) -> Unit {
+  let open = signals::untracked(fn() { self.rt_inbox_root() })
+  let (unread_only, platform) = signals::untracked(fn() { self.rt_inbox_filter() })
+  let target = self.rt.target.untracked()
+  let holding = unread_only && open != "" && target != ""
+  let mut found : Option[InboxThread] = None
+  if holding {
+    for t in self.rt.inbox_list.untracked().items {
+      if t.bar.root == open {
+        found = Some(t)
+      }
+    }
+  }
+  match found {
+    Some(t) => {
+      let next = Some(HeldThread::{ target, platform, thread: t })
+      if self.rt.held.untracked() != next {
+        self.rt.held.set(next)
+      }
+    }
+    None => {
+      let here = signals::untracked(fn() { self.rt_held_here(open) })
+      if here is None && self.rt.held.untracked() != None {
+        self.rt.held.set(None)
+      }
+    }
+  }
+}
+
+// (the Inbox's list read by another filter (Unread only, the Threads platform) is another of the core's lists: none
+// shown until the bridge tells it, so neither the last filter's rows nor a thread held under it stay)
+fn AppModel::rt_refiltered(self : AppModel, was : (Bool, String)) -> Unit {
+  if signals::untracked(fn() { self.rt_inbox_filter() }) != was && self.rt.inbox_list.untracked() != inbox_threads_none {
+    self.rt.inbox_list.set(inbox_threads_none)
+  }
+  self.rt_hold()
+}
+
+// (no thread's place in the Inbox: the open one closed, and none in the history either side, so Back and Forward never
+// bring one again; another account's, another workspace's, or one with threads off)
+fn AppModel::rt_inbox_unroute(self : AppModel) -> Unit {
+  let thread = fn(r : Route) -> Bool {
+    match r {
+      Route::InboxOpen(id) => inbox_thread_of(id) is Some(_)
+      _ => false
+    }
+  }
+  let back : Array[Route] = []
+  for r in self.back_stack {
+    if !thread(r) && (back.length() == 0 || back[back.length() - 1] != r) {
+      back.push(r)
+    }
+  }
+  self.back_stack.clear()
+  for r in back {
+    self.back_stack.push(r)
+  }
+  let fwd : Array[Route] = []
+  for r in self.forward_stack {
+    if !thread(r) {
+      fwd.push(r)
+    }
+  }
+  self.forward_stack.clear()
+  for r in fwd {
+    self.forward_stack.push(r)
+  }
+  self.rt_inbox_close()
+}
+
+// (the Inbox's thread closed: the list alone, `navigate({ replace: true, to: "/inbox" })`)
+fn AppModel::rt_inbox_close(self : AppModel) -> Unit {
+  match signals::untracked(fn() { self.route.get() }) {
+    Route::InboxOpen(id) if inbox_thread_of(id) is Some(_) => {
+      self.route.set(Route::Place(Nav::Inbox))
+      self.refold()
+      self.note_route()
+    }
+    _ => ()
+  }
+  self.rt_hold()
+}
+
+// (a thread opened beside the Inbox's list: replacing what was open there, never a history of each)
+fn AppModel::rt_inbox_open(self : AppModel, root : String) -> Unit {
+  if root == "" || !signals::untracked(fn() { self.rt_enabled() }) {
+    return
+  }
+  let next = Route::InboxOpen(inbox_thread_id(root))
+  match signals::untracked(fn() { self.route.get() }) {
+    Route::InboxOpen(_) => {
+      self.route.set(next)
+      self.refold()
+      self.note_route()
+    }
+    _ => self.go(next)
+  }
+  // (a thread under Tasks shows Threads)
+  if self.rt.inbox_section.untracked() == InboxSection::InboxTasks {
+    self.rt.inbox_section.set(InboxSection::InboxThreads)
+  }
+  self.rt.inbox_opened_in = self.rt.target.untracked()
+  // (a mark kept unread holds only while its thread shows)
+  match self.rt.kept_unread.untracked() {
+    Some((r, _)) if r != root => self.rt.kept_unread.set(None)
+    _ => ()
+  }
+  self.rt_hold()
+}
+
+// (the Inbox's part of the threads' state let go: another account, another Router chat)
+fn AppModel::rt_inbox_forget(self : AppModel, all~ : Bool) -> Unit {
+  signals::batch(fn() {
+    if self.rt.inbox_list.untracked() != inbox_threads_none {
+      self.rt.inbox_list.set(inbox_threads_none)
+    }
+    if self.rt.inbox_all.untracked() != inbox_threads_none {
+      self.rt.inbox_all.set(inbox_threads_none)
+    }
+    if self.rt.inbox_unread.untracked() {
+      self.rt.inbox_unread.set(false)
+    }
+    if self.rt.held.untracked() != None {
+      self.rt.held.set(None)
+    }
+    if self.rt.inbox_detail.untracked() != None {
+      self.rt.inbox_detail.set(None)
+    }
+    if all {
+      if self.rt.inbox_section.untracked() != InboxSection::InboxAll {
+        self.rt.inbox_section.set(InboxSection::InboxAll)
+      }
+      if self.rt.inbox_platform.untracked() != "" {
+        self.rt.inbox_platform.set("")
+      }
+    }
+  })
+  self.rt.inbox_opened_in = ""
+}
+
+// The Inbox's part of `apply_rt`.
+fn AppModel::apply_rt_inbox(self : AppModel, a : RtAct) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match a {
+    RtAct::InboxSection(s) => {
+      let was = signals::untracked(fn() { self.rt_inbox_filter() })
+      // (the detail pane shows what the list beside it lists: a thread leaves under Tasks, a Task under Threads)
+      if self.rt.inbox_section.untracked() != s {
+        self.rt.inbox_section.set(s)
+      }
+      match signals::untracked(fn() { self.route.get() }) {
+        Route::InboxOpen(id) => {
+          let thread = inbox_thread_of(id) is Some(_)
+          if (thread && s == InboxSection::InboxTasks) || (!thread && s == InboxSection::InboxThreads) {
+            self.route.set(Route::Place(Nav::Inbox))
+            self.refold()
+            self.note_route()
+          }
+        }
+        _ => ()
+      }
+      self.rt_refiltered(was)
+      none
+    }
+    RtAct::InboxPlatform(p) => {
+      let was = signals::untracked(fn() { self.rt_inbox_filter() })
+      if self.rt.inbox_platform.untracked() != p {
+        self.rt.inbox_platform.set(p)
+      }
+      self.rt_refiltered(was)
+      none
+    }
+    RtAct::InboxLists(list, all, unread) => {
+      signals::batch(fn() {
+        if self.rt.inbox_list.untracked() != list {
+          self.rt.inbox_list.set(list)
+        }
+        if self.rt.inbox_all.untracked() != all {
+          self.rt.inbox_all.set(all)
+        }
+        if self.rt.inbox_unread.untracked() != unread {
+          self.rt.inbox_unread.set(unread)
+        }
+      })
+      self.rt_hold()
+      none
+    }
+    RtAct::InboxOpen(root) => {
+      self.rt_inbox_open(root)
+      none
+    }
+    RtAct::InboxDetail(d) => {
+      if self.rt.inbox_detail.untracked() != d {
+        self.rt.inbox_detail.set(d)
+      }
+      none
+    }
+    RtAct::InboxMore => {
+      let (unread_only, platform) = signals::untracked(fn() { self.rt_inbox_filter() })
+      let l = self.rt.inbox_list.untracked()
+      if l.has_more && !l.loading_more && signals::untracked(fn() { self.rt_enabled() }) {
+        [Effect::RouterThreads(RtFx::RtLoadMoreList(unread_only, platform))]
+      } else {
+        none
+      }
+    }
+    RtAct::InboxMarkAllRead =>
+      if signals::untracked(fn() { self.rt_enabled() }) && self.rt.target.untracked() != "" {
+        if self.rt.kept_unread.untracked() != None {
+          self.rt.kept_unread.set(None)
+        }
+        [Effect::RouterThreads(RtFx::RtMarkAllRead)]
+      } else {
+        none
+      }
+    RtAct::RowRead(root, seq) => {
+      if root == "" {
+        return none
+      }
+      // (`clearRouterThreadKeptUnread`)
+      match self.rt.kept_unread.untracked() {
+        Some((r, _)) if r == root => self.rt.kept_unread.set(None)
+        _ => ()
+      }
+      self.rt.read_sent = ""
+      self.rt_mark_read_fx(root, seq)
+    }
+    RtAct::RowUnread(root, seq) => {
+      if root == "" {
+        return none
+      }
+      // (`keepRouterThreadUnreadWhileOpen`: the thread open beside the list stays unread while it shows)
+      if signals::untracked(fn() { self.rt_open_root() }) == root {
+        self.rt.kept_unread.set(Some((root, seq)))
+      }
+      self.rt.read_sent = ""
+      [Effect::RouterThreads(RtFx::RtMarkUnread(root))]
+    }
+    RtAct::RowMuted(root, on) => if root == "" { none } else { [Effect::RouterThreads(RtFx::RtSetMuted(root, on))] }
+    _ => none
+  }
+}
+
+// --- How a row reads (inboxRowContext.ts) -----------------------------------------------------------------------------
+
+///|
+/// A line of text as one line shows it (`squish`): its breaks and runs of spaces as one space, no edges.
+pub fn squish(text : String) -> String {
+  let b = StringBuilder::new()
+  let mut start = -1
+  let mut i = 0
+  let n = text.length()
+  while i <= n {
+    let w = if i == n { 1 } else { white_at(text, i) }
+    if w > 0 {
+      if start >= 0 {
+        if b.to_string() != "" {
+          b.write_string(" ")
+        }
+        b.write_string(text.slice(start, i).to_string())
+        start = -1
+      }
+      i += w
+    } else {
+      if start < 0 {
+        start = i
+      }
+      i += 1
+    }
+  }
+  b.to_string()
+}
+
+// (how many code units of white space (`\s`) start at `i`, 0 none: the ASCII spaces and breaks, no-break, the Unicode
+// spaces, the line and paragraph separators, the ideographic space and the byte-order mark, read as one unit or as
+// their UTF-8 bytes)
+fn white_at(text : String, i : Int) -> Int {
+  let c = text.code_unit_at(i)
+  if c == 0x20 || (c >= 0x09 && c <= 0x0D) {
+    return 1
+  }
+  if c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF {
+    return 1
+  }
+  let at = fn(k : Int) -> Int { if i + k < text.length() { text.code_unit_at(i + k) } else { -1 } }
+  if c == 0xC2 && at(1) == 0xA0 {
+    return 2
+  }
+  if c == 0xE1 && at(1) == 0x9A && at(2) == 0x80 {
+    return 3
+  }
+  if c == 0xE2 && at(1) == 0x80 && ((at(2) >= 0x80 && at(2) <= 0x8A) || at(2) == 0xA8 || at(2) == 0xA9 || at(2) == 0xAF) {
+    return 3
+  }
+  if c == 0xE2 && at(1) == 0x81 && at(2) == 0x9F {
+    return 3
+  }
+  if c == 0xE3 && at(1) == 0x80 && at(2) == 0x80 {
+    return 3
+  }
+  if c == 0xEF && at(1) == 0xBB && at(2) == 0xBF {
+    return 3
+  }
+  0
+}
+
+///|
+/// The lines a row shows around its title (`InboxRowShape`): a small eyebrow over it, the subtitle under it, a small
+/// footer saying where it is. A plain row has the title and the subtitle.
+#derive(Eq)
+pub struct InboxRowShape {
+  pub eyebrow : Bool
+  pub subtitle : Bool
+  pub footer : Bool
+}
+
+let plain_shape : InboxRowShape = InboxRowShape::{ eyebrow: false, subtitle: true, footer: false }
+
+let layered_shape : InboxRowShape = InboxRowShape::{ eyebrow: true, subtitle: false, footer: true }
+
+///|
+/// Who last spoke in a Task together and what they said (`latestCollabMessage`), as the Inbox's list gives it beside
+/// the Task's row: its id, the words, the speaker's User id and name ("" unknown).
+#derive(Eq)
+pub struct InboxTaskSaid {
+  pub id : String
+  pub text : String
+  pub user_id : String
+  pub user_name : String
+}
+
+///|
+/// How a Task's row reads (`TaskRowLayout`): when someone spoke in it (a Task together), who over what they said, in
+/// the Task; else the plain two lines, its title over its latest line.
+#derive(Eq)
+pub enum TaskRowLayout {
+  TaskRowPlain
+  // The words, the speaker's id and name ("" unknown).
+  TaskRowCollab(String, String, String)
+}
+
+///|
+/// `taskRowLayout`.
+pub fn task_row_layout(said : Option[InboxTaskSaid]) -> TaskRowLayout {
+  match said {
+    Some(s) => {
+      let words = squish(s.text)
+      if words == "" { TaskRowLayout::TaskRowPlain } else { TaskRowLayout::TaskRowCollab(words, squish(s.user_id), squish(s.user_name)) }
+    }
+    None => TaskRowLayout::TaskRowPlain
+  }
+}
+
+///|
+/// `taskRowShape`.
+pub fn task_row_shape(layout : TaskRowLayout) -> InboxRowShape {
+  match layout {
+    TaskRowLayout::TaskRowPlain => plain_shape
+    _ => layered_shape
+  }
+}
+
+///|
+/// How a Router thread's row reads (`ThreadRowLayout`): whether what waits for the reader stands in for the message;
+/// the message (the latest reply, else the thread's first words; "" neither); the thread's first words when the
+/// message did not use them ("" else).
+#derive(Eq)
+pub struct ThreadRowLayout {
+  pub pending : Bool
+  pub message : String
+  pub thread : String
+}
+
+///|
+/// `threadRowLayout`.
+pub fn thread_row_layout(t : InboxThread) -> ThreadRowLayout {
+  let root = squish(t.root_preview)
+  let latest = squish(t.last_reply_preview)
+  let pending = t.bar.pending_card
+  ThreadRowLayout::{
+    pending,
+    message: if latest != "" { latest } else { root },
+    thread: if (pending || latest != "") && root != "" { root } else { "" },
+  }
+}
+
+///|
+/// `threadRowShape`: every thread row has two lines, its footer the second, as high as a plain row's subtitle.
+pub fn thread_row_shape() -> InboxRowShape {
+  plain_shape
+}
+
+///|
+/// What was last said in the Inbox's Task `id`, None where nobody spoke in it.
+pub fn AppModel::inbox_said(self : AppModel, id : String) -> Option[InboxTaskSaid] {
+  for s in self.inbox_task_said.get() {
+    if s.id == id {
+      return Some(s)
+    }
+  }
+  None
+}

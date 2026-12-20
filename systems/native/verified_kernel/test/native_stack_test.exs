@@ -2,10 +2,7 @@ defmodule SalixVerifiedKernel.NativeStackTest do
   use ExUnit.Case, async: false
   alias SalixVerifiedKernel.Session
 
-  defp provider(op, payload) do
-    assert {:ok, {:value, value}} = SalixVerifiedKernel.invoke(:provider, op, payload)
-    value
-  end
+  defp provider(op, payload), do: SalixVerifiedKernel.Provider.call(op, payload)
 
   test "stream completion joins thousands of text and reasoning fragments in order" do
     for field <- ["content", "reasoning_content", "reasoning"] do

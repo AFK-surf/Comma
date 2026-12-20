@@ -89,8 +89,9 @@ export function InboxOriginAvatar({ origin }: { origin: string | undefined }) {
   return (
     <span
       className={cx(
-        "inline-flex size-8 items-center justify-center rounded-full text-fg-white",
-        !brand && "bg-fg-primary dark:bg-utility-gray-300"
+        "inline-flex size-8 items-center justify-center rounded-full",
+        // A brand's white mark on its colour; Comma's in the page's ground on its ink, in either theme.
+        brand ? "text-fg-white" : "bg-fg-primary text-bg-primary"
       )}
       {...(brand ? { style: { backgroundColor: brand } } : {})}
     >

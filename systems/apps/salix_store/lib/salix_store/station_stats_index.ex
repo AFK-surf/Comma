@@ -17,8 +17,14 @@ defmodule SalixStore.StationStatsIndex do
   within an epoch (`salix_stations.stats_epoch`, `stats_through`; a still.fail
   station's in `salix_stillfail_stations`), and the
   analysis reads it (`SalixStore.StationStats`). A page carries at most 200
-  rows and 64 KiB; a station holds at most 100,000 rows. Removing the station,
-  or moving it to another Group, deletes its rows.
+  rows and 64 KiB; a single station holds at most 100,000 rows, and a
+  still.fail workspace station (`SalixStore.StillfailStations.Station`) holds
+  at most 500,000 rows. When a page would exceed that cap, Salix evicts
+  oldest `task` rows beyond the newest 1,000 (`rev`, `key`), then oldest
+  `usage` rows (undated first, then `day`, `rev`, `key`), then remaining
+  `task` rows, never evicting `source` rows; if `source` rows alone still
+  exceed the cap, Salix rolls the page back with `:too_many_rows`. Removing
+  the station, or moving it to another Group, deletes its rows.
   """
 
   import Ecto.Query
@@ -28,6 +34,8 @@ defmodule SalixStore.StationStatsIndex do
   alias SalixStore.StillfailStations
 
   @max_rows 100_000
+  @max_stillfail_rows 500_000
+  @keep_recent_tasks 1_000
   @max_page_rows 200
   @max_page_bytes 64 * 1024
   @kinds ~w(usage task source)
@@ -66,6 +74,12 @@ defmodule SalixStore.StationStatsIndex do
     end
   end
 
+  @doc "How many rows one station holds at most."
+  def max_rows, do: @max_rows
+
+  @doc "How many rows one still.fail workspace station holds at most."
+  def max_stillfail_rows, do: @max_stillfail_rows
+
   @doc "What Salix holds of a station's Stats index: `%{\"epoch\", \"through\"}`."
   def held(%{stats_epoch: _, stats_through: _} = station),
     do: %{"epoch" => station.stats_epoch, "through" => station.stats_through || 0}
@@ -91,7 +105,7 @@ defmodule SalixStore.StationStatsIndex do
 
           write_rows(station, device_id, new_rows(station, page))
 
-          if count(station_id) > @max_rows, do: Repo.rollback(:too_many_rows)
+          enforce_row_limit!(station_id, station.group_id, max_rows_for(kind))
 
           through =
             if page.reset,
@@ -198,6 +212,114 @@ defmodule SalixStore.StationStatsIndex do
 
   defp count(station_id),
     do: Repo.aggregate(from(r in Row, where: r.station_id == ^station_id), :count)
+
+  defp max_rows_for(StillfailStations.Station), do: @max_stillfail_rows
+  defp max_rows_for(Station), do: @max_rows
+
+  defp enforce_row_limit!(station_id, group_id, limit) do
+    total = count(station_id)
+
+    if total > limit do
+      deleted = evict_oldest_rows(station_id, group_id, total - limit)
+      if total - deleted > limit, do: Repo.rollback(:too_many_rows)
+    end
+
+    :ok
+  end
+
+  defp evict_oldest_rows(station_id, group_id, excess) when excess > 0 do
+    Enum.reduce_while(
+      [:excess_tasks, :undated_usage, :dated_usage, :remaining_tasks],
+      0,
+      fn step, deleted ->
+        remaining = excess - deleted
+
+        if remaining <= 0 do
+          {:halt, deleted}
+        else
+          {:cont, deleted + evict_step(step, station_id, group_id, remaining)}
+        end
+      end
+    )
+  end
+
+  defp evict_step(:excess_tasks, station_id, group_id, limit) do
+    task_count =
+      Repo.aggregate(
+        from(r in Row,
+          where: r.group_id == ^group_id and r.kind == "task" and r.station_id == ^station_id
+        ),
+        :count
+      )
+
+    evictable = min(limit, max(task_count - @keep_recent_tasks, 0))
+
+    if evictable > 0 do
+      evict_step(:remaining_tasks, station_id, group_id, evictable)
+    else
+      0
+    end
+  end
+
+  defp evict_step(:undated_usage, station_id, group_id, limit) do
+    keys =
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and r.kind == "usage" and is_nil(r.day) and
+            r.station_id == ^station_id,
+        order_by: [asc: r.rev, asc: r.key],
+        limit: ^limit,
+        select: r.key
+      )
+      |> Repo.all()
+
+    delete_keys(station_id, group_id, keys)
+  end
+
+  defp evict_step(:dated_usage, station_id, group_id, limit) do
+    keys =
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and r.kind == "usage" and not is_nil(r.day) and
+            r.station_id == ^station_id,
+        order_by: [asc: r.day, asc: r.rev, asc: r.key],
+        limit: ^limit,
+        select: r.key
+      )
+      |> Repo.all()
+
+    delete_keys(station_id, group_id, keys)
+  end
+
+  defp evict_step(:remaining_tasks, station_id, group_id, limit) do
+    keys =
+      from(r in Row,
+        where: r.group_id == ^group_id and r.kind == "task" and r.station_id == ^station_id,
+        order_by: [asc: r.rev, asc: r.key],
+        limit: ^limit,
+        select: r.key
+      )
+      |> Repo.all()
+
+    delete_keys(station_id, group_id, keys)
+  end
+
+  defp delete_keys(_station_id, _group_id, []), do: 0
+
+  defp delete_keys(station_id, group_id, keys) do
+    keys
+    |> Enum.chunk_every(1_000)
+    |> Enum.reduce(0, fn chunk, acc ->
+      {deleted, _} =
+        Repo.delete_all(
+          from(r in Row,
+            where: r.station_id == ^station_id and r.group_id == ^group_id and r.key in ^chunk
+          )
+        )
+
+      acc + deleted
+    end)
+  end
 
   defp lock_active(StillfailStations.Station, station_id), do: StillfailStations.lock(station_id)
 

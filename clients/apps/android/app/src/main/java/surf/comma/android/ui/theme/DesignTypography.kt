@@ -36,6 +36,15 @@ object DesignTypography {
     fun chatScale(promote: Boolean = promoteOneStep): Float =
         size(Level.REGULAR, promote).sp / size(Level.REGULAR, promote = false).sp
 
+    /**
+     * Gives [view], already at [level], its lines' height: [compact] is a message summary's in a dense list, 4/3 of
+     * the size (15 → 20 sp, 12 → 16 sp), so a wrapped line sits close to the one above it; else reading text's.
+     */
+    fun lineHeight(view: TextView, level: Level, compact: Boolean = true, promote: Boolean = promoteOneStep) {
+        val size = size(level, promote)
+        view.setLineHeight(TypedValue.COMPLEX_UNIT_SP, if (compact) size.sp * 4f / 3f else size.lineHeightSp)
+    }
+
     fun applyTo(
         view: TextView,
         level: Level = Level.REGULAR,

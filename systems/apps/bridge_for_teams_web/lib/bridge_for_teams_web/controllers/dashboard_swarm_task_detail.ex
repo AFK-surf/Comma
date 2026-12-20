@@ -28,6 +28,9 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
 
   @message_page 50
   @participant_limit 100
+  @task_creation_prefix "<system-reminder>Current Task creation contract:"
+  @reminder_open "<system-reminder>"
+  @reminder_close "</system-reminder>"
   @agent_page_limit 500
   @terminal_statuses ~w(completed failed cancelled)
 
@@ -570,22 +573,37 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
   end
 
   defp blocks(message, org, project, task_id) do
-    message["content"]
-    |> content_blocks()
-    |> Enum.with_index()
-    |> Enum.flat_map(fn {block, index} ->
-      case block do
-        %{"type" => type} when type in ["image", "file"] ->
-          [attachment(block, message, org, project, task_id, index)]
+    {rendered, _strip_prefix?} =
+      message["content"]
+      |> content_blocks()
+      |> Enum.with_index()
+      |> Enum.map_reduce(provider_input_message?(message), fn {block, index}, strip_prefix? ->
+        case block do
+          %{"type" => type} when type in ["image", "file"] ->
+            {[attachment(block, message, org, project, task_id, index)], strip_prefix?}
 
-        _text ->
-          case block_text(block) do
-            "" -> []
-            text -> [%{"type" => "text", "html" => markdown_html(text)}]
-          end
-      end
-    end)
+          _text ->
+            text =
+              block
+              |> block_text()
+              |> then(&if(strip_prefix?, do: strip_provider_input_reminders(&1), else: &1))
+
+            case text do
+              "" -> {[], false}
+              text -> {[%{"type" => "text", "html" => markdown_html(text)}], false}
+            end
+        end
+      end)
+
+    Enum.concat(rendered)
   end
+
+  defp provider_input_message?(%{"actor_type" => "system"} = message) do
+    metadata = if is_map(message["metadata"]), do: message["metadata"], else: %{}
+    trim(metadata["provider"]) != "" or trim(message["provider"]) != ""
+  end
+
+  defp provider_input_message?(_message), do: false
 
   defp content_blocks(content) when is_binary(content),
     do: [%{"type" => "text", "text" => content}]
@@ -610,6 +628,54 @@ defmodule BridgeForTeamsWeb.DashboardSwarmTaskDetail do
   defp content_text(%{"type" => "image_url"}), do: gettext("[image]")
   defp content_text(content) when is_map(content), do: content |> Map.values() |> content_text()
   defp content_text(_content), do: ""
+
+  # Strip LLM-only `<system-reminder>` prefixes on inbound provider system
+  # messages before Markdown rendering so CommonMark Type 7 HTML block parsing
+  # does not swallow the message body.
+  defp strip_provider_input_reminders(text) when is_binary(text) do
+    stripped =
+      text
+      |> strip_task_creation_prefix()
+      |> strip_source_context_prefix()
+
+    if String.trim(stripped) == "", do: "", else: stripped
+  end
+
+  defp strip_task_creation_prefix(text) do
+    {line, rest} = split_line(text)
+
+    if String.starts_with?(line, @task_creation_prefix) and
+         String.ends_with?(line, @reminder_close) do
+      rest || ""
+    else
+      text
+    end
+  end
+
+  defp strip_source_context_prefix(text) do
+    case split_line(text) do
+      {@reminder_open, rest} when is_binary(rest) ->
+        drop_until_reminder_close(rest, text)
+
+      _other ->
+        text
+    end
+  end
+
+  defp drop_until_reminder_close(text, original) do
+    case split_line(text) do
+      {@reminder_close, rest} -> rest || ""
+      {_line, rest} when is_binary(rest) -> drop_until_reminder_close(rest, original)
+      {_line, nil} -> original
+    end
+  end
+
+  defp split_line(text) do
+    case :binary.split(text, "\n") do
+      [line, rest] -> {String.trim_trailing(line, "\r"), rest}
+      [line] -> {String.trim_trailing(line, "\r"), nil}
+    end
+  end
 
   # Sanitized server-side, as the LiveView page rendered it: links open in a
   # new tab, and scripts or raw HTML never reach the browser.

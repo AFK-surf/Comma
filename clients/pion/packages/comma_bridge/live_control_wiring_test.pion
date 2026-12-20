@@ -541,7 +541,8 @@ test "quick_cua live_control PR-2B: cancel keeps the socket, Esc stops and close
   let opens_before = r.host.live_control_opens.length()
 
   r.say("click archive")
-  r.q.stop_requests(keep_listening=true)
+  r.q.lc.cancel(r.clock[0])
+  r.q.sync_lc()
   let last_cancel = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
   debug_assert(last_cancel.contains("\"user.cancel\""), "cancel sends user.cancel")
   debug_assert(!r.host.live_control_closes.contains(cid), "cancel keeps socket open")
@@ -638,7 +639,8 @@ test "quick_cua live_control PR-2B: late outcome unknown after cancel disconnect
 
   r.say("click send")
   let cmd1 = r.q.lc.cmd_id
-  r.q.stop_requests(keep_listening=true)
+  r.q.lc.cancel(r.clock[0])
+  r.q.sync_lc()
   debug_assert(r.q.lc.cmd_id == "" && !r.host.live_control_closes.contains(cid), "cancel clears cmd_id and keeps socket")
 
   // Late step with receipt.outcome == "unknown" for the canceled command must still disconnect and warn.
@@ -689,7 +691,8 @@ test "quick_cua live_control PR-2B R2: disconnect after cancel surfaces interrup
   r.say("draft email")
   let cmd_a = r.q.lc.cmd_id
   r.say("send email")
-  r.q.stop_requests(keep_listening=true)
+  r.q.lc.cancel(r.clock[0])
+  r.q.sync_lc()
   let old_n = r.listens[r.listens.length() - 1]
   r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd_a + "\",\"say\":\"Old A done\",\"steps\":1}")
   r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0}")
@@ -770,7 +773,8 @@ test "quick_cua live_control PR-2B R2: pre-tick workspace switch blocks prefetch
 
   // Cancel before session.started keeps socket open; late session.started does not flush canceled cmd.
   r.say("queued before start")
-  r.q.stop_requests(keep_listening=true)
+  r.q.lc.cancel(r.clock[0])
+  r.q.sync_lc()
   debug_assert(!r.host.live_control_closes.contains(cid), "pre-start cancel keeps socket open")
   let sends_pre = r.host.live_control_sends.length()
   r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s4\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")

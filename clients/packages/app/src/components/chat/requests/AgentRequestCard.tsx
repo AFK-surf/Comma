@@ -1472,8 +1472,7 @@ function PersonalImSendRequestCard({
   const isSending = executing || busy === "sending";
   const isBusy = isSending || busy === "declining";
   const soon = seconds !== null && seconds <= 30;
-  const digestValid = spec.digestMatches;
-  const canApprove = !isBusy && digestValid;
+  const canApprove = !isBusy;
 
   const approve = () => {
     if (!canApprove) return;
@@ -1600,16 +1599,6 @@ function PersonalImSendRequestCard({
           ) : null}
         </div>
       </div>
-
-      {!digestValid ? (
-        <p
-          className="comma-agent-card-note text-error-primary"
-          data-testid="personal-im-digest-mismatch"
-          role="alert"
-        >
-          {messages.agent_request_personal_im_digest_mismatch()}
-        </p>
-      ) : null}
 
       {pending && spec.targetLabelVerified ? (
         <div className="px-xl pt-md">

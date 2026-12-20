@@ -640,7 +640,11 @@ defmodule BridgeForTeamsWeb.DashboardAPIDreamingSkillsTest do
     {:ok, plugins} =
       PluginStore.runtime_projection(%{"tenant_id" => ctx.tenant_id, "group_id" => ctx.group_id})
 
-    {:ok, projection} = SkillProjection.materialize(Map.put(ctx, :plugin_projection, plugins))
+    {:ok, projection} =
+      ctx
+      |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
+      |> Map.put(:plugin_projection, plugins)
+      |> SkillProjection.materialize()
 
     case Enum.find(projection.skills, &(&1["skill_id"] == skill_id)) do
       nil -> nil

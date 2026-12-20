@@ -111,6 +111,53 @@ defmodule CommaWeb.AccountDeletionTest do
            ]
   end
 
+  test "account deletion purges comma_router_thread_states rows for the deleted user", ctx do
+    now = SystemsClock.utc_now()
+    team_ws_id = "wsp_team_del_#{ctx.prefix}"
+
+    Repo.insert!(%Comma.RouterThreads.ThreadState{
+      user_id: ctx.user["id"],
+      workspace_id: ctx.workspace.id,
+      conversation_id: "cnv_personal_#{ctx.prefix}",
+      root_message_id: "msg_root_1",
+      read_seq: 12,
+      muted: true,
+      marked_unread: false,
+      updated_at: now
+    })
+
+    Repo.insert!(%Comma.RouterThreads.ThreadState{
+      user_id: ctx.user["id"],
+      workspace_id: team_ws_id,
+      conversation_id: "cnv_team_#{ctx.prefix}",
+      root_message_id: "msg_root_2",
+      read_seq: 5,
+      muted: false,
+      marked_unread: true,
+      updated_at: now
+    })
+
+    challenge = call(:post, "/v1/comma/me/account-deletion/code", %{}, ctx.token) |> json()
+
+    deleted =
+      call(
+        :post,
+        "/v1/comma/me/account-deletion",
+        %{"challenge_id" => challenge["challenge_id"], "code" => challenge["code"]},
+        ctx.token
+      )
+
+    assert deleted.status == 200
+    {:ok, scheduled_at, 0} = DateTime.from_iso8601(json(deleted)["deletion_scheduled_at"])
+
+    Comma.AccountDeletion.delete_due(scheduled_at)
+
+    assert Repo.aggregate(
+             from(s in Comma.RouterThreads.ThreadState, where: s.user_id == ^ctx.user["id"]),
+             :count
+           ) == 0
+  end
+
   test "a user deletes their account with the code mailed to them", ctx do
     flags = %{"point_to_ask_enabled" => true}
     assert :ok = Comma.DesktopFeatureFlags.update_personal(ctx.user, flags)

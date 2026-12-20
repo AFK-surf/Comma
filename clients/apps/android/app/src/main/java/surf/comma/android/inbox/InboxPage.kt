@@ -17,17 +17,22 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import surf.comma.android.R
 import surf.comma.android.auth.AuthState
+import surf.comma.android.auth.ConversationScope
+import surf.comma.android.conversation.RouterThreadList
+import surf.comma.android.conversation.RouterThreads
+import surf.comma.android.conversation.ThreadSummary
+import surf.comma.android.conversation.ThreadsStatus
 import surf.comma.android.people.InvitationSheet
 import surf.comma.android.people.PeopleModel
-import surf.comma.android.people.PersonAvatarView
 import surf.comma.android.people.peopleScope
-import surf.comma.android.people.personRow
-import surf.comma.android.people.rowGlyph
 import surf.comma.android.scroll.widget.LinearLayoutManager
 import surf.comma.android.scroll.widget.RecyclerView
 import surf.comma.android.settings.ConfirmDialog
@@ -45,8 +50,6 @@ import surf.comma.android.tasks.list.SwipeAction
 import surf.comma.android.tasks.list.SwipeRow
 import surf.comma.android.tasks.list.TaskListFilter
 import surf.comma.android.tasks.list.TaskRowView
-import surf.comma.android.tasks.ui.statusIconRes
-import surf.comma.android.tasks.ui.statusTintRes
 import surf.comma.android.ui.ActionMenu
 import surf.comma.android.ui.kit.CapsuleButton
 import surf.comma.android.ui.kit.EmptyStateView
@@ -66,6 +69,11 @@ import java.util.Calendar
  * The Inbox tab: Tasks that finished or need the member's review plus incoming and sent Task Requests,
  * Collaborative Task invitations, and People joined notices, merged chronologically by day as on the desktop.
  * Read, unread and cleared are this device's marks. Tapping the tab again scrolls to the top.
+ *
+ * Capsules over the list choose what it shows: everything ([InboxCategory.ALL], the default), with the Router Chat's
+ * threads among the rest by the time of their newest reply; only Tasks & Requests; or only the threads, as the core
+ * lists them for the Workspace shown. A thread row opens its thread's page. Unread only, beside the capsules, applies
+ * to every list.
  */
 class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     private val activity = shell.activity
@@ -77,8 +85,34 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         adapter = this@InboxPage.adapter
         clipToPadding = false
         itemAnimator = surf.comma.android.scroll.widget.DefaultItemAnimator()
+        addItemDecoration(InboxDividers(ROW_TYPES))
     }
     private val empty = EmptyStateView(activity).apply { isVisible = false }
+    private val threadsAdapter = RowsAdapter()
+    private val threadsList = RecyclerView(activity).apply {
+        id = R.id.inbox_threads_list
+        layoutManager = LinearLayoutManager(activity)
+        adapter = this@InboxPage.threadsAdapter
+        clipToPadding = false
+        itemAnimator = surf.comma.android.scroll.widget.DefaultItemAnimator()
+        addItemDecoration(InboxDividers(ROW_TYPES))
+        isVisible = false
+    }
+    private val threadsEmpty = EmptyStateView(activity).apply { isVisible = false }
+    private val categories = InboxCategorySwitch(activity) { showCategory(it) }
+    /** Which list shows; a new Workspace shows All again. */
+    var category = InboxCategory.ALL
+        private set
+    private val routerThreads = RouterThreads(surf.comma.android.auth.AuthGraph.core(activity))
+    /** The threads of the Router Chat shown now; another Workspace's list is dropped at once. */
+    private val threadFeed = RouterThreadFeed(routerThreads::list)
+    private val threadScope: ConversationScope? get() = threadFeed.scope
+    private val threadList: RouterThreadList get() = threadFeed.list
+    private lateinit var tools: View
+    private lateinit var filterButton: View
+    /** Unread only, for every list: a 40dp by 48dp target with a quiet brand fill while on. */
+    private lateinit var unreadButton: FrameLayout
+    private val unreadIcon = ImageView(activity).apply { setImageResource(R.drawable.ic_inbox_mark_unread) }
     private val filterCount: TextView = activity.label(Level.REGULAR, R.color.token_text_primary, DesignFonts.medium).apply { fontFeatureSettings = "tnum" }
     private val bar = FrameLayout(activity)
     private var filter = InboxProjection.DEFAULT_FILTER
@@ -86,10 +120,13 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             if (field != value) fillPages = 0
             field = value
         }
+    /** Unread only, as the thread list reads it: the server keeps the unread threads. */
+    private val unreadOnlyState = MutableStateFlow(false)
     private var unreadOnly = false
         set(value) {
             if (field != value) fillPages = 0
             field = value
+            unreadOnlyState.value = value
         }
     private var filterSheet: FilterSheet? = null
     private var workspaceId: String? = null
@@ -100,12 +137,25 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
 
     /** True while an incoming Task Request or Collaborative Task invitation waits on the member (lights the tab dot). */
     val hasWaiting: StateFlow<Boolean> = mutableHasWaiting.asStateFlow()
+    private val mutableHasUnreadThreads = MutableStateFlow(false)
+
+    /**
+     * True while the Router Chat of the Workspace shown now has an unread thread that is not muted (lights the tab dot).
+     * It follows the thread list the Inbox already reads, so it adds no request, and goes false with another Workspace.
+     */
+    val hasUnreadThreads: StateFlow<Boolean> = mutableHasUnreadThreads.asStateFlow()
 
     /** Opens a Task Request's detail page in the shell's Inbox stack. */
     internal var onOpenRequest: ((TaskRequestsModel, JSONObject, Boolean) -> Unit)? = null
 
     /** Opens a person's page in the People tab (when tapping a people-joined notice). */
     internal var onOpenPerson: ((String) -> Unit)? = null
+
+    /** Opens a Router Chat thread's page in the shell's Inbox stack, in the Workspace it was listed for. */
+    internal var onOpenThread: ((ConversationScope, String) -> Unit)? = null
+
+    /** The threads the list shows now, for tests. */
+    internal val threads: RouterThreadList get() = threadList
 
     init {
         orientation = VERTICAL
@@ -114,40 +164,77 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             setText(R.string.inbox_title)
             isAccessibilityHeading = true
         }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
-        val tools = surf.comma.android.ui.widget.GlassCapsule(activity).apply {
+        tools = surf.comma.android.ui.widget.GlassCapsule(activity).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             glassOver(R.color.token_bg_primary) { glass(elevated = false) }
-            addView(LinearLayout(activity).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER
-                minimumWidth = activity.dp(44)
-                setPadding(activity.dp(12), 0, activity.dp(6), 0)
-                addView(icon(R.drawable.ic_list_filter))
-                addView(filterCount, LayoutParams(-2, -2).apply { marginStart = activity.dp(4) })
-                contentDescription = activity.getString(R.string.home_filters)
-                tactile(0.92f)
-                setOnClickListener { openFilters() }
-            }, LayoutParams(-2, activity.dp(44)))
             addView(FrameLayout(activity).apply {
-                setPadding(activity.dp(6), 0, activity.dp(12), 0)
-                minimumWidth = activity.dp(44)
                 addView(icon(R.drawable.ic_inbox_actions), FrameLayout.LayoutParams(activity.dp(20), activity.dp(20), Gravity.CENTER))
                 contentDescription = activity.getString(R.string.inbox_actions)
                 tactile(0.92f)
                 setOnClickListener { bulkMenu(it) }
-            }, LayoutParams(-2, activity.dp(44)))
+            }, LayoutParams(activity.dp(44), activity.dp(44)))
         }
         bar.addView(tools, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, activity.dp(44), Gravity.CENTER_VERTICAL or Gravity.END).apply {
             marginEnd = activity.dp(16)
         })
         addView(bar, LayoutParams(LayoutParams.MATCH_PARENT, activity.dp(56)))
+        unreadButton = FrameLayout(activity).apply {
+            id = R.id.inbox_unread_only
+            addView(View(activity).apply {
+                background = surf.comma.android.ui.kit.rounded(androidx.core.graphics.ColorUtils.setAlphaComponent(
+                    activity.getColor(R.color.token_bg_brand_solid), 0x24), activity.dp(16).toFloat())
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, FrameLayout.LayoutParams(activity.dp(32), activity.dp(32), Gravity.CENTER))
+            addView(unreadIcon, FrameLayout.LayoutParams(activity.dp(20), activity.dp(20), Gravity.CENTER))
+            contentDescription = activity.getString(R.string.filter_unread_only)
+            tactile(0.92f)
+            setOnClickListener {
+                it.selectionTick()
+                unreadOnly = !unreadOnly
+                renderUnreadButton()
+                render()
+                renderThreads()
+            }
+        }
+        filterButton = LinearLayout(activity).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            minimumWidth = activity.dp(40)
+            setPadding(activity.dp(10), 0, activity.dp(10), 0)
+            addView(icon(R.drawable.ic_list_filter))
+            addView(filterCount, LayoutParams(-2, -2).apply { marginStart = activity.dp(4) })
+            contentDescription = activity.getString(R.string.home_filters)
+            tactile(0.92f)
+            setOnClickListener { openFilters() }
+        }
+        addView(LinearLayout(activity).apply {
+            id = R.id.inbox_category_bar
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(categories, LayoutParams(0, activity.dp(48), 1f))
+            addView(unreadButton, LayoutParams(activity.dp(40), activity.dp(48)).apply { marginStart = activity.dp(4) })
+            addView(filterButton, LayoutParams(LayoutParams.WRAP_CONTENT, activity.dp(48)))
+        }, LayoutParams(LayoutParams.MATCH_PARENT, activity.dp(48)).apply {
+            // The first capsule's edge is the avatars' and the days' column.
+            marginStart = activity.dp(InboxItemView.AVATAR_START_DP); marginEnd = activity.dp(6); bottomMargin = activity.dp(4)
+        })
+        renderUnreadButton()
         addView(FrameLayout(activity).apply {
             addView(list)
             addView(empty)
+            addView(threadsList)
+            addView(threadsEmpty)
         }, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) { if (!list.canScrollVertically(1)) loadMore() }
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (list.canScrollVertically(1)) return
+                loadMore()
+                if (allThreadsHaveMore) loadMoreThreads()
+            }
+        })
+        threadsList.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) { if (!threadsList.canScrollVertically(1)) loadMoreThreads() }
         })
         bind()
     }
@@ -165,7 +252,24 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                     kotlinx.coroutines.coroutineScope {
                         launch { combine(store.tasks.state, store.pinned, store.inboxMarks) { _, _, _ -> }.collect { render() } }
                         // The compact ages move on by the minute.
-                        launch { while (true) { delay(60_000); render(force = true) } }
+                        launch { while (true) { delay(60_000); render(force = true); renderThreads() } }
+                        // The threads of the Router Chat shown now; another Workspace's list is dropped at once. With
+                        // the threads off (their Debug flag) none is read: no list, no Threads, no thread rows in All.
+                        val threadsOn = surf.comma.android.settings.SettingsGraph.local(activity).state
+                            .map { it.routerThreads }.distinctUntilChanged()
+                        launch {
+                            threadsOn.collect { on ->
+                                categories.visibility = if (on) View.VISIBLE else View.INVISIBLE
+                                if (!on && category != InboxCategory.ALL) showCategory(InboxCategory.ALL)
+                            }
+                        }
+                        launch {
+                            val scopes = combine(store.auth.conversationScope, threadsOn) { scope, on -> scope?.takeIf { on } }
+                            threadFeed.follow(scopes, unreadOnlyState) {
+                                renderThreads()
+                                if (category == InboxCategory.ALL) render()
+                            }
+                        }
                         launch {
                             // Collecting again on each return to the foreground re-reads the same workspace, which keeps its filter.
                             store.auth.state.collect { state ->
@@ -173,9 +277,11 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                                 if (id != workspaceId || people?.scope?.current != true) followPeople()
                                 if (id != workspaceId) {
                                     workspaceId = id
-                                    // A new workspace opens on the default filter again.
+                                    // A new workspace opens on the default filter again, on All.
                                     filter = InboxProjection.DEFAULT_FILTER
                                     unreadOnly = false
+                                    renderUnreadButton()
+                                    showCategory(InboxCategory.ALL)
                                     render()
                                 }
                             }
@@ -278,38 +384,245 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         (bar.layoutParams as LayoutParams).topMargin = top
         list.setPadding(0, 0, 0, bottom + activity.dp(12))
         empty.setPadding(0, 0, 0, bottom)
+        threadsList.setPadding(0, 0, 0, bottom + activity.dp(12))
+        threadsEmpty.setPadding(0, 0, 0, bottom)
         requestLayout()
     }
 
-    fun reselected() = list.smoothScrollToPosition(0)
+    fun reselected() = (if (category == InboxCategory.THREADS) threadsList else list).smoothScrollToPosition(0)
+
+    /**
+     * Shows [next]'s list. Switching is a change of what is read, not a move: the lists swap at once. All and Tasks &
+     * Requests share one list; Threads has its own, where the Task filters do not apply.
+     */
+    fun showCategory(next: InboxCategory) {
+        if (categories.selected != next) categories.select(next)
+        if (category == next) return
+        category = next
+        val threads = next == InboxCategory.THREADS
+        list.isVisible = !threads
+        threadsList.isVisible = threads
+        // Threads keeps the filters' place, so Unread only stays where it is.
+        filterButton.visibility = if (threads) View.INVISIBLE else View.VISIBLE
+        filterButton.isClickable = !threads
+        filterButton.isFocusable = !threads
+        render()
+        renderThreads()
+        if (next != InboxCategory.TASKS) threadScope?.let { scope -> val unread = threadFeed.unreadOnly; activity.lifecycleScope.launch { routerThreads.refresh(scope, unread) } }
+    }
+
+    private fun renderUnreadButton() {
+        unreadButton.getChildAt(0).isVisible = unreadOnly
+        unreadButton.stateDescription = activity.getString(if (unreadOnly) R.string.ds_on else R.string.ds_off)
+        unreadIcon.imageTintList = ColorStateList.valueOf(activity.getColor(
+            if (unreadOnly) R.color.token_bg_brand_solid else R.color.token_text_primary))
+    }
+
+    /** Whether the unread-only toggle is on, for tests. */
+    internal val unreadOnlyShown: Boolean get() = unreadOnly
+
+    /**
+     * The threads a list shows: with Unread only, those unread and not muted. In All, a chosen platform keeps the
+     * threads whose root came from it, and a narrowed status leaves them out, as statuses are Tasks' own.
+     */
+    private fun shownThreads(inAll: Boolean, unread: Boolean = unreadOnly): List<ThreadSummary> {
+        if (inAll && !showsThreadsInAll) return emptyList()
+        val origins = filter.origins.takeIf { inAll }
+        return threadList.items.filter { thread ->
+            (!unread || thread.unread && !thread.muted) &&
+                (origins == null || TaskListFilter.originKey(thread.rootPlatformSource) in origins)
+        }
+    }
+
+    /** Whether All can show threads at all: a narrowed status leaves them out. A platform may match later pages. */
+    private val showsThreadsInAll get() = filter.statuses == InboxProjection.DEFAULT_FILTER.statuses
+
+    /** All waits on the Router Chat's first page of threads; with no Router Chat there is none to wait on. */
+    private val allThreadsLoading get() = category == InboxCategory.ALL && showsThreadsInAll && threadScope != null &&
+        threadList.status == ThreadsStatus.LOADING
+
+    /** All has more threads to read; only then does reaching its end read them. Not after a failed read: see [threadsFailed]. */
+    private val allThreadsHaveMore get() = category == InboxCategory.ALL && showsThreadsInAll && threadList.hasMore && !threadsFailed
+
+    /**
+     * The last read of threads failed while more remain. Reaching the list's end then reads nothing by itself, or each
+     * failure's update would ask again at once; the member asks with the list's Try Again.
+     */
+    private val threadsFailed get() = threadList.error != null && threadList.hasMore
+
+    /** Reads the next page of threads, when the list's end comes into view; never again by itself after a failure. */
+    private fun loadMoreThreads() {
+        if (threadList.error != null) return
+        readMoreThreads()
+    }
+
+    private fun readMoreThreads() {
+        val scope = threadScope ?: return
+        if (!threadList.hasMore || threadList.loadingMore) return
+        val unread = threadFeed.unreadOnly
+        activity.lifecycleScope.launch { routerThreads.loadMore(scope, unread) }
+    }
+
+    /** The row that reads the threads again after a failed read, on the member's tap. */
+    private fun threadsRetryRow() = Row("thread-retry", TYPE_RETRY, null, create = {
+        FrameLayout(activity).apply {
+            minimumHeight = activity.dp(60)
+            addView(CapsuleButton(activity, activity.getString(R.string.shell_try_again)).apply {
+                id = R.id.inbox_threads_retry
+                setOnClickListener { readMoreThreads() }
+            }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        }
+    })
+
+    /** Reads the threads again: the next page after a failed one, else the first. */
+    private fun retryThreads() {
+        if (threadList.status != ThreadsStatus.ERROR && threadList.hasMore) return readMoreThreads()
+        val scope = threadScope ?: return
+        val unread = threadFeed.unreadOnly
+        activity.lifecycleScope.launch { routerThreads.refresh(scope, unread) }
+    }
+
+    /** The Threads list by day of the newest reply; swipes read or unread and mute or unmute a thread. */
+    private fun renderThreads() {
+        val showing = category == InboxCategory.THREADS
+        mutableHasUnreadThreads.value = threadList.unreadThreadCount > 0
+        categories.setUnread(InboxCategory.THREADS, threadList.unreadThreadCount > 0)
+        if (!showing) {
+            threadsEmpty.isVisible = false
+            return
+        }
+        val now = surf.comma.android.ui.WallClock.now()
+        val out = mutableListOf<Row>()
+        var day: Long? = null
+        val shown = shownThreads(inAll = false)
+        shown.forEach { thread ->
+            val start = startOfDay(thread.lastReplyAt)
+            if (start != day) {
+                day = start
+                out += dayRow("thread-day:$start", start)
+            }
+            out += threadEntry(thread, now)
+        }
+        val loading = threadList.status == ThreadsStatus.LOADING && threadList.items.isEmpty() || threadList.loadingMore
+        if (loading) out += Row("thread-footer", TYPE_FOOTER, minute, create = {
+            FrameLayout(activity).apply {
+                minimumHeight = activity.dp(56)
+                addView(surf.comma.android.ui.kit.ActivityIndicator(activity), FrameLayout.LayoutParams(activity.dp(20), activity.dp(20), Gravity.CENTER))
+            }
+        })
+        else if (threadsFailed && shown.isNotEmpty()) out += threadsRetryRow()
+        threadsAdapter.show(out) { threadsList.post { if (!threadsList.canScrollVertically(1)) loadMoreThreads() } }
+        // A page that Unread only empties is no empty list while more pages follow; a failed read with nothing shown is.
+        val failed = threadList.status == ThreadsStatus.ERROR || threadsFailed
+        threadsEmpty.isVisible = shown.isEmpty() && !loading && (!threadList.hasMore || failed)
+        if (threadsEmpty.isVisible) {
+            if (failed) {
+                threadsEmpty.show(R.drawable.ic_warning_triangle, activity.getString(R.string.inbox_threads_failed), null,
+                    activity.getString(R.string.shell_try_again) to { retryThreads(); Unit })
+            } else if (threadList.items.isNotEmpty()) {
+                threadsEmpty.show(R.drawable.ic_tab_inbox, activity.getString(R.string.inbox_empty_caught_up),
+                    activity.getString(R.string.inbox_empty_hides_read),
+                    activity.getString(R.string.home_clear_filters) to { unreadOnly = false; renderUnreadButton(); renderThreads(); render() })
+            } else {
+                threadsEmpty.show(R.drawable.ic_history_reply, activity.getString(R.string.inbox_threads_empty),
+                    activity.getString(R.string.inbox_threads_empty_detail))
+            }
+        }
+    }
+
+    private fun dayRow(key: String, start: Long) = Row(key, TYPE_DAY, start, create = {
+        activity.label(Level.SMALL, R.color.token_text_quaternary, DesignFonts.semibold).apply {
+            isAccessibilityHeading = true
+            // A day starts on the avatars' column, under the first capsule's edge.
+            setPaddingRelative(activity.dp(InboxItemView.AVATAR_START_DP), activity.dp(16), activity.dp(InboxItemView.AVATAR_START_DP), activity.dp(8))
+        }
+    }) { view -> (view as TextView).text = dayTitle(start) }
+
+    private fun threadEntry(thread: ThreadSummary, now: Long) =
+        Row("thread:${thread.rootMessageId}", TYPE_THREAD, listOf(thread, minute), create = ::itemRow) { view ->
+            bindThread(view as SwipeRow, thread, now)
+        }
+
+    /** Whether an incoming request waits on the member: still pending, or its reply awaits review or is unsure. */
+    private fun incomingNeedsAttention(req: InboxIncomingRequest): Boolean {
+        val model = people ?: return false
+        val pending = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
+        val raw = pending ?: model.requests.rows("received").firstOrNull { it.string("id") == req.id }
+        val reply = raw?.optJSONObject("cft")?.optJSONObject("reply")?.string("status")
+        return pending != null || reply == "pending_review" || reply == "publish_uncertain"
+    }
+
+    /** A row of the lists: an [InboxItemView] that slides aside over its actions, 4dp in from the page's sides. */
+    private fun itemRow(parent: ViewGroup): View = SwipeRow(parent.context, InboxItemView(parent.context)).apply {
+        layoutParams = rowParams()
+    }
+
+    private fun rowParams() = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
+        marginStart = activity.dp(InboxItemView.INSET_DP); marginEnd = activity.dp(InboxItemView.INSET_DP); topMargin = activity.dp(1); bottomMargin = activity.dp(1)
+    }
+
+    private fun bindThread(swipe: SwipeRow, thread: ThreadSummary, now: Long) {
+        val row = swipe.row as InboxItemView
+        row.bind(InboxContext.thread(activity, thread, now))
+        row.tag = "thread:${thread.rootMessageId}"
+        val scope = threadScope
+        row.setOnClickListener { scope?.let { onOpenThread?.invoke(it, thread.rootMessageId) } }
+        val unread = thread.unread
+        val read = SwipeAction(activity.getString(if (unread) R.string.thread_read else R.string.thread_unread), R.drawable.ic_inbox_mark_unread,
+            activity.getColor(R.color.token_bg_brand_solid), android.graphics.Color.WHITE) { toggleThreadRead(thread) }
+        val mute = SwipeAction(activity.getString(if (thread.muted) R.string.thread_unmute else R.string.thread_mute),
+            if (thread.muted) R.drawable.ic_settings_bell else R.drawable.ic_settings_bell_off,
+            activity.getColor(R.color.token_border_primary), activity.getColor(R.color.token_text_primary)) { toggleThreadMuted(thread) }
+        swipe.setActions(listOf(read), listOf(mute), fullLeading = true, fullTrailing = true)
+    }
+
+    private fun toggleThreadRead(thread: ThreadSummary) {
+        val scope = threadScope ?: return
+        activity.lifecycleScope.launch {
+            if (thread.unread) routerThreads.markRead(scope, thread.rootMessageId, thread.lastReplySeq)
+            else routerThreads.markUnread(scope, thread.rootMessageId)
+        }
+    }
+
+    private fun toggleThreadMuted(thread: ThreadSummary) {
+        val scope = threadScope ?: return
+        activity.lifecycleScope.launch { routerThreads.setMuted(scope, thread.rootMessageId, !thread.muted) }
+    }
 
     private val marks get() = store.inboxMarks.value
     private val tasks get() = store.tasks.state.value.snapshot.tasks
 
-    private val appliedCount get() = listOf(filter.statuses != InboxProjection.DEFAULT_FILTER.statuses, filter.origins != null, unreadOnly).count { it }
+    private val appliedCount get() = listOf(filter.statuses != InboxProjection.DEFAULT_FILTER.statuses, filter.origins != null).count { it }
 
     private var minute = 0L
 
     private fun render(force: Boolean = false) {
-        if (force) minute = System.currentTimeMillis() / 60_000
+        if (force) minute = surf.comma.android.ui.WallClock.now() / 60_000
         val state = store.tasks.state.value
         val peopleData = peopleData()
         mutableHasWaiting.value = peopleData.hasWaiting
         val entries = InboxProjection.entries(tasks, peopleData, marks, filter, unreadOnly)
         val taskCount = entries.count { it is InboxEntry.Task }
-        val now = System.currentTimeMillis()
+        val account = (store.auth.state.value as? AuthState.Connected)?.account
+        val self = account?.let { InboxContext.Self(it.id, it.name?.takeIf(String::isNotBlank) ?: it.email) }
+        // Names from People and from the collaborations the member is in.
+        val faces = people?.faces()
+        val now = surf.comma.android.ui.WallClock.now()
         val out = mutableListOf<Row>()
         var day: Long? = null
-        entries.forEach { entry ->
-            val start = startOfDay(entry.timestampMillis)
+        // In All the threads go among the rest, newest first; a tie keeps a Task or request ahead.
+        val threads = if (category == InboxCategory.ALL) shownThreads(inAll = true) else emptyList()
+        val merged: List<Pair<Long, Any>> = (entries.map { it.timestampMillis to it } + threads.map { it.lastReplyAt to it })
+            .sortedByDescending { it.first }
+        merged.forEach { (at, item) ->
+            val start = startOfDay(at)
             if (start != day) {
                 day = start
-                out += Row("day:$start", TYPE_DAY, start, create = {
-                    activity.label(Level.SMALL, R.color.token_text_quaternary, DesignFonts.semibold).apply {
-                        isAccessibilityHeading = true
-                        setPadding(activity.dp(20), activity.dp(16), activity.dp(20), activity.dp(8))
-                    }
-                }) { view -> (view as TextView).text = dayTitle(start) }
+                out += dayRow("day:$start", start)
+            }
+            val entry = item as? InboxEntry ?: run {
+                out += threadEntry(item as ThreadSummary, now)
+                return@forEach
             }
             when (entry) {
                 is InboxEntry.Task -> {
@@ -317,13 +630,17 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                     val unread = marks.isUnread(task)
                     val pinned = task.id in store.pinned.value
                     val age = TaskRowView.age(activity, entry.timestampMillis, now)
-                    out += Row(entry.entryId, TYPE_TASK, listOf(task, unread, pinned, age), create = ::taskRow) { view ->
-                        bindRow(view as SwipeRow, task, unread, pinned, age)
+                    // Who wrote last may be named only once People or the collaborations arrive: the row's content
+                    // holds what it shows, so it binds again then.
+                    val item = InboxContext.task(activity, task, unread, pinned, age, self) { id -> faces?.get(id) }
+                    out += Row(entry.entryId, TYPE_TASK, listOf(task, item), create = ::itemRow) { view ->
+                        bindRow(view as SwipeRow, task, unread, item)
                     }
                 }
                 is InboxEntry.IncomingRequest -> {
                     val age = TaskRowView.age(activity, entry.timestampMillis, now)
-                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.request, age), create = ::peopleEntryContainer) { view ->
+                    val waiting = incomingNeedsAttention(entry.request)
+                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.request, age, waiting), create = ::peopleEntryContainer) { view ->
                         bindIncomingRequest(view as FrameLayout, entry.request, age)
                     }
                 }
@@ -334,13 +651,14 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                     }
                 }
                 is InboxEntry.SentRequest -> {
-                    val trailing = when (entry.request.status) {
+                    val status = when (entry.request.status) {
                         "declined" -> activity.getString(R.string.ds_requests_declined)
                         "expired" -> activity.getString(R.string.ds_requests_expired)
-                        else -> TaskRowView.age(activity, entry.timestampMillis, now)
+                        else -> null
                     }
-                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.request, trailing), create = ::peopleEntryContainer) { view ->
-                        bindSentRequest(view as FrameLayout, entry.request, trailing)
+                    val age = TaskRowView.age(activity, entry.timestampMillis, now)
+                    out += Row(entry.entryId, TYPE_PEOPLE_ENTRY, listOf(entry.request, status, age), create = ::peopleEntryContainer) { view ->
+                        bindSentRequest(view as FrameLayout, entry.request, status, age)
                     }
                 }
                 is InboxEntry.PeopleJoined -> {
@@ -353,12 +671,16 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         }
         val filling = state.hasMore && (state.loading || needsMore(taskCount))
         val loading = filling || !(state.listLoaded || state.problem != null)
-        if (loading) out += Row("footer", TYPE_FOOTER, minute, create = {
+        val reading = loading || allThreadsLoading || allThreadsHaveMore
+        if (reading) out += Row("footer", TYPE_FOOTER, minute, create = {
             FrameLayout(activity).apply {
                 minimumHeight = activity.dp(56)
                 addView(surf.comma.android.ui.kit.ActivityIndicator(activity), FrameLayout.LayoutParams(activity.dp(20), activity.dp(20), Gravity.CENTER))
             }
-        }) else if (state.hasMore) out += Row("more", TYPE_MORE, null, create = {
+        })
+        // The threads' failed read and the Tasks' next page are asked for apart: neither hides the other's button.
+        if (!reading && category == InboxCategory.ALL && showsThreadsInAll && threadsFailed) out += threadsRetryRow()
+        if (!reading && state.hasMore) out += Row("more", TYPE_MORE, null, create = {
             // Past the pages read by themselves, older Tasks are read when the member asks.
             FrameLayout(activity).apply {
                 minimumHeight = activity.dp(60)
@@ -385,37 +707,50 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                 }
             })
         }
-        adapter.show(out) { list.post { if (!list.canScrollVertically(1)) loadMore() } }
+        adapter.show(out) {
+            list.post {
+                if (list.canScrollVertically(1)) return@post
+                loadMore()
+                if (allThreadsHaveMore) loadMoreThreads()
+            }
+        }
         filterCount.isVisible = appliedCount > 0
         filterCount.text = appliedCount.toString()
-        empty.isVisible = entries.isEmpty() && !loading && !state.hasMore && requests?.hasMoreIncoming != true
+        empty.isVisible = category != InboxCategory.THREADS && merged.isEmpty() && !loading && !state.hasMore &&
+            requests?.hasMoreIncoming != true && !allThreadsLoading && !allThreadsHaveMore
+        categories.setUnread(InboxCategory.TASKS, peopleData.hasWaiting || InboxProjection.hasUnread(tasks, marks))
         if (empty.isVisible) bindEmpty(peopleData)
     }
 
-    private fun peopleEntryContainer(parent: ViewGroup): View = FrameLayout(parent.context).apply {
-        layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = activity.dp(10); marginEnd = activity.dp(10); topMargin = activity.dp(1); bottomMargin = activity.dp(1)
+    private fun peopleEntryContainer(parent: ViewGroup): View = FrameLayout(parent.context).apply { layoutParams = rowParams() }
+
+    /** A people row: who it is from, what happened as a badge, its title over what came of it, and its time. */
+    private fun peopleItem(name: String, avatar: org.json.JSONObject?, badge: InboxBadge, title: String, subtitle: String?,
+                           time: String, unread: Boolean, onClick: () -> Unit): InboxItemView =
+        InboxItemView(activity).apply {
+            bind(InboxItem(
+                avatar = InboxAvatar.Person(name, avatar?.toString()), badge = badge, title = title, subtitle = subtitle,
+                time = time, unread = unread,
+                description = listOfNotNull(if (unread) activity.getString(R.string.shell_unread) else null, title, subtitle, time)
+                    .joinToString(", "),
+            ), people?.scope?.core)
+            setOnClickListener { onClick() }
         }
-    }
 
     private fun bindIncomingRequest(frame: FrameLayout, req: InboxIncomingRequest, age: String) {
         frame.removeAllViews()
         val model = people ?: return
         val pending = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
         val raw = pending ?: model.requests.rows("received").firstOrNull { it.string("id") == req.id }
-        val reply = raw?.optJSONObject("cft")?.optJSONObject("reply")?.string("status")
-        val needsAttention = pending != null || reply == "pending_review" || reply == "publish_uncertain"
+        val needsAttention = incomingNeedsAttention(req)
         val avatarSource = raw?.optJSONObject("sender")?.optJSONObject("avatar")
             ?: req.senderId?.let(model::person)?.avatar
-        val avatar = PersonAvatarView(activity, 28).apply {
-            show(req.senderName.ifBlank { req.title }, avatarSource, model.scope.core)
-            layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
-        }
         val detail = req.senderName.takeIf { it.isNotBlank() }?.let { activity.getString(R.string.ds_requests_from_person, it) }
-        val row = activity.personRow(avatar, req.title, detail, waiting = needsAttention, trailing = age) {
+        val row = peopleItem(req.senderName.ifBlank { req.title }, avatarSource, InboxBadge(R.drawable.ic_inbox_badge_note, InboxBadgeTone.ORANGE),
+            req.title, detail, age, unread = needsAttention) {
             val current = model.requests.rows("incoming").firstOrNull { it.string("id") == req.id }
                 ?: model.requests.rows("received").firstOrNull { it.string("id") == req.id }
-                ?: raw ?: return@personRow
+                ?: raw ?: return@peopleItem
             onOpenRequest?.invoke(model.requests, current, true)
         }
         if (pending == null) {
@@ -444,38 +779,31 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         frame.removeAllViews()
         val model = people ?: return
         val item = model.collaborations.firstOrNull { it.id == invite.id } ?: return
-        val avatar = PersonAvatarView(activity, 28).apply {
-            show(item.hostName, item.hostId?.let(model::person)?.avatar, model.scope.core)
-            layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
-        }
-        frame.addView(activity.personRow(
-            avatar,
-            item.title,
-            activity.getString(R.string.people_invited_to_collaborate, item.hostName),
-            waiting = true,
-            trailing = age,
-        ) {
+        frame.addView(peopleItem(item.hostName, item.hostId?.let(model::person)?.avatar,
+            InboxBadge(R.drawable.ic_tab_people_group_fill, InboxBadgeTone.BRAND), item.title,
+            activity.getString(R.string.people_invited_to_collaborate, item.hostName), age, unread = true) {
             InvitationSheet(activity, model, item) { store.openTask(item.taskId, item.groupId) }.show()
         }.apply { id = R.id.people_invitation })
     }
 
-    private fun bindSentRequest(frame: FrameLayout, req: InboxSentRequest, trailing: String) {
+    private fun bindSentRequest(frame: FrameLayout, req: InboxSentRequest, status: String?, age: String) {
         frame.removeAllViews()
         val model = people ?: return
         val raw = model.requests.rows("sent").firstOrNull { it.string("id") == req.id }
         val bucket = req.taskStatus?.takeIf { it.isNotBlank() }?.let(TaskStatusBucket::fromTaskStatus)
-        val glyph = when (req.status) {
-            "pending" -> activity.rowGlyph(statusIconRes(null), R.color.token_label_orange, sizeDp = 18)
-            "accepted" -> {
-                val resolved = bucket ?: TaskStatusBucket.IN_PROGRESS
-                activity.rowGlyph(statusIconRes(resolved), statusTintRes(resolved), sizeDp = 18)
-            }
-            else -> activity.rowGlyph(statusIconRes(TaskStatusBucket.CANCELLED), R.color.token_fg_quaternary, sizeDp = 18)
+        // Accepted, it shows where its Task stands; else a request, waiting or answered no.
+        val badge = when {
+            req.status == "accepted" && bucket != null -> InboxContext.statusBadge(bucket)
+            req.status == "declined" || req.status == "expired" -> InboxBadge(R.drawable.ic_inbox_badge_note, InboxBadgeTone.GRAY)
+            else -> InboxBadge(R.drawable.ic_inbox_badge_note, InboxBadgeTone.ORANGE)
         }
-        val detail = req.recipientName.takeIf { it.isNotBlank() }?.let { activity.getString(R.string.ds_requests_to_person, it) }
+        val detail = listOfNotNull(
+            req.recipientName.takeIf { it.isNotBlank() }?.let { activity.getString(R.string.ds_requests_to_person, it) },
+            status,
+        ).joinToString(" · ").ifEmpty { null }
         val clearPair = req.entryId to req.updatedAtMillis
-        val row = activity.personRow(glyph, req.title, detail, waiting = false, trailing = trailing) {
-            val current = model.requests.rows("sent").firstOrNull { it.string("id") == req.id } ?: raw ?: return@personRow
+        val row = peopleItem(req.recipientName.ifBlank { req.title }, null, badge, req.title, detail, age, unread = false) {
+            val current = model.requests.rows("sent").firstOrNull { it.string("id") == req.id } ?: raw ?: return@peopleItem
             onOpenRequest?.invoke(model.requests, current, false)
         }
         row.setOnLongClickListener { anchor ->
@@ -515,18 +843,9 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         val avatarSource = model.requests.rows("grants").firstOrNull { it.string("id") == joined.id }
             ?.optJSONObject("grantee")?.optJSONObject("avatar")
             ?: model.person(joined.granteeId)?.avatar
-        val avatar = PersonAvatarView(activity, 28).apply {
-            show(joined.granteeName, avatarSource, model.scope.core)
-            layoutParams = LayoutParams(activity.dp(28), activity.dp(28))
-        }
         val clearPair = joined.entryId to joined.acceptedAtMillis
-        val row = activity.personRow(
-            avatar,
-            activity.getString(R.string.people_joined_your_people, joined.granteeName),
-            null,
-            waiting = false,
-            trailing = age,
-        ) {
+        val row = peopleItem(joined.granteeName, avatarSource, InboxBadge(R.drawable.ic_inbox_badge_people_circle, InboxBadgeTone.SUCCESS),
+            activity.getString(R.string.people_joined_your_people, joined.granteeName), null, age, unread = false) {
             onOpenPerson?.invoke(joined.granteeId)
         }
         row.setOnLongClickListener { anchor ->
@@ -565,9 +884,23 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                 activity.getString(R.string.home_tasks_failed_detail), activity.getString(R.string.shell_try_again) to { store.refresh(); Unit })
             return
         }
-        val clear = activity.getString(R.string.home_clear_filters) to { filter = InboxProjection.DEFAULT_FILTER; unreadOnly = false; render() }
-        val hidesRead = InboxProjection.hidesRead(tasks, peopleData, marks, filter, unreadOnly)
-        when (val reason = InboxProjection.emptyState(tasks, peopleData, marks, filter)) {
+        val clear = activity.getString(R.string.home_clear_filters) to {
+            filter = InboxProjection.DEFAULT_FILTER; unreadOnly = false; renderUnreadButton(); render(); renderThreads()
+        }
+        val inAll = category == InboxCategory.ALL
+        // In All the threads count too: those the filters hide, and those Unread only hides.
+        val filteredThreads = if (inAll) threadList.items.size - shownThreads(inAll = true, unread = false).size else 0
+        val readThreadsHidden = inAll && unreadOnly &&
+            (shownThreads(inAll = true, unread = false).isNotEmpty() || showsThreadsInAll && threadScope != null)
+        val hidesRead = InboxProjection.hidesRead(tasks, peopleData, marks, filter, unreadOnly) || readThreadsHidden
+        val base = InboxProjection.emptyState(tasks, peopleData, marks, filter)
+        val shown = when {
+            base is InboxEmptyState.Filtered -> InboxEmptyState.Filtered(base.hidden + filteredThreads)
+            filteredThreads > 0 -> InboxEmptyState.Filtered(filteredThreads)
+            base == InboxEmptyState.NothingYet && readThreadsHidden -> InboxEmptyState.CaughtUp
+            else -> base
+        }
+        when (val reason = shown) {
             InboxEmptyState.NothingYet -> empty.show(R.drawable.ic_tab_inbox, activity.getString(R.string.inbox_empty_nothing),
                 activity.getString(R.string.inbox_empty_nothing_detail),
                 *listOfNotNull(shell.notificationsOff()?.let { turnOn -> activity.getString(R.string.inbox_turn_on_notifications) to turnOn }).toTypedArray())
@@ -578,15 +911,10 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         }
     }
 
-    private fun taskRow(parent: ViewGroup): View = SwipeRow(parent.context, TaskRowView(parent.context)).apply {
-        layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
-            marginStart = activity.dp(10); marginEnd = activity.dp(10); topMargin = activity.dp(1); bottomMargin = activity.dp(1)
-        }
-    }
-
-    private fun bindRow(swipe: SwipeRow, task: TaskSummary, unread: Boolean, pinned: Boolean, age: String) {
-        val row = swipe.row as TaskRowView
-        row.bind(task, pinned, unread = unread, age = age)
+    private fun bindRow(swipe: SwipeRow, task: TaskSummary, unread: Boolean, item: InboxItem) {
+        val row = swipe.row as InboxItemView
+        row.bind(item, people?.scope?.core)
+        row.tag = "task:${task.id}"
         row.setOnClickListener {
             store.changeMarks { it.markRead(listOf(task)) }
             store.openTask(task.id, task.groupId)
@@ -623,15 +951,29 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
     }
 
     private fun bulkMenu(anchor: View) {
+        if (category == InboxCategory.THREADS) {
+            val scope = threadScope
+            ActionMenu(activity)
+                .item(activity.getString(R.string.inbox_threads_mark_all_read), R.drawable.ic_inbox_mark_unread,
+                    enabled = scope != null && threadList.unreadThreadCount > 0) {
+                    scope?.let { activity.lifecycleScope.launch { routerThreads.markAllRead(it) } }
+                }
+                .show(anchor)
+            return
+        }
         val entries = InboxProjection.entries(tasks, peopleData(), marks, filter, unreadOnly)
         val rows = entries.filterIsInstance<InboxEntry.Task>().map { it.task }
         val read = rows.filterNot(marks::isUnread)
         val clearableExtras = entries.mapNotNull { it.clearableEntry }
         val hasClearableRead = read.isNotEmpty() || clearableExtras.isNotEmpty()
         val hasClearableAll = rows.isNotEmpty() || clearableExtras.isNotEmpty()
+        // In All, the threads are read with the Tasks.
+        val scope = threadScope?.takeIf { category == InboxCategory.ALL && threadList.unreadThreadCount > 0 }
         ActionMenu(activity)
-            .item(activity.getString(R.string.inbox_mark_all_read), R.drawable.ic_inbox_mark_unread, enabled = read.size != rows.size) {
+            .item(activity.getString(R.string.inbox_mark_all_read), R.drawable.ic_inbox_mark_unread,
+                enabled = read.size != rows.size || scope != null) {
                 store.changeMarks { it.markRead(rows) }
+                scope?.let { activity.lifecycleScope.launch { routerThreads.markAllRead(it) } }
             }
             .item(activity.getString(R.string.inbox_clear_read), R.drawable.ic_inbox_clear, enabled = hasClearableRead) { clear(read, clearableExtras) }
             .item(activity.getString(R.string.inbox_clear_all), R.drawable.ic_inbox_clear, destructive = true, enabled = hasClearableAll) {
@@ -641,11 +983,17 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
             .show(anchor)
     }
 
+    /** Applies [next] as the filter sheet does. */
+    internal fun applyFilter(next: TaskListFilter) {
+        filter = next
+        render()
+    }
+
     /** Status and Platform, with Unread only above them. Changes apply to the list behind as they are made. */
     private fun openFilters() {
         val state = store.tasks.state.value
         filterSheet = FilterSheet(activity, filter, listOf(TaskListFilter.Field.STATUS, TaskListFilter.Field.PLATFORM),
-            FilterChoices(activity, InboxProjection.listed(tasks, marks), state.snapshot.labels), onChange = { filter = it; render() },
+            FilterChoices(activity, InboxProjection.listed(tasks, marks), state.snapshot.labels), onChange = ::applyFilter,
             leading = { sheet ->
                 listOf(LinearLayout(activity).apply {
                     orientation = HORIZONTAL
@@ -664,7 +1012,9 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
                     setOnClickListener {
                         it.selectionTick()
                         unreadOnly = !unreadOnly
+                        renderUnreadButton()
                         render()
+                        renderThreads()
                         sheet.refresh()
                     }
                 })
@@ -676,7 +1026,7 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
 
     /** Today, Yesterday, then the date; the year only when it is not this year's. */
     private fun dayTitle(start: Long): String {
-        val today = startOfDay(System.currentTimeMillis())
+        val today = startOfDay(surf.comma.android.ui.WallClock.now())
         return when (start) {
             today -> activity.getString(R.string.inbox_today)
             today - DAY -> activity.getString(R.string.inbox_yesterday)
@@ -696,6 +1046,10 @@ class InboxPage(private val shell: Shell) : LinearLayout(shell.activity) {
         const val TYPE_FOOTER = 3
         const val TYPE_MORE = 4
         const val TYPE_PEOPLE_ENTRY = 5
+        const val TYPE_THREAD = 6
+        const val TYPE_RETRY = 7
+        /** The lists' rows, between which a day draws its hairlines. */
+        val ROW_TYPES = setOf(TYPE_TASK, TYPE_PEOPLE_ENTRY, TYPE_THREAD)
         const val FILL_TARGET = 20
         const val FILL_LIMIT = 5
     }

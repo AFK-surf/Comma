@@ -1,6 +1,13 @@
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
-import { Outlet, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Outlet, useNavigate, useParams } from "@tanstack/react-router";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   productInboxErrorMessage,
   useProductInboxProjection,
@@ -8,8 +15,17 @@ import {
 import { useSelectWorkspace, useWorkspacePreference } from "../activeWorkspace";
 import { TaskSequenceSourceProvider } from "../tasks/taskSequence";
 import { useResetInboxLoopRuleOnWorkspaceChange } from "./filters/InboxFiltersState";
-import { InboxState, InboxView } from "./InboxView";
+import { InboxState, InboxView, type InboxViewThreads } from "./InboxView";
 import { InboxLaunchProvider, useInboxLaunch } from "./TaskRequestInbox";
+import { useInboxSection } from "./threads/inboxSection";
+import { useRouterThreadsEnabled } from "../router-threads/routerThreadHost";
+import { useInboxRouterTarget } from "./threads/inboxRouterTarget";
+import {
+  InboxThreadRow,
+  InboxThreadsFilterMenu,
+  useInboxThreadsRail,
+} from "./threads/InboxThreads";
+import type { InboxSection } from "./threads/inboxSection";
 
 /** Product inbox route backed by the host-owned cross-platform projection. */
 export function InboxRoute() {
@@ -18,7 +34,84 @@ export function InboxRoute() {
     conversationId?: string;
     requestId?: string;
     invitationId?: string;
+    rootMessageId?: string;
   };
+  // A link into one list shows a section that lists it: All lists both; Tasks a Task, a request or an invitation;
+  // Threads a thread. A link the chosen section does not list moves to one that does.
+  const [section, setSection] = useInboxSection();
+  const opened: "task" | "thread" | undefined =
+    params.rootMessageId !== undefined
+      ? "thread"
+      : params.requestId !== undefined ||
+          params.invitationId !== undefined ||
+          params.conversationId !== undefined
+        ? "task"
+        : undefined;
+  // Without Router threads the Inbox is its Tasks and requests alone: no sections, and a thread's link leads nowhere.
+  const threadsEnabled = useRouterThreadsEnabled();
+  const linkedSection: InboxSection | undefined = !threadsEnabled
+    ? section === "threads"
+      ? "all"
+      : undefined
+    : opened === "thread" && section === "tasks"
+      ? "threads"
+      : opened === "task" && section === "threads"
+        ? "all"
+        : undefined;
+  useLayoutEffect(() => {
+    if (linkedSection) setSection(linkedSection);
+  }, [linkedSection, setSection]);
+  const shownSection = linkedSection ?? section;
+  const threadTarget = useInboxRouterTarget();
+  const rail = useInboxThreadsRail(threadTarget, params.rootMessageId, shownSection);
+  const navigate = useNavigate();
+  const strayThread = !threadsEnabled && opened === "thread";
+  useEffect(() => {
+    if (strayThread) void navigate({ replace: true, to: "/inbox" });
+  }, [navigate, strayThread]);
+  const changeSection = useCallback(
+    (next: InboxSection) => {
+      setSection(next);
+      // The detail pane shows what the list beside it lists.
+      if (
+        (opened === "thread" && next === "tasks") ||
+        (opened === "task" && next === "threads")
+      )
+        void navigate({ replace: true, to: "/inbox" });
+    },
+    [navigate, opened, setSection]
+  );
+  const { actions: threadActions, filter: threadFilter, items: threadItems } = rail;
+  // A Task-only filter leaves the threads out of All: nothing of theirs loads, waits or fails there.
+  const threadValue = rail.narrowed ? undefined : rail.value;
+  const listsThreads = Boolean(threadTarget) && !rail.narrowed;
+  const threads: InboxViewThreads | undefined = threadsEnabled
+    ? {
+        failed: threadValue?.status === "error",
+        filterMenu: <InboxThreadsFilterMenu className="comma-inbox-icon-button" />,
+        hasMore: threadValue?.hasMore ?? false,
+        items: threadItems,
+        hiddenCount: rail.hiddenCount,
+        filtered: rail.platformFiltered,
+        onClearFilter: rail.clearPlatform,
+        loading: listsThreads && (!threadValue || threadValue.status === "loading"),
+        platformCounts: rail.platformCounts,
+        loadingMore: threadValue?.loadingMore ?? false,
+        onLoadMore: () => void threadActions.loadMore(threadFilter),
+        onMarkAllRead: () => void threadActions.markAllRead(),
+        onSectionChange: changeSection,
+        renderRow: (summary) => (
+          <InboxThreadRow
+            actions={threadActions}
+            selected={summary.rootMessageId === params.rootMessageId}
+            summary={summary}
+            target={threadTarget}
+          />
+        ),
+        section: shownSection,
+        unread: rail.unread,
+      }
+    : undefined;
   const [loadMoreState, setLoadMoreState] = useState<{
     error?: string;
     pending: boolean;
@@ -82,6 +175,7 @@ export function InboxRoute() {
           selectedConversationId={params.conversationId}
           selectedInvitationId={params.invitationId}
           selectedRequestId={params.requestId}
+          threads={threads}
         />
       </div>
     );
@@ -96,6 +190,7 @@ export function InboxRoute() {
       selectedConversationId={params.conversationId}
       selectedInvitationId={params.invitationId}
       selectedRequestId={params.requestId}
+      threads={threads}
     />
   );
 }
@@ -153,8 +248,17 @@ export function InboxDetailPane({ children }: { children: ReactNode }) {
 /** The detail pane while no notification is open. */
 export function InboxNoSelection() {
   const messages = useCommaMessages();
+  // It names what the list beside it would open: a notification, or a thread.
+  const [section] = useInboxSection();
 
   return (
-    <InboxState testId="inbox-no-selection" title={messages.inbox_no_selection()} />
+    <InboxState
+      testId="inbox-no-selection"
+      title={
+        section === "threads"
+          ? messages.inbox_thread_no_selection()
+          : messages.inbox_no_selection()
+      }
+    />
   );
 }

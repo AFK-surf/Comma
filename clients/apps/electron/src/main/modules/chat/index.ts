@@ -101,8 +101,16 @@ export class MainChat {
   }
 
   /** A reply sent with no view of the conversation (a notification banner's). */
-  async sendDetached(target: ChatTarget, text: string): Promise<void> {
-    await this.#call("chat.sendDetached", { ...target, text });
+  async sendDetached(
+    target: ChatTarget,
+    text: string,
+    replyToMessageId?: string
+  ): Promise<void> {
+    await this.#call("chat.sendDetached", {
+      ...target,
+      text,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+    });
   }
 
   /**

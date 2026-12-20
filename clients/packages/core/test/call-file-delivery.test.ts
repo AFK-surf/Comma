@@ -438,4 +438,155 @@ describe("Core voice call_id and Home CallFileDelivery projection", () => {
     ]);
     stopView();
   });
+
+  it("suppresses local notice for a muted Router thread reply without dropping active voice call file delivery", async () => {
+    const host = new FakeHost();
+    let listener: ((e: VoiceCallSocketEvent) => void) | null = null;
+    const emitSocket = (e: VoiceCallSocketEvent) => listener?.(e);
+    host.voiceCall = {
+      command: () => undefined,
+      listen: (next) => {
+        listener = next;
+      },
+    };
+    const initialMessages = [
+      {
+        message_id: "root_1",
+        kind: "message",
+        actor_type: "user",
+        content: [{ type: "text", text: "Root question" }],
+        created_at: 1,
+        seq: 1,
+      },
+    ];
+    host.api
+      .on("GET", "/v1/comma/workspaces", {
+        data: [{ id: "wsp_1", group_id: "grp_1", name: "Main" }],
+      })
+      .on("POST", "/v1/comma/groups/grp_1/assistant-chat", {
+        id: "cnv_home",
+        group_id: "grp_1",
+        kind: "user_chat",
+        title: "Home",
+        status: "open",
+      })
+      .on("POST", KEYS, () => json(201, CREATED_KEY))
+      .on("DELETE", `${KEYS}/gak_1`, { deleted: true })
+      .onStream(EVENTS)
+      .on("GET", BASE, () =>
+        json(200, {
+          group_id: "grp_1",
+          id: "cnv_home",
+          kind: "user_chat",
+          title: "Home",
+          status: "open",
+          messages: initialMessages,
+        })
+      );
+
+    const core = startTestCore(host);
+    core.observeSession(signedIn());
+    const client = new CoreClient(inProcessOpener(core, host), {
+      schedule: () => undefined,
+    });
+    let appended: ChatAppendedValue[] = [];
+    client.subscribe(
+      { topic: "workspaceChat", workspace: "wsp_1" } as Topic,
+      () => undefined,
+      () => undefined
+    );
+    client.subscribe(
+      { topic: "chatAppended" } as Topic,
+      (v) => {
+        appended = (v as { appended: ChatAppendedValue[] }).appended;
+      },
+      () => undefined
+    );
+    const stopView = client.subscribe(
+      {
+        topic: "chatView",
+        surface: "call-delivery",
+        workspace: "wsp_1",
+        group: "grp_1",
+        conversation: "cnv_home",
+      } as Topic,
+      () => undefined,
+      () => undefined
+    );
+
+    const time = host.time!;
+    await time.pass(1_500);
+    host.api.open(EVENTS)!.named("snapshot", {
+      type: "snapshot",
+      conversation_id: "cnv_home",
+      group_id: "grp_1",
+      status: "open",
+      messages: initialMessages,
+    });
+    await time.pass(100);
+
+    const start = client.call("voiceCall.start", { workspace: "wsp_1" });
+    await time.pass(100);
+    await start;
+    emitSocket({ kind: "open" });
+    emitSocket({
+      kind: "message",
+      text: JSON.stringify({
+        type: "session.started",
+        call_id: "vc_muted",
+        resume_token: "rt_muted",
+      }),
+    });
+    await time.pass(50);
+
+    // Emit muted Router thread reply containing text + voice call file attachment.
+    host.api.open(EVENTS)!.named("message", {
+      type: "message",
+      conversation_id: "cnv_home",
+      group_id: "grp_1",
+      message: {
+        message_id: "m_muted_call_file",
+        kind: "message",
+        actor_type: "agent",
+        agent_id: "agt_1",
+        thread_root_message_id: "root_1",
+        content: [
+          { type: "text", text: "Here is the muted thread report." },
+          VALID_FILE("muted-report.pdf", 88, "bm1"),
+        ],
+        created_at: 20,
+        seq: 2,
+        metadata: { voice_call_id: "vc_muted" },
+      },
+      thread_summary: {
+        root_message_id: "root_1",
+        root_seq: 1,
+        reply_count: 1,
+        last_reply_seq: 2,
+        last_reply_message_id: "m_muted_call_file",
+        last_reply_at: 20,
+        participants: [],
+        has_pending_card: false,
+        unread: true,
+        muted: true,
+        read_seq: 1,
+      },
+    });
+    await time.pass(100);
+
+    expect(appended.flatMap((a) => a.notices)).toEqual([]);
+    expect(appended.flatMap((a) => a.callFileDeliveries ?? [])).toEqual([
+      {
+        groupId: "grp_1",
+        conversationId: "cnv_home",
+        messageId: "m_muted_call_file",
+        voiceCallId: "vc_muted",
+        attachmentIndex: 1,
+        fileName: "muted-report.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 88,
+      },
+    ]);
+    stopView();
+  });
 });

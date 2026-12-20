@@ -38,6 +38,12 @@ object IconSources {
     private fun filled(resource: String, use: String, glyph: String, note: String? = null) =
         Entry(resource, use, FILLED, glyph, FILLED_VERSION, note)
 
+    /** The Inbox rows' glyphs, taken with the desktop's from the version its UI package ships. */
+    private fun inbox(resource: String, use: String, pack: String, glyph: String, note: String? = null) =
+        Entry(resource, use, pack, glyph, INBOX_VERSION, note)
+
+    private const val INBOX_VERSION = "1.2.68"
+
     /**
      * Simple locally drawn glyphs standing in until a Central Icons glyph replaces them. They are
      * not licensed icons, so they are not [entries]; replacing one moves it there.
@@ -159,6 +165,7 @@ object IconSources {
         outlined("ic_list_filter", "Task lists: filters", "IconFilter2", note = "source sets no line join"),
         outlined("ic_nav_chevron_down", "Router chat: close", "IconChevronDownMedium"),
         outlined("ic_people", "Settings: account", "IconPeople", note = "source sets no line cap"),
+        outlined("ic_chat_bubble", "Inbox: a Router Chat thread and where a row came from", "IconChatBubble7", note = "source sets no line cap"),
         outlined("ic_plus_small", "Task details: add a label", "IconPlusSmall", note = "source sets no line join"),
         outlined("ic_routine_cleared", "Routines: every card cleared", "IconCelebrate"),
         outlined("ic_chat_request_key", "Chat: a request to fill in a key or secret for a service without a logo", "IconKey2"),
@@ -186,6 +193,18 @@ object IconSources {
         outlined("ic_tab_apps", "Tab bar: Apps; an app without an icon", "IconSquareGridCircle", note = "source strokes are 1.995 wide; drawn 2"),
         outlined("ic_trash_can", "Labels: delete", "IconTrashCan"),
         outlined("ic_warning_triangle", "Warnings: reconnect an app, load failures", "IconExclamationTriangle", note = "source sets no line join"),
+        inbox("ic_inbox_badge_loader", "Inbox badge: In progress", FILLED, "IconLoader"),
+        inbox("ic_inbox_badge_bubble_alert", "Inbox badge: Needs review", FILLED, "IconBubbleAlert"),
+        inbox("ic_inbox_badge_circle_check", "Inbox badge: Done", FILLED, "IconCircleCheck"),
+        inbox("ic_inbox_badge_circle_x", "Inbox badge: Cancelled", FILLED, "IconCircleX"),
+        inbox("ic_inbox_badge_infinity", "Inbox badge: Loops", FILLED, "IconInfinity", note = "source clips to its 24 grid; the viewport does"),
+        inbox("ic_inbox_badge_archive", "Inbox badge: Archived", FILLED, "IconArchive"),
+        inbox("ic_inbox_badge_note", "Inbox badge: a Task request", FILLED, "IconNoteText"),
+        inbox("ic_inbox_badge_people_circle", "Inbox badge: someone joined your People", FILLED, "IconPeopleCircle"),
+        inbox("ic_inbox_origin_slack", "Inbox avatar: a Slack Task or thread", OUTLINED, "IconSlack", note = "brand mark, no strokes"),
+        inbox("ic_inbox_origin_telegram", "Inbox avatar: a Telegram Task or thread", OUTLINED, "IconTelegram", note = "brand mark, no strokes"),
+        inbox("ic_inbox_origin_wechat", "Inbox avatar: a WeChat Task or thread", OUTLINED, "IconWechat", note = "brand mark, no strokes"),
+        inbox("ic_inbox_origin_linear", "Inbox avatar: a Linear Task", OUTLINED, "IconLinear", note = "brand mark, no strokes"),
     )
 
     /** A third-party brand mark, shipped as its owner requires. Not a Central Icon, and never tinted. */

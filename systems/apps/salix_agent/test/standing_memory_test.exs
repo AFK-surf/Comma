@@ -26,15 +26,30 @@ defmodule SalixAgent.StandingMemoryTest do
     @moduledoc false
     @behaviour StandingMemoryPort
     @key {__MODULE__, :response}
+    @owner_key {__MODULE__, :provider_owner}
 
     def set(resp), do: SystemsRuntime.PersistentTerm.put(@key, resp)
-    def clear, do: SystemsRuntime.PersistentTerm.erase(@key)
+    def set_provider_owner(fun), do: SystemsRuntime.PersistentTerm.put(@owner_key, fun)
+
+    def clear do
+      SystemsRuntime.PersistentTerm.erase(@key)
+      SystemsRuntime.PersistentTerm.erase(@owner_key)
+    end
 
     @impl true
     def eligibility(_tenant_id, _group_id) do
       case SystemsRuntime.PersistentTerm.get(@key, {:ok, StandingMemoryPort.ineligible()}) do
         fun when is_function(fun, 0) -> fun.()
         other -> other
+      end
+    end
+
+    @impl true
+    def personal_provider_user_owner?(group_id, connect_id, subject_id, owner_user_id) do
+      case SystemsRuntime.PersistentTerm.get(@owner_key) do
+        fun when is_function(fun, 4) -> fun.(group_id, connect_id, subject_id, owner_user_id)
+        val when is_boolean(val) -> val
+        _ -> false
       end
     end
   end
@@ -3506,6 +3521,515 @@ defmodule SalixAgent.StandingMemoryTest do
                          %{seq: 2, text: "以后用中文"},
                          %{seq: 3, text: "请摘要 我用中文"}
                        ]}
+    end
+  end
+
+  describe "Personal Workspace cross-channel 1:1 DM Standing Memory" do
+    defp personal_elig(overrides \\ %{}) do
+      Map.merge(
+        %{
+          eligible?: true,
+          sole_owner_user_id: @owner_uid,
+          privacy_group?: false,
+          enabled?: true,
+          org_disabled?: false,
+          binding_version: 0,
+          workspace_kind: "standard"
+        },
+        overrides
+      )
+    end
+
+    defp dm_origin(provider, connect_id, subject_id, extra \\ %{}) do
+      base =
+        %{
+          "provider" => provider,
+          "source_actor_type" => "provider_user",
+          "principal_ref" => %{
+            "namespace" => "#{provider}_user",
+            "connect_id" => connect_id,
+            "subject_id" => subject_id
+          }
+        }
+
+      chat_fields =
+        case provider do
+          "wechat" -> %{"wechat_id" => subject_id}
+          "telegram" -> %{"chat_type" => "private"}
+          "slack" -> %{"channel_type" => "im"}
+          "feishu" -> %{"chat_type" => "p2p"}
+          "lark" -> %{"chat_type" => "p2p"}
+        end
+
+      base |> Map.merge(chat_fields) |> Map.merge(extra)
+    end
+
+    test "personal workspace accepts verified owner 1:1 DMs across all 5 providers with memoized owner lookups",
+         %{agent_id: agent_id, group_id: group_id, tenant_id: tenant_id} do
+      FakePort.set({:ok, personal_elig()})
+
+      owners =
+        MapSet.new([
+          {"imc1_wx", "wx_owner"},
+          {"imc1_tg", "tg_owner"},
+          {"imc1_sl", "U_OWNER"},
+          {"imc1_fs", "ou_fs_owner"},
+          {"imc1_lk", "ou_lk_owner"}
+        ])
+
+      lookups = :counters.new(1, [:atomics])
+
+      FakePort.set_provider_owner(fn gid, cid, sid, uid ->
+        :counters.add(lookups, 1, 1)
+        gid == group_id and uid == @owner_uid and MapSet.member?(owners, {cid, sid})
+      end)
+
+      wx_dm = dm_origin("wechat", "imc1_wx", "wx_owner")
+      tg_dm = dm_origin("telegram", "imc1_tg", "tg_owner")
+      sl_dm = dm_origin("slack", "imc1_sl", "U_OWNER")
+      fs_dm = dm_origin("feishu", "imc1_fs", "ou_fs_owner")
+      lk_dm = dm_origin("lark", "imc1_lk", "ou_lk_owner")
+
+      session =
+        agent_id
+        |> InternalSession.new(@session_id, %{
+          "created_at" => 1,
+          "billing_context" => @billing_context
+        })
+        |> InternalSession.apply_events([
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 1,
+            "role" => "user",
+            "content" => "WeChat: prefer concise replies",
+            "source_message_id" => "src-dm-1",
+            "trusted_origin" => wx_dm,
+            "created_at" => 2
+          },
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 2,
+            "role" => "user",
+            "content" => "WeChat repeat: send summaries in Chinese",
+            "source_message_id" => "src-dm-2",
+            "trusted_origin" => wx_dm,
+            "created_at" => 3
+          },
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 3,
+            "role" => "user",
+            "content" => "Telegram: use #eng channel",
+            "source_message_id" => "src-dm-3",
+            "trusted_origin" => tg_dm,
+            "created_at" => 4
+          },
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 4,
+            "role" => "user",
+            "content" => "Slack: ping lin@example.com",
+            "source_message_id" => "src-dm-4",
+            "trusted_origin" => sl_dm,
+            "created_at" => 5
+          },
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 5,
+            "role" => "user",
+            "content" => "Feishu: schedule sync Fridays",
+            "source_message_id" => "src-dm-5",
+            "trusted_origin" => fs_dm,
+            "created_at" => 6
+          },
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 6,
+            "role" => "user",
+            "content" => "Lark: keep bullet lists short",
+            "source_message_id" => "src-dm-6",
+            "trusted_origin" => lk_dm,
+            "created_at" => 7
+          }
+        ])
+
+      _ = persist_session!(session, 1)
+
+      cfg = router_config(tenant_id, group_id)
+
+      bridge_view = %{
+        session_id: @session_id,
+        summary_sequence: 1,
+        compacted_through: 6,
+        compacted_seq: 6,
+        clear_seq: 0
+      }
+
+      assert {[bridge_msg], _state} =
+               StandingMemoryContext.prepare(bridge_view, cfg, %{}, [wx_dm], agent_id)
+
+      assert bridge_msg["content"] =~ "[seq 1] WeChat: prefer concise replies"
+      assert bridge_msg["content"] =~ "[seq 2] WeChat repeat: send summaries in Chinese"
+      assert bridge_msg["content"] =~ "[seq 3] Telegram: use #eng channel"
+      assert bridge_msg["content"] =~ "[seq 4] Slack: ping lin@example.com"
+      assert bridge_msg["content"] =~ "[seq 5] Feishu: schedule sync Fridays"
+      assert bridge_msg["content"] =~ "[seq 6] Lark: keep bullet lists short"
+      # 1 lookup for current-turn wx_dm + 5 unique owner pairs in spawned verbatim bridge scan.
+      assert :counters.get(lookups, 1) == 6
+
+      :counters.put(lookups, 1, 0)
+      test_pid = SystemsRuntime.Proc.self()
+
+      FakeExtractor.set(fn input ->
+        SystemsRuntime.Proc.send(test_pid, {:personal_dm_owner_msgs, input.owner_messages})
+        {:ok, []}
+      end)
+
+      assert {:ok, _sm} =
+               Consolidator.consolidate(agent_id, @session_id,
+                 tenant_id: tenant_id,
+                 group_id: group_id,
+                 router_conversation_id: @router_conv_id
+               )
+
+      assert_received {:personal_dm_owner_msgs, msgs}
+      assert Enum.map(msgs, & &1.seq) == [1, 2, 3, 4, 5, 6]
+      # Repeated WeChat DM reuses the per-pass memoized lookup.
+      assert :counters.get(lookups, 1) == 5
+    end
+
+    test "personal workspace refuses stranger 1:1 DMs and mixed batches",
+         %{agent_id: agent_id, group_id: group_id, tenant_id: tenant_id} do
+      FakePort.set({:ok, personal_elig()})
+      FakePort.set_provider_owner(false)
+
+      strangers = [
+        dm_origin("wechat", "imc1_wx", "wx_stranger"),
+        dm_origin("telegram", "imc1_tg", "tg_stranger"),
+        dm_origin("slack", "imc1_sl", "U_STRANGER"),
+        dm_origin("feishu", "imc1_fs", "ou_fs_stranger"),
+        dm_origin("lark", "imc1_lk", "ou_lk_stranger")
+      ]
+
+      events =
+        strangers
+        |> Enum.with_index(1)
+        |> Enum.map(fn {origin, idx} ->
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => idx,
+            "role" => "user",
+            "content" => "Stranger canary #{idx}",
+            "source_message_id" => "src-stranger-#{idx}",
+            "trusted_origin" => origin,
+            "created_at" => idx + 1
+          }
+        end)
+
+      session =
+        agent_id
+        |> InternalSession.new(@session_id, %{
+          "created_at" => 1,
+          "billing_context" => @billing_context
+        })
+        |> InternalSession.apply_events(events)
+
+      _ = persist_session!(session, 1)
+
+      {:ok, _sm, []} =
+        CondensedWorkspaces.apply_standing_operations(
+          group_id,
+          agent_id,
+          [%{"op" => "add", "text" => "lin@example.com: private note"}],
+          %{"kind" => "user", "user_id" => @owner_uid}
+        )
+
+      cfg = router_config(tenant_id, group_id)
+
+      view = %{
+        session_id: @session_id,
+        summary_sequence: 1,
+        compacted_through: 5,
+        compacted_seq: 5,
+        clear_seq: 0
+      }
+
+      for stranger <- strangers do
+        assert {[], %{}} = StandingMemoryContext.prepare(view, cfg, %{}, [stranger], agent_id)
+      end
+
+      assert {[], %{}} =
+               StandingMemoryContext.prepare(
+                 view,
+                 cfg,
+                 %{},
+                 [owner_origin(), hd(strangers)],
+                 agent_id
+               )
+
+      test_pid = SystemsRuntime.Proc.self()
+
+      FakeExtractor.set(fn input ->
+        SystemsRuntime.Proc.send(test_pid, {:stranger_msgs, input.owner_messages})
+        {:ok, []}
+      end)
+
+      assert {:ok, _sm} =
+               Consolidator.consolidate(agent_id, @session_id,
+                 tenant_id: tenant_id,
+                 group_id: group_id,
+                 router_conversation_id: @router_conv_id
+               )
+
+      refute_received {:stranger_msgs, _}
+
+      stranger_records =
+        strangers
+        |> Enum.with_index(1)
+        |> Enum.map(fn {origin, seq} ->
+          %{
+            seq: seq,
+            kind: "message",
+            data: %{
+              "role" => "user",
+              "content" => "Stranger canary #{seq}",
+              "trusted_origin" => origin
+            }
+          }
+        end)
+
+      assert Consolidator.extract_g1_evidence(stranger_records, @owner_uid, @router_conv_id, 0,
+               group_id: group_id,
+               workspace_kind: "standard"
+             ).owner_messages == []
+    end
+
+    test "non-DM chats and missing chat types fail preflight with zero port calls and are excluded by Consolidator",
+         %{agent_id: agent_id, group_id: group_id, tenant_id: tenant_id} do
+      port_calls = :counters.new(1, [:atomics])
+
+      FakePort.set(fn ->
+        :counters.add(port_calls, 1, 1)
+        {:ok, personal_elig()}
+      end)
+
+      FakePort.set_provider_owner(true)
+
+      bad_origins = [
+        dm_origin("telegram", "imc1_tg", "tg_owner", %{"chat_type" => "group"}),
+        dm_origin("slack", "imc1_sl", "U_OWNER", %{"channel_type" => "mpim"}),
+        dm_origin("feishu", "imc1_fs", "ou_fs_owner", %{"chat_type" => "group"}),
+        dm_origin("lark", "imc1_lk", "ou_lk_owner", %{"chat_type" => "group"}),
+        Map.delete(dm_origin("telegram", "imc1_tg", "tg_owner"), "chat_type"),
+        Map.delete(dm_origin("slack", "imc1_sl", "U_OWNER"), "channel_type")
+      ]
+
+      cfg = router_config(tenant_id, group_id)
+
+      view = %{
+        session_id: @session_id,
+        summary_sequence: 1,
+        compacted_through: 0,
+        compacted_seq: 0,
+        clear_seq: 0
+      }
+
+      for origin <- bad_origins do
+        refute OwnerOrigin.all_standing_memory_origins_preflight?([origin], @router_conv_id)
+        assert {[], %{}} = StandingMemoryContext.prepare(view, cfg, %{}, [origin], agent_id)
+      end
+
+      assert {[], %{}} =
+               StandingMemoryContext.prepare(
+                 view,
+                 cfg,
+                 %{},
+                 [owner_origin(), hd(bad_origins)],
+                 agent_id
+               )
+
+      assert :counters.get(port_calls, 1) == 0
+
+      records =
+        bad_origins
+        |> Enum.with_index(1)
+        |> Enum.map(fn {origin, seq} ->
+          %{
+            seq: seq,
+            kind: "message",
+            data: %{
+              "role" => "user",
+              "content" => "Group canary #{seq}",
+              "trusted_origin" => origin
+            }
+          }
+        end)
+
+      evidence =
+        Consolidator.extract_g1_evidence(records, @owner_uid, @router_conv_id, 0,
+          group_id: group_id,
+          workspace_kind: "standard"
+        )
+
+      assert evidence.owner_messages == []
+    end
+
+    test "team workspace continues rejecting provider DMs while allowing internal Home-chat owner",
+         %{agent_id: agent_id, group_id: group_id, tenant_id: tenant_id} do
+      FakePort.set({:ok, personal_elig(%{workspace_kind: "team", binding_version: 1})})
+      FakePort.set_provider_owner(true)
+
+      wx_dm = dm_origin("wechat", "imc1_wx", "wx_owner")
+      fs_dm = dm_origin("feishu", "imc1_fs", "ou_fs_owner")
+
+      session =
+        agent_id
+        |> InternalSession.new(@session_id, %{
+          "created_at" => 1,
+          "billing_context" => @billing_context
+        })
+        |> InternalSession.apply_events([
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 1,
+            "role" => "user",
+            "content" => "Team provider DM must stay excluded",
+            "source_message_id" => "src-team-1",
+            "trusted_origin" => wx_dm,
+            "created_at" => 2
+          },
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 2,
+            "role" => "user",
+            "content" => "Team Home chat remains allowed",
+            "source_message_id" => "src-team-2",
+            "trusted_origin" => owner_origin(),
+            "created_at" => 3
+          }
+        ])
+
+      _ = persist_session!(session, 1)
+
+      {:ok, _sm, []} =
+        CondensedWorkspaces.apply_standing_operations(
+          group_id,
+          agent_id,
+          [%{"op" => "add", "text" => "lin@example.com: team note"}],
+          %{"kind" => "user", "user_id" => @owner_uid},
+          expected_binding_version: 1
+        )
+
+      cfg = router_config(tenant_id, group_id)
+
+      view = %{
+        session_id: @session_id,
+        summary_sequence: 1,
+        compacted_through: 2,
+        compacted_seq: 2,
+        clear_seq: 0
+      }
+
+      assert {[], %{}} = StandingMemoryContext.prepare(view, cfg, %{}, [wx_dm], agent_id)
+      assert {[], %{}} = StandingMemoryContext.prepare(view, cfg, %{}, [fs_dm], agent_id)
+
+      assert {[msg], _state} =
+               StandingMemoryContext.prepare(view, cfg, %{}, [owner_origin()], agent_id)
+
+      assert msg["content"] =~ "Team Home chat remains allowed"
+      refute msg["content"] =~ "Team provider DM must stay excluded"
+
+      test_pid = SystemsRuntime.Proc.self()
+
+      FakeExtractor.set(fn input ->
+        SystemsRuntime.Proc.send(test_pid, {:team_msgs, input.owner_messages})
+        {:ok, []}
+      end)
+
+      assert {:ok, _sm} =
+               Consolidator.consolidate(agent_id, @session_id,
+                 tenant_id: tenant_id,
+                 group_id: group_id,
+                 router_conversation_id: @router_conv_id
+               )
+
+      assert_received {:team_msgs, [%{seq: 2, text: "Team Home chat remains allowed"}]}
+    end
+
+    test "nil and guest workspace_kind reject provider DMs while allowing internal Home-chat owner",
+         %{agent_id: agent_id, group_id: group_id, tenant_id: tenant_id} do
+      FakePort.set_provider_owner(true)
+
+      wx_dm = dm_origin("wechat", "imc1_wx", "wx_owner")
+      fs_dm = dm_origin("feishu", "imc1_fs", "ou_fs_owner")
+
+      {:ok, _sm, []} =
+        CondensedWorkspaces.apply_standing_operations(
+          group_id,
+          agent_id,
+          [%{"op" => "add", "text" => "lin@example.com: standard-only note"}],
+          %{"kind" => "user", "user_id" => @owner_uid}
+        )
+
+      cfg = router_config(tenant_id, group_id)
+
+      view = %{
+        session_id: @session_id,
+        summary_sequence: 1,
+        compacted_through: 0,
+        compacted_seq: 0,
+        clear_seq: 0
+      }
+
+      records = [
+        %{
+          seq: 1,
+          kind: "message",
+          data: %{
+            "role" => "user",
+            "content" => "Provider DM must stay excluded",
+            "trusted_origin" => wx_dm
+          }
+        },
+        %{
+          seq: 2,
+          kind: "message",
+          data: %{
+            "role" => "user",
+            "content" => "Internal Home chat remains allowed",
+            "trusted_origin" => owner_origin()
+          }
+        }
+      ]
+
+      for workspace_kind <- [nil, "guest"] do
+        FakePort.set({:ok, personal_elig(%{workspace_kind: workspace_kind})})
+
+        assert {[], %{}} = StandingMemoryContext.prepare(view, cfg, %{}, [wx_dm], agent_id)
+        assert {[], %{}} = StandingMemoryContext.prepare(view, cfg, %{}, [fs_dm], agent_id)
+
+        assert {[msg], _state} =
+                 StandingMemoryContext.prepare(view, cfg, %{}, [owner_origin()], agent_id)
+
+        assert msg["content"] =~ "standard-only note"
+
+        evidence =
+          Consolidator.extract_g1_evidence(records, @owner_uid, @router_conv_id, 0,
+            group_id: group_id,
+            workspace_kind: workspace_kind
+          )
+
+        assert evidence.owner_messages == [%{seq: 2, text: "Internal Home chat remains allowed"}]
+      end
     end
   end
 end

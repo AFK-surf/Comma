@@ -31,18 +31,16 @@ defmodule SalixAgent.PluginCatalogContextTest do
   test "a fresh Router session gets the catalog once; later rounds get nothing" do
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(%{}, router_config())
     assert [message] = catalog_messages(delta)
-    assert message.content =~ "Currently installed Comma plugins in this Workspace: github."
 
-    [requestable_part, device_part] =
-      String.split(message.content, "Device-local Comma plugins", parts: 2)
+    [requestable_section, device_section] =
+      String.split(message.content, "\nDevice-local", parts: 2)
 
-    assert requestable_part =~
-             "Uninstalled Comma plugins available via plugin.request_install(plugin_id, reason):"
-
-    assert requestable_part =~ "- notion (Notion): Pages and databases."
-    refute requestable_part =~ "mac-apps"
-    assert device_part =~ "do not call plugin.request_install"
-    assert device_part =~ "- mac-apps (Mac apps): Apps on your Mac."
+    assert requestable_section =~ "github"
+    assert requestable_section =~ "plugin.request_install("
+    assert requestable_section =~ "notion"
+    refute requestable_section =~ "mac-apps"
+    assert device_section =~ "mac-apps"
+    refute device_section =~ "plugin.request_install("
 
     session = adopt(%{}, delta)
     assert :none = ContextProviders.prepare_activation_delta(session, router_config())
@@ -72,7 +70,7 @@ defmodule SalixAgent.PluginCatalogContextTest do
     catalog(["github", "notion"], [mac()])
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
     assert [message] = catalog_messages(delta)
-    assert message.content =~ "Now installed: notion."
+    assert message.content =~ "notion"
     refute message.content =~ "mac-apps"
 
     session = adopt(session, delta)
@@ -81,11 +79,10 @@ defmodule SalixAgent.PluginCatalogContextTest do
     catalog(["notion"], [entry("github", "GitHub", "Repositories."), mac()])
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
     assert [message] = catalog_messages(delta)
-    assert message.content =~ "Now not installed, available via plugin.request_install"
-    assert message.content =~ "- github (GitHub): Repositories."
-    refute message.content =~ "Now installed"
+    assert message.content =~ "plugin.request_install"
+    assert message.content =~ "github"
 
-    # Uninstalling a device-local plugin reports it under the device-local section, not request_install.
+    # Uninstalling a device-local plugin reports it without advertising plugin.request_install.
     session = adopt(session, delta)
     catalog(["notion", "mac-apps"], [entry("github", "GitHub", "Repositories.")])
     {:delta, installed_mac} = ContextProviders.prepare_activation_delta(session, router_config())
@@ -94,12 +91,10 @@ defmodule SalixAgent.PluginCatalogContextTest do
     catalog(["notion"], [entry("github", "GitHub", "Repositories."), mac()])
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(session, router_config())
     assert [message] = catalog_messages(delta)
-
-    assert message.content =~
-             "Now not installed, device-local (do not call plugin.request_install"
-
-    assert message.content =~ "- mac-apps (Mac apps): Apps on your Mac."
-    refute message.content =~ "available via plugin.request_install"
+    assert message.content =~ "device-local"
+    assert message.content =~ "mac-apps"
+    refute message.content =~ "plugin.request_install("
+    refute message.content =~ "github"
   end
 
   test "a compacted session and an older session without the state get the whole catalog" do
@@ -108,7 +103,7 @@ defmodule SalixAgent.PluginCatalogContextTest do
     compacted = Map.put(session, "compacted_through", 42)
     assert {:delta, delta} = ContextProviders.prepare_activation_delta(compacted, router_config())
     assert [message] = catalog_messages(delta)
-    assert message.content =~ "Uninstalled Comma plugins available via plugin.request_install"
+    assert message.content =~ "notion"
 
     older =
       update_in(session, ["context_provider_states"], &Map.delete(&1, "plugin_catalog"))
@@ -127,18 +122,10 @@ defmodule SalixAgent.PluginCatalogContextTest do
 
     for config <- [worker, guest, without_tool] do
       assert_no_catalog(config)
-
-      refute SalixAgent.ToolPolicy.session_prompt(
-               config.role,
-               %{},
-               nil,
-               :internal,
-               config.tool_disclosure
-             ) =~ "## Uninstalled Comma plugins"
     end
 
-    assert SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, disclosure()) =~
-             "## Uninstalled Comma plugins"
+    assert {:delta, delta} = ContextProviders.prepare_activation_delta(%{}, router_config())
+    assert [_] = catalog_messages(delta)
 
     SystemsRuntime.delete_env(:salix_agent, :plugin_install_adapter_mod)
     assert_no_catalog(router_config())

@@ -8,9 +8,12 @@ extern "C" fn sd_rtc_new(mock_mode : Int, video_w : Int, video_h : Int) -> Ptr
 extern "C" fn sd_rtc_create_offer(h : Ptr) -> Ptr
 extern "C" fn sd_rtc_set_answer(h : Ptr, sdp : Ptr) -> Int
 extern "C" fn sd_rtc_mock_answer(h : Ptr, offer_sdp : Ptr) -> Ptr
+extern "C" fn sd_rtc_written_video_stats(h : Ptr) -> Int64
 extern "C" fn sd_rtc_push_video_bgra(h : Ptr, bgra : Ptr, len : Int, w : Int, h_px : Int, sei : Ptr, sei_len : Int) -> Int
 extern "C" fn sd_rtc_push_audio_pcm(h : Ptr, pcm : Ptr, samples : Int) -> Int
 extern "C" fn sd_rtc_clear_rx_audio(h : Ptr) -> Unit
+extern "C" fn sd_rtc_played(h : Ptr, pcm : Ptr, samples : Int) -> Unit
+extern "C" fn sd_rtc_reset_echo(h : Ptr) -> Unit
 extern "C" fn sd_os_diag_log(line : Ptr) -> Unit
 extern "C" fn sd_rtc_pull_audio_pcm(h : Ptr, out_pcm : Ptr, max_samples : Int) -> Int
 extern "C" fn sd_rtc_dc_send(h : Ptr, is_binary : Int, data : Ptr, len : Int) -> Int
@@ -41,13 +44,21 @@ extern "C" fn sd_read_file(path : Ptr, out_buf : Ptr, out_cap : Int) -> Int
 extern "C" fn sd_system_proxy(out_buf : Ptr, out_cap : Int) -> Int
 
 extern "C" fn sd_os_screen_bounds(out_xywh : Ptr) -> Unit
+fn sd_mono_ms() -> Int64 { sd_mono_us() / 1000L }
+
+extern "C" fn sd_os_capture_reset() -> Unit
+extern "C" fn sd_os_audio_reset() -> Int
+extern "C" fn sd_os_mouse_button_clicks(button : Int, down : Int, x : Int, y : Int, count : Int) -> Int
+extern "C" fn sd_os_capture_bgra_meta(buf : Ptr, w : Int, h : Int, wall : Ptr, mono : Ptr, seq : Ptr) -> Int
 extern "C" fn sd_os_capture_bgra(buf : Ptr, w : Int, h : Int) -> Int
 extern "C" fn sd_os_cursor_pos(out_xy : Ptr) -> Int
 extern "C" fn sd_os_mouse_move(x : Int, y : Int) -> Int
 extern "C" fn sd_os_mouse_button(button : Int, down : Int, x : Int, y : Int) -> Int
 extern "C" fn sd_os_mouse_scroll(dx_100 : Int, dy_100 : Int) -> Int
+// 2 probes layout support without posting an event, 1 presses, 0 releases.
 extern "C" fn sd_os_key_event(key : Ptr, down : Int) -> Int
 extern "C" fn sd_os_type_utf8(utf8 : Ptr) -> Int
+extern "C" fn sd_os_has_held_input() -> Int
 extern "C" fn sd_os_release_all() -> Int
 extern "C" fn sd_os_list_mics(out_buf : Ptr, out_cap : Int) -> Int
 extern "C" fn sd_os_mic_open(device_name : Ptr) -> Int
@@ -55,7 +66,8 @@ extern "C" fn sd_os_mic_available_samples() -> Int
 extern "C" fn sd_os_mic_read_pcm(out_pcm : Ptr, samples : Int) -> Int
 extern "C" fn sd_os_mic_close() -> Unit
 extern "C" fn sd_os_audio_play_pcm(pcm : Ptr, samples : Int) -> Int
-extern "C" fn sd_os_audio_close() -> Unit
+extern "C" fn sd_os_audio_close() -> Int
+extern "C" fn sd_os_audio_unwatch() -> Unit
 
 fn host_platform_name() -> String {
   match sd_platform_code() {
@@ -135,8 +147,8 @@ fn list_os_mics() -> Array[String] {
   let out : Array[String] = []
   let mut i = 0
   while i < parts.length() {
-    let s = parts[i].trim()
-    if s != "" {
+    let s = parts[i]
+    if s.trim() != "" {
       out.push(s)
     }
     i = i + 1
@@ -181,14 +193,21 @@ fn random_bytes(len : Int) -> Bytes {
 }
 
 fn os_screen_geometry() -> comma_skydive::Geometry {
-  let p = ptr_alloc(16L)
-  sd_os_screen_bounds(p)
+  let (g, _, _) = display_geometry()
+  g
+}
+
+fn display_geometry() -> (comma_skydive::Geometry, Int, Int64) {
+  let p = ptr_alloc(32L)
+  sd_os_screen_geometry(p)
   let sx = ptr_read_i32(p, 0L)
   let sy = ptr_read_i32(p, 4L)
   let sw = ptr_read_i32(p, 8L)
   let sh = ptr_read_i32(p, 12L)
+  let scale = ptr_read_i32(p, 16L)
+  let id = ptr_read_i64(p, 24L)
   ptr_free(p)
-  comma_skydive::Geometry::from_screen(sx, sy, sw, sh, 1280, 720)
+  (comma_skydive::Geometry::from_screen(sx, sy, sw, sh, 1280, 720), scale, id)
 }
 
 fn rtc_dc_send_bytes(h : Ptr, is_binary : Int, data : Bytes) -> Int {
@@ -236,3 +255,47 @@ fn compute_pcm16_rms(pcm_bytes : Bytes, samples : Int) -> Double {
 extern "C" fn sd_os_overlay_update(annotations_json : Ptr, cursor_visible : Int, cursor_x : Double, cursor_y : Double) -> Unit
 extern "C" fn sd_os_overlay_clear() -> Unit
 extern "C" fn sd_os_overlay_pump() -> Unit
+
+extern "C" fn sd_os_input_monitor_start() -> Int
+extern "C" fn sd_os_input_monitor_stop() -> Unit
+extern "C" fn sd_os_poll_user_input(last_ms : Ptr) -> Int
+extern "C" fn sd_os_frontmost_window_id() -> Int64
+extern "C" fn sd_os_capture_request(rtc : Ptr, w : Int, h : Int, requested : Int64) -> Int
+extern "C" fn sd_os_capture_poll(wall : Ptr, mono : Ptr, seq : Ptr, diff : Ptr) -> Ptr
+extern "C" fn sd_os_capture_fence_us() -> Int64
+extern "C" fn sd_os_capture_finish(sent : Int) -> Unit
+extern "C" fn sd_os_capture_stop() -> Unit
+
+extern "C" fn sd_os_screen_geometry(p : Ptr) -> Unit
+extern "C" fn sd_os_list_displays(p : Ptr, cap : Int) -> Int
+extern "C" fn sd_os_set_display(id : Int64) -> Int
+extern "C" fn sd_os_test_display(connected : Int, scale : Int) -> Int
+extern "C" fn sd_rtc_ice_state(h : Ptr) -> Int
+extern "C" fn sd_rtc_set_ice_servers(h : Ptr, servers : Ptr) -> Int
+
+fn display_list() -> String {
+  let p = ptr_alloc(65536L)
+  let n = sd_os_list_displays(p, 65536)
+  let result = if n > 0 && n < 65536 { bytes_from_ptr(p, n).to_string() } else { "[]" }
+  ptr_free(p)
+  result
+}
+
+extern "C" fn sd_os_check_permissions() -> UInt
+extern "C" fn sd_os_open_permission_settings(kind : Ptr) -> Int
+extern "C" fn sd_os_check_input_guardrail(reason : Ptr, cap : Int) -> Int
+
+fn report_permissions() -> Unit {
+  let mask = sd_os_check_permissions().to_int()
+  emit_line(comma_skydive::encode_permissions((mask & 1) != 0, (mask & 2) != 0, (mask & 4) != 0))
+}
+
+extern "C" fn sd_os_overlay_click_ripple(nx : Double, ny : Double) -> Unit
+extern "C" fn sd_os_overlay_poll_dismissed_id(buf : Ptr, cap : Int) -> Int
+extern "C" fn sd_os_overlay_wait(ms : Int) -> Unit
+extern "C" fn sd_os_earcon(up : Int) -> Int
+
+extern "C" fn sd_os_route_changed() -> Int
+extern "C" fn sd_os_network_epoch() -> Int64
+extern "C" fn sd_os_network_close() -> Unit
+extern "C" fn sd_os_stub_network_change() -> Unit

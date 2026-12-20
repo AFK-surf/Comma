@@ -1,7 +1,7 @@
 defmodule SalixLlm.Http do
   @moduledoc """
-  Provider network I/O and callback delivery. Lean owns request encoding,
-  response decoding, stream state, and retry decisions.
+  Provider network I/O and callback delivery. `SalixVerifiedKernel.Provider`
+  owns request encoding, response decoding, stream state, and retry decisions.
   """
   require Logger
 
@@ -13,12 +13,30 @@ defmodule SalixLlm.Http do
   def post(%{transport: transport}, url, opts) when is_function(transport, 2),
     do: transport.(url, opts)
 
-  def post(_cfg, url, opts) do
+  def post(cfg, url, opts) do
+    assert_public_egress!(cfg, url)
     opts = env_proxy(url, opts)
+    # A provider answers where it answered: never a redirect elsewhere,
+    # whatever a caller's opts say.
+    opts = Keyword.put(opts, :redirect, false)
     if opts[:into], do: SalixLlm.StreamWatchdog.post(url, opts), else: Req.post(url, opts)
   rescue
     error in ArgumentError ->
       if opts[:into], do: {:error, error, nil}, else: {:error, error}
+  end
+
+  # A provider endpoint is a public destination, resolved: a tenant-configured
+  # URL neither names nor resolves into loopback, RFC1918 or the metadata
+  # space, and without redirects it cannot be bounced there either. The
+  # platform's own routes are exempt: a platform-only source's gateway and a
+  # platform record's route may sit on the cluster's own network, and a
+  # self-hosted deployment turns the gate off in its own configuration.
+  defp assert_public_egress!(cfg, url) do
+    if SystemsRuntime.get_env(:salix_llm, :llm_public_egress_only, true) and
+         cfg[:public_egress_only] != false and
+         not SalixAgent.ModelDiscovery.public_endpoint?(url) do
+      raise ArgumentError, "provider endpoint #{url} is not a public destination"
+    end
   end
 
   # Req and Finch ignore HTTPS_PROXY. A host that reaches providers only

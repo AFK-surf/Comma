@@ -2985,6 +2985,77 @@ describe("ChatCoordinator", () => {
     expect(apiB.ensureGroupChat).toHaveBeenCalledTimes(1);
     coordinator.close();
   });
+
+  it("keeps scope='main' when scope-agnostic subscribers join, switches only on explicit 'all', and restores 'main' on release", async () => {
+    const api = createApi();
+    const streamSpy = api.streamConversationEvents as ReturnType<typeof vi.fn>;
+    const coordinator = new ChatCoordinator({ createApi: () => api });
+    const target = {
+      conversationId: "cnv_scope",
+      groupId: "grp_1",
+      workspaceId: "wsp_1",
+    };
+
+    const mainLease = {
+      ...target,
+      leaseId: "00000000-0000-4000-8000-000000000101",
+      subscriberId: "home-main",
+      scope: "main" as const,
+    };
+    const agnosticLease = {
+      ...target,
+      leaseId: "00000000-0000-4000-8000-000000000102",
+      subscriberId: "point-to-ask",
+    };
+    const allLease = {
+      ...target,
+      leaseId: "00000000-0000-4000-8000-000000000103",
+      subscriberId: "expanded-view",
+      scope: "all" as const,
+    };
+
+    // 1. "main" starts folded stream
+    coordinator.retain(mainLease);
+    await clock.advance(0);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+    expect(streamSpy.mock.calls[0]?.[2]?.scope).toBe("main");
+
+    // 2. "main" + undefined stays "main" without restarting SSE
+    coordinator.retain(agnosticLease);
+    await clock.advance(0);
+    expect(streamSpy).toHaveBeenCalledTimes(1);
+
+    // 3. "main" + "all" switches to "all"
+    coordinator.retain(allLease);
+    await clock.advance(0);
+    expect(streamSpy).toHaveBeenCalledTimes(2);
+    expect(streamSpy.mock.calls[1]?.[2]?.scope).toBe("all");
+    expect(coordinator.state().sessions[0]?.state.appliedScope).toBe("all");
+
+    // 4. Releasing "all" restores "main" while "main" + undefined remain
+    coordinator.release(allLease);
+    await clock.advance(0);
+    expect(streamSpy).toHaveBeenCalledTimes(3);
+    expect(streamSpy.mock.calls[2]?.[2]?.scope).toBe("main");
+    expect(coordinator.state().sessions[0]?.state.appliedScope).toBe("main");
+
+    // 5. Only undefined subscribers keep scope undefined
+    const agnosticOnlyTarget = {
+      conversationId: "cnv_agnostic_only",
+      groupId: "grp_1",
+      workspaceId: "wsp_1",
+    };
+    coordinator.retain({
+      ...agnosticOnlyTarget,
+      leaseId: "00000000-0000-4000-8000-000000000104",
+      subscriberId: "bg-only",
+    });
+    await clock.advance(0);
+    expect(streamSpy).toHaveBeenCalledTimes(4);
+    expect(streamSpy.mock.calls[3]?.[2]?.scope).toBeUndefined();
+
+    coordinator.close();
+  });
 });
 
 let leaseSequence = 0;

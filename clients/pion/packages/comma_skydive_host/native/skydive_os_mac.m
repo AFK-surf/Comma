@@ -3,10 +3,14 @@
  * - Input injection: CGEventPost(kCGHIDEventTap) for mouse, scroll, keys, Unicode typing, release_all
  * - Audio: CoreAudio mic enumeration + AudioQueue 48kHz mono PCM16 capture & playback */
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <Carbon/Carbon.h>
 #include <unistd.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <CoreMedia/CoreMedia.h>
+#import <VideoToolbox/VideoToolbox.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
 #import <os/lock.h>
@@ -19,6 +23,164 @@
 #include <time.h>
 #include "skydive_native.h"
 #include "skydive_diag_posix.h"
+#import <Network/Network.h>
+#include <stdatomic.h>
+
+static nw_path_monitor_t path_monitor;
+static _Atomic int64_t net_epoch;
+int64_t sd_os_network_epoch(void) {
+  if (!path_monitor) {
+    path_monitor = nw_path_monitor_create();
+    if (path_monitor) {
+      dispatch_queue_t queue = dispatch_queue_create("surf.cue.skydive.net", DISPATCH_QUEUE_SERIAL);
+      nw_path_monitor_set_queue(path_monitor, queue);
+#if !__has_feature(objc_arc)
+      dispatch_release(queue);
+#endif
+      __block BOOL initial = YES;
+      nw_path_monitor_set_update_handler(path_monitor, ^(nw_path_t path) {
+        if (!initial) atomic_fetch_add(&net_epoch, 1);
+        initial = NO;
+      });
+      nw_path_monitor_start(path_monitor);
+    }
+  }
+  return atomic_load(&net_epoch);
+}
+void sd_os_network_close(void) {
+  if (!path_monitor) return;
+  nw_path_monitor_cancel(path_monitor);
+#if !__has_feature(objc_arc)
+  nw_release(path_monitor);
+#endif
+  path_monitor = NULL;
+}
+void sd_os_stub_network_change(void) {}
+
+static void post_model_event(CGEventRef ev) {
+  CGEventSetIntegerValueField(ev, kCGEventSourceUserData, SD_INJECTED_EVENT_MAGIC);
+  CGEventPost(kCGHIDEventTap, ev);
+}
+
+static pthread_t monitor_thread;
+static pthread_mutex_t monitor_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t monitor_ready = PTHREAD_COND_INITIALIZER;
+static CFRunLoopRef monitor_loop;
+static CFMachPortRef monitor_tap;
+static BOOL monitor_started, monitor_joinable;
+static _Atomic int g_escape_stop;
+static int64_t escape_us;
+int32_t sd_os_take_escape_stop(void) { return atomic_exchange(&g_escape_stop,0); }
+void sd_os_stub_trigger_escape_stop(void) {}
+static uint32_t input_mask;
+static int64_t input_time;
+
+static CGEventRef observe_input(CGEventTapProxy proxy, CGEventType type, CGEventRef ev, void *ctx) {
+  (void)proxy;
+  (void)ctx;
+  if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+    if (monitor_tap) CGEventTapEnable(monitor_tap, true);
+    if (!monitor_tap || !CGEventTapIsEnabled(monitor_tap)) CFRunLoopStop(CFRunLoopGetCurrent());
+    return ev;
+  }
+  if (CGEventGetIntegerValueField(ev, kCGEventSourceUserData) == SD_INJECTED_EVENT_MAGIC) return ev;
+  if (type == kCGEventFlagsChanged) escape_us = 0;
+  if (type == kCGEventKeyDown && !CGEventGetIntegerValueField(ev,kCGKeyboardEventAutorepeat)) {
+    if (CGEventGetIntegerValueField(ev,kCGKeyboardEventKeycode) != 53 ||
+        (CGEventGetFlags(ev) & (kCGEventFlagMaskShift | kCGEventFlagMaskControl |
+                                kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand))) escape_us = 0;
+    else if (sd_escape_press(&escape_us,sd_mono_us())) atomic_store(&g_escape_stop,1);
+  }
+  uint32_t bit = type == kCGEventMouseMoved ? SD_USER_INPUT_POINTER :
+    (type == kCGEventKeyDown || type == kCGEventFlagsChanged) ? SD_USER_INPUT_KEY : SD_USER_INPUT_CLICK;
+  pthread_mutex_lock(&monitor_lock);
+  input_mask |= bit;
+  input_time = sd_mono_us() / 1000;
+  pthread_mutex_unlock(&monitor_lock);
+  return ev;
+}
+
+static void *monitor_main(void *ctx) {
+  (void)ctx;
+  escape_us = 0;
+  atomic_store(&g_escape_stop,0);
+  CGEventMask mask = CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventLeftMouseDown) |
+    CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventRightMouseDragged) |
+    CGEventMaskBit(kCGEventOtherMouseDragged) | CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventOtherMouseDown) |
+    CGEventMaskBit(kCGEventScrollWheel) | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventFlagsChanged);
+  monitor_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+    kCGEventTapOptionListenOnly, mask, observe_input, NULL);
+  CFRunLoopSourceRef source = monitor_tap ? CFMachPortCreateRunLoopSource(NULL, monitor_tap, 0) : NULL;
+  pthread_mutex_lock(&monitor_lock);
+  if (source) {
+    monitor_loop = (CFRunLoopRef)CFRetain(CFRunLoopGetCurrent());
+    CFRunLoopAddSource(monitor_loop, source, kCFRunLoopCommonModes);
+  }
+  monitor_started = YES;
+  pthread_cond_signal(&monitor_ready);
+  pthread_mutex_unlock(&monitor_lock);
+  if (source) {
+    CFRunLoopRun();
+    CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+    CFRelease(source);
+    pthread_mutex_lock(&monitor_lock);
+    CFRelease(monitor_loop);
+    monitor_loop = NULL;
+    pthread_mutex_unlock(&monitor_lock);
+  }
+  if (monitor_tap) {
+    CFMachPortInvalidate(monitor_tap);
+    CFRelease(monitor_tap);
+    monitor_tap = NULL;
+  }
+  return NULL;
+}
+
+int32_t sd_os_input_monitor_start(void) {
+  // Start and stop run on the host pump. The worker can exit independently.
+  if (monitor_joinable) {
+    pthread_mutex_lock(&monitor_lock);
+    BOOL active = monitor_loop != NULL;
+    pthread_mutex_unlock(&monitor_lock);
+    if (active) return 0;
+    sd_os_input_monitor_stop();
+  }
+  monitor_started = NO;
+  input_mask = 0;
+  if (pthread_create(&monitor_thread, NULL, monitor_main, NULL)) return -1;
+  pthread_mutex_lock(&monitor_lock);
+  while (!monitor_started) pthread_cond_wait(&monitor_ready, &monitor_lock);
+  monitor_joinable = monitor_loop != NULL;
+  pthread_mutex_unlock(&monitor_lock);
+  if (monitor_joinable) return 0;
+  pthread_join(monitor_thread, NULL);
+  return -1;
+}
+
+void sd_os_input_monitor_stop(void) {
+  if (!monitor_joinable) return;
+  pthread_mutex_lock(&monitor_lock);
+  CFRunLoopRef loop = monitor_loop ? (CFRunLoopRef)CFRetain(monitor_loop) : NULL;
+  pthread_mutex_unlock(&monitor_lock);
+  if (loop) {
+    CFRunLoopPerformBlock(loop, kCFRunLoopDefaultMode, ^{ CFRunLoopStop(CFRunLoopGetCurrent()); });
+    CFRunLoopWakeUp(loop);
+    CFRelease(loop);
+  }
+  pthread_join(monitor_thread, NULL);
+  monitor_joinable = NO;
+}
+uint32_t sd_os_poll_user_input(int64_t *last_ms) {
+  pthread_mutex_lock(&monitor_lock);
+  uint32_t bits = input_mask | (monitor_joinable && !monitor_loop ? SD_USER_INPUT_LOST : 0u);
+  *last_ms = input_time;
+  input_mask = 0;
+  pthread_mutex_unlock(&monitor_lock);
+  return bits;
+}
+int64_t sd_os_frontmost_window_id(void) {
+  @autoreleasepool { return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier; }
+}
 
 void sd_os_diag_log(const char *line) {
   @autoreleasepool {
@@ -30,13 +192,16 @@ void sd_os_diag_log(const char *line) {
   }
 }
 
+static CGEventFlags g_held_mods;
 static uint32_t g_held_buttons = 0;
 static CGKeyCode g_held_keys[64];
 static int32_t g_held_key_count = 0;
 
+#include "skydive_mac_display.h"
+
 void sd_os_screen_bounds(int32_t *out_xywh) {
   if (!out_xywh) return;
-  CGRect b = CGDisplayBounds(CGMainDisplayID());
+  CGRect b = CGDisplayBounds(active_display());
   out_xywh[0] = (int32_t)b.origin.x;
   out_xywh[1] = (int32_t)b.origin.y;
   out_xywh[2] = b.size.width > 1.0 ? (int32_t)b.size.width : 1920;
@@ -84,12 +249,18 @@ static os_unfair_lock g_sck_lock = OS_UNFAIR_LOCK_INIT;
 static NSPanel *overlay_panel;
 static uint64_t g_overlay_epoch;
 static BOOL g_overlay_visible;
+static CGWindowID g_panel_id, g_dismiss_panel_id;
+
+static void stop_stream(void);
+static void clear_frame(BOOL failed);
 
 static void overlay_visibility(BOOL visible) {
   os_unfair_lock_lock(&g_sck_lock);
   if (visible != g_overlay_visible) {
     g_overlay_visible = visible;
+    g_panel_id = visible ? (CGWindowID)overlay_panel.windowNumber : 0;
     g_overlay_epoch++;
+    clear_frame(NO);
   }
   os_unfair_lock_unlock(&g_sck_lock);
 }
@@ -99,14 +270,34 @@ static CGDirectDisplayID g_sck_disp = 0;
 static int32_t g_sck_w = 0;
 static int32_t g_sck_h = 0;
 static int64_t g_sck_filter_ms = 0;
-static SCContentFilter *g_sck_filter API_AVAILABLE(macos(14.0)) = nil;
-static SCStreamConfiguration *g_sck_cfg API_AVAILABLE(macos(14.0)) = nil;
+static SCContentFilter *g_sck_filter API_AVAILABLE(macos(12.3)) = nil;
+static SCStreamConfiguration *g_sck_cfg API_AVAILABLE(macos(12.3)) = nil;
 static CGImageRef g_sck_latest_img = NULL;
 static BOOL g_sck_inflight = NO;
-static dispatch_semaphore_t g_sck_first_sem = nil;
+static int64_t g_sck_latest_wall_ms, g_sck_latest_mono_us, g_sck_requested_us;
+static int64_t g_sck_latest_seq, g_sck_last_returned_seq;
+static BOOL g_sck_failed;
+
+#include "skydive_stream.h"
+
+static void clear_frame(BOOL failed) {
+  if (latest_surface) CVPixelBufferRelease(latest_surface);
+  latest_surface = NULL;
+  if (g_sck_latest_img) CGImageRelease(g_sck_latest_img);
+  g_sck_latest_img = NULL;
+  g_sck_failed = failed;
+}
+
+void sd_os_capture_reset(void) {
+  os_unfair_lock_lock(&g_sck_lock);
+  ++g_overlay_epoch;
+  stop_stream();
+  clear_frame(NO);
+  os_unfair_lock_unlock(&g_sck_lock);
+}
 
 // Called under g_sck_lock when no other capture uses the cached objects.
-static void drop_sck_filter(void) API_AVAILABLE(macos(14.0)) {
+static void drop_sck_filter(void) API_AVAILABLE(macos(12.3)) {
 #if !__has_feature(objc_arc)
   [g_sck_filter release];
   [g_sck_cfg release];
@@ -115,16 +306,23 @@ static void drop_sck_filter(void) API_AVAILABLE(macos(14.0)) {
   g_sck_cfg = nil;
 }
 
-static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h) API_AVAILABLE(macos(14.0)) {
+static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h, int64_t fence) API_AVAILABLE(macos(12.3)) {
   int64_t now = mac_mono_ms();
   os_unfair_lock_lock(&g_sck_lock);
   if (g_sck_inflight) {
     os_unfair_lock_unlock(&g_sck_lock);
     return;
   }
+  if (stream && (g_sck_disp != disp || g_sck_w != w || g_sck_h != h)) stop_stream();
+  if (stream && stream_epoch == g_overlay_epoch && sd_mono_us() - MAX(stream_started, fence) < 150000) {
+    os_unfair_lock_unlock(&g_sck_lock);
+    return;
+  }
   g_sck_inflight = YES;
   uint64_t epoch = g_overlay_epoch;
   BOOL exclude_host = g_overlay_visible;
+  CGWindowID panel_id = g_panel_id;
+  CGWindowID dismiss_id = g_dismiss_panel_id;
   SCContentFilter *filter = nil;
   SCStreamConfiguration *cfg = nil;
   if (g_filter_epoch == epoch && g_sck_filter && g_sck_cfg &&
@@ -135,24 +333,96 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h)
   }
   os_unfair_lock_unlock(&g_sck_lock);
 
-  CGWindowID panel_id = exclude_host ? (CGWindowID)overlay_panel.windowNumber : 0;
+
   void (^do_capture)(SCContentFilter *, SCStreamConfiguration *) = ^(SCContentFilter *f, SCStreamConfiguration *c) {
-    [SCScreenshotManager captureImageWithFilter:f
-                                  configuration:c
-                              completionHandler:^(CGImageRef _Nullable image, NSError * _Nullable capErr) {
+    os_unfair_lock_lock(&g_sck_lock);
+    if (epoch != g_overlay_epoch) {
+      g_sck_inflight = NO;
+      os_unfair_lock_unlock(&g_sck_lock);
+      return;
+    }
+    if (stream && stream_epoch != epoch) {
+      SCStream *current = stream;
+#if !__has_feature(objc_arc)
+      [current retain];
+#endif
+      os_unfair_lock_unlock(&g_sck_lock);
+      [current updateContentFilter:f completionHandler:^(NSError *error) {
+        os_unfair_lock_lock(&g_sck_lock);
+        if (stream == current) {
+          if (error) {
+            stop_stream();
+            drop_sck_filter();
+            g_sck_failed = YES;
+          } else {
+            stream_epoch = epoch;
+            filter_since = sd_mono_us();
+          }
+        }
+        // The request owns the global slot even if its stream stopped.
+        g_sck_inflight = NO;
+        os_unfair_lock_unlock(&g_sck_lock);
+      }];
+#if !__has_feature(objc_arc)
+      [current release];
+#endif
+      return;
+    }
+    BOOL running = stream != nil;
+    os_unfair_lock_unlock(&g_sck_lock);
+    if (!running && receive_stream(f, c, epoch)) return;
+    os_unfair_lock_lock(&g_sck_lock);
+    BOOL stale = epoch != g_overlay_epoch;
+    if (stale) g_sck_inflight = NO;
+    os_unfair_lock_unlock(&g_sck_lock);
+    if (stale) return;
+    if (@available(macOS 14.0, *)) {
+    int64_t requested = sd_mono_us();
+    [SCScreenshotManager captureSampleBufferWithFilter:f
+                                        configuration:c
+                                    completionHandler:^(CMSampleBufferRef _Nullable sample, NSError * _Nullable capErr) {
+      CGImageRef image = NULL;
+      const int64_t now_us = sd_mono_us();
+      const int64_t now_ms = sd_now_ms();
+      int64_t mono = requested;
+      if (!capErr && sample) {
+        // ScreenCaptureKit timestamps use the host clock. Translate to the
+        // daemon's monotonic clock before image conversion or slot buffering.
+        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+        CMTime host = CMClockGetTime(CMClockGetHostTimeClock());
+        CMTime age = CMTimeConvertScale(CMTimeSubtract(host, pts), 1000000, kCMTimeRoundingMethod_Default);
+        int valid = CMTIME_IS_NUMERIC(pts) && CMTimeCompare(pts, kCMTimeZero) > 0 &&
+                    CMTIME_IS_NUMERIC(age);
+        mono = capture_sample_us(requested, now_us, valid, age.value);
+        CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
+        if (pixels) VTCreateCGImageFromCVPixelBuffer(pixels, NULL, &image);
+      }
+      int64_t wall = now_ms - (now_us - mono) / 1000;
       os_unfair_lock_lock(&g_sck_lock);
-      if (epoch == g_overlay_epoch && !capErr && image) {
-        if (g_sck_latest_img) CGImageRelease(g_sck_latest_img);
-        g_sck_latest_img = CGImageRetain(image);
-      } else if (capErr) {
+      if (epoch == g_overlay_epoch && g_sck_received_mono_us > requested && latest_surface) {
+        // A newer continuous frame won the race with a still capture.
+      } else if (epoch == g_overlay_epoch && !capErr && image) {
+        clear_frame(NO);
+        g_sck_latest_wall_ms = wall;
+        g_sck_latest_mono_us = mono;
+        g_sck_requested_us = requested;
+        ++g_sck_latest_seq;
+        g_sck_latest_img = image;
+        image = NULL;
+      } else if (epoch == g_overlay_epoch) {
+        clear_frame(YES);
         drop_sck_filter();
       }
       g_sck_inflight = NO;
-      dispatch_semaphore_t sem = g_sck_first_sem;
-      g_sck_first_sem = nil;
       os_unfair_lock_unlock(&g_sck_lock);
-      if (sem) dispatch_semaphore_signal(sem);
+      if (image) CGImageRelease(image);
     }];
+    } else {
+      os_unfair_lock_lock(&g_sck_lock);
+      g_sck_inflight = NO;
+      if (epoch == g_overlay_epoch) g_sck_failed = YES;
+      os_unfair_lock_unlock(&g_sck_lock);
+    }
   };
 
   if (filter && cfg) {
@@ -161,15 +431,13 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h)
   }
 
   [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                             onScreenWindowsOnly:YES
+                                             onScreenWindowsOnly:!(exclude_host && dismiss_id)
                                                completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable err) {
     if (err || !content) {
       os_unfair_lock_lock(&g_sck_lock);
+      if (epoch == g_overlay_epoch) clear_frame(YES);
       g_sck_inflight = NO;
-      dispatch_semaphore_t sem = g_sck_first_sem;
-      g_sck_first_sem = nil;
       os_unfair_lock_unlock(&g_sck_lock);
-      if (sem) dispatch_semaphore_signal(sem);
       return;
     }
     SCDisplay *target = nil;
@@ -178,9 +446,6 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h)
         target = d;
         break;
       }
-    }
-    if (!target && content.displays.count > 0) {
-      target = content.displays.firstObject;
     }
     NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray array];
     if (exclude_host) {
@@ -192,22 +457,16 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h)
     NSMutableArray<SCWindow *> *windows = [NSMutableArray array];
     if (exclude_host && !excluded.count) {
       for (SCWindow *window in content.windows) {
-        if (window.windowID == panel_id) [windows addObject:window];
+        if (window.windowID == panel_id || (dismiss_id && window.windowID == dismiss_id) ||
+            window.owningApplication.processID == getpid()) [windows addObject:window];
       }
     }
     // The panel can be absent from the initial shareable-content snapshot.
-    if (!target) {
+    if (!target || (exclude_host && !excluded.count && !windows.count)) {
       os_unfair_lock_lock(&g_sck_lock);
-      // Let the below-window fallback run instead of replaying a stale frame.
-      if (epoch == g_overlay_epoch && g_sck_latest_img) {
-        CGImageRelease(g_sck_latest_img);
-        g_sck_latest_img = NULL;
-      }
+      if (epoch == g_overlay_epoch) clear_frame(YES);
       g_sck_inflight = NO;
-      dispatch_semaphore_t sem = g_sck_first_sem;
-      g_sck_first_sem = nil;
       os_unfair_lock_unlock(&g_sck_lock);
-      if (sem) dispatch_semaphore_signal(sem);
       return;
     }
     SCContentFilter *nf = excluded.count
@@ -216,8 +475,21 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h)
     SCStreamConfiguration *nc = [[SCStreamConfiguration alloc] init];
     nc.width = (size_t)w;
     nc.height = (size_t)h;
-    nc.showsCursor = NO;
+    nc.showsCursor = YES; // Let SCK composite before read-only VT submission.
+    nc.minimumFrameInterval = CMTimeMake(1, 10);
+    nc.queueDepth = 4; // Keep one slot for the frame borrowed until submission.
+    nc.colorSpaceName = kCGColorSpaceSRGB;
+    nc.pixelFormat = kCVPixelFormatType_32BGRA;
     os_unfair_lock_lock(&g_sck_lock);
+    if (epoch != g_overlay_epoch) {
+      g_sck_inflight = NO;
+      os_unfair_lock_unlock(&g_sck_lock);
+#if !__has_feature(objc_arc)
+      [nf release];
+      [nc release];
+#endif
+      return;
+    }
     drop_sck_filter();
     g_filter_epoch = epoch;
     g_sck_disp = disp;
@@ -231,48 +503,70 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h)
   }];
 }
 
-static CGImageRef capture_main_display_sck(CGDirectDisplayID disp, int32_t w, int32_t h) {
-  if (@available(macOS 14.0, *)) {
-    CGImageRef existing = NULL;
-    dispatch_semaphore_t wait_sem = nil;
-    os_unfair_lock_lock(&g_sck_lock);
-    if (g_sck_latest_img) {
-      existing = CGImageRetain(g_sck_latest_img);
-    } else {
-      wait_sem = dispatch_semaphore_create(0);
-      g_sck_first_sem = wait_sem;
-    }
-    os_unfair_lock_unlock(&g_sck_lock);
-
-    kick_sck_capture_async(disp, w, h);
-
-    if (existing) {
-      return existing;
-    }
-    if (wait_sem) {
-      dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC));
-      dispatch_semaphore_wait(wait_sem, deadline);
-      os_unfair_lock_lock(&g_sck_lock);
-      if (g_sck_first_sem == wait_sem) g_sck_first_sem = nil;
-      CGImageRef res = g_sck_latest_img ? CGImageRetain(g_sck_latest_img) : NULL;
-      os_unfair_lock_unlock(&g_sck_lock);
-      return res;
-    }
-  }
-  return NULL;
+int32_t sd_os_capture_bgra(uint8_t *buf, int32_t w, int32_t h) {
+  int64_t wall, mono, seq;
+  return sd_os_capture_bgra_meta(buf, w, h, &wall, &mono, &seq);
 }
 
-int32_t sd_os_capture_bgra(uint8_t *buf, int32_t w, int32_t h) {
+#include "skydive_vt.h"
+
+static int32_t capture_after(uint8_t *buf, int32_t w, int32_t h,
+                             int64_t *wall, int64_t *mono, int64_t *seq, int64_t fence, sd_grid *grid) {
   if (!buf || w <= 0 || h <= 0) return -1;
-  CGDirectDisplayID disp = CGMainDisplayID();
+  CGDirectDisplayID disp = active_display();
   CGRect bounds = CGDisplayBounds(disp);
-  CGImageRef img = capture_main_display_sck(disp, w, h);
-  if (!img && g_overlay_visible) {
+  CGImageRef img = NULL;
+  if (@available(macOS 12.3, *)) {
+    CVPixelBufferRef surface = NULL;
+    os_unfair_lock_lock(&g_sck_lock);
+    BOOL failed = g_sck_failed;
+    g_sck_failed = NO;
+    if ((g_sck_latest_img || latest_surface) && capture_matches_request(g_sck_requested_us, fence, g_sck_latest_seq, g_sck_last_returned_seq) &&
+        g_sck_disp == disp && g_sck_w == w && g_sck_h == h) {
+      if (latest_surface) surface = CVPixelBufferRetain(latest_surface);
+      else img = CGImageRetain(g_sck_latest_img);
+      *wall = g_sck_latest_wall_ms;
+      *mono = g_sck_latest_mono_us;
+      *seq = g_sck_last_returned_seq = g_sck_latest_seq;
+      clear_frame(NO);
+    }
+    os_unfair_lock_unlock(&g_sck_lock);
+    if (surface) {
+      if (grid && matches_vt(surface,w,h) && read_frame(surface,grid,NULL)) {
+        if (sd_os_hw_encode_pixel_buffer(surface,w,h,request_idr,target_rate,*mono)) {
+          borrowed_frame = surface;
+          return w*h*4;
+        }
+        // Never retry the same timestamp on a partially configured session.
+        close_hw_enc();
+        retry_hw = sd_mono_us() + 5000000;
+      }
+      VTCreateCGImageFromCVPixelBuffer(surface, NULL, &img);
+      CVPixelBufferRelease(surface);
+    }
+    if (!img) {
+      kick_sck_capture_async(disp, w, h, fence);
+      if (@available(macOS 14.0, *)) return failed ? -1 : 0;
+      if (!failed) return 0;
+    }
+  }
+  BOOL needs_cursor = !img;
+  if (!img) {
+    *wall = sd_now_ms();
+    *mono = sd_mono_us();
+    os_unfair_lock_lock(&g_sck_lock);
+    *seq = ++g_sck_latest_seq;
+    os_unfair_lock_unlock(&g_sck_lock);
+  }
+  os_unfair_lock_lock(&g_sck_lock);
+  CGWindowID panel_id = g_panel_id;
+  os_unfair_lock_unlock(&g_sck_lock);
+  if (!img && panel_id) {
     // Never use an unfiltered display fallback with a panel on screen.
     typedef CGImageRef (*below_fn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
     below_fn below = (below_fn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
     if (below) img = below(bounds, kCGWindowListOptionOnScreenBelowWindow,
-                           (CGWindowID)overlay_panel.windowNumber, kCGWindowImageDefault);
+                           panel_id, kCGWindowImageDefault);
   } else if (!img) {
     typedef CGImageRef (*cg_display_create_image_fn)(CGDirectDisplayID);
     static cg_display_create_image_fn fn_create_image = NULL;
@@ -285,7 +579,7 @@ int32_t sd_os_capture_bgra(uint8_t *buf, int32_t w, int32_t h) {
   }
   if (!img) return -1;
 
-  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
   if (!cs) {
     CGImageRelease(img);
     return -1;
@@ -303,7 +597,7 @@ int32_t sd_os_capture_bgra(uint8_t *buf, int32_t w, int32_t h) {
   CGImageRelease(img);
 
   int32_t cur[2] = {0, 0};
-  if (sd_os_cursor_pos(cur) == 0 && bounds.size.width > 0 && bounds.size.height > 0) {
+  if (needs_cursor && sd_os_cursor_pos(cur) == 0 && bounds.size.width > 0 && bounds.size.height > 0) {
     int32_t vx = (int32_t)(((double)(cur[0] - (int32_t)bounds.origin.x) * (double)w) / bounds.size.width);
     int32_t vy = (int32_t)(((double)(cur[1] - (int32_t)bounds.origin.y) * (double)h) / bounds.size.height);
     draw_cursor_overlay(buf, w, h, vx, vy);
@@ -314,16 +608,22 @@ int32_t sd_os_capture_bgra(uint8_t *buf, int32_t w, int32_t h) {
 int32_t sd_os_mouse_move(int32_t x, int32_t y) {
   CGEventType et = (g_held_buttons & 1u) ? kCGEventLeftMouseDragged
                  : (g_held_buttons & 2u) ? kCGEventRightMouseDragged
-                 : kCGEventMouseMoved;
-  CGMouseButton mb = (g_held_buttons & 2u) ? kCGMouseButtonRight : kCGMouseButtonLeft;
+                 : (g_held_buttons & 4u) ? kCGEventOtherMouseDragged : kCGEventMouseMoved;
+  CGMouseButton mb = et == kCGEventOtherMouseDragged ? kCGMouseButtonCenter :
+                     et == kCGEventRightMouseDragged ? kCGMouseButtonRight : kCGMouseButtonLeft;
   CGEventRef ev = CGEventCreateMouseEvent(NULL, et, CGPointMake((CGFloat)x, (CGFloat)y), mb);
   if (!ev) return -1;
-  CGEventPost(kCGHIDEventTap, ev);
+  CGEventSetFlags(ev, g_held_mods);
+  post_model_event(ev);
   CFRelease(ev);
   return 0;
 }
 
 int32_t sd_os_mouse_button(int32_t button, int32_t down, int32_t x, int32_t y) {
+  return sd_os_mouse_button_clicks(button, down, x, y, 1);
+}
+
+int32_t sd_os_mouse_button_clicks(int32_t button, int32_t down, int32_t x, int32_t y, int32_t count) {
   CGEventType et;
   CGMouseButton mb;
   uint32_t bit = 1u;
@@ -342,7 +642,9 @@ int32_t sd_os_mouse_button(int32_t button, int32_t down, int32_t x, int32_t y) {
   }
   CGEventRef ev = CGEventCreateMouseEvent(NULL, et, CGPointMake((CGFloat)x, (CGFloat)y), mb);
   if (!ev) return -1;
-  CGEventPost(kCGHIDEventTap, ev);
+  CGEventSetIntegerValueField(ev, kCGMouseEventClickState, count);
+  CGEventSetFlags(ev, g_held_mods);
+  post_model_event(ev);
   CFRelease(ev);
   if (down) g_held_buttons |= bit;
   else g_held_buttons &= ~bit;
@@ -352,16 +654,59 @@ int32_t sd_os_mouse_button(int32_t button, int32_t down, int32_t x, int32_t y) {
 int32_t sd_os_mouse_scroll(int32_t dx_100, int32_t dy_100) {
   double dx = (double)dx_100 / 100.0;
   double dy = (double)dy_100 / 100.0;
-  int32_t v_lines = (int32_t)llround(-dy);
-  int32_t h_lines = (int32_t)llround(dx);
-  if (fabs(dy) > 0.01 && v_lines == 0) v_lines = (dy > 0.0) ? -1 : 1;
-  if (fabs(dx) > 0.01 && h_lines == 0) h_lines = (dx > 0.0) ? 1 : -1;
-  if (v_lines == 0 && h_lines == 0) return 0;
-  CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, v_lines, h_lines);
+  int32_t v_pixels = (int32_t)llround(-dy);
+  int32_t h_pixels = (int32_t)llround(-dx);
+  if (dy != 0 && v_pixels == 0) v_pixels = (dy > 0.0) ? -1 : 1;
+  if (dx != 0 && h_pixels == 0) h_pixels = (dx > 0.0) ? -1 : 1;
+  if (v_pixels == 0 && h_pixels == 0) return 0;
+  CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, v_pixels, h_pixels);
   if (!ev) return -1;
-  CGEventPost(kCGHIDEventTap, ev);
+  CGEventSetFlags(ev, g_held_mods);
+  post_model_event(ev);
   CFRelease(ev);
   return 0;
+}
+
+static sd_layout held_chars;
+static int auto_shift;
+
+static sd_key mac_source_key(TISInputSourceRef source, unsigned c) {
+  static sd_layout map;
+  static CFStringRef cached_id;
+  static UInt32 cached_type;
+  sd_key result = {0};
+  if (!source) return result;
+  CFStringRef identifier = TISGetInputSourceProperty(source,kTISPropertyInputSourceID);
+  CFDataRef data = TISGetInputSourceProperty(source,kTISPropertyUnicodeKeyLayoutData);
+  UInt32 type = LMGetKbdType();
+  if (identifier && data && CFDataGetLength(data) >= (CFIndex)sizeof(UCKeyboardLayout)) {
+    if (!cached_id || !CFEqual(cached_id,identifier) || cached_type != type) {
+      if (cached_id) CFRelease(cached_id);
+      cached_id = CFStringCreateCopy(NULL,identifier);
+      cached_type = type;
+      memset(&map,0,sizeof map);
+      const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
+      for (int shifted=0; shifted<=1; ++shifted) for (UInt16 k=0; k<128; ++k) {
+        // Avoid mapping the number row to numeric keypad digits on AZERTY.
+        if (k >= 54 && k != kVK_JIS_Yen && k != kVK_JIS_Underscore) continue;
+        UInt32 state=0;
+        UniChar chars[4];
+        UniCharCount n=0;
+        if (!UCKeyTranslate(layout,k,kUCKeyActionDown,shifted ? shiftKey >> 8 : 0,
+                            type,0,&state,4,&n,chars) && !state && n==1)
+          sd_map_key(&map,chars[0],k,shifted);
+      }
+    }
+    result = map.keys[c];
+  }
+  return result;
+}
+
+static sd_key mac_layout_key(unsigned c) {
+  TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+  sd_key result = mac_source_key(source,c);
+  if (source) CFRelease(source);
+  return result;
 }
 
 static int lookup_mac_keycode(const char *key, CGKeyCode *out) {
@@ -379,6 +724,7 @@ static int lookup_mac_keycode(const char *key, CGKeyCode *out) {
     {"pageup", 116}, {"page_up", 116},
     {"pagedown", 121}, {"page_down", 121},
     {"shift", 56}, {"ctrl", 59}, {"control", 59}, {"alt", 58}, {"option", 58},
+    {"right_cmd", 54}, {"right_shift", 60}, {"right_alt", 61}, {"right_ctrl", 62},
     {"cmd", 55}, {"command", 55}, {"meta", 55}, {"win", 55}, {"super", 55},
     {"apps", 110}, {"menu", 110},
     {"f1", 122}, {"f2", 120}, {"f3", 99}, {"f4", 118}, {"f5", 96}, {"f6", 97},
@@ -400,14 +746,42 @@ static int lookup_mac_keycode(const char *key, CGKeyCode *out) {
   return 0;
 }
 
+static CGEventFlags key_flags(CGKeyCode kc) {
+  switch (kc) {
+    case 56: case 60: return kCGEventFlagMaskShift;
+    case 59: case 62: return kCGEventFlagMaskControl;
+    case 58: case 61: return kCGEventFlagMaskAlternate;
+    case 55: case 54: return kCGEventFlagMaskCommand;
+    default: return 0;
+  }
+}
+
 int32_t sd_os_key_event(const char *key, int32_t down) {
   CGKeyCode kc = 0;
-  if (!lookup_mac_keycode(key, &kc)) return -1;
+  unsigned c = key && key[0] && !key[1] ? sd_key_char((unsigned char)key[0]) : 0;
+  sd_key mapped = held_chars.keys[c];
+  if (c && !mapped.code_plus_one) mapped = mac_layout_key(c);
+  if (mapped.code_plus_one) kc = mapped.code_plus_one-1;
+  else if (c) return -1;
+  else if (!lookup_mac_keycode(key, &kc)) return -1;
+  if (down == 2) return 0;
   CGEventRef ev = CGEventCreateKeyboardEvent(NULL, kc, down != 0);
   if (!ev) return -1;
-  CGEventPost(kCGHIDEventTap, ev);
+  if (down && sd_auto_shift(mapped,c,g_held_mods & kCGEventFlagMaskShift)) {
+    if (sd_os_key_event("shift",1)) { CFRelease(ev); return -1; }
+    auto_shift = 1;
+  }
+  g_held_mods = down ? key_flags(kc) : 0;
+  for (int i = 0; i < g_held_key_count; ++i)
+    if (g_held_keys[i] != kc) g_held_mods |= key_flags(g_held_keys[i]);
+  CGEventFlags flags = g_held_mods;
+  CGEventSetFlags(ev,flags);
+  post_model_event(ev);
   CFRelease(ev);
+  if (!c && !strcmp(key,"shift")) auto_shift = 0;
+  if (c) held_chars.keys[c] = down ? (sd_key){(uint16_t)(kc+1),mapped.shift} : (sd_key){0};
   if (down) {
+    for (int i = 0; i < g_held_key_count; ++i) if (g_held_keys[i] == kc) return 0;
     if (g_held_key_count < 64) g_held_keys[g_held_key_count++] = kc;
   } else {
     for (int32_t i = 0; i < g_held_key_count; i++) {
@@ -417,32 +791,40 @@ int32_t sd_os_key_event(const char *key, int32_t down) {
       }
     }
   }
+  if (!down && c && auto_shift) {
+    for (int i=32; i<127; ++i) if (held_chars.keys[i].shift) return 0;
+    return sd_os_key_event("shift",0);
+  }
   return 0;
 }
 
-static void post_mac_keycode_tap(CGKeyCode kc) {
+static BOOL post_mac_keycode_tap(CGKeyCode kc) {
+  if (sd_os_check_input_guardrail(NULL, 0)) return NO;
   CGEventRef dn = CGEventCreateKeyboardEvent(NULL, kc, true);
   CGEventRef up = CGEventCreateKeyboardEvent(NULL, kc, false);
   if (dn && up) {
-    CGEventPost(kCGHIDEventTap, dn);
-    CGEventPost(kCGHIDEventTap, up);
+    post_model_event(dn);
+    post_model_event(up);
   }
   if (dn) CFRelease(dn);
   if (up) CFRelease(up);
+  return dn && up;
 }
 
-static void post_mac_unichars(const UniChar *chars, NSUInteger count) {
-  if (!chars || count == 0) return;
+static BOOL post_mac_unichars(const UniChar *chars, NSUInteger count) {
+  if (sd_os_check_input_guardrail(NULL, 0)) return NO;
+  if (!chars || count == 0) return NO;
   CGEventRef dn = CGEventCreateKeyboardEvent(NULL, 0, true);
   CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
   if (dn && up) {
     CGEventKeyboardSetUnicodeString(dn, (UniCharCount)count, chars);
     CGEventKeyboardSetUnicodeString(up, (UniCharCount)count, chars);
-    CGEventPost(kCGHIDEventTap, dn);
-    CGEventPost(kCGHIDEventTap, up);
+    post_model_event(dn);
+    post_model_event(up);
   }
   if (dn) CFRelease(dn);
   if (up) CFRelease(up);
+  return dn && up;
 }
 
 int32_t sd_os_type_utf8(const char *utf8) {
@@ -468,24 +850,24 @@ int32_t sd_os_type_utf8(const char *utf8) {
       prev_cr = (u == 13);
       if (u == 10 || u == 13) {
         if (chunk_len > 0) {
-          post_mac_unichars(chunk, chunk_len);
+          if (!post_mac_unichars(chunk, chunk_len)) { free(buf); return -1; }
           chunk_len = 0;
         }
-        post_mac_keycode_tap(36);
+        if (!post_mac_keycode_tap(36)) { free(buf); return -1; }
         continue;
       }
       if (u == 9) {
         if (chunk_len > 0) {
-          post_mac_unichars(chunk, chunk_len);
+          if (!post_mac_unichars(chunk, chunk_len)) { free(buf); return -1; }
           chunk_len = 0;
         }
-        post_mac_keycode_tap(48);
+        if (!post_mac_keycode_tap(48)) { free(buf); return -1; }
         continue;
       }
       BOOL is_high_surrogate = (u >= 0xD800 && u <= 0xDBFF);
       NSUInteger need = (is_high_surrogate && (i + 1 < len)) ? 2 : 1;
       if (chunk_len + need > 20) {
-        post_mac_unichars(chunk, chunk_len);
+        if (!post_mac_unichars(chunk, chunk_len)) { free(buf); return -1; }
         chunk_len = 0;
       }
       chunk[chunk_len++] = u;
@@ -494,12 +876,14 @@ int32_t sd_os_type_utf8(const char *utf8) {
       }
     }
     if (chunk_len > 0) {
-      post_mac_unichars(chunk, chunk_len);
+      if (!post_mac_unichars(chunk, chunk_len)) { free(buf); return -1; }
     }
     free(buf);
   }
   return 0;
 }
+
+int32_t sd_os_has_held_input(void) { return g_held_buttons || g_held_key_count; }
 
 int32_t sd_os_release_all(void) {
   int32_t cur[2] = {0, 0};
@@ -507,11 +891,15 @@ int32_t sd_os_release_all(void) {
   if (g_held_buttons & 1u) sd_os_mouse_button(0, 0, cur[0], cur[1]);
   if (g_held_buttons & 2u) sd_os_mouse_button(1, 0, cur[0], cur[1]);
   if (g_held_buttons & 4u) sd_os_mouse_button(2, 0, cur[0], cur[1]);
+  g_held_mods = 0;
+  auto_shift = 0;
+  memset(&held_chars,0,sizeof held_chars);
   while (g_held_key_count > 0) {
     CGKeyCode kc = g_held_keys[--g_held_key_count];
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, kc, false);
     if (ev) {
-      CGEventPost(kCGHIDEventTap, ev);
+      CGEventSetFlags(ev, 0);
+      post_model_event(ev);
       CFRelease(ev);
     }
   }
@@ -528,6 +916,20 @@ static int16_t g_mic_ring[SD_RING_CAP];
 static int32_t g_mic_head = 0;
 static int32_t g_mic_count = 0;
 
+static void record_pcm(const int16_t *src, int32_t n) {
+    if (pthread_mutex_trylock(&g_mic_mu)) return;
+    for (int32_t i = 0; i < n; i++) {
+      int32_t tail = (g_mic_head + g_mic_count) % SD_RING_CAP;
+      g_mic_ring[tail] = src[i];
+      if (g_mic_count < SD_RING_CAP) {
+        g_mic_count++;
+      } else {
+        g_mic_head = (g_mic_head + 1) % SD_RING_CAP;
+      }
+    }
+    pthread_mutex_unlock(&g_mic_mu);
+}
+
 static void mic_input_cb(
     void *user_data,
     AudioQueueRef inAQ,
@@ -539,25 +941,14 @@ static void mic_input_cb(
   if (inBuffer && inBuffer->mAudioDataByteSize >= 2) {
     int32_t n = (int32_t)(inBuffer->mAudioDataByteSize / sizeof(int16_t));
     const int16_t *src = (const int16_t *)inBuffer->mAudioData;
-    pthread_mutex_lock(&g_mic_mu);
-    for (int32_t i = 0; i < n; i++) {
-      int32_t tail = (g_mic_head + g_mic_count) % SD_RING_CAP;
-      g_mic_ring[tail] = src[i];
-      if (g_mic_count < SD_RING_CAP) {
-        g_mic_count++;
-      } else {
-        g_mic_head = (g_mic_head + 1) % SD_RING_CAP;
-      }
-    }
-    pthread_mutex_unlock(&g_mic_mu);
+    record_pcm(src, n);
   }
   if (inAQ && inBuffer) {
     AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
   }
 }
 
-int32_t sd_os_list_mics(uint8_t *out_buf, int32_t out_cap) {
-  if (!out_buf || out_cap <= 1) return 0;
+static int32_t enumerate_mics(uint8_t *out_buf, int32_t out_cap, CFStringRef wanted, CFStringRef *selected) {
   AudioObjectPropertyAddress addr = {
     kAudioHardwarePropertyDevices,
     kAudioObjectPropertyScopeGlobal,
@@ -595,7 +986,19 @@ int32_t sd_os_list_mics(uint8_t *out_buf, int32_t out_cap) {
         kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyElementMain
       };
-      if (AudioObjectGetPropertyData(devs[i], &na, 0, NULL, &nsz, &name) == noErr && name) {
+      AudioObjectGetPropertyData(devs[i], &na, 0, NULL, &nsz, &name);
+      if (wanted) {
+        CFStringRef uid = NULL;
+        na.mSelector = kAudioDevicePropertyDeviceUID;
+        nsz = sizeof(uid);
+        OSStatus rc = AudioObjectGetPropertyData(devs[i], &na, 0, NULL, &nsz, &uid);
+        BOOL matches = rc == noErr && uid && (CFEqual(wanted, uid) || (name && CFEqual(wanted, name)));
+        if (name) CFRelease(name);
+        if (matches) { *selected = uid; break; }
+        if (uid) CFRelease(uid);
+        continue;
+      }
+      if (name) {
         char tmp[256];
         if (CFStringGetCString(name, tmp, sizeof(tmp), kCFStringEncodingUTF8)) {
           int32_t n = (int32_t)strlen(tmp);
@@ -613,7 +1016,16 @@ int32_t sd_os_list_mics(uint8_t *out_buf, int32_t out_cap) {
   return written;
 }
 
+int32_t sd_os_list_mics(uint8_t *out_buf, int32_t out_cap) {
+  if (!out_buf || out_cap <= 1) return 0;
+  return enumerate_mics(out_buf, out_cap, NULL, NULL);
+}
+
+#include "skydive_voice.h"
+int32_t sd_os_audio_close(void);
+
 void sd_os_mic_close(void) {
+  stop_voice();
   if (g_mic_q) {
     AudioQueueStop(g_mic_q, true);
     AudioQueueDispose(g_mic_q, true);
@@ -626,8 +1038,10 @@ void sd_os_mic_close(void) {
 }
 
 int32_t sd_os_mic_open(const char *device_name) {
-  (void)device_name;
+  watch_routes(YES);
   sd_os_mic_close();
+  AVAuthorizationStatus permission = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+  if (permission == AVAuthorizationStatusDenied || permission == AVAuthorizationStatusRestricted) return -2;
   AudioStreamBasicDescription fmt;
   memset(&fmt, 0, sizeof(fmt));
   fmt.mSampleRate = 48000.0;
@@ -638,16 +1052,31 @@ int32_t sd_os_mic_open(const char *device_name) {
   fmt.mBytesPerFrame = 2;
   fmt.mFramesPerPacket = 1;
   fmt.mBytesPerPacket = 2;
+  if (start_voice(&fmt, device_name)) { sd_os_audio_close(); return 0; }
   if (AudioQueueNewInput(&fmt, mic_input_cb, NULL, NULL, NULL, 0, &g_mic_q) != noErr) {
     g_mic_q = NULL;
     return -1;
+  }
+  if (device_name && *device_name) {
+    CFStringRef wanted = CFStringCreateWithCString(NULL, device_name, kCFStringEncodingUTF8);
+    CFStringRef uid = NULL;
+    if (wanted) {
+      enumerate_mics(NULL, 0, wanted, &uid);
+      CFRelease(wanted);
+    }
+    BOOL bound = uid && AudioQueueSetProperty(g_mic_q, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid)) == noErr;
+    if (uid) CFRelease(uid);
+    if (!bound) { sd_os_mic_close(); return -1; }
   }
   for (int i = 0; i < 3; i++) {
     if (AudioQueueAllocateBuffer(g_mic_q, 960 * 2, &g_mic_bufs[i]) != noErr) {
       sd_os_mic_close();
       return -1;
     }
-    AudioQueueEnqueueBuffer(g_mic_q, g_mic_bufs[i], 0, NULL);
+    if (AudioQueueEnqueueBuffer(g_mic_q, g_mic_bufs[i], 0, NULL) != noErr) {
+      sd_os_mic_close();
+      return -1;
+    }
   }
   if (AudioQueueStart(g_mic_q, NULL) != noErr) {
     sd_os_mic_close();
@@ -697,7 +1126,17 @@ static void out_cb(void *user_data, AudioQueueRef inAQ, AudioQueueBufferRef inBu
   pthread_mutex_unlock(&g_out_mu);
 }
 
-void sd_os_audio_close(void) {
+int32_t sd_os_audio_reset(void) {
+  sd_flush(&speaker);
+  // Reset returns queued buffers via out_cb. Do not hold the callback mutex.
+  pthread_mutex_lock(&g_out_mu);
+  AudioQueueRef q = g_out_q;
+  pthread_mutex_unlock(&g_out_mu);
+  return q && AudioQueueReset(q) ? -1 : 0;
+}
+
+void sd_os_audio_unwatch(void) { watch_routes(NO); }
+int32_t sd_os_audio_close(void) {
   AudioQueueRef q = NULL;
   pthread_mutex_lock(&g_out_mu);
   q = g_out_q;
@@ -706,13 +1145,15 @@ void sd_os_audio_close(void) {
   memset(g_out_in_use, 0, sizeof(g_out_in_use));
   pthread_mutex_unlock(&g_out_mu);
   if (q) {
-    AudioQueueStop(q, true);
-    AudioQueueDispose(q, true);
+    OSStatus err = AudioQueueStop(q, true);
+    return AudioQueueDispose(q, true) || err ? -1 : 0;
   }
+  return 0;
 }
 
 int32_t sd_os_audio_play_pcm(const int16_t *pcm, int32_t samples) {
   if (!pcm || samples <= 0) return 0;
+  if (voice) return sd_write(&speaker, pcm, samples);
   pthread_mutex_lock(&g_out_mu);
   if (!g_out_q) {
     AudioStreamBasicDescription fmt;
@@ -742,7 +1183,11 @@ int32_t sd_os_audio_play_pcm(const int16_t *pcm, int32_t samples) {
         return -1;
       }
     }
-    AudioQueueStart(g_out_q, NULL);
+    if (AudioQueueStart(g_out_q, NULL) != noErr) {
+      pthread_mutex_unlock(&g_out_mu);
+      sd_os_audio_close();
+      return -1;
+    }
   }
   int slot = -1;
   for (int i = 0; i < SD_MAC_OUT_SLOTS; i++) {
@@ -754,7 +1199,7 @@ int32_t sd_os_audio_play_pcm(const int16_t *pcm, int32_t samples) {
   }
   if (slot < 0) {
     pthread_mutex_unlock(&g_out_mu);
-    return 0;
+    return -2;
   }
   AudioQueueRef q = g_out_q;
   AudioQueueBufferRef buf = g_out_bufs[slot];
@@ -815,6 +1260,88 @@ static void overlay_label(NSString *text, CGFloat x, CGFloat y, NSSize size, NSR
   [label drawWithRect:NSInsetRect(card, 12, 8) options:flags];
 }
 
+static SdMotion motion;
+static SdHits hits;
+static NSTimer *animation;
+static NSPanel *dismissPanel;
+static char hovered[SD_ID_CAP], dismissed[SD_ID_CAP];
+
+@interface SDDismissView : NSView
+@end
+@implementation SDDismissView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (void)mouseDown:(NSEvent *)event {
+  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+  if (hypot(pt.x-10, pt.y-10) <= 10 && !dismissed[0]) {
+    strcpy(dismissed, hovered);
+    [dismissPanel orderOut:nil];
+  }
+}
+- (void)drawRect:(NSRect)dirty {
+  (void)dirty;
+  [overlay_color(0x333333, .94) setFill];
+  [[NSBezierPath bezierPathWithOvalInRect:self.bounds] fill];
+  [NSColor.whiteColor setStroke];
+  NSBezierPath *path = [NSBezierPath bezierPath];
+  path.lineWidth = 1.5;
+  path.lineCapStyle = NSLineCapStyleRound;
+  [path moveToPoint:NSMakePoint(7,7)]; [path lineToPoint:NSMakePoint(13,13)];
+  [path moveToPoint:NSMakePoint(7,13)]; [path lineToPoint:NSMakePoint(13,7)];
+  [path stroke];
+}
+@end
+
+static void hover_dismiss(void) {
+  if (!hits.count || !overlay_panel.visible) { if (dismissPanel.visible) [dismissPanel orderOut:nil]; return; }
+  NSPoint mouse = NSEvent.mouseLocation;
+  NSRect f = overlay_panel.frame;
+  const SdHit *hit = NULL;
+  if (dismissPanel.visible && hypot(mouse.x-NSMidX(dismissPanel.frame),
+                                    mouse.y-NSMidY(dismissPanel.frame)) <= 10)
+    hit = sd_visible_hit(&hits,hovered);
+  if (!hit) hit = sd_hit_at(&hits, mouse.x-NSMinX(f), NSMaxY(f)-mouse.y, 10);
+  if (!hit || dismissed[0]) { if (dismissPanel.visible) [dismissPanel orderOut:nil]; return; }
+  if (!dismissPanel) {
+    dismissPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,20,20)
+      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+      backing:NSBackingStoreBuffered defer:NO];
+    dismissPanel.opaque = NO;
+    dismissPanel.backgroundColor = NSColor.clearColor;
+    dismissPanel.hasShadow = NO;
+    dismissPanel.level = NSStatusWindowLevel - 1;
+    dismissPanel.collectionBehavior = overlay_panel.collectionBehavior;
+    dismissPanel.hidesOnDeactivate = NO;
+    SDDismissView *content = [[SDDismissView alloc] initWithFrame:NSMakeRect(0,0,20,20)];
+    dismissPanel.contentView = content;
+    // Invalidate filters built before the close panel existed. Include it even
+    // when temporarily hidden during the next shareable-content query.
+    CGWindowID windowID = (CGWindowID)dismissPanel.windowNumber;
+    os_unfair_lock_lock(&g_sck_lock);
+    g_dismiss_panel_id = windowID;
+    ++g_overlay_epoch;
+    clear_frame(NO);
+    os_unfair_lock_unlock(&g_sck_lock);
+#if !__has_feature(objc_arc)
+    [content release];
+#endif
+  }
+  strcpy(hovered, hit->id);
+  CGFloat x = NSMinX(f)+fmax(10,fmin(f.size.width-10,hit->rect.right));
+  CGFloat y = NSMaxY(f)-fmax(10,fmin(f.size.height-10,hit->rect.top));
+  NSPoint origin = NSMakePoint(x-10,y-10);
+  if (!NSEqualPoints(dismissPanel.frame.origin,origin)) [dismissPanel setFrameOrigin:origin];
+  BOOL ignore = hypot(mouse.x-x,mouse.y-y)>10;
+  if (dismissPanel.ignoresMouseEvents != ignore) dismissPanel.ignoresMouseEvents = ignore;
+  if (!dismissPanel.visible) [dismissPanel orderFrontRegardless];
+}
+
+void sd_os_stub_dismiss(const char *id) { (void)id; }
+int32_t sd_os_overlay_poll_dismissed_id(char *buf, int32_t cap) {
+  int n = snprintf(buf, (size_t)cap, "%s", dismissed);
+  dismissed[0] = 0;
+  return n;
+}
+
 @interface SDOverlayView : NSView
 @property(nonatomic, copy) NSArray<NSDictionary *> *annotations;
 @property(nonatomic) BOOL cursorVisible;
@@ -833,17 +1360,48 @@ static void overlay_label(NSString *text, CGFloat x, CGFloat y, NSSize size, NSR
 - (void)drawRect:(NSRect)dirty {
   NSRectFillUsingOperation(dirty, NSCompositingOperationClear);
   NSSize size = self.bounds.size;
-  NSDictionary *palette = @{@"purple": @0xa78bfa, @"amber": @0xf59e0b, @"yellow": @0xf59e0b,
-    @"red": @0xef4444, @"green": @0x22c55e, @"white": @0xf8fafc, @"blue": @0x1040f2};
+  hits.count = 0;
   for (NSDictionary *a in self.annotations) {
     NSString *kind = a[@"kind"];
     CGFloat x = [a[@"x"] doubleValue] * size.width, y = [a[@"y"] doubleValue] * size.height;
     CGFloat w = [a[@"w"] doubleValue] * size.width, h = [a[@"h"] doubleValue] * size.height;
-    NSNumber *rgb = palette[a[@"color"]] ?: @0x38bdf8;
+    uint8_t rgba[4];
+    sd_parse_color([a[@"color"] UTF8String],rgba);
+    unsigned rgb = (rgba[0]<<16) | (rgba[1]<<8) | rgba[2];
+    CGFloat alpha = rgba[3]/255.0 * (a[@"opacity"] ? [a[@"opacity"] doubleValue] : 1);
+    // AppKit points are already scaled by the backing transform.
+    CGFloat stroke = a[@"stroke_w"] ? [a[@"stroke_w"] doubleValue] : 3;
     NSBezierPath *path;
-    if ([kind isEqualToString:@"box"]) {
+    if ([kind isEqualToString:@"ink"]) {
+      CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+      CGContextSaveGState(c);
+      BOOL marker = [a[@"style"] isEqualToString:@"marker"];
+      if (marker) CGContextSetBlendMode(c,kCGBlendModeMultiply);
+      CGContextSetLineCap(c, marker ? kCGLineCapButt : kCGLineCapRound);
+      CGContextSetLineJoin(c, kCGLineJoinRound);
+      CGContextSetLineWidth(c, stroke);
+      [overlay_color(rgb, alpha) setStroke];
+      CGContextBeginPath(c);
+      CGContextMoveToPoint(c,x,y);
+      for (NSArray *pt in a[@"points"]) {
+        CGFloat nx = [pt[0] doubleValue]*size.width, ny = [pt[1] doubleValue]*size.height;
+        CGContextAddQuadCurveToPoint(c,x,y,(x+nx)/2,(y+ny)/2);
+        x = nx; y = ny;
+      }
+      CGContextAddLineToPoint(c,x,y);
+      sd_hit_add(&hits,[a[@"id"] UTF8String],overlay_bounds(CGContextGetPathBoundingBox(c)));
+      CGContextStrokePath(c);
+      CGContextRestoreGState(c);
+      continue;
+    } else if ([a[@"style"] isEqualToString:@"platter"]) {
+      path = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x,y,w,h) xRadius:10 yRadius:10];
+      [overlay_color(0x141820,.92) setFill];
+      [path fill];
+      sd_hit_add(&hits,[a[@"id"] UTF8String],overlay_bounds(path.bounds));
+      continue;
+    } else if ([kind isEqualToString:@"box"] || [kind isEqualToString:@"fill"]) {
       path = [NSBezierPath bezierPathWithRect:NSMakeRect(x, y, w, h)];
-      [overlay_color(rgb.unsignedIntValue, .1) setFill];
+      [overlay_color(rgb, [kind isEqualToString:@"fill"] ? alpha : alpha*.1) setFill];
       [path fill];
     } else if ([kind isEqualToString:@"circle"]) {
       path = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-w, y-h, 2*w, 2*h)];
@@ -851,18 +1409,40 @@ static void overlay_label(NSString *text, CGFloat x, CGFloat y, NSSize size, NSR
       path = [NSBezierPath bezierPath];
       [path moveToPoint:NSMakePoint(x, y)];
       [path lineToPoint:NSMakePoint([a[@"x2"] doubleValue]*size.width, [a[@"y2"] doubleValue]*size.height)];
+      if ([a[@"style"] isEqualToString:@"arrow"]) {
+        NSPoint end = path.currentPoint;
+        CGFloat angle = atan2(end.y-y,end.x-x);
+        for (int i=-1; i<=1; i+=2) {
+          [path moveToPoint:end];
+          [path lineToPoint:NSMakePoint(end.x-12*cos(angle+i*.5),end.y-12*sin(angle+i*.5))];
+        }
+      }
     } else continue;
-    path.lineWidth = 3;
+    sd_hit_add(&hits,[a[@"id"] UTF8String],overlay_bounds(path.bounds));
+    if ([kind isEqualToString:@"fill"]) continue;
+    path.lineWidth = stroke;
     path.lineCapStyle = NSLineCapStyleRound;
-    [overlay_color(rgb.unsignedIntValue, 1) setStroke];
+    [overlay_color(rgb, alpha) setStroke];
     [path stroke];
   }
   NSRect placed[64];
   int placed_count = 0;
   for (NSDictionary *a in self.annotations) {
     if (![a[@"kind"] isEqualToString:@"label"]) continue;
+    int old = placed_count;
     overlay_label(a[@"text"], [a[@"x"] doubleValue] * size.width, [a[@"y"] doubleValue] * size.height,
                   size, placed, &placed_count);
+    if (placed_count > old) sd_hit_add(&hits,[a[@"id"] UTF8String],overlay_bounds(placed[old]));
+  }
+  for (int i=0; i<4; ++i) {
+    if (!motion.ripple_end[i]) continue;
+    double remaining = fmax(0,(motion.ripple_end[i]-sd_mono_us())/220000.0);
+    double r = 28-20*remaining;
+    [overlay_color(0x777777,.72*remaining) setStroke];
+    NSBezierPath *wave = [NSBezierPath bezierPathWithOvalInRect:
+      NSMakeRect(motion.rx[i]*size.width-r,motion.ry[i]*size.height-r,2*r,2*r)];
+    wave.lineWidth = 2;
+    [wave stroke];
   }
   if (!self.cursorVisible) return;
   CGFloat x = self.cursor.x * size.width, y = self.cursor.y * size.height, u = 30.8 / 101;
@@ -886,9 +1466,39 @@ static void overlay_label(NSString *text, CGFloat x, CGFloat y, NSSize size, NSR
 }
 @end
 
-void sd_os_overlay_clear(void) {
-  if (!overlay_panel) return;
+static void animate_overlay(void) {
+  if (animation || !sd_animating(&motion)) return;
+  motion.last_us = sd_mono_us();
+  animation = [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *timer) {
+    SDOverlayView *v = (SDOverlayView *)overlay_panel.contentView;
+    CGFloat scale = overlay_panel.backingScaleFactor;
+    sd_step(&motion,v.bounds.size.width*scale,v.bounds.size.height*scale,sd_mono_us());
+    v.cursor = NSMakePoint(motion.x,motion.y);
+    v.needsDisplay = YES;
+    [overlay_panel displayIfNeeded];
+    if (!sd_animating(&motion)) { [timer invalidate]; animation = nil; }
+  }];
+}
+void sd_os_overlay_click_ripple(double nx, double ny) {
   @autoreleasepool {
+    if (!overlay_panel.visible) return;
+    sd_ripple(&motion,nx,ny,sd_mono_us());
+    animate_overlay();
+  }
+}
+void sd_os_overlay_wait(int32_t ms) {
+  @autoreleasepool {
+    if (animation) [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:ms/1000.0]];
+    else usleep((useconds_t)ms*1000);
+  }
+}
+void sd_os_overlay_clear(void) {
+  @autoreleasepool {
+    [animation invalidate]; animation = nil;
+    memset(&motion,0,sizeof motion);
+    hits.count = 0; dismissed[0] = 0;
+    [dismissPanel orderOut:nil];
+    if (!overlay_panel) return;
     [overlay_panel orderOut:nil];
     overlay_visibility(NO);
     SDOverlayView *view = (SDOverlayView *)overlay_panel.contentView;
@@ -905,7 +1515,7 @@ void sd_os_overlay_update(const char *json, int32_t visible, double x, double y)
     if (!overlay_panel) {
       [NSApplication sharedApplication];
       [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
-      NSRect frame = NSScreen.screens.firstObject.frame;
+      NSRect frame = display_screen(active_display()).frame;
       overlay_panel = [[NSPanel alloc] initWithContentRect:frame
           styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
           backing:NSBackingStoreBuffered defer:NO];
@@ -913,7 +1523,7 @@ void sd_os_overlay_update(const char *json, int32_t visible, double x, double y)
       overlay_panel.backgroundColor = NSColor.clearColor;
       overlay_panel.hasShadow = NO;
       overlay_panel.ignoresMouseEvents = YES;
-      overlay_panel.level = NSScreenSaverWindowLevel;
+      overlay_panel.level = NSStatusWindowLevel - 2;
       overlay_panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
           NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary |
           NSWindowCollectionBehaviorIgnoresCycle;
@@ -924,11 +1534,13 @@ void sd_os_overlay_update(const char *json, int32_t visible, double x, double y)
 #endif
       overlay_panel.contentView = content;
     }
-    [overlay_panel setFrame:NSScreen.screens.firstObject.frame display:NO];
+    [overlay_panel setFrame:display_screen(active_display()).frame display:NO];
     SDOverlayView *view = (SDOverlayView *)overlay_panel.contentView;
     view.annotations = items;
+    sd_target(&motion,view.cursorVisible && visible,x,y);
     view.cursorVisible = visible != 0;
-    view.cursor = NSMakePoint(x, y);
+    view.cursor = NSMakePoint(motion.x, motion.y);
+    animate_overlay();
     view.needsDisplay = YES;
     if (!overlay_panel.visible) {
       overlay_visibility(YES);
@@ -947,5 +1559,78 @@ void sd_os_overlay_pump(void) {
       [NSApp sendEvent:event];
     }
     [overlay_panel displayIfNeeded];
+    hover_dismiss();
   }
 }
+
+int32_t sd_os_capture_bgra_meta(uint8_t *buf, int32_t w, int32_t h,
+                                int64_t *wall, int64_t *mono, int64_t *seq) {
+  return capture_after(buf, w, h, wall, mono, seq, 0, NULL);
+}
+
+#include "skydive_capture.h"
+
+// Linked by cross-platform host tests. Only the Linux stub simulates input.
+void sd_os_stub_inject_user_input(uint32_t mask, int64_t now) { (void)mask; (void)now; }
+void sd_os_stub_set_frontmost_window(int64_t id) { (void)id; }
+
+uint32_t sd_os_check_permissions(void) {
+  @autoreleasepool {
+    return (CGPreflightScreenCaptureAccess() ? SD_PERM_SCREEN : 0) |
+           (AXIsProcessTrusted() ? SD_PERM_ACCESSIBILITY : 0) |
+           ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] ==
+             AVAuthorizationStatusAuthorized ? SD_PERM_MICROPHONE : 0);
+  }
+}
+int32_t sd_os_open_permission_settings(const char *kind) {
+  @autoreleasepool {
+    NSString *pane = !strcmp(kind,"screen") ? @"ScreenCapture" :
+                     !strcmp(kind,"accessibility") ? @"Accessibility" :
+                     !strcmp(kind,"microphone") ? @"Microphone" : nil;
+    if (!pane) return -1;
+    NSString *url = [@"x-apple.systempreferences:com.apple.preference.security?Privacy_" stringByAppendingString:pane];
+    return [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]] ? 0 : -1;
+  }
+}
+int32_t sd_os_check_input_guardrail(char *reason, int32_t cap) {
+  CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+  if (!session) return sd_block(reason, cap, "Blocked: cannot verify console session");
+  BOOL locked = CFDictionaryGetValue(session, CFSTR("CGSSessionScreenIsLocked")) == kCFBooleanTrue;
+  BOOL away = CFDictionaryGetValue(session, kCGSessionOnConsoleKey) == kCFBooleanFalse;
+  CFRelease(session);
+  if (locked || away) return sd_block(reason, cap, "Blocked: locked or inactive console session");
+  if (sd_allow_forbidden()) return 0;
+  @autoreleasepool {
+    typedef Boolean (*SecureInputFn)(void);
+    SecureInputFn secure = (SecureInputFn)dlsym(RTLD_DEFAULT, "IsSecureEventInputEnabled");
+    if (secure && secure()) return sd_block(reason, cap, "Blocked: secure password input is active");
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!app) return sd_block(reason, cap, "Blocked: cannot verify foreground application");
+    NSString *bundle = app.bundleIdentifier;
+    for (NSString *name in @[@"com.apple.keychainaccess", @"com.apple.Passwords",
+         @"org.keepassxc.keepassxc", @"com.agilebits.onepassword7",
+         @"com.1password.1password", @"com.1password.safari", @"com.bitwarden.desktop",
+         @"com.dashlane.dashlanephonefinal", @"com.lastpass.LastPass", @"com.nordsec.nordpass",
+         @"me.proton.pass.electron", @"me.proton.pass.catalyst", @"com.apple.LocalAuthenticationRemoteService",
+         @"com.apple.UserNotificationCenter", @"com.apple.SecurityAgent", @"com.apple.ScreenContinuity"]) {
+      if (bundle && [bundle caseInsensitiveCompare:name] == NSOrderedSame)
+        return sd_block(reason, cap, SD_PASSWORD_BLOCK);
+    }
+    return 0;
+  }
+}
+void sd_os_stub_set_permissions(uint32_t mask) { (void)mask; }
+void sd_os_stub_set_guardrail(const char *reason) { (void)reason; }
+int32_t sd_os_stub_audio_events(void) { return 0; }
+int32_t sd_os_earcon(int32_t up) {
+  // After closing duplex voice, the final cue uses the output-only queue.
+  int16_t pcm[960];
+  for (int i = 0; i < 5760; i += 960) {
+    for (int j = 0; j < 960; j++) pcm[j] = sd_earcon_sample(i+j, up);
+    if (sd_os_audio_play_pcm(pcm, 960) < 0) return -1;
+  }
+  return 0;
+}
+
+int32_t sd_os_stub_held_keys(void) { return 0; }
+int32_t sd_os_stub_typed_chunks(void) { return 0; }

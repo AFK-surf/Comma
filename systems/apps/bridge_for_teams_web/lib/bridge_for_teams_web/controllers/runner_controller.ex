@@ -97,7 +97,7 @@ defmodule BridgeForTeamsWeb.RunnerController do
     do: {:error, 400, "invalid_runner", "Runner must be an id or stable id.", %{}}
 
   defp authorize_org(conn, %Organization{} = org, min_role) do
-    ProjectScope.authorize_org(current_user(conn), org, min_role)
+    ProjectScope.authorize_org_for_conn(conn, org, min_role)
   end
 
   defp current_user(conn), do: Map.fetch!(conn.assigns, :current_user)

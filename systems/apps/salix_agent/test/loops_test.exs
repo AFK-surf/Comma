@@ -99,6 +99,52 @@ defmodule SalixAgent.LoopsTest do
     end
   end
 
+  defmodule CommitThenFailStore do
+    @moduledoc "Commits Store.update first, then returns {:error, :unavailable} to simulate a lost commit ack."
+    alias SalixStore.Loops, as: Real
+
+    def reset do
+      ref = :atomics.new(1, signed: true)
+      :atomics.put(ref, 1, 0)
+      SystemsRuntime.PersistentTerm.put({__MODULE__, :attempts}, ref)
+      ref
+    end
+
+    def attempts(ref), do: :atomics.get(ref, 1)
+
+    def get(loop_id), do: Real.get(loop_id)
+
+    def update(loop_id, fun) do
+      ref = SystemsRuntime.PersistentTerm.get({__MODULE__, :attempts})
+      :atomics.add(ref, 1, 1)
+      _ = Real.update(loop_id, fun)
+      {:error, :unavailable}
+    end
+  end
+
+  defmodule DedupDeliveryProbe do
+    @moduledoc "Product delivery seam that records seen dedup keys and returns :duplicate on replay."
+    def reset do
+      {:ok, agent} = Agent.start_link(fn -> MapSet.new() end)
+      SystemsRuntime.PersistentTerm.put({__MODULE__, :seen}, agent)
+      agent
+    end
+
+    def authorize(_row, _capability, _args), do: :ok
+
+    def deliver(_row, _content, "unrecorded-duplicate", _origin), do: {:ok, :duplicate}
+
+    def deliver(_row, _content, dedup, _origin) do
+      agent = SystemsRuntime.PersistentTerm.get({__MODULE__, :seen})
+
+      Agent.get_and_update(agent, fn seen ->
+        if MapSet.member?(seen, dedup),
+          do: {{:ok, :duplicate}, seen},
+          else: {{:ok, :created}, MapSet.put(seen, dedup)}
+      end)
+    end
+  end
+
   defmodule DeliveryProbe do
     @moduledoc """
     The product delivery seam in place of a Session: the dedup key picks the
@@ -175,6 +221,8 @@ defmodule SalixAgent.LoopsTest do
     assert_received :loop_http_sent
   end
 
+  @elf <<0x7F, ?E, ?L, ?F, 1, 2, 3>>
+
   setup do
     SalixAgent.TestSupport.stop_all_agents()
     put_probes!()
@@ -197,24 +245,31 @@ defmodule SalixAgent.LoopsTest do
       restore(:salix_agent, :llm, prev_llm)
     end)
 
+    ctx = new_agent_ctx!()
+    sha = :crypto.hash(:sha256, @elf) |> Base.encode16(case: :lower)
+
+    {:ok,
+     agent_id: ctx.agent_id,
+     session_id: ctx.session_id,
+     sha: sha,
+     path: "/loops/main.elf",
+     ctx: ctx}
+  end
+
+  # A worker Agent with `/loops/main.elf` in its workspace, and the context of
+  # a person acting in its Session.
+  defp new_agent_ctx! do
     agent_id = SalixAgent.TestSupport.new_agent_id()
     session_id = SalixStore.Ids.new_session_id()
     SalixAgent.TestSupport.create_control_agent!(agent_id, %{"role" => "worker"})
-    elf = <<0x7F, ?E, ?L, ?F, 1, 2, 3>>
-    sha = :crypto.hash(:sha256, elf) |> Base.encode16(case: :lower)
-    :ok = put_file!(agent_id, "/loops/main.elf", elf)
+    :ok = put_file!(agent_id, "/loops/main.elf", @elf)
 
-    {:ok,
-     agent_id: agent_id,
-     session_id: session_id,
-     sha: sha,
-     path: "/loops/main.elf",
-     ctx: %{
-       agent_id: agent_id,
-       session_id: session_id,
-       role: "worker",
-       acting: {:person, person_origin("u1"), nil}
-     }}
+    %{
+      agent_id: agent_id,
+      session_id: session_id,
+      role: "worker",
+      acting: {:person, person_origin("u1"), nil}
+    }
   end
 
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
@@ -2025,9 +2080,10 @@ defmodule SalixAgent.LoopsTest do
       assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => -5}} =
                Store.get(id1)
 
-      # Stop any Server started by loop1's lifecycle notice so adopt/1 does not race loop2's incarnation.
-      SalixAgent.TestSupport.stop_all_agents()
-      loop2 = create!(ctx, sha)
+      # Adoption loads every active Loop of an Agent. Loop2 belongs to another
+      # Agent, so a Server that loop1's lifecycle notice starts never loads it
+      # between its begin_incarnation and its terminal status.
+      loop2 = create!(new_agent_ctx!(), sha)
       id2 = loop2["loop_id"]
       {:ok, _} = Loops.begin_incarnation(id2, "node@a", "s1")
 
@@ -2043,6 +2099,190 @@ defmodule SalixAgent.LoopsTest do
 
       assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 0}} =
                Store.get(id2)
+    end
+
+    test "check_incarnation, admit_notification, admit_im_read, and record_run recover from transient :unavailable without misreporting stale incarnation",
+         %{ctx: ctx, sha: sha} do
+      loop = create!(ctx, sha)
+      id = loop["loop_id"]
+      {:ok, %{"incarnation" => incarnation}} = Loops.begin_incarnation(id, "node@a", "s1")
+      ref = loop_ref(loop)
+
+      SystemsRuntime.put_env(:salix_agent, :loops_store_mod, FlakyStore)
+
+      # Brief store outages recover inside idempotent check_incarnation and record_run.
+      ref_check = FlakyStore.configure(2)
+      assert :ok = Loops.check_incarnation(id, incarnation)
+      assert FlakyStore.attempts(ref_check) == 3
+
+      ref_run = FlakyStore.configure(1)
+      assert :ok = Loops.record_run(id, incarnation, "loop:#{id}:poll:1")
+      assert FlakyStore.attempts(ref_run) == 2
+
+      # Replaying a previously recorded run source after an intervening event must not
+      # double-count toward max_runs (including pre-upgrade rows that only hold last_run_source),
+      # while a delivered wake whose record_run never committed still gets counted once on duplicate replay.
+      SystemsRuntime.put_env(:salix_agent, :loops_store_mod, Store)
+      prev_adapter = SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter)
+      dedup_agent = DedupDeliveryProbe.reset()
+      SystemsRuntime.put_env(:salix_agent, :loop_authorization_adapter, DedupDeliveryProbe)
+
+      on_exit(fn ->
+        if Process.alive?(dedup_agent), do: Agent.stop(dedup_agent)
+        SystemsRuntime.PersistentTerm.erase({DedupDeliveryProbe, :seen})
+        restore(:salix_agent, :loop_authorization_adapter, prev_adapter)
+      end)
+
+      capped = create!(ctx, sha)
+      capped_id = capped["loop_id"]
+      {:ok, _} = Store.update(capped_id, &{:ok, Map.put(&1, "max_runs", 3)})
+      {:ok, %{"incarnation" => capped_inc}} = Loops.begin_incarnation(capped_id, "node@a", "s1")
+      capped_ref = loop_ref(capped) |> Map.put(:read_only, false)
+
+      assert {:ok, %{"status" => "queued"}} =
+               Capabilities.call(capped_ref, "agent.notify", %{
+                 "content" => "A",
+                 "dedup_key" => "poll:7"
+               })
+
+      # Simulate a pre-upgrade row that only has last_run_source (no ifc.run_sources yet).
+      {:ok, _} =
+        Store.update(capped_id, fn row ->
+          {:ok, Map.put(row, "ifc", Map.delete(row["ifc"] || %{}, "run_sources"))}
+        end)
+
+      assert {:ok, %{"status" => "queued"}} =
+               Capabilities.call(capped_ref, "agent.notify", %{
+                 "content" => "E",
+                 "dedup_key" => "event:E"
+               })
+
+      # Delayed duplicate replay of poll:7 after event:E returns duplicate and keeps run_count at 2 (not 3).
+      assert {:ok, %{"status" => "duplicate"}} =
+               Capabilities.call(capped_ref, "agent.notify", %{
+                 "content" => "A",
+                 "dedup_key" => "poll:7"
+               })
+
+      assert {:ok, %{"status" => "active", "run_count" => 2}} = Store.get(capped_id)
+
+      # A wake that was delivered earlier but never recorded (delivery returned duplicate)
+      # still backfills once and ends the Loop at max_runs = 3.
+      assert {:ok, %{"status" => "duplicate"}} =
+               Capabilities.call(capped_ref, "agent.notify", %{
+                 "content" => "unrecorded",
+                 "dedup_key" => "unrecorded-duplicate"
+               })
+
+      assert {:ok, %{"status" => "ended", "ended_reason" => "max_runs", "run_count" => 3}} =
+               Store.get(capped_id)
+
+      assert is_integer(capped_inc)
+      restore(:salix_agent, :loop_authorization_adapter, prev_adapter)
+
+      # Non-idempotent budget admission never blind-retries :unavailable, so a lost commit ack
+      # cannot double-count or turn a valid final slot into :rate_limited.
+      SystemsRuntime.put_env(:salix_agent, :loops_store_mod, Store)
+      for _ <- 1..5, do: assert(:ok = Loops.admit_notification(id, incarnation))
+
+      SystemsRuntime.put_env(:salix_agent, :loops_store_mod, CommitThenFailStore)
+      ref_notify = CommitThenFailStore.reset()
+      assert {:error, :unavailable} = Loops.admit_notification(id, incarnation)
+      assert CommitThenFailStore.attempts(ref_notify) == 1
+      assert {:ok, %{"notify_window_count" => 6}} = Store.get(id)
+
+      ref_read = CommitThenFailStore.reset()
+      assert {:error, :unavailable} = Loops.admit_im_read(id, incarnation)
+      assert CommitThenFailStore.attempts(ref_read) == 1
+      assert {:ok, row} = Store.get(id)
+      assert get_in(row, ["ifc", "im_read", "window_count"]) == 1
+
+      # Persistent store unavailability surfaces as incarnation check unavailable (transient),
+      # never as a false "is no longer current" stale-incarnation error.
+      SystemsRuntime.put_env(:salix_agent, :loops_store_mod, FlakyStore)
+      ref_outage = FlakyStore.configure(10)
+      assert {:error, :unavailable} = Loops.check_incarnation(id, incarnation)
+      assert FlakyStore.attempts(ref_outage) == 4
+
+      FlakyStore.configure(10)
+
+      assert {:error, "incarnation check unavailable: :unavailable"} =
+               Capabilities.call(Map.put(ref, :read_only, false), "loop.log", %{"message" => "hi"})
+
+      assert Capabilities.transient_exit_error?(%{
+               "capability" => "loop.log",
+               "message" => "incarnation check unavailable: :unavailable"
+             })
+
+      # A genuine incarnation mismatch still returns stale_incarnation and is NOT transient.
+      FlakyStore.configure(0)
+      assert {:error, :stale_incarnation} = Loops.check_incarnation(id, incarnation + 1)
+
+      assert {:error, "loop incarnation 2 is no longer current"} =
+               Capabilities.call(
+                 ref |> Map.put(:incarnation, incarnation + 1) |> Map.put(:read_only, false),
+                 "loop.log",
+                 %{"message" => "hi"}
+               )
+
+      refute Capabilities.transient_exit_error?(%{
+               "capability" => "agent.notify",
+               "message" => "loop incarnation 2 is no longer current"
+             })
+    end
+
+    test "Reconciler restarts non-zero exits on transient agent.notify and control-plane failures, and pauses on permanent notify failures",
+         %{sha: sha} do
+      for {capability, message} <- [
+            {"agent.notify",
+             "delivery failed: %DBConnection.ConnectionError{message: \"connection not available and request was dropped from queue after 101ms\"}"},
+            {"agent.notify",
+             "capability crashed: {%DBConnection.ConnectionError{message: \"connection not available\"}, [{Ecto, :get, 2, []}]}"},
+            {"loop.state.put",
+             "capability crashed: {{:timeout, {GenServer, :call, []}}, [{GenServer, :call, 3, []}]}"},
+            {"agent.notify", "delivery failed: :proactive_authorization_unavailable"},
+            {"agent.notify", "delivery failed: :timeout"},
+            {"agent.notify", "delivery failed: :mail_operation_pending"},
+            {"agent.notify", "incarnation check unavailable: :unavailable"},
+            {"agent.notify", "dependency admission is saturated"},
+            {"agent.notify", "notification refused: :unavailable"}
+          ] do
+        loop = create!(new_agent_ctx!(), sha)
+        id = loop["loop_id"]
+        {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+
+        assert :ok =
+                 Reconciler.object_terminal(loop_ref(loop), "obj_t", %{
+                   "state" => "exited",
+                   "outcome" => %{"exit_code" => 2},
+                   "last_host_error" => %{"capability" => capability, "message" => message}
+                 })
+
+        assert {:ok, %{"status" => "active", "paused_by" => nil, "restart_count" => 1}} =
+                 Store.get(id)
+      end
+
+      for {capability, message} <- [
+            {"agent.notify", "target session is not deliverable"},
+            {"agent.notify", "notification budget exhausted; loop paused"},
+            {"agent.notify", "loop incarnation 1 is no longer current"},
+            {"agent.notify", "rate_limited"},
+            {"agent.notify", "capability crashed: {%RuntimeError{message: \"bug\"}, []}"}
+          ] do
+        loop = create!(new_agent_ctx!(), sha)
+        id = loop["loop_id"]
+        {:ok, _} = Loops.begin_incarnation(id, "node@a", "s1")
+
+        assert :ok =
+                 Reconciler.object_terminal(loop_ref(loop), "obj_p", %{
+                   "state" => "exited",
+                   "outcome" => %{"exit_code" => 2},
+                   "last_host_error" => %{"capability" => capability, "message" => message}
+                 })
+
+        assert {:ok, %{"status" => "paused", "paused_by" => "exited", "exit_code" => 2}} =
+                 Store.get(id)
+      end
     end
   end
 

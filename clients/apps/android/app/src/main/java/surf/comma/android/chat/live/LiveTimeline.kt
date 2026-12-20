@@ -58,6 +58,15 @@ object LiveRowKinds {
     /** A Mini App Version's launch card, after the message that names it. The payload is the card's JSON. */
     const val MINI_APP = "mini.app"
 
+    /**
+     * Under a Router Chat root whose replies fold out of the main chat: the thread's bar, which opens the thread. The
+     * payload is a [ThreadBarPayload].
+     */
+    const val THREAD_REPLIES = "thread.replies"
+
+    /** On a thread's own page, between its root and its replies: a hairline with the reply count. Payload: the count. */
+    const val THREAD_DIVIDER = "thread.divider"
+
     private const val SEPARATOR = '\u001F'
 
     /** [suffix] is punctuation that followed the reference in the text and stays on its line. */
@@ -204,18 +213,32 @@ fun mapConversation(
     tasks: KnownTasks = KnownTasks(),
     /** Who wrote each person's message, so another person's sits on the left under their name. */
     writers: MessageWriters = MessageWriters(),
+    /** How the Router Chat shows its threads; null for every other conversation, which never folds. */
+    threads: ThreadPresentation? = null,
     resolveMedia: (ChatAttachment) -> ChatAttachment = { it },
 ): LiveTimeline {
     val builder = RowBuilder(state.groupId?.takeIf(String::isNotBlank), state.conversationId.orEmpty(), tasks, resolveMedia, writers, state.workerSessions) { question ->
         QuestionCardPayload.of(question, state.questionAttachments[question.messageId].orEmpty(), questionImages)
     }
-    val placed = placeRequests(state.timeline, requests)
-    val replyPreviews = resolveReplyPreviews(state.timeline, tasks, labels)
+    // The core folded the thread replies out of this window: each root with replies shows its thread's bar instead.
+    val folded = threads != null && state.appliedScope == ThreadPresentation.SCOPE_MAIN
+    val placed = placeRequests(state.timeline, if (folded) mainChatRequests(state.timeline, requests) else requests)
+    val replyPreviews = resolveReplyPreviews(state.timeline, tasks, labels, userReplies = threads != null && !folded,
+        threadAnchors = threads != null)
+    val streamingInto = state.timeline.firstNotNullOfOrNull { entry ->
+        (entry as? TimelineEntry.Draft)?.draft?.takeIf { !it.ended }?.threadRootMessageId
+    }
+    // A reply streaming into any folded thread, its root in this window or scrolled out of it, is no reply here.
+    val threadReplying = folded && streamingInto != null
     for (entry in state.timeline) {
         when (entry) {
             is TimelineEntry.Message -> {
                 builder.message(entry.key, entry.message, labels, replyPreviews[entry.key])
                 placed.byEntry[entry.key]?.let(builder::requests)
+                if (folded) {
+                    val streaming = streamingInto == entry.message.messageId
+                    ThreadBarPayload.of(entry.message, streaming, threads!!)?.let { builder.threadBar(entry.key, entry.message, it) }
+                }
             }
             is TimelineEntry.Pending -> builder.pending(entry.key, entry.pending, labels)
             is TimelineEntry.Gap -> builder.gap(entry.key, labels.historyGap)
@@ -229,6 +252,8 @@ fun mapConversation(
         reply.failed -> builder.replyError(labels.replyErrorTitle,
             state.participant?.issue?.let(::shortIssue) ?: labels.replyErrorDetail)
         isCutOff(state) -> Unit
+        // A reply streaming into a folded thread shows on that thread's bar, not at the foot of the main chat.
+        threadReplying -> Unit
         // Waiting for a reply is shown as the typing bubble alone; the status text is not used.
         reply.pending -> builder.typing()
     }
@@ -259,6 +284,31 @@ internal fun markSpeakerRuns(rows: MutableList<ChatMessage>) {
         val last = speaker != null && speaker != SPEAKER_NOTICE && !sameRunSpeaker(row, rows.getOrNull(index + 1))
         val label = first && (row.otherWriterId != null || row.otherWriterName != null)
         if (label != row.writerLabel || last != row.speakerAvatar) rows[index] = row.copy(writerLabel = label, speakerAvatar = last)
+    }
+}
+
+/**
+ * The requests a folded Router Chat shows: a request asked for in a thread (its message is a folded reply, or the root
+ * of a thread with replies or with its first reply streaming in) belongs to the thread's page, not under the next main
+ * message nor on the newest turn.
+ */
+internal fun mainChatRequests(timeline: List<TimelineEntry>, requests: List<AgentRequest>): List<AgentRequest> {
+    if (requests.isEmpty()) return requests
+    val main = HashSet<String>()
+    val roots = HashSet<String>()
+    for (entry in timeline) {
+        when (entry) {
+            is TimelineEntry.Message -> {
+                main += entry.message.messageId
+                if ((entry.message.threadSummary?.replyCount ?: 0) > 0) roots += entry.message.messageId
+            }
+            is TimelineEntry.Draft -> entry.draft.takeIf { !it.ended }?.threadRootMessageId?.let { roots += it }
+            else -> Unit
+        }
+    }
+    return requests.filter { request ->
+        val source = request.sourceMessageId ?: return@filter true
+        source in main && source !in roots
     }
 }
 
@@ -606,6 +656,14 @@ private class RowBuilder(
         add(key, ChatRole.SYSTEM, text, 0L)
     }
 
+    /** A folded thread's bar, right under its root's rows and on the root's side. */
+    fun threadBar(key: String, message: LiveMessage, payload: ThreadBarPayload) {
+        val user = message.role == surf.comma.android.conversation.ChatRole.USER
+        val id = add("$key#thread", if (user) ChatRole.USER else ChatRole.AGENT, "", message.createdAt ?: 0L,
+            LiveRowKinds.THREAD_REPLIES, payload.encode())
+        rowEntries[id] = key
+    }
+
     /** The typing bubble: a status row without text. */
     fun typing() {
         add(STATUS_KEY, ChatRole.AGENT, "", 0L, TimelineBlockKinds.LIVE_STATUS)
@@ -728,6 +786,13 @@ private fun resolveReplyPreviews(
     timeline: List<TimelineEntry>,
     tasks: KnownTasks,
     labels: LiveLabels,
+    /**
+     * The Router Chat with its thread replies shown inline: a person's reply that resumes an earlier thread quotes its
+     * root too, as an Agent's does, so the link to its thread is never silently lost.
+     */
+    userReplies: Boolean = false,
+    /** The Router Chat: a quote is its thread's anchor and names the thread's root, whichever message it shows. */
+    threadAnchors: Boolean = false,
 ): Map<String, ReplyPreviewRef> {
     val byMessageId = HashMap<String, TimelineEntry.Message>()
     for (entry in timeline) {
@@ -745,7 +810,7 @@ private fun resolveReplyPreviews(
                 val rootId = message.threadRootMessageId?.takeIf { it.isNotEmpty() }
                     ?: message.replyToMessageId?.takeIf { it.isNotEmpty() }
                     ?: message.messageId
-                val isAssistantReply = message.role != surf.comma.android.conversation.ChatRole.USER &&
+                val isAssistantReply = (userReplies || message.role != surf.comma.android.conversation.ChatRole.USER) &&
                     message.actorType != SYSTEM_ACTOR &&
                     rootId != message.messageId
                 if (isAssistantReply && previousThreadRoot != rootId) {
@@ -753,7 +818,8 @@ private fun resolveReplyPreviews(
                     if (target != null) {
                         val quoted = collapseReplyQuote(entryText(target, tasks, labels))
                             .ifEmpty { labels.replyAttachment }
-                        previews[entry.key] = ReplyPreviewRef(quoted, target.key, target.message.messageId)
+                        previews[entry.key] = ReplyPreviewRef(quoted, target.key,
+                            if (threadAnchors) rootId else target.message.messageId)
                     } else {
                         val preview = message.replyPreview?.takeIf {
                             it.messageId == rootId || it.messageId == message.replyToMessageId

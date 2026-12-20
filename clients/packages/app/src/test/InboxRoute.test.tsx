@@ -23,12 +23,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CommaConversation } from "@comma/core/api-schemas";
 import { CommaAuthContext } from "../components/auth-context";
 import {
+  CommaWebClientSettingsProvider,
+  useCommaClientSettings,
+} from "../components/commaClientSettings";
+import { defaultCommaClientSettings } from "@comma/native-bridge";
+import {
   ChatProvider,
   type ChatRegistry,
   useChatRegistry,
 } from "../components/chat/ChatProvider";
 import { InboxFiltersProvider } from "../components/inbox/filters/InboxFiltersState";
 import { InboxRoute } from "../components/inbox/InboxRoute";
+import {
+  resetInboxSectionForTests,
+  setInboxSection,
+} from "../components/inbox/threads/inboxSection";
 import {
   createProductInboxProjectionHarness,
   createTestCommaAuthValue,
@@ -39,6 +48,60 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
     toast.dismissAll();
     localStorage.clear();
     vi.unstubAllGlobals();
+    resetInboxSectionForTests();
+  });
+
+  it("shows a section that lists what a link opens", async () => {
+    setInboxSection("threads");
+    const router = renderInboxRoute(
+      createProductInboxProjectionHarness({ initial: webInboxResult() }).controller,
+      undefined,
+      "/inbox/request/req_1",
+      { routerThreads: true }
+    );
+    // Threads lists no request: the link shows All.
+    const all = await screen.findByTestId("inbox-tab-all");
+    expect(all).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("Web kickoff")).toBeInTheDocument();
+
+    // All lists threads too: a thread link keeps it.
+    await act(() =>
+      router.navigate({
+        to: "/inbox/thread/$rootMessageId",
+        params: { rootMessageId: "msg_root" },
+      })
+    );
+    expect(screen.getByTestId("inbox-tab-all")).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+
+    // Tasks lists no thread: a thread link from it shows Threads.
+    setInboxSection("tasks");
+    await act(() => router.navigate({ to: "/inbox" }));
+    await act(() =>
+      router.navigate({
+        to: "/inbox/thread/$rootMessageId",
+        params: { rootMessageId: "msg_root" },
+      })
+    );
+    expect(screen.getByTestId("inbox-tab-threads")).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    expect(screen.queryByText("Web kickoff")).toBeNull();
+
+    // An invitation link from Threads shows All again.
+    await act(() =>
+      router.navigate({
+        to: "/inbox/invitation/$invitationId",
+        params: { invitationId: "inv_1" },
+      })
+    );
+    expect(screen.getByTestId("inbox-tab-all")).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
   });
 
   it("renders inbox items from the productInbox query leaf", async () => {
@@ -184,6 +247,25 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
     const projection = createProductInboxProjectionHarness({
       initial: { ...webInboxResult(), items: [] },
     });
+    // The home Chat's Router chat has no threads.
+    delegateScriptedCore(
+      projection.controller,
+      createScriptedCore({
+        values: (topic) =>
+          topic.topic === "routerThreads"
+            ? {
+                hasMore: false,
+                items: [],
+                loadingMore: false,
+                nextCursor: null,
+                status: "ready",
+                threadsIndexed: true,
+                threadsReadAllSeq: 0,
+                unreadThreadCount: 0,
+              }
+            : undefined,
+      }).client
+    );
     const conversation = workspaceChatConversation();
     let registry: ChatRegistry | undefined;
 
@@ -202,7 +284,8 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
       );
     });
 
-    expect(screen.getByText("No notifications")).toBeInTheDocument();
+    // The Router chat's threads load once it is known, then All is empty again.
+    expect(await screen.findByText("No notifications")).toBeInTheDocument();
     expect(screen.queryByTestId("inbox-item")).toBeNull();
     expect(projection.refresh).toHaveBeenCalledTimes(refreshCount);
   });
@@ -312,6 +395,120 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
       "false"
     );
   }, 20_000);
+
+  it("keeps to Tasks and requests while Router threads are off: no sections, nothing asked of the threads", async () => {
+    // Threads was the section last shown, before threads were turned off.
+    setInboxSection("threads");
+    const projection = createProductInboxProjectionHarness({
+      initial: webInboxResult(),
+    });
+    const asked: string[] = [];
+    const scripted = createScriptedCore({
+      onSubscribe: (topic) => asked.push(String(topic.topic)),
+      calls: (name) => {
+        asked.push(name);
+        return null;
+      },
+    });
+    delegateScriptedCore(projection.controller, scripted.client);
+    const conversation = workspaceChatConversation();
+    let registry: ChatRegistry | undefined;
+    const router = renderInboxRoute(projection.controller, (value) => {
+      registry = value;
+    });
+    expect(await screen.findByText("Web kickoff")).toBeInTheDocument();
+    expect(registry).toBeDefined();
+    act(() => {
+      registry?.rememberHomeConversationTarget(
+        "ws-web",
+        conversation.group_id,
+        conversation.id,
+        conversation
+      );
+    });
+
+    expect(await screen.findByText("Web kickoff")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-tab-all")).toBeNull();
+    expect(screen.queryByTestId("inbox-tab-threads")).toBeNull();
+    expect(screen.queryByTestId("inbox-thread-row")).toBeNull();
+    // A thread's link leads back to the list.
+    await act(() =>
+      router.navigate({
+        to: "/inbox/thread/$rootMessageId",
+        params: { rootMessageId: "msg_root" },
+      })
+    );
+    await waitFor(() => expect(router.state.location.pathname).toBe("/inbox"));
+    expect(asked.filter((name) => name.startsWith("routerThread"))).toEqual([]);
+  });
+
+  it("goes back to Tasks and requests alone when Router threads are turned off while Threads shows", async () => {
+    setInboxSection("threads");
+    const projection = createProductInboxProjectionHarness({
+      initial: webInboxResult(),
+    });
+    const held = new Map<string, number>();
+    const scripted = createScriptedCore({
+      values: (topic) =>
+        topic.topic === "routerThreads"
+          ? {
+              hasMore: false,
+              items: [],
+              loadingMore: false,
+              nextCursor: null,
+              status: "ready",
+              threadsIndexed: true,
+              threadsReadAllSeq: 0,
+              unreadThreadCount: 0,
+            }
+          : undefined,
+      onSubscribe: (topic) =>
+        held.set(String(topic.topic), (held.get(String(topic.topic)) ?? 0) + 1),
+      onUnsubscribe: (topic) =>
+        held.set(String(topic.topic), (held.get(String(topic.topic)) ?? 0) - 1),
+    });
+    delegateScriptedCore(projection.controller, scripted.client);
+    const conversation = workspaceChatConversation();
+    let registry: ChatRegistry | undefined;
+    let update: SettingsUpdate | undefined;
+    renderInboxRoute(
+      projection.controller,
+      (value) => {
+        registry = value;
+      },
+      "/",
+      {
+        captureSettings: (value) => {
+          update = value;
+        },
+        routerThreads: true,
+      }
+    );
+    expect(await screen.findByTestId("inbox-tab-threads")).toHaveAttribute(
+      "aria-selected",
+      "true"
+    );
+    expect(registry).toBeDefined();
+    act(() => {
+      registry?.rememberHomeConversationTarget(
+        "ws-web",
+        conversation.group_id,
+        conversation.id,
+        conversation
+      );
+    });
+    await waitFor(() => expect(held.get("routerThreads") ?? 0).toBeGreaterThan(0));
+    expect(screen.queryByText("Web kickoff")).toBeNull();
+
+    await act(() => update!({ routerThreadsEnabled: false }));
+    expect(screen.getByText("Web kickoff")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-tab-threads")).toBeNull();
+    // The core client keeps a topic a while after its last reader (30s): the clock moves past it.
+    await act(async () => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(held.get("routerThreads")).toBe(0);
+  });
 });
 
 function renderInboxRoute(
@@ -322,21 +519,38 @@ function renderInboxRoute(
       source: "unavailable",
     },
   }).controller,
-  captureChatRegistry?: (registry: ChatRegistry) => void
+  captureChatRegistry?: (registry: ChatRegistry) => void,
+  initialEntry = "/",
+  {
+    captureSettings,
+    routerThreads = false,
+  }: {
+    /** The reader's settings' `update`, to change them while the Inbox shows. */
+    captureSettings?: (update: SettingsUpdate) => void;
+    /** Router threads on (a Debug setting, off by default). */
+    routerThreads?: boolean;
+  } = {}
 ): AnyRouter {
   const auth = createTestCommaAuthValue();
+  const initialSettings = {
+    ...defaultCommaClientSettings,
+    routerThreadsEnabled: routerThreads,
+  };
   const rootRoute = createRootRoute({
     component: () => (
-      <CommaAuthContext.Provider value={auth}>
-        <CoreProvider client={productInboxController}>
-          <ChatProvider productLease={auth.productLease}>
-            {captureChatRegistry ? (
-              <ChatRegistryCapture capture={captureChatRegistry} />
-            ) : null}
-            <Outlet />
-          </ChatProvider>
-        </CoreProvider>
-      </CommaAuthContext.Provider>
+      <CommaWebClientSettingsProvider initialSettings={initialSettings}>
+        {captureSettings ? <SettingsCapture capture={captureSettings} /> : null}
+        <CommaAuthContext.Provider value={auth}>
+          <CoreProvider client={productInboxController}>
+            <ChatProvider productLease={auth.productLease}>
+              {captureChatRegistry ? (
+                <ChatRegistryCapture capture={captureChatRegistry} />
+              ) : null}
+              <Outlet />
+            </ChatProvider>
+          </CoreProvider>
+        </CommaAuthContext.Provider>
+      </CommaWebClientSettingsProvider>
     ),
   });
   const inboxRoute = createRoute({
@@ -349,9 +563,17 @@ function renderInboxRoute(
     path: "/inbox/$workspaceId/$groupId/$conversationId",
     component: () => null,
   });
+  // The Inbox's detail links: the rail reads which one is open.
+  const detailRoutes = [
+    "/inbox/request/$requestId",
+    "/inbox/invitation/$invitationId",
+    "/inbox/thread/$rootMessageId",
+  ].map((path) =>
+    createRoute({ getParentRoute: () => rootRoute, path, component: InboxRoute })
+  );
   const router = createRouter({
-    routeTree: rootRoute.addChildren([inboxRoute, conversationRoute]),
-    history: createMemoryHistory({ initialEntries: ["/"] }),
+    routeTree: rootRoute.addChildren([inboxRoute, conversationRoute, ...detailRoutes]),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
 
   render(
@@ -427,4 +649,12 @@ function workspaceChatConversation(): CommaConversation {
     title: "Workspace Chat",
     updated_at: 2_000,
   };
+}
+
+type SettingsUpdate = ReturnType<typeof useCommaClientSettings>["update"];
+
+function SettingsCapture({ capture }: { capture: (update: SettingsUpdate) => void }) {
+  const { update } = useCommaClientSettings();
+  useEffect(() => capture(update), [capture, update]);
+  return null;
 }

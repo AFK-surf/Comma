@@ -79,7 +79,7 @@ struct TaskStatusIcon: View {
 #if os(iOS)
 /// In-progress turns slowly; with Reduce Motion it stays still. The turn runs in the render server, so a
 /// screen of running Tasks costs the main thread nothing per frame.
-private struct SpinningStatusGlyph: UIViewRepresentable {
+struct SpinningStatusGlyph: UIViewRepresentable {
     let name: String
     let tint: Color
 
@@ -99,7 +99,7 @@ private struct SpinningStatusGlyph: UIViewRepresentable {
     }
 }
 
-private final class StatusSpinnerView: RenderLoopView {
+final class StatusSpinnerView: RenderLoopView {
     let glyph = UIImageView()
     var name = ""
 

@@ -16,6 +16,8 @@ import {
 } from "react";
 import type { CommaConversation } from "@comma/core/api-schemas";
 import type { SessionProductLease } from "@comma/session-contract";
+import type { ChatThreadScope } from "@comma/chat-contract";
+import { useRouterThreadScope } from "../router-threads/routerThreadHost";
 import type { ChatChannel } from "./channel/ChatChannel";
 import { CoreConversationChannel } from "./channel/CoreConversationChannel";
 import { DraftSelectionsProvider } from "./composer/draftSelections";
@@ -51,7 +53,8 @@ export type ChatRegistryAttempt = {
   retain(
     workspaceId: string,
     groupId: string,
-    conversationId: string
+    conversationId: string,
+    options?: ChatRetainOptions
   ): ChatRegistryLease;
   run<T>(operation: (signal: AbortSignal) => PromiseLike<T> | T): Promise<T>;
 };
@@ -100,7 +103,8 @@ export type ChatRegistry = {
   retain(
     workspaceId: string,
     groupId: string,
-    conversationId: string
+    conversationId: string,
+    options?: ChatRetainOptions
   ): ChatRegistryLease;
   subscribeHomeConversationTarget(listener: () => void): () => void;
 };
@@ -111,13 +115,23 @@ export type ChatContextValue = ChatRegistry & {
   productLease: SessionProductLease;
 };
 
+/** How a view holds a conversation. */
+export type ChatRetainOptions = {
+  /** It is a workspace's Router chat, which follows the reader's thread scope (Tasks keep every message). */
+  routerChat?: boolean;
+};
+
 type RegistryEntry = {
   channel: ChatChannel;
   leases: Set<symbol>;
+  /** A Router chat's channel: only it takes the thread scope, so a Task's view and its kept copy stay as they are. */
+  router: boolean;
 };
 
 type ChatSessionOwner = {
   current: ChatSession | undefined;
+  /** The thread scope the reader's setting asks for, read by each channel the session opens. */
+  threadScope: ChatThreadScope;
   // Both carries below survive the provider remount a same-session credential
   // generation bump forces, keyed by session identity WITHOUT the generation
   // (audience + authorityInstanceId + sessionId). Any change of account,
@@ -148,6 +162,8 @@ type ChatSession = {
   context: ChatContextValue;
   readonly identity: number;
   activate(): void;
+  /** How every Router chat channel shows its thread replies, from the reader's setting. */
+  setThreadScope(scope: ChatThreadScope): void;
   bindRevocationSignal(): void;
   deactivate(): void;
   unbindRevocationSignal(): void;
@@ -217,8 +233,11 @@ export function ChatSessionProvider({
   // Each message carries this device's position while the person shares it, and the Agent's requests for it are
   // answered without a card.
   useFollowLocationSharing();
+  // Router chat folds thread replies behind their roots unless the reader shows them in the chat (or is a guest).
+  const threadScope = useRouterThreadScope();
   const owner = useRef<ChatSessionOwner>({
     current: undefined,
+    threadScope,
     channelSeeds: undefined,
     homeTargetCarry: undefined,
   }).current;
@@ -248,6 +267,10 @@ export function ChatSessionProvider({
       }),
     [core, locale, owner, sessionSignal, stableProductLease, workspaceKey]
   );
+
+  useLayoutEffect(() => {
+    session.setThreadScope(threadScope);
+  }, [session, threadScope]);
 
   // A changed exact product lease is a changed credential capability. Publish
   // that token-free identity during render so a promise microtask from the
@@ -419,12 +442,21 @@ function createChatSession({
   const retain = (
     workspaceId: string,
     groupId: string,
-    conversationId: string
+    conversationId: string,
+    options?: ChatRetainOptions
   ): ChatRegistryLease => {
     const leaseGeneration = assertCurrent();
     const key = channelKey(groupId, conversationId);
     let entry = entries.get(key);
+    const router =
+      options?.routerChat === true ||
+      (homeConversationTarget?.groupId === groupId &&
+        homeConversationTarget.conversationId === conversationId);
 
+    if (entry && router && !entry.router) {
+      entry.router = true;
+      entry.channel.setScope?.(owner.threadScope);
+    }
     if (!entry) {
       const seed = takeChannelSeed(owner, homeTargetCarryIdentity, key);
       entry = {
@@ -436,10 +468,12 @@ function createChatSession({
           groupId,
           ...(seed ? { initialState: seed } : {}),
           locale,
+          ...(router ? { scope: owner.threadScope } : {}),
           session: productLease,
           workspaceId,
         }),
         leases: new Set(),
+        router,
       };
       entries.set(key, entry);
     }
@@ -510,9 +544,9 @@ function createChatSession({
       signal: attempt.controller.signal,
       isCurrent: attemptIsCurrent,
       release: () => closeAttempt(attempt),
-      retain(workspaceId, groupId, conversationId) {
+      retain(workspaceId, groupId, conversationId, options) {
         assertAttemptCurrent();
-        const retained = retain(workspaceId, groupId, conversationId);
+        const retained = retain(workspaceId, groupId, conversationId, options);
         let tracked = true;
         const lease: ChatRegistryLease = {
           channel: retained.channel,
@@ -615,6 +649,11 @@ function createChatSession({
       sessionSignal.addEventListener("abort", onSessionAbort, { once: true });
     },
     deactivate,
+    setThreadScope(scope) {
+      owner.threadScope = scope;
+      for (const entry of entries.values())
+        if (entry.router) entry.channel.setScope?.(scope);
+    },
     unbindRevocationSignal() {
       if (!sessionSignal || !revocationBound) {
         return;
@@ -683,6 +722,12 @@ function createChatSession({
         ...(summary ? { summary } : {}),
         workspaceId,
       };
+      // Held before it was known as the Router chat: it takes the thread scope now.
+      const held = entries.get(channelKey(groupId, conversationId));
+      if (held && !held.router) {
+        held.router = true;
+        held.channel.setScope?.(owner.threadScope);
+      }
       owner.homeTargetCarry = {
         identity: homeTargetCarryIdentity,
         target: homeConversationTarget,

@@ -85,6 +85,24 @@ class AgentRequestCardViewTest {
         }
     }
 
+    @Test fun `a card is measured on the app's clock, the one it is drawn on`() {
+        val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        val deviceClock = surf.comma.android.ui.WallClock.now
+        try {
+            // The app's clock reads a time long past: a request due an hour after it is still open there.
+            surf.comma.android.ui.WallClock.now = { now }
+            val open = request(expiresAt = now + 3_600_000)
+            val row = surf.comma.android.chat.model.ChatMessage(1, "c", "t", surf.comma.android.chat.model.ChatRole.AGENT,
+                open.reason, 0, cardKind = LiveRowKinds.AGENT_REQUEST, cardPayload = open.json().toString())
+            val layout = AgentRequestCardLayout(activity.get())
+            val width = 1000
+            assertEquals(layout.openHeight(open, width - 2 * 40), layout.bodyHeightPx(row, width, 40))
+        } finally {
+            surf.comma.android.ui.WallClock.now = deviceClock
+            activity.pause().stop().destroy()
+        }
+    }
+
     @Test fun `a secret's fields read from the core, each shown or masked, required or optional`() {
         val input = AgentRequestInput.parse(org.json.JSONObject("""{"kind":"secret","fields":[
             {"name":"app_key","label":"App Key","secret":false,"optional":false},

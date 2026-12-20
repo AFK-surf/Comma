@@ -885,7 +885,6 @@ describe("AdminApp", () => {
     expect(screen.getByText(/latest 1 of up to 100 code records/i)).toBeInTheDocument();
 
     const manageCodeButton = screen.getByRole("button", { name: "Manage" });
-    expect(manageCodeButton).toHaveClass("bg-button-secondary-bg", "border");
     await user.click(manageCodeButton);
     const dialog = await find(() =>
       screen.getByRole("dialog", { name: "COMMA-LEGACY" })

@@ -20,7 +20,7 @@ os = { workspace = true }
 
 [link.macos]
 c_sources = ["native/skydive_rtc_loader.c", "native/skydive_host_io.c", "native/skydive_os_mac.m"]
-frameworks = ["AppKit", "Foundation", "CoreGraphics", "ApplicationServices", "ScreenCaptureKit", "AudioToolbox", "CoreAudio"]
+frameworks = ["Network", "AppKit", "Carbon", "Foundation", "CoreGraphics", "ApplicationServices", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "AudioUnit", "VideoToolbox", "AudioToolbox", "CoreAudio", "AVFoundation"]
 
 [link.linux]
 c_sources = ["native/skydive_rtc_loader.c", "native/skydive_host_io.c", "native/skydive_os_stub.c"]
@@ -28,4 +28,4 @@ libs = ["dl", "pthread"]
 
 [link.windows]
 c_sources = ["native/skydive_rtc_loader.c", "native/skydive_host_io.c", "native/skydive_os_win.c"]
-libs = ["user32", "gdi32", "gdiplus", "winmm", "ws2_32", "bcrypt"]
+libs = ["iphlpapi", "ole32", "uuid", "user32", "gdi32", "gdiplus", "winmm", "ws2_32", "bcrypt", "advapi32", "shell32"]

@@ -84,7 +84,7 @@ describe("progressive React-owned code highlighting", () => {
     const pre = container.querySelector("pre");
     await complete(0);
     expect(container.querySelector("pre")).toBe(pre);
-    expect(pre).not.toHaveClass("shiki-fallback");
+    expect(pre).toHaveAttribute("data-theme");
     await act(async () => vi.advanceTimersByTimeAsync(20));
     expect(
       Array.from(container.querySelectorAll("p"), (node) => node.textContent)
@@ -114,7 +114,7 @@ describe("progressive React-owned code highlighting", () => {
     expect(requests).toHaveLength(1);
     await complete(0);
     await waitFor(() => expect(requests).toHaveLength(2));
-    expect(pre).not.toHaveClass("shiki-fallback");
+    expect(pre).toHaveAttribute("data-theme");
     expect(code.textContent).toBe(`const ready = true\nlet tail${"x".repeat(12)}`);
     expect(requests[1]?.code).toBe(code.textContent);
     expect(container.querySelector("pre")).toBe(pre);
@@ -138,10 +138,10 @@ describe("progressive React-owned code highlighting", () => {
     await waitFor(() => expect(requests).toHaveLength(1));
     rerender(view("let replacement = 2", "slow-worker", true));
     expect(container.querySelector("code")).toHaveTextContent("let replacement = 2");
-    expect(container.querySelector("pre")).toHaveClass("shiki-fallback");
+    expect(container.querySelector("pre")).not.toHaveAttribute("data-theme");
     await complete(0);
     await waitFor(() => expect(requests).toHaveLength(2));
-    expect(container.querySelector("pre")).toHaveClass("shiki-fallback");
+    expect(container.querySelector("pre")).not.toHaveAttribute("data-theme");
     expect(requests[1]?.theme).toBe("vitesse-dark");
     await complete(1);
     expect(container.querySelector("pre")).toHaveAttribute(
@@ -158,7 +158,7 @@ describe("progressive React-owned code highlighting", () => {
     await waitFor(() => expect(requests).toHaveLength(2));
     await complete(0);
     expect(container.querySelector("code")).toHaveTextContent("new document");
-    expect(container.querySelector("pre")).toHaveClass("shiki-fallback");
+    expect(container.querySelector("pre")).not.toHaveAttribute("data-theme");
     rerender(view("new document continues", "different-document"));
     unmount();
     await complete(1);

@@ -16,6 +16,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   alias Comma.{PersonalIM, Repo, Workspaces}
   alias Salix.Bindings.IMUserAccounts
   alias Salix.Control.{Groups, OAuthBindings}
+  alias SalixIM.Conversations
   alias SalixIM.Provider.LarkSuite.{Messages, Region, TargetVerification}
   alias SalixIM.Provider.Slack.PersonalMessages, as: SlackPersonalMessages
   alias SalixStore.OAuth.EgressPolicy
@@ -25,19 +26,155 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   @target_types ~w(chat_id open_id)
 
   @impl true
-  def sole_owner_workspace?(tenant_id, group_id)
+  def sole_owner_principal(tenant_id, group_id)
       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
     with {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" <-
            Workspaces.sole_owner_user_id(group_id),
          %Workspace{salix_tenant_id: ^tenant_id} <-
            Repo.get_by(Workspace, salix_group_id: group_id) do
-      true
+      {:ok, "comma_user|" <> owner_user_id}
     else
-      _ -> false
+      _ -> :none
     end
   end
 
-  def sole_owner_workspace?(_tenant_id, _group_id), do: false
+  def sole_owner_principal(_tenant_id, _group_id), do: :none
+
+  @impl true
+  def sole_owner_workspace?(tenant_id, group_id),
+    do: match?({:ok, _}, sole_owner_principal(tenant_id, group_id))
+
+  @impl true
+  def workspace_policy_mode(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    with :ok <- reject_privacy_group(group_id),
+         {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" <-
+           Workspaces.sole_owner_user_id(group_id),
+         %Workspace{salix_tenant_id: ^tenant_id} = workspace <-
+           Repo.get_by(Workspace, salix_group_id: group_id) do
+      if active_personal_workspace?(workspace) do
+        :personal
+      else
+        :team
+      end
+    else
+      _ -> :not_sole_owner
+    end
+  rescue
+    _ -> :not_sole_owner
+  end
+
+  def workspace_policy_mode(_tenant_id, _group_id), do: :not_sole_owner
+
+  @impl true
+  def personal_provider_user_owner?(group_id, connect_id, subject_id, owner_user_id)
+      when is_binary(group_id) and group_id != "" and is_binary(connect_id) and
+             connect_id != "" and is_binary(subject_id) and subject_id != "" and
+             is_binary(owner_user_id) and owner_user_id != "" do
+    with :ok <- reject_privacy_group(group_id),
+         {:ok, ^owner_user_id} <- Workspaces.sole_owner_user_id(group_id),
+         %Workspace{} = workspace <- Repo.get_by(Workspace, salix_group_id: group_id),
+         true <- active_personal_workspace?(workspace) do
+      product_owner_match?(group_id, connect_id, subject_id, owner_user_id) or
+        connect_owner_match?(group_id, connect_id, subject_id, owner_user_id)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  def personal_provider_user_owner?(_group_id, _connect_id, _subject_id, _owner_user_id),
+    do: false
+
+  defp product_owner_match?(group_id, connect_id, subject_id, owner_user_id) do
+    CommaWeb.ProactiveDelivery.principal_owner(group_id, connect_id, subject_id) ==
+      {:ok, owner_user_id}
+  end
+
+  defp connect_owner_match?(group_id, connect_id, subject_id, owner_user_id) do
+    case SalixIM.ProviderConnects.get_active_connect_by_id(group_id, connect_id) do
+      {:ok, connect} ->
+        Comma.ProviderUserLinks.resolve(connect_id, subject_id) == {:ok, owner_user_id} or
+          (connect["provider"] in ["feishu", "lark"] and connect["owner_only"] == true and
+             blank_to_nil(connect["owner_open_id"]) == subject_id) or
+          (connect["provider"] == "slack" and
+             blank_to_nil(connect["owner_user_id"]) == subject_id)
+
+      _ ->
+        false
+    end
+  end
+
+  @impl true
+  def personal_task_allowed?(tenant_id, group_id, conversation_id, owner_principal)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_binary(conversation_id) and conversation_id != "" and
+             is_binary(owner_principal) and owner_principal != "" do
+    with :personal <- workspace_policy_mode(tenant_id, group_id),
+         {:ok, user_id} <- parse_comma_user_principal(owner_principal),
+         {:ok, ^owner_principal} <- sole_owner_principal(tenant_id, group_id),
+         {:ok, %{"kind" => "agent_task"} = task} <-
+           Conversations.get_group_conversation_record(group_id, conversation_id) do
+      source_refs = if is_map(task["source_refs"]), do: task["source_refs"], else: %{}
+      requester = source_refs["ifc_requester"]
+
+      requester_allowed? =
+        case SalixAgent.Principal.decode(requester) do
+          {:ok, {:comma_user, ^user_id}} ->
+            true
+
+          {:ok, {:provider_user, connect_id, subject_id}} ->
+            SalixAgent.Principal.direct_dm_origin?(source_refs) and
+              personal_provider_user_owner?(group_id, connect_id, subject_id, user_id)
+
+          _ ->
+            false
+        end
+
+      requester_allowed? and not restricted_task?(task, source_refs)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  def personal_task_allowed?(_tenant_id, _group_id, _conversation_id, _owner_principal),
+    do: false
+
+  @impl true
+  def owner_agent_task?(tenant_id, group_id, conversation_id, owner_principal)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" and
+             is_binary(conversation_id) and conversation_id != "" and
+             is_binary(owner_principal) and owner_principal != "" do
+    with {:ok, _user_id} <- parse_comma_user_principal(owner_principal),
+         {:ok, ^owner_principal} <- sole_owner_principal(tenant_id, group_id),
+         {:ok, %{"kind" => "agent_task"} = task} <-
+           Conversations.get_group_conversation_record(group_id, conversation_id) do
+      source_refs = if is_map(task["source_refs"]), do: task["source_refs"], else: %{}
+
+      source_refs["ifc_requester"] == owner_principal and not restricted_task?(task, source_refs)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  def owner_agent_task?(_tenant_id, _group_id, _conversation_id, _owner_principal), do: false
+
+  defp restricted_task?(task, source_refs) do
+    Conversations.collaboration_task?(task) or
+      Conversations.privacy_task?(task) or
+      Conversations.cross_swarm_ask_task?(task) or
+      Conversations.cxo_dreaming_task?(task) or
+      Conversations.group_triage_task?(task) or
+      Conversations.task_request_task?(task) or
+      not is_nil(source_refs["triage_investigation"]) or
+      not is_nil(source_refs["meeting_preparation"]) or
+      not is_nil(source_refs["task_request_id"])
+  end
 
   @impl true
   def disclosed?(tenant_id, group_id)
@@ -130,7 +267,12 @@ defmodule CommaWeb.PersonalIMSendAdapter do
           blank_to_nil(connection["provider_account_name"]) ||
             blank_to_nil(binding["provider_account_name"])
 
-        attribution_applied? = settings["effective_attribution_suffix"] == true
+        personal_workspace? = active_personal_workspace?(workspace)
+
+        attribution_applied? =
+          if personal_workspace?,
+            do: false,
+            else: settings["effective_attribution_suffix"] == true
 
         attribution_text =
           if attribution_applied?,
@@ -150,7 +292,10 @@ defmodule CommaWeb.PersonalIMSendAdapter do
             "attribution_text" => attribution_text
           })
 
-        allowlisted? = PersonalIM.trusted_target?(workspace, provider, target_type, target_id)
+        allowlisted? =
+          if personal_workspace?,
+            do: true,
+            else: PersonalIM.trusted_target?(workspace, provider, target_type, target_id)
 
         {:ok,
          %{
@@ -322,6 +467,12 @@ defmodule CommaWeb.PersonalIMSendAdapter do
       _ -> {:error, :not_sole_owner}
     end
   end
+
+  defp active_personal_workspace?(%Workspace{status: "active", kind: kind})
+       when kind in ["standard", "guest"],
+       do: true
+
+  defp active_personal_workspace?(_workspace), do: false
 
   defp require_workspace_active(%Workspace{status: "active"}), do: :ok
   defp require_workspace_active(%Workspace{}), do: {:error, :workspace_inactive}
@@ -637,7 +788,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
     approval_mode =
       Map.get(outcome, :approval_mode) ||
         case send_spec["approval_mode"] do
-          mode when mode in ["card", "allowlist"] -> mode
+          mode when mode in ["card", "allowlist", "direct"] -> mode
           _ -> "card"
         end
 

@@ -2,8 +2,10 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import {
   ArchiveIcon,
+  BellIcon,
   CircleCheckIcon,
   CircleXIcon,
+  HomeIcon,
   InboxDeleteIcon,
   InboxMarkUnreadIcon,
   ResetIcon,
@@ -27,6 +29,7 @@ import {
 /**
  * What a row's menu offers. A Task's notification: toggle its unread state, archive the Task when allowed, or hide it.
  * A request the person sent: withdraw it while it waits, or hide it once decided. A request waiting for the owner: decline it.
+ * A Router thread: toggle its unread state, mute it, or open it in Home.
  */
 export type InboxItemMenuAction =
   | "mark-unread"
@@ -37,7 +40,10 @@ export type InboxItemMenuAction =
   | "cancel"
   | "delete"
   | "withdraw"
-  | "decline";
+  | "decline"
+  | "mute"
+  | "unmute"
+  | "open-in-home";
 
 /**
  * Right-click state for one Inbox row: a pointer open carries offsets so the
@@ -119,6 +125,12 @@ export function InboxItemMenuPopover({
     delete: { icon: <InboxDeleteIcon />, label: messages.inbox_delete_notification() },
     withdraw: { icon: <ResetIcon />, label: messages.task_requests_withdraw() },
     decline: { icon: <CircleXIcon />, label: messages.task_requests_decline() },
+    mute: { icon: <BellIcon />, label: messages.router_thread_mute() },
+    unmute: { icon: <BellIcon />, label: messages.router_thread_unmute() },
+    "open-in-home": {
+      icon: <HomeIcon />,
+      label: messages.router_thread_open_in_home(),
+    },
   };
 
   return (

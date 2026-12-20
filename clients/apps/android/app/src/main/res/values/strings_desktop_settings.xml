@@ -141,6 +141,9 @@
     <string name="ds_debug_personal_meeting_bot">启用云端会议 Bot</string>
     <string name="ds_debug_personal_meeting_bot_footer">在个人工作区中显示云端会议 Bot 设置与首页实时状态条。默认关闭。</string>
     <string name="ds_debug_personal_meeting_bot_title">云端会议 Bot</string>
+    <string name="ds_debug_router_threads">启用 Router Chat Thread</string>
+    <string name="ds_debug_router_threads_footer">在 Router Chat 中把回复收进 Thread，并在收件箱中显示 Threads。默认关闭。</string>
+    <string name="ds_debug_router_threads_title">Router Chat Thread</string>
     <string name="ds_meetings_bot_footer">参会人在 Google Meet 中看到这个名称。语言用于实时字幕和会议纪要。</string>
     <string name="ds_meetings_calendar">日历</string>
     <string name="ds_meetings_join">邀请入会</string>

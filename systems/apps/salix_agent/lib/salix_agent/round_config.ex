@@ -154,11 +154,18 @@ defmodule SalixAgent.RoundConfig do
                  fn -> SalixAgent.LlmResolver.resolve_runtime(agent_id, record) end,
                  fn -> runtime_plugin_projection(runtime) end,
                  fn ->
-                   SalixAgent.SkillProjection.prepare_materialization(%{
-                     agent_id: agent_id,
-                     tenant_id: runtime[:tenant_id],
-                     group_id: runtime[:group_id]
-                   })
+                   {policies, _scope} =
+                     SalixAgent.PolicyDecoder.resolve_agent_policies(
+                       Map.put(runtime, :agent_id, agent_id)
+                     )
+
+                   SalixAgent.SkillProjection.prepare_materialization(
+                     Map.merge(policies, %{
+                       agent_id: agent_id,
+                       tenant_id: runtime[:tenant_id],
+                       group_id: runtime[:group_id]
+                     })
+                   )
                  end,
                  fn -> group_search_fingerprint(runtime, record["role"], agent_id) end
                ]),
@@ -309,14 +316,21 @@ defmodule SalixAgent.RoundConfig do
          [skills_res, group_search, sandbox] <-
            run_parallel([
              fn ->
-               SalixAgent.SkillProjection.revision(%{
-                 agent_id: agent_id,
-                 tenant_id: runtime[:tenant_id],
-                 group_id: runtime[:group_id],
-                 skill_projection_revision: inputs.skill_projection_revision,
-                 plugin_projection: plugins,
-                 plugin_projection_revision: plugins && plugins["revision"]
-               })
+               {policies, _scope} =
+                 SalixAgent.PolicyDecoder.resolve_agent_policies(
+                   Map.put(runtime, :agent_id, agent_id)
+                 )
+
+               SalixAgent.SkillProjection.revision(
+                 Map.merge(policies, %{
+                   agent_id: agent_id,
+                   tenant_id: runtime[:tenant_id],
+                   group_id: runtime[:group_id],
+                   skill_projection_revision: inputs.skill_projection_revision,
+                   plugin_projection: plugins,
+                   plugin_projection_revision: plugins && plugins["revision"]
+                 })
+               )
              end,
              fn -> group_search_fingerprint(runtime, inputs.role, agent_id) end,
              fn -> current_sandbox_runtimes(runtime, inputs.sandbox) end
@@ -812,18 +826,11 @@ defmodule SalixAgent.RoundConfig do
     recommendation_policy =
       if runtime_config[:purpose] == "comma_recommendation", do: :restricted, else: :ordinary
 
-    guest_policy = SalixAgent.GuestPolicy.policy_for_purpose(runtime_config[:purpose])
-    collaboration_policy = resolve_collaboration_policy(runtime_config, round_group)
-
-    {privacy_cft_policy, privacy_cft_scope} =
-      resolve_privacy_cft_policy(agent_id, runtime_config, round_group)
-
-    # A cross-Swarm ask Worker runs read-only (`SalixAgent.CrossSwarmAskPolicy`).
-    cross_swarm_ask_policy = SalixAgent.CrossSwarmAskPolicy.resolve(runtime_config[:purpose])
-    # A Dreaming distillation Worker runs read-only (`SalixAgent.CxoDreamingPolicy`).
-    cxo_dreaming_policy = SalixAgent.CxoDreamingPolicy.resolve(runtime_config[:purpose])
-    # A group triage investigation Worker runs read-only (`SalixAgent.GroupTriagePolicy`).
-    group_triage_policy = SalixAgent.GroupTriagePolicy.resolve(runtime_config[:purpose])
+    {policies, privacy_cft_scope} =
+      SalixAgent.PolicyDecoder.resolve_agent_policies(
+        Map.put(runtime_config, :agent_id, agent_id),
+        group: {:ok, round_group}
+      )
 
     ctx =
       session_context
@@ -837,23 +844,14 @@ defmodule SalixAgent.RoundConfig do
       )
       |> Map.put(:inspector_policy, runtime_config[:inspector_policy])
       |> Map.put(:recommendation_policy, recommendation_policy)
-      |> Map.put(:guest_policy, guest_policy)
-      |> Map.put(:collaboration_policy, collaboration_policy)
-      |> Map.merge(privacy_cft_context(privacy_cft_policy, privacy_cft_scope))
-      |> Map.put(:cross_swarm_ask_policy, cross_swarm_ask_policy)
-      |> Map.put(:cxo_dreaming_policy, cxo_dreaming_policy)
-      |> Map.put(:group_triage_policy, group_triage_policy)
+      |> Map.merge(policies)
+      |> Map.merge(privacy_cft_context(policies.privacy_cft_policy, privacy_cft_scope))
 
-    policies = %{
-      recommendation_policy: recommendation_policy,
-      guest_policy: guest_policy,
-      collaboration_policy: collaboration_policy,
-      privacy_cft_policy: privacy_cft_policy,
-      privacy_cft_scope: privacy_cft_scope,
-      cross_swarm_ask_policy: cross_swarm_ask_policy,
-      cxo_dreaming_policy: cxo_dreaming_policy,
-      group_triage_policy: group_triage_policy
-    }
+    policies =
+      Map.merge(policies, %{
+        recommendation_policy: recommendation_policy,
+        privacy_cft_scope: privacy_cft_scope
+      })
 
     {ctx, policies}
   end
@@ -970,23 +968,6 @@ defmodule SalixAgent.RoundConfig do
 
   defp isolate_group_flags(flags, _policy), do: flags
 
-  # Defense in depth: any non-collaboration_worker agent inside a Collaborative
-  # Task Group (`purpose: "collaboration"`, e.g. a sandbox sub-task's TaskAgent,
-  # including pre-existing records created before `sandbox_purpose`) is still
-  # forced into `:sandbox_restricted`.
-  defp resolve_collaboration_policy(runtime_config, round_group) do
-    case SalixAgent.CollaborationPolicy.policy_for_purpose(runtime_config[:purpose]) do
-      :ordinary ->
-        case round_group do
-          %{"purpose" => "collaboration"} -> :sandbox_restricted
-          _ -> :ordinary
-        end
-
-      policy ->
-        policy
-    end
-  end
-
   # The round's Group record, read once for the policies above: `nil` for an
   # Agent without a Group or whose Group is gone, `{:error, reason}` when the
   # Group cannot be read now.
@@ -1001,25 +982,6 @@ defmodule SalixAgent.RoundConfig do
     else
       _ -> {:ok, nil}
     end
-  end
-
-  # Every Agent of a `privacy` Group runs under `SalixAgent.PrivacyCftPolicy`,
-  # whatever its purpose; a privacy Worker does wherever it is. The Worker's
-  # scope names its one chat; a missing or unreadable scope leaves it
-  # `:unbound`.
-  defp resolve_privacy_cft_policy(agent_id, runtime_config, round_group) do
-    purpose = runtime_config[:purpose]
-    project_kind = if is_map(round_group), do: round_group["project_kind"]
-
-    scope =
-      if SalixAgent.PrivacyCftPolicy.privacy_purpose?(purpose) do
-        case SalixStore.PrivacyCftBindings.worker_scope(agent_id) do
-          {:ok, %{"agent_id" => ^agent_id} = scope} -> scope
-          _none_or_error -> nil
-        end
-      end
-
-    {SalixAgent.PrivacyCftPolicy.resolve(purpose, project_kind, scope), scope}
   end
 
   defp privacy_cft_context(:ordinary, _scope), do: %{privacy_cft_policy: :ordinary}

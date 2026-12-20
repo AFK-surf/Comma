@@ -17074,7 +17074,7 @@ defmodule SalixIM.ProviderTest do
       do: {:ok, %{project_id: "feishu-mention-project", agent_id: "agent-1"}}
   end
 
-  test "a direct Feishu mention in a watched internal chat reaches the Router with the chat's knowledge",
+  test "a direct Feishu mention in a watched internal chat reaches the Router with the project's unified knowledge",
        %{tenant: tenant, group_id: group_id, agent_id: agent_id} do
     SalixAgent.LLM.Mock.script([{:final, "ack"}])
     start_supervised!(MockProviderRuntime)
@@ -17087,13 +17087,11 @@ defmodule SalixIM.ProviderTest do
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, "#{base_url}/open-apis")
     SystemsRuntime.put_env(:salix_im, :group_triage_scope, MentionScope)
 
-    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
-
     on_exit(fn ->
       for {key, value} <- previous, do: restore(:salix_im, key, value)
 
       for sql <- [
-            "DELETE FROM triage_channel_context_entries WHERE project_id = 'feishu-mention-project'",
+            "DELETE FROM triage_context_entries WHERE project_id = 'feishu-mention-project'",
             "DELETE FROM lark_suite_triage_chats WHERE tenant_id = $1",
             "DELETE FROM lark_suite_triage_sources WHERE tenant_id = $1"
           ],
@@ -17127,7 +17125,7 @@ defmodule SalixIM.ProviderTest do
       knowledge_project_id: "feishu-mention-project"
     }
 
-    {:ok, grant} = SalixStore.GroupTriage.add_or_enable_chat(Map.merge(scope, chat), t0)
+    {:ok, _grant} = SalixStore.GroupTriage.add_or_enable_chat(Map.merge(scope, chat), t0)
     ref = "feishu://fs-mention/oc_internal_mn/om_seed"
 
     {:ok, %{"active_count" => 1}} =
@@ -17151,13 +17149,7 @@ defmodule SalixIM.ProviderTest do
               }
             ]
           }
-        ],
-        channel:
-          Map.merge(Map.take(scope, [:tenant_id, :provider, :connect_id]), %{
-            chat_id: "oc_internal_mn",
-            channel_key: "feishu:oc_internal_mn",
-            authority_generation: grant.authority_generation
-          })
+        ]
       )
 
     envelope = %{

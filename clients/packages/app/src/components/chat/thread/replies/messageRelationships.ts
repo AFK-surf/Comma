@@ -89,7 +89,11 @@ export function messageRelationships(
   messages: readonly ChatMessage[],
   breaks: ReadonlySet<string> = new Set(),
   defaultActorRole?: ChatMessage["actorRole"],
-  options?: { alwaysPreviewAssistantReplies?: boolean }
+  options?: {
+    alwaysPreviewAssistantReplies?: boolean;
+    /** A member's reply whose line another thread blocks keeps a quote of what it answers (Router threads). */
+    quoteBlockedMemberReplies?: boolean;
+  }
 ) {
   const positions = new Map<string, MessageGroupPosition>();
   const roots = messageThreadRoots(messages, options);
@@ -188,8 +192,22 @@ export function messageRelationships(
       obstructedByLeftBubble
         ? "preview"
         : "line";
-    // A member's reply has no preview slot: it connects only when the line is clear.
-    if (first.role === "user" && presentation === "preview") continue;
+    // A member's reply has no preview slot: it connects only when the line is
+    // clear. Where asked (Router threads), one whose line another thread blocks
+    // keeps its place in the thread as a compact quote of what it answers.
+    if (first.role === "user" && presentation === "preview") {
+      if (!options?.quoteBlockedMemberReplies) continue;
+      if (first.parts?.some((part) => part.kind === "question-answer")) continue;
+      replies.set(first.messageId, {
+        messageId: first.messageId,
+        targetId: anchor ?? root,
+        sourceAnchorId: last.messageId,
+        targetAnchorId: anchor ?? root,
+        presentation,
+        fromMember: true,
+      });
+      continue;
+    }
     const isQuestionAnswer =
       first.role === "user" &&
       Boolean(first.parts?.some((part) => part.kind === "question-answer"));

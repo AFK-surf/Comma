@@ -90,11 +90,21 @@ defmodule SalixAgent.Tools.DynamicUITest do
     assert reason =~ "node 2"
   end
 
-  test "the help example is a card call whose data passes the card contract" do
+  test "the help example is a declarative view with its state, not a card call" do
     example = DynamicUI.example_params()
-    assert {:ok, _} = DynamicUI.validate(example)
+    refute Map.has_key?(example, "html")
+    refute Map.has_key?(example, "script")
+    assert {:ok, %{"version" => 4, "state" => %{"servings" => 7}}} = DynamicUI.validate(example)
 
-    empty = put_in(example, ["data", "place", "places"], [])
+    {result, _events} = DynamicUI.create(example, %{agent_id: "agt1_help_example"})
+    assert Jason.decode!(result)["content"]["title"] == "Bagel Recipe Scaler"
+  end
+
+  test "a legacy card's data still passes the card contract" do
+    legacy = legacy_place_card()
+    assert {:ok, _} = DynamicUI.validate(legacy)
+
+    empty = put_in(legacy, ["data", "place", "places"], [])
     assert {:error, "data", reason, _} = DynamicUI.validate(empty)
     assert reason =~ "comma.card card (place)"
   end
@@ -289,7 +299,9 @@ defmodule SalixAgent.Tools.DynamicUITest do
              })
            ) == 3
 
-    # A kind the script computes cannot be read, so the widget takes the current level.
+    # A kind the script computes cannot be read, so the widget takes the highest level a
+    # legacy widget can need. The view tree's level is not one: a client that predates it
+    # still shows the widget.
     computed = card("forecast", forecast)
 
     assert level.(%{
@@ -308,6 +320,33 @@ defmodule SalixAgent.Tools.DynamicUITest do
     end
   end
 
+  defp legacy_place_card do
+    %{
+      "html" => ~s(<section id="card"></section>),
+      "script" => "comma.card('card', 'place', comma.data.place);",
+      "data" => %{
+        "place" => %{
+          "title" => "Cafés near Jing'an Temple",
+          "source" => "Amap",
+          "observedAt" => "2026-10-21T09:00:00Z",
+          "places" => [
+            %{
+              "name" => "Seesaw Yuyuan Road",
+              "category" => "Café",
+              "note" => "Roastery in an old villa, quiet on weekends",
+              "rating" => 4.5,
+              "reviews" => "1,120 reviews",
+              "status" => %{"label" => "Open", "tone" => "success"},
+              "distance" => "1.6 km",
+              "eta" => "8 min by bike"
+            }
+          ]
+        }
+      },
+      "summary" => "Seesaw Yuyuan Road near Jing'an Temple: 4.5, 1.6 km. Source: Amap."
+    }
+  end
+
   defp card(kind, data) do
     %{
       input()
@@ -320,7 +359,7 @@ defmodule SalixAgent.Tools.DynamicUITest do
   test "create extracts an optional concise title from card data, top-level data, or HTML heading" do
     ctx = %{agent_id: "agt1_title_test"}
 
-    {card_result, _events} = DynamicUI.create(DynamicUI.example_params(), ctx)
+    {card_result, _events} = DynamicUI.create(legacy_place_card(), ctx)
     card_block = Jason.decode!(card_result)["content"]
     assert card_block["title"] == "Cafés near Jing'an Temple"
 
@@ -342,5 +381,348 @@ defmodule SalixAgent.Tools.DynamicUITest do
 
     {plain_result, _events} = DynamicUI.create(input(), ctx)
     refute Map.has_key?(Jason.decode!(plain_result)["content"], "title")
+  end
+
+  describe "declarative view trees (level 4)" do
+    defp declarative_input(view, state \\ %{"servings" => 7, "showTips" => true}) do
+      %{
+        "view" => view,
+        "state" => state,
+        "summary" => "Bagel recipe scaled to 7 servings: 525g bread flour, 315g water, 14g salt."
+      }
+    end
+
+    test "accepts rich composable declarative view trees and assigns version 4" do
+      view = %{
+        "type" => "surface",
+        "title" => "Bagel Recipe Scaler",
+        "subtitle" => "Adjust servings to scale ingredients",
+        "source" => "Kitchen Notes",
+        "observedAt" => "2026-12-19T10:00:00Z",
+        "children" => [
+          %{
+            "type" => "slider",
+            "bind" => "servings",
+            "label" => "Bagels",
+            "min" => 1,
+            "max" => 24,
+            "step" => 1,
+            "unit" => "pcs"
+          },
+          %{
+            "type" => "grid",
+            "cols" => 3,
+            "children" => [
+              %{
+                "type" => "metric",
+                "label" => "Flour",
+                "value" => "{servings * 75}",
+                "unit" => "g"
+              },
+              %{
+                "type" => "metric",
+                "label" => "Water",
+                "value" => "{servings * 45}",
+                "unit" => "g"
+              },
+              %{"type" => "metric", "label" => "Salt", "value" => "{servings * 2}", "unit" => "g"}
+            ]
+          },
+          %{"type" => "toggle", "bind" => "showTips", "label" => "Show baking tips"},
+          %{
+            "type" => "text",
+            "when" => "showTips",
+            "role" => "caption",
+            "text" => "Boil each bagel 60s per side before baking."
+          },
+          %{
+            "type" => "row",
+            "gap" => "sm",
+            "children" => [
+              %{
+                "type" => "button",
+                "label" => "+1 bagel",
+                "variant" => "secondary",
+                "action" => %{"inc" => "servings", "by" => 1, "min" => 1, "max" => 24}
+              },
+              %{
+                "type" => "button",
+                "label" => "Add to shopping list",
+                "variant" => "primary",
+                "action" => %{"request" => "Add ingredients for {servings} bagels to my list"}
+              }
+            ]
+          }
+        ]
+      }
+
+      assert {:ok, %{"version" => 4, "view" => ^view, "state" => %{"servings" => 7}}} =
+               DynamicUI.validate(declarative_input(view))
+
+      ctx = %{agent_id: "agt1_view_title"}
+      {res, _events} = DynamicUI.create(declarative_input(view), ctx)
+      block = Jason.decode!(res)["content"]
+      assert block["version"] == 4
+      assert block["title"] == "Bagel Recipe Scaler"
+    end
+
+    test "rejects a card node in a view: card templates stay in legacy comma.card widgets" do
+      view = %{
+        "type" => "stack",
+        "children" => [
+          %{
+            "type" => "card",
+            "kind" => "metric",
+            "data" => %{
+              "title" => "Latency",
+              "metrics" => [%{"label" => "P95", "value" => "42", "unit" => "ms"}]
+            }
+          }
+        ]
+      }
+
+      assert {:error, "view", reason, hint} = DynamicUI.validate(declarative_input(view, %{}))
+      assert reason =~ ~s(Unsupported view node type "card")
+      assert hint =~ "comma.card"
+    end
+
+    test "rejects data next to a view: a view reads state" do
+      args =
+        declarative_input(%{"type" => "text", "text" => "{n}"}) |> Map.put("data", %{"n" => 3})
+
+      assert {:error, "data", _, hint} = DynamicUI.validate(args)
+      assert hint =~ "state"
+
+      empty = declarative_input(%{"type" => "text", "text" => "Hi"}) |> Map.put("data", %{})
+      assert {:ok, _} = DynamicUI.validate(empty)
+    end
+
+    test "rejects a state key with a hyphen, which {expr} reads as minus" do
+      view = %{"type" => "text", "text" => "{bagel_count * 75}"}
+      assert {:ok, _} = DynamicUI.validate(declarative_input(view, %{"bagel_count" => 7}))
+
+      assert {:error, "state", _, hint} =
+               DynamicUI.validate(declarative_input(view, %{"bagel-count" => 7}))
+
+      assert hint =~ "snake_case"
+
+      stepper = %{
+        "type" => "stepper",
+        "bind" => "bagel-count",
+        "label" => "N",
+        "min" => 1,
+        "max" => 9
+      }
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(stepper, %{}))
+    end
+
+    test "answers a viewBox past float range with a repair hint, never a crash" do
+      huge = String.duplicate("9", 310)
+
+      for box <- ["0 0 #{huge} 10", "0 0 10 #{huge}", "#{huge} 0 10 10"] do
+        node = %{
+          "type" => "svg",
+          "viewBox" => box,
+          "shapes" => [%{"type" => "circle", "cx" => 1, "cy" => 1, "r" => 1}]
+        }
+
+        assert {:error, "view", reason, _} = DynamicUI.validate(declarative_input(node, %{}))
+        assert reason =~ "viewBox"
+      end
+    end
+
+    test "rejects mixing declarative view with legacy html or script" do
+      mixed =
+        declarative_input(%{"type" => "text", "text" => "Hello"})
+        |> Map.put("html", "<p>Legacy</p>")
+
+      assert {:error, "view", reason, _} = DynamicUI.validate(mixed)
+      assert reason =~ "not both"
+    end
+
+    test "rejects adversarial edge cases: depth, node budget, unsafe urls, bad controls, mismatched tables" do
+      # Depth > 20
+      deep =
+        Enum.reduce(1..22, %{"type" => "text", "text" => "leaf"}, fn _, acc ->
+          %{"type" => "stack", "children" => [acc]}
+        end)
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(deep, %{}))
+
+      # Invalid slider range
+      bad_slider = %{
+        "type" => "slider",
+        "bind" => "x",
+        "label" => "Broken",
+        "min" => 10,
+        "max" => 5
+      }
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(bad_slider, %{}))
+
+      # Mismatched table row length
+      bad_table = %{
+        "type" => "table",
+        "columns" => ["A", "B"],
+        "rows" => [["only-one"]]
+      }
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(bad_table, %{}))
+
+      # Duplicate tab ids
+      dup_tabs = %{
+        "type" => "tabs",
+        "id" => "t1",
+        "items" => [
+          %{"id" => "a", "label" => "One", "body" => []},
+          %{"id" => "a", "label" => "Two", "body" => []}
+        ]
+      }
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(dup_tabs, %{}))
+
+      # Unsafe openUrl & link href
+      bad_btn = %{
+        "type" => "button",
+        "label" => "Click",
+        "action" => %{"openUrl" => "javascript:alert(1)"}
+      }
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(bad_btn, %{}))
+
+      bad_link = %{"type" => "link", "label" => "Creds", "href" => "https://u:p@example.test"}
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(bad_link, %{}))
+
+      # Multiple actions in one button
+      multi_act = %{
+        "type" => "button",
+        "label" => "Both",
+        "action" => %{"toggle" => "a", "request" => "hi"}
+      }
+
+      assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(multi_act, %{}))
+
+      # Non-scalar state value
+      assert {:error, "state", _, _} =
+               DynamicUI.validate(
+                 declarative_input(%{"type" => "text", "text" => "ok"}, %{"nested" => %{"a" => 1}})
+               )
+    end
+
+    test "accepts the stepper, segmented, diff, range_bar and svg primitives" do
+      view = %{
+        "type" => "surface",
+        "title" => "Draft review",
+        "children" => [
+          %{
+            "type" => "stepper",
+            "bind" => "servings",
+            "label" => "Bagels",
+            "min" => 1,
+            "max" => 24
+          },
+          %{
+            "type" => "segmented",
+            "bind" => "mode",
+            "options" => [
+              %{"value" => "diff", "label" => "Diff"},
+              %{"value" => "new", "label" => "Revised"}
+            ]
+          },
+          %{
+            "type" => "diff",
+            "when" => "mode=diff",
+            "segments" => [
+              %{"kind" => "same", "text" => "We ship "},
+              %{"kind" => "del", "text" => "Friday"},
+              %{"kind" => "add", "text" => "Monday"}
+            ]
+          },
+          %{
+            "type" => "range_bar",
+            "min" => 0,
+            "max" => 24,
+            "ticks" => ["0", "6", "12", "18", "24"],
+            "ranges" => [
+              %{"label" => "Tokyo", "start" => 9, "end" => 18},
+              %{"label" => "Overlap", "start" => 9, "end" => 11, "tone" => "brand"}
+            ]
+          },
+          %{
+            "type" => "svg",
+            "viewBox" => "0 0 120 60",
+            "ariaLabel" => "Sun path",
+            "shapes" => [
+              %{"type" => "path", "d" => "M 0 60 Q 60 -20 120 60", "dash" => true},
+              %{
+                "type" => "circle",
+                "cx" => 60,
+                "cy" => 20,
+                "r" => 4,
+                "fill" => true,
+                "tone" => "warning"
+              },
+              %{"type" => "text", "x" => 60, "y" => 58, "text" => "Noon", "anchor" => "middle"}
+            ]
+          }
+        ]
+      }
+
+      assert {:ok, %{"version" => 4}} =
+               DynamicUI.validate(declarative_input(view, %{"servings" => 7, "mode" => "diff"}))
+    end
+
+    test "rejects unsafe or malformed new primitives" do
+      bad = [
+        %{"type" => "stepper", "bind" => "n", "label" => "N", "min" => 5, "max" => 5},
+        %{"type" => "segmented", "bind" => "m", "options" => [%{"value" => "a", "label" => "A"}]},
+        %{"type" => "diff", "segments" => [%{"kind" => "move", "text" => "x"}]},
+        %{
+          "type" => "range_bar",
+          "min" => 0,
+          "max" => 10,
+          "ranges" => [%{"start" => 8, "end" => 12}]
+        },
+        %{
+          "type" => "svg",
+          "viewBox" => "0 0 10 10",
+          "shapes" => [%{"type" => "image", "href" => "https://x.test/a.png"}]
+        },
+        %{
+          "type" => "svg",
+          "viewBox" => "0 0 10 10",
+          "shapes" => [%{"type" => "path", "d" => "M0 0 url(javascript:alert(1))"}]
+        },
+        %{
+          "type" => "svg",
+          "viewBox" => "0 0 10 10",
+          "shapes" => List.duplicate(%{"type" => "circle", "cx" => 1, "cy" => 1, "r" => 1}, 65)
+        },
+        %{"type" => "toggle", "bind" => "__proto__", "label" => "Proto"},
+        %{
+          "type" => "svg",
+          "viewBox" => "0 0 10 10",
+          "shapes" => [%{"type" => "circle", "cx" => 1, "cy" => 1, "r" => -1}]
+        },
+        %{
+          "type" => "svg",
+          "viewBox" => "0 0 10 10",
+          "shapes" => [%{"type" => "rect", "x" => 0, "y" => 0, "width" => -4, "height" => 2}]
+        },
+        %{
+          "type" => "svg",
+          "viewBox" => "0 0 10 10",
+          "shapes" => [
+            %{"type" => "rect", "x" => 0, "y" => 0, "width" => 4, "height" => 2, "rx" => -1}
+          ]
+        }
+      ]
+
+      for node <- bad do
+        assert {:error, "view", _, _} = DynamicUI.validate(declarative_input(node, %{})),
+               inspect(node)
+      end
+    end
   end
 end

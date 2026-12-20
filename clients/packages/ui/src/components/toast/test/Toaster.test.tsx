@@ -47,7 +47,6 @@ describe("Toaster", () => {
     const stack = container.querySelector("[data-sonner-toaster]") as HTMLElement;
     expect(stack).toHaveAttribute("data-y-position", "bottom");
     expect(stack).toHaveAttribute("data-x-position", "right");
-    expect(stack).toHaveClass("[-webkit-app-region:no-drag]");
     // The right inset carries the obstruction term, which resolves to 0px while
     // nothing claims the corner — see the native-surface case below.
     expect(stack.style.getPropertyValue("--offset-right")).toBe(

@@ -150,8 +150,15 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
     do: "#{prefix}_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
   defp setup_owner_workspace!(provider, opts \\ []) do
-    kind = Keyword.get(opts, :kind, "standard")
-    org_id = Keyword.get(opts, :org_id)
+    kind = Keyword.get(opts, :kind, "team")
+
+    org_id =
+      if kind == "team" do
+        Keyword.get_lazy(opts, :org_id, fn -> unique("org") end)
+      else
+        Keyword.get(opts, :org_id)
+      end
+
     verification_method = Keyword.get(opts, :verification_method, "device_directory_email")
 
     {:ok, user} = Accounts.create_user(%{"email" => "#{unique("lin")}@example.com"})
@@ -630,8 +637,15 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
 
   describe "Phase 3C: Slack personal_im.send_message end-to-end symmetry" do
     defp setup_slack_owner_workspace!(opts) do
-      kind = Keyword.get(opts, :kind, "standard")
-      org_id = Keyword.get(opts, :org_id)
+      kind = Keyword.get(opts, :kind, "team")
+
+      org_id =
+        if kind == "team" do
+          Keyword.get_lazy(opts, :org_id, fn -> unique("org") end)
+        else
+          Keyword.get(opts, :org_id)
+        end
+
       alias_name = Keyword.get(opts, :alias, "slack")
       scopes = Keyword.get(opts, :scopes, ["channels:read", "chat:write", "users:read"])
       comma_member_opt = Keyword.get(opts, :comma_member, false)
@@ -1544,6 +1558,253 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
                  swarm_ctx,
                  fn -> {:ok, %{"status" => "completed", "content" => "swarm_sent"}} end
                )
+
+      # 4. Multi-owner workspace unattended schedule still returns human_requester_required
+      owner_sched =
+        SalixAgent.Principal.schedule_origin(
+          "sched_swarm",
+          SalixAgent.Principal.encode!({:comma_user, env.user["id"]})
+        )
+
+      assert is_map(owner_sched)
+
+      swarm_sched_ctx =
+        env.ctx
+        |> Map.put(:acting, {:person, owner_sched, nil})
+        |> Map.put(:trusted_origins, [owner_sched])
+
+      assert {:tool_result,
+              {:tool_failure, _body, "human_requester_required", "user_reportable", _, []}} =
+               SalixMCP.SlackSendGuard.call(
+                 scope,
+                 binding,
+                 "slack_send_message",
+                 "mcp.my-slack.slack_send_message",
+                 %{"channel_id" => "C0SWARM", "message" => "Unattended swarm schedule"},
+                 swarm_sched_ctx,
+                 upstream_never
+               )
+    end
+
+    test "sole-owner SlackSendGuard with real adapter verifies owner agent_task records and rejects external/collaboration/task_request tasks and creator-less schedules" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+      scope = %{tenant_id: env.tenant_id, group_id: env.group_id}
+      op_id = "mcp.my-slack.slack_send_message"
+      owner_principal = "comma_user|" <> env.user["id"]
+
+      binding = %{
+        "binding_id" => "mcpb_e2e_sched_mixed",
+        "tenant_id" => env.tenant_id,
+        "group_id" => env.group_id,
+        "mcp_id" => SalixMCP.Builtins.slack_mcp_id(),
+        "alias" => "my-slack"
+      }
+
+      prev_contracts = SystemsRuntime.get_env(:salix_im, :protected_source_ref_contracts)
+
+      on_exit(fn ->
+        if is_nil(prev_contracts),
+          do: SystemsRuntime.delete_env(:salix_im, :protected_source_ref_contracts),
+          else: SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
+      end)
+
+      create_task! = fn attrs ->
+        SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, [])
+
+        {:ok, conv} =
+          SalixIM.ConversationServer.create_group_conversation(
+            env.group_id,
+            Map.merge(%{"kind" => "agent_task", "title" => "Task"}, attrs)
+          )
+
+        if is_nil(prev_contracts),
+          do: SystemsRuntime.delete_env(:salix_im, :protected_source_ref_contracts),
+          else: SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
+
+        conv["conversation_id"]
+      end
+
+      owner_task_id = create_task!.(%{"source_refs" => %{"ifc_requester" => owner_principal}})
+
+      external_task_id =
+        create_task!.(%{"source_refs" => %{"ifc_requester" => "provider_user|cn1|U_EXTERNAL"}})
+
+      collab_task_id =
+        create_task!.(%{
+          "source_refs" => %{"ifc_requester" => owner_principal},
+          "metadata" => %{"collaboration" => %{"host" => true}}
+        })
+
+      task_req_task_id =
+        create_task!.(%{
+          "source_refs" => %{"ifc_requester" => owner_principal},
+          "metadata" => %{"task_request" => %{"id" => "tr_1"}}
+        })
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0SCHED1", "name" => "sched-ops", "is_archived" => false}
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0SCHED1",
+        "ts" => "1734162000.000100"
+      })
+
+      owner_sched = SalixAgent.Principal.schedule_origin("sched_216", owner_principal)
+      assert is_map(owner_sched)
+
+      agent_task_origin = %{
+        "provider" => "internal",
+        "conversation_kind" => "agent_task",
+        "source_actor_type" => "agent",
+        "agent_group_id" => env.group_id,
+        "conversation_id" => owner_task_id,
+        "source_message_id" => "msg_worker_done_216"
+      }
+
+      # 1. Owner-created schedule + verified owner agent_task mixed batch (acting: :none), untrusted target -> confirmation card in home chat
+      sched_mixed_ctx =
+        env.ctx
+        |> Map.put(:acting, :none)
+        |> Map.put(:trusted_origins, [owner_sched, agent_task_origin])
+        |> Map.put(:source_message_ids, ["schedule:sched_216:1734162000", "msg_worker_done_216"])
+
+      {:tool_result, {raw_json, _events}} =
+        SalixMCP.SlackSendGuard.call(
+          scope,
+          binding,
+          "slack_send_message",
+          op_id,
+          %{
+            "channel_id" => "C0SCHED1",
+            "message" => "Daily report from verified owner schedule+task"
+          },
+          sched_mixed_ctx,
+          fn -> flunk("must not bypass confirmation card") end
+        )
+
+      created = Jason.decode!(raw_json)
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      {:ok, stored_req} =
+        SalixAgent.CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
+
+      assert stored_req["surface_ref"] == %{"conversation_id" => env.conv_id}
+
+      # Owner approves card with trust_target: true -> sends and adds C0SCHED1 to allowlist
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{"approved" => true, "trust_target" => true, "content_sha256" => digest}
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "sent"
+      assert resp["personal_im_send"]["message_id"] == "1734162000.000100"
+
+      # 2. Owner home-chat + verified owner agent_task mixed batch, now-allowlisted target -> direct send + immutable audit
+      [owner_origin] = env.ctx.trusted_origins
+
+      seq_234_ctx =
+        env.ctx
+        |> Map.put(:tool_call_id, "tc_" <> unique("seq234"))
+        |> Map.put(:acting, {:person, owner_origin, "msg_1"})
+        |> Map.put(:trusted_origins, [owner_origin, agent_task_origin])
+        |> Map.put(:source_message_ids, ["msg_1", "msg_worker_done_216"])
+
+      {:tool_result, allowlisted_json} =
+        SalixMCP.SlackSendGuard.call(
+          scope,
+          binding,
+          "slack_send_message",
+          op_id,
+          %{"channel_id" => "C0SCHED1", "message" => "Follow-up from seq=234"},
+          seq_234_ctx,
+          fn -> flunk("must not fall back to upstream for allowlisted sole-owner send") end
+        )
+
+      allowlisted_resp = Jason.decode!(allowlisted_json)
+      assert allowlisted_resp["status"] == "sent"
+      assert allowlisted_resp["approval_mode"] == "allowlist"
+      assert allowlisted_resp["message_id"] == "1734162000.000100"
+
+      {:ok, audits} = PersonalIM.list_send_audits(env.user, env.session, env.group_id)
+
+      assert Enum.any?(
+               audits,
+               &(&1["status"] == "sent" and &1["approval_mode"] == "allowlist" and
+                   &1["target_id"] == "C0SCHED1")
+             )
+
+      # 3. Adversarial negative tests against real Postgres tasks (even though C0SCHED1 is now allowlisted!)
+      posts_before = Enum.count(FakeOpenApi.requests(), &(&1.path == "/api/chat.postMessage"))
+
+      upstream_never = fn ->
+        flunk("upstream_call_fn must NEVER be called for blocked sole-owner sends")
+      end
+
+      for {bad_task_id, sid} <- [
+            {external_task_id, "msg_ext_task"},
+            {collab_task_id, "msg_collab_task"},
+            {task_req_task_id, "msg_task_req"}
+          ] do
+        bad_origin = %{
+          "provider" => "internal",
+          "conversation_kind" => "agent_task",
+          "source_actor_type" => "agent",
+          "agent_group_id" => env.group_id,
+          "conversation_id" => bad_task_id,
+          "source_message_id" => sid
+        }
+
+        bad_ctx =
+          env.ctx
+          |> Map.put(:acting, {:source, bad_origin, sid})
+          |> Map.put(:trusted_origins, [bad_origin])
+          |> Map.put(:source_message_ids, [sid])
+
+        assert {:tool_result,
+                {:tool_failure, _body, "direct_owner_required", "user_reportable", _, []}} =
+                 SalixMCP.SlackSendGuard.call(
+                   scope,
+                   binding,
+                   "slack_send_message",
+                   op_id,
+                   %{"channel_id" => "C0SCHED1", "message" => "Blocked task escalation"},
+                   bad_ctx,
+                   upstream_never
+                 )
+      end
+
+      # Creator-less schedule must also be refused even for allowlisted C0SCHED1
+      creatorless_ctx =
+        env.ctx
+        |> Map.put(:acting, :none)
+        |> Map.put(:trusted_origins, [])
+        |> Map.put(:source_message_ids, ["schedule:unattributed"])
+
+      assert {:tool_result,
+              {:tool_failure, _body, "direct_owner_required", "user_reportable", _, []}} =
+               SalixMCP.SlackSendGuard.call(
+                 scope,
+                 binding,
+                 "slack_send_message",
+                 op_id,
+                 %{"channel_id" => "C0SCHED1", "message" => "Blocked creator-less schedule"},
+                 creatorless_ctx,
+                 upstream_never
+               )
+
+      assert Enum.count(FakeOpenApi.requests(), &(&1.path == "/api/chat.postMessage")) ==
+               posts_before
     end
 
     test "SlackSendGuard confirmation card preserves MCP tool_name through approval" do
@@ -1668,6 +1929,751 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
         SalixAgent.CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
 
       assert stored_req["response_payload"]["trusted_target_added"] == false
+    end
+  end
+
+  describe "personal sole-owner Workspace (standard)" do
+    test "direct send across channels, blocks enforced, settings hidden, pending settled" do
+      env = setup_owner_workspace!("feishu", kind: "standard")
+      slack_env = setup_slack_owner_workspace!(kind: "standard", alias: "slack")
+      lark_env = setup_owner_workspace!("lark", kind: "standard")
+
+      # Seed legacy attribution_suffix_enabled: true on personal workspace; must be ignored.
+      {:ok, _} =
+        env.ws
+        |> Ecto.Changeset.change(
+          personal_im_settings: %{
+            "attribution_suffix_enabled" => true,
+            "attribution_locale" => "en",
+            "trusted_targets" => []
+          }
+        )
+        |> Repo.update()
+
+      FakeOpenApi.route("GET", "/open-apis/im/v1/chats/oc_pers_1", %{
+        "code" => 0,
+        "data" => %{
+          "chat_id" => "oc_pers_1",
+          "name" => "Personal Room",
+          "chat_status" => "normal"
+        }
+      })
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0PERS1", "name" => "personal-ops", "is_archived" => false}
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0PERS1",
+        "ts" => "1734169000.000100"
+      })
+
+      # 1. prepare_send returns allowlisted: true, attribution_applied: false, attribution_text: nil
+      assert {:ok, prepared} =
+               CommaWeb.PersonalIMSendAdapter.prepare_send(
+                 env.tenant_id,
+                 env.group_id,
+                 "comma_user|" <> env.user["id"],
+                 %{
+                   "provider" => "feishu",
+                   "target_type" => "chat_id",
+                   "target_id" => "oc_pers_1",
+                   "text" => "No card, no suffix"
+                 }
+               )
+
+      assert prepared["allowlisted"] == true
+      assert prepared["attribution_applied"] == false
+      assert is_nil(prepared["attribution_text"])
+
+      # Helper to create real agent_task records
+      prev_contracts = SystemsRuntime.get_env(:salix_im, :protected_source_ref_contracts)
+
+      on_exit(fn ->
+        if is_nil(prev_contracts),
+          do: SystemsRuntime.delete_env(:salix_im, :protected_source_ref_contracts),
+          else: SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
+      end)
+
+      create_task! = fn group_id, attrs ->
+        SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, [])
+
+        {:ok, conv} =
+          SalixIM.ConversationServer.create_group_conversation(
+            group_id,
+            Map.merge(%{"kind" => "agent_task", "title" => "Task"}, attrs)
+          )
+
+        if is_nil(prev_contracts),
+          do: SystemsRuntime.delete_env(:salix_im, :protected_source_ref_contracts),
+          else: SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
+
+        conv["conversation_id"]
+      end
+
+      # 2. Direct send across Feishu, Lark, and Slack from App, WeChat, TG, schedule, loop, station, and WeChat-spawned Worker
+      for {provider, target_env, target_id} <- [
+            {"feishu", env, "oc_pers_1"},
+            {"lark", lark_env, "oc_pers_1"},
+            {"slack", slack_env, "C0PERS1"}
+          ] do
+        owner_principal = "comma_user|" <> target_env.user["id"]
+        sched_origin = SalixAgent.Principal.schedule_origin("sched_#{provider}", owner_principal)
+        loop_origin = SalixAgent.Principal.loop_origin("loop_#{provider}", owner_principal)
+
+        station_origin =
+          SalixAgent.Principal.station_origin("dev_1", {:comma_user, target_env.user["id"]})
+
+        wx_connect_id = "imc1_wx_#{provider}"
+        tg_connect_id = "imc1_tg_#{provider}"
+
+        {:ok, _} =
+          SalixStore.CasRecord.create(
+            SalixStore.Keys.ctl_im_connect(target_env.group_id, wx_connect_id),
+            %{
+              "tenant_id" => target_env.tenant_id,
+              "group_id" => target_env.group_id,
+              "connect_id" => wx_connect_id,
+              "provider" => "wechat",
+              "managed_by" => "comma_product",
+              "owner_user_id" => target_env.user["id"],
+              "wechat_id" => "wx_owner",
+              "status" => "connected"
+            }
+          )
+
+        {:ok, _} =
+          target_env.ws
+          |> Ecto.Changeset.change(wechat_connect_id: wx_connect_id)
+          |> Repo.update()
+
+        {:ok, _} =
+          SalixStore.CasRecord.create(
+            SalixStore.Keys.ctl_im_connect(target_env.group_id, tg_connect_id),
+            %{
+              "tenant_id" => target_env.tenant_id,
+              "group_id" => target_env.group_id,
+              "connect_id" => tg_connect_id,
+              "provider" => "telegram",
+              "status" => "connected"
+            }
+          )
+
+        Repo.insert!(%Comma.Data.ProviderUserLink{
+          id: unique("pul"),
+          provider: "telegram",
+          connect_id: tg_connect_id,
+          subject_id: "tg_owner",
+          user_id: target_env.user["id"],
+          status: "active"
+        })
+
+        wechat_origin = %{
+          "provider" => "wechat",
+          "source_actor_type" => "provider_user",
+          "source_message_id" => "wx_#{provider}_1",
+          "provider_context" => %{"wechat_id" => "wx_owner"},
+          "principal_ref" => %{"connect_id" => wx_connect_id, "subject_id" => "wx_owner"}
+        }
+
+        tg_origin = %{
+          "provider" => "telegram",
+          "source_actor_type" => "provider_user",
+          "source_message_id" => "tg_#{provider}_1",
+          "provider_context" => %{"chat_type" => "private"},
+          "principal_ref" => %{"connect_id" => tg_connect_id, "subject_id" => "tg_owner"}
+        }
+
+        wechat_task_id =
+          create_task!.(target_env.group_id, %{
+            "source_refs" => %{
+              "ifc_requester" => "provider_user|#{wx_connect_id}|wx_owner",
+              "origin_chat" => %{"provider" => "wechat", "scope_id" => "wx_owner"}
+            }
+          })
+
+        contexts = [
+          {:app, target_env.ctx},
+          {:wechat,
+           %{
+             target_env.ctx
+             | acting: {:person, wechat_origin, "wx_#{provider}_1"},
+               trusted_origins: [wechat_origin]
+           }},
+          {:telegram,
+           %{
+             target_env.ctx
+             | acting: {:person, tg_origin, "tg_#{provider}_1"},
+               trusted_origins: [tg_origin]
+           }},
+          {:schedule,
+           %{
+             target_env.ctx
+             | acting: {:person, sched_origin, nil},
+               trusted_origins: [sched_origin]
+           }},
+          {:loop,
+           %{
+             target_env.ctx
+             | acting: {:person, loop_origin, nil},
+               trusted_origins: [loop_origin]
+           }},
+          {:station,
+           %{
+             target_env.ctx
+             | acting: {:person, station_origin, nil},
+               trusted_origins: [station_origin]
+           }},
+          {:wechat_worker,
+           %{
+             target_env.ctx
+             | role: "worker",
+               acting: {:person, wechat_origin, "wx_#{provider}_1"},
+               trusted_origins: [wechat_origin]
+           }
+           |> Map.put(:task_conversation_id, wechat_task_id)}
+        ]
+
+        for {label, turn_ctx} <- contexts do
+          resp_json =
+            PersonalIMSend.send_message(
+              %{
+                "provider" => provider,
+                "target_type" => "chat_id",
+                "target_id" => target_id,
+                "text" => "Personal direct #{provider} #{label}"
+              },
+              Map.put(turn_ctx, :tool_call_id, "tc_" <> unique("pd_#{provider}_#{label}"))
+            )
+
+          resp = Jason.decode!(resp_json)
+
+          assert resp["status"] == "sent",
+                 "expected direct sent for #{provider}/#{label}, got #{resp_json}"
+
+          assert resp["approval_mode"] == "direct"
+          assert resp["attribution_applied"] == false
+        end
+      end
+
+      # 3. Still-blocked cases on personal workspace
+      owner_principal = "comma_user|" <> env.user["id"]
+      [owner_origin] = env.ctx.trusted_origins
+
+      foreign_origin = %{
+        owner_origin
+        | "principal_ref" => %{"namespace" => "comma_user", "subject_id" => "usr_foreign"}
+      }
+
+      blocked_task_ids = [
+        create_task!.(env.group_id, %{
+          "source_refs" => %{"ifc_requester" => owner_principal},
+          "metadata" => %{"collaboration" => %{"host" => true}}
+        }),
+        create_task!.(env.group_id, %{
+          "source_refs" => %{"ifc_requester" => owner_principal},
+          "metadata" => %{"task_request" => %{"id" => "tr_p1"}}
+        }),
+        create_task!.(env.group_id, %{
+          "source_refs" => %{"ifc_requester" => "comma_user|usr_foreign"}
+        }),
+        create_task!.(env.group_id, %{"source_refs" => %{}}),
+        create_task!.(env.group_id, %{
+          "source_refs" => %{
+            "ifc_requester" => "provider_user|imc1_tg|tg_stranger",
+            "chat_type" => "supergroup"
+          }
+        })
+      ]
+
+      posts_before =
+        Enum.count(FakeOpenApi.requests(), &(&1.path == "/open-apis/im/v1/messages"))
+
+      blocked_ctxs =
+        [
+          %{env.ctx | acting: :unnamed, trusted_origins: [owner_origin]},
+          %{env.ctx | acting: {:person, foreign_origin, nil}, trusted_origins: [foreign_origin]},
+          %{
+            env.ctx
+            | acting: {:person, Map.put(owner_origin, "proactive_handoff", true), nil},
+              trusted_origins: [Map.put(owner_origin, "proactive_handoff", true)]
+          },
+          %{
+            env.ctx
+            | acting:
+                {:person, Map.put(owner_origin, "meeting_preparation", %{"id" => "m1"}), nil},
+              trusted_origins: [Map.put(owner_origin, "meeting_preparation", %{"id" => "m1"})]
+          },
+          %{
+            env.ctx
+            | acting:
+                {:person, Map.put(owner_origin, "triage_investigation", %{"id" => "t1"}), nil},
+              trusted_origins: [Map.put(owner_origin, "triage_investigation", %{"id" => "t1"})]
+          },
+          %{
+            env.ctx
+            | acting: {:person, Map.put(owner_origin, "group_triage", %{"id" => "g1"}), nil},
+              trusted_origins: [Map.put(owner_origin, "group_triage", %{"id" => "g1"})]
+          }
+        ] ++ Enum.map(blocked_task_ids, &Map.put(env.ctx, :task_conversation_id, &1))
+
+      for bad_ctx <- blocked_ctxs do
+        assert {:tool_failure, _, _code, _, _, []} =
+                 PersonalIMSend.send_message(
+                   %{
+                     "provider" => "feishu",
+                     "target_type" => "chat_id",
+                     "target_id" => "oc_pers_1",
+                     "text" => "Should be blocked"
+                   },
+                   Map.put(bad_ctx, :tool_call_id, "tc_" <> unique("blk"))
+                 )
+      end
+
+      assert Enum.count(FakeOpenApi.requests(), &(&1.path == "/open-apis/im/v1/messages")) ==
+               posts_before
+
+      # Privacy group blocks personal direct send
+      {:ok, orig_group} = Salix.Control.Groups.get(env.group_id)
+
+      {:ok, _} =
+        Salix.Control.Store.upsert_record(
+          SalixStore.Keys.ctl_group(env.group_id),
+          Map.put(orig_group, "project_kind", "privacy"),
+          fn rec -> Map.put(rec, "project_kind", "privacy") end
+        )
+
+      refute SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(env.group_id)
+
+      assert {:tool_failure, _, _code, _, _, []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "feishu",
+                   "target_type" => "chat_id",
+                   "target_id" => "oc_pers_1",
+                   "text" => "Blocked in privacy group"
+                 },
+                 Map.put(env.ctx, :tool_call_id, "tc_" <> unique("priv"))
+               )
+
+      {:ok, _} =
+        Salix.Control.Store.upsert_record(
+          SalixStore.Keys.ctl_group(env.group_id),
+          orig_group,
+          fn _ -> orig_group end
+        )
+
+      assert authed_conn(:get, "/settings", env.user, env.session)
+             |> AgentRequestEndpoints.get_personal_im_settings(env.group_id)
+             |> Map.fetch!(:status) == 403
+    end
+
+    test "real inbound origins and task source_refs enforce owner 1:1 DM" do
+      env = setup_owner_workspace!("feishu", kind: "standard")
+
+      FakeOpenApi.route("GET", "/open-apis/im/v1/chats/oc_pers_dm", %{
+        "code" => 0,
+        "data" => %{
+          "chat_id" => "oc_pers_dm",
+          "name" => "Owner DM Room",
+          "chat_status" => "normal"
+        }
+      })
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(
+          SalixStore.Keys.ctl_im_connect(env.group_id, "imc1_wx_in"),
+          %{
+            "tenant_id" => env.tenant_id,
+            "group_id" => env.group_id,
+            "connect_id" => "imc1_wx_in",
+            "provider" => "wechat",
+            "managed_by" => "comma_product",
+            "owner_user_id" => env.user["id"],
+            "wechat_id" => "wx_owner",
+            "status" => "connected"
+          }
+        )
+
+      {:ok, _} =
+        env.ws
+        |> Ecto.Changeset.change(wechat_connect_id: "imc1_wx_in")
+        |> Repo.update()
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(
+          SalixStore.Keys.ctl_im_connect(env.group_id, "imc1_tg_in"),
+          %{
+            "tenant_id" => env.tenant_id,
+            "group_id" => env.group_id,
+            "connect_id" => "imc1_tg_in",
+            "provider" => "telegram",
+            "status" => "connected"
+          }
+        )
+
+      Repo.insert!(%Comma.Data.ProviderUserLink{
+        id: unique("pul"),
+        provider: "telegram",
+        connect_id: "imc1_tg_in",
+        subject_id: "tg_owner",
+        user_id: env.user["id"],
+        status: "active"
+      })
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(
+          SalixStore.Keys.ctl_im_connect(env.group_id, "imc1_sl_in"),
+          %{
+            "tenant_id" => env.tenant_id,
+            "group_id" => env.group_id,
+            "connect_id" => "imc1_sl_in",
+            "provider" => "slack",
+            "owner_user_id" => "U_OWNER",
+            "status" => "connected"
+          }
+        )
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(
+          SalixStore.Keys.ctl_im_connect(env.group_id, "imc1_fs_in"),
+          %{
+            "tenant_id" => env.tenant_id,
+            "group_id" => env.group_id,
+            "connect_id" => "imc1_fs_in",
+            "provider" => "feishu",
+            "owner_only" => true,
+            "owner_open_id" => "ou_owner",
+            "status" => "connected"
+          }
+        )
+
+      {:ok, group} = Salix.Control.Groups.get(env.group_id)
+
+      router_agent = %{
+        "agent_id" => env.ctx.agent_id,
+        "role" => "router",
+        "router_session_id" => env.ctx.session_id
+      }
+
+      inbound_ctx = fn label, metadata ->
+        source_id = "msg_#{label}_" <> unique("s")
+
+        {:ok, payload} =
+          SalixIM.AgentDeliveryPayload.provider_router_delivery(
+            group,
+            router_agent,
+            "hi",
+            metadata,
+            source_message_id: source_id,
+            trusted_source_text: "hi",
+            billing_context: %{}
+          )
+
+        origin = payload["trusted_origin"]
+
+        %{
+          env.ctx
+          | acting: {:person, origin, source_id},
+            trusted_origins: [origin],
+            tool_call_id: "tc_" <> unique("in_#{label}")
+        }
+      end
+
+      allowed_inbound = [
+        {:wechat_dm,
+         %{"provider" => "wechat", "connect_id" => "imc1_wx_in", "wechat_id" => "wx_owner"}},
+        {:tg_dm,
+         %{
+           "provider" => "telegram",
+           "connect_id" => "imc1_tg_in",
+           "chat_type" => "private",
+           "user_id" => "tg_owner"
+         }},
+        {:slack_dm,
+         %{
+           "provider" => "slack",
+           "connect_id" => "imc1_sl_in",
+           "channel_type" => "im",
+           "user_id" => "U_OWNER"
+         }},
+        {:feishu_dm,
+         %{
+           "provider" => "feishu",
+           "connect_id" => "imc1_fs_in",
+           "chat_type" => "p2p",
+           "sender_open_id" => "ou_owner"
+         }}
+      ]
+
+      for {label, metadata} <- allowed_inbound do
+        resp_json =
+          PersonalIMSend.send_message(
+            %{
+              "provider" => "feishu",
+              "target_type" => "chat_id",
+              "target_id" => "oc_pers_dm",
+              "text" => "Allowed #{label}"
+            },
+            inbound_ctx.(label, metadata)
+          )
+
+        resp = Jason.decode!(resp_json)
+        assert resp["status"] == "sent", "expected sent for #{label}, got #{resp_json}"
+        assert resp["approval_mode"] == "direct"
+      end
+
+      posts_before =
+        Enum.count(FakeOpenApi.requests(), &(&1.path == "/open-apis/im/v1/messages"))
+
+      denied_inbound = [
+        {:wx_stranger,
+         %{"provider" => "wechat", "connect_id" => "imc1_wx_in", "wechat_id" => "wx_stranger"}},
+        {:tg_stranger,
+         %{
+           "provider" => "telegram",
+           "connect_id" => "imc1_tg_in",
+           "chat_type" => "private",
+           "user_id" => "tg_stranger"
+         }},
+        {:slack_colleague,
+         %{
+           "provider" => "slack",
+           "connect_id" => "imc1_sl_in",
+           "channel_type" => "im",
+           "user_id" => "U_COLLEAGUE"
+         }},
+        {:feishu_colleague,
+         %{
+           "provider" => "feishu",
+           "connect_id" => "imc1_fs_in",
+           "chat_type" => "p2p",
+           "sender_open_id" => "ou_colleague"
+         }},
+        {:slack_mpim,
+         %{
+           "provider" => "slack",
+           "connect_id" => "imc1_sl_in",
+           "channel_type" => "mpim",
+           "user_id" => "U_OWNER"
+         }},
+        {:tg_no_chat_type,
+         %{"provider" => "telegram", "connect_id" => "imc1_tg_in", "user_id" => "tg_owner"}}
+      ]
+
+      for {label, metadata} <- denied_inbound do
+        assert {:tool_failure, _, _code, _, _, []} =
+                 PersonalIMSend.send_message(
+                   %{
+                     "provider" => "feishu",
+                     "target_type" => "chat_id",
+                     "target_id" => "oc_pers_dm",
+                     "text" => "Denied #{label}"
+                   },
+                   inbound_ctx.(label, metadata)
+                 )
+      end
+
+      prev_contracts = SystemsRuntime.get_env(:salix_im, :protected_source_ref_contracts)
+
+      on_exit(fn ->
+        if is_nil(prev_contracts),
+          do: SystemsRuntime.delete_env(:salix_im, :protected_source_ref_contracts),
+          else: SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
+      end)
+
+      create_task! = fn source_refs ->
+        SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, [])
+
+        {:ok, conv} =
+          SalixIM.ConversationServer.create_group_conversation(env.group_id, %{
+            "kind" => "agent_task",
+            "title" => "Origin task",
+            "source_refs" => source_refs
+          })
+
+        if is_nil(prev_contracts),
+          do: SystemsRuntime.delete_env(:salix_im, :protected_source_ref_contracts),
+          else: SystemsRuntime.put_env(:salix_im, :protected_source_ref_contracts, prev_contracts)
+
+        conv["conversation_id"]
+      end
+
+      tg_dm_task_id =
+        create_task!.(%{
+          "ifc_requester" => "provider_user|imc1_tg_in|tg_owner",
+          "origin_chat" => %{"provider" => "telegram", "chat_type" => "private"}
+        })
+
+      wx_dm_task_id =
+        create_task!.(%{
+          "ifc_requester" => "provider_user|imc1_wx_in|wx_owner",
+          "origin_chat" => %{"provider" => "wechat", "scope_id" => "wx_owner"}
+        })
+
+      for task_id <- [tg_dm_task_id, wx_dm_task_id] do
+        assert CommaWeb.PersonalIMSendAdapter.personal_task_allowed?(
+                 env.tenant_id,
+                 env.group_id,
+                 task_id,
+                 "comma_user|" <> env.user["id"]
+               )
+      end
+
+      denied_tasks = [
+        create_task!.(%{
+          "ifc_requester" => "provider_user|imc1_tg_in|tg_owner",
+          "origin_chat" => %{"provider" => "telegram", "chat_type" => "group"}
+        }),
+        create_task!.(%{
+          "ifc_requester" => "provider_user|imc1_sl_in|U_OWNER",
+          "origin_chat" => %{"provider" => "slack", "channel_type" => "mpim"}
+        }),
+        create_task!.(%{
+          "ifc_requester" => "provider_user|imc1_tg_in|tg_stranger",
+          "origin_chat" => %{"provider" => "telegram", "chat_type" => "private"}
+        }),
+        create_task!.(%{"ifc_requester" => "provider_user|imc1_wx_in|wx_owner"})
+      ]
+
+      for task_id <- denied_tasks do
+        refute CommaWeb.PersonalIMSendAdapter.personal_task_allowed?(
+                 env.tenant_id,
+                 env.group_id,
+                 task_id,
+                 "comma_user|" <> env.user["id"]
+               )
+      end
+
+      assert Enum.count(FakeOpenApi.requests(), &(&1.path == "/open-apis/im/v1/messages")) ==
+               posts_before
+    end
+
+    test "settings hidden and pre-deploy cards settle on personal workspace" do
+      env = setup_owner_workspace!("feishu", kind: "standard")
+
+      FakeOpenApi.route("GET", "/open-apis/im/v1/chats/oc_pers_1", %{
+        "code" => 0,
+        "data" => %{
+          "chat_id" => "oc_pers_1",
+          "name" => "Personal Room",
+          "chat_status" => "normal"
+        }
+      })
+
+      assert {:ok, prepared} =
+               CommaWeb.PersonalIMSendAdapter.prepare_send(
+                 env.tenant_id,
+                 env.group_id,
+                 "comma_user|" <> env.user["id"],
+                 %{
+                   "provider" => "feishu",
+                   "target_type" => "chat_id",
+                   "target_id" => "oc_pers_1",
+                   "text" => "No card, no suffix"
+                 }
+               )
+
+      assert authed_conn(:get, "/settings", env.user, env.session)
+             |> AgentRequestEndpoints.get_personal_im_settings(env.group_id)
+             |> Map.fetch!(:status) == 403
+
+      assert authed_conn(:put, "/settings", env.user, env.session, %{"attribution_locale" => "en"})
+             |> AgentRequestEndpoints.update_personal_im_settings(env.group_id)
+             |> Map.fetch!(:status) == 403
+
+      assert authed_conn(:delete, "/trusted-targets", env.user, env.session, %{
+               "provider" => "feishu",
+               "target_type" => "chat_id",
+               "target_id" => "oc_pers_1"
+             })
+             |> AgentRequestEndpoints.delete_personal_im_trusted_target(env.group_id)
+             |> Map.fetch!(:status) == 403
+
+      assert authed_conn(:get, "/audits", env.user, env.session)
+             |> AgentRequestEndpoints.list_personal_im_audits(env.group_id)
+             |> Map.fetch!(:status) == 403
+
+      # 5. Pre-deploy pending confirmation cards on a personal workspace can still be approved and declined
+      attr_text = PersonalIM.attribution_text("en")
+
+      for outcome_action <- [:approve, :decline] do
+        tool_call_id = "tc_" <> unique("predeploy_#{outcome_action}")
+        predeploy_text = "Pre-deploy card #{outcome_action}"
+
+        predeploy_spec =
+          prepared
+          |> Map.put_new("owner_principal", "comma_user|" <> env.user["id"])
+          |> Map.merge(%{
+            "text" => predeploy_text,
+            "attribution_applied" => true,
+            "attribution_text" => attr_text
+          })
+
+        predeploy_digest =
+          PersonalIM.content_sha256(%{
+            "provider" => predeploy_spec["provider"],
+            "sender_open_id" => predeploy_spec["sender_open_id"],
+            "target_type" => predeploy_spec["target_type"],
+            "target_id" => predeploy_spec["target_id"],
+            "reply_to_message_id" => predeploy_spec["reply_to_message_id"],
+            "reply_in_thread" => predeploy_spec["reply_in_thread"] == true,
+            "text" => predeploy_text,
+            "attribution_applied" => true,
+            "attribution_text" => attr_text
+          })
+
+        send_spec = Map.put(predeploy_spec, "content_sha256", predeploy_digest)
+
+        {:ok, req} =
+          SalixAgent.CapabilityRequests.create_capability_request(%{
+            "tenant_id" => env.tenant_id,
+            "group_id" => env.group_id,
+            "source_agent_id" => env.ctx.agent_id,
+            "source_session_id" => env.ctx.session_id,
+            "tool_call_id" => tool_call_id,
+            "request_type" => "personal_im_send",
+            "surface_kind" => "conversation",
+            "surface_ref" => %{"conversation_id" => env.conv_id},
+            "expires_at" => div(SystemsClock.system_time(:millisecond), 1000) + 600,
+            "request_payload" => %{"personal_im_send" => send_spec}
+          })
+
+        body =
+          case outcome_action do
+            :approve ->
+              %{"approved" => true, "content_sha256" => predeploy_digest}
+
+            :decline ->
+              %{"approved" => false}
+          end
+
+        conn =
+          authed_conn(:post, "/personal-im-send", env.user, env.session, body)
+          |> AgentRequestEndpoints.answer_personal_im_send(
+            env.group_id,
+            env.conv_id,
+            req["request_id"]
+          )
+
+        assert conn.status == 200
+        expected_outcome = if outcome_action == :approve, do: "sent", else: "declined"
+        assert Jason.decode!(conn.resp_body)["outcome"] == expected_outcome
+
+        if outcome_action == :approve do
+          last_post =
+            FakeOpenApi.requests()
+            |> Enum.filter(&(&1.method == "POST" and &1.path == "/open-apis/im/v1/messages"))
+            |> List.last()
+
+          assert last_post
+          sent_content = Jason.decode!(last_post.body["content"])
+          assert sent_content["text"] =~ predeploy_text
+          assert sent_content["text"] =~ attr_text
+        end
+      end
     end
   end
 end

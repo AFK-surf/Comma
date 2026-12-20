@@ -1241,13 +1241,13 @@ fn QuickCua::withdraw(self : QuickCua, r : CuaRequest) -> Unit {
 /// The overlay's stop button or Esc: every request of the listening's workspace running now stops, overlay or not;
 /// another workspace's go on, and a listening with no workspace stops nothing. The overlay's run ends on `done` at once;
 /// what waits is withdrawn and what was taken has its Task cancelled after.
-fn QuickCua::stop_requests(self : QuickCua, keep_listening~ : Bool = false) -> Unit {
+fn QuickCua::stop_requests(self : QuickCua) -> Unit {
   let ws = self.listen_ws
   if ws == "" {
     return
   }
   if self.live_control {
-    if keep_listening { self.lc.cancel((self.ports.now)()) } else { self.lc.stop() }
+    self.lc.stop()
     self.sync_lc()
   }
   self.stops = self.stops + 1
@@ -2362,6 +2362,7 @@ pub fn QuickCua::heard(self : QuickCua, loudness : Double) -> Unit {
 /// What the person does in the overlay.
 pub fn QuickCua::ui(self : QuickCua) -> comma_app_state::QuickCuaUi {
   comma_app_state::QuickCuaUi::{
+    ..comma_app_state::quick_cua_ui_noop(),
     stop: fn() { self.press() },
     escape: fn() { self.escape() },
     open_task: fn(task : String, ws : String) {
@@ -2447,6 +2448,7 @@ fn QuickCua::overlay_now(self : QuickCua) -> comma_app_state::QuickCuaOverlay {
     steps
   }
   comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed,
     phase: self.phase,
     level: self.level,
     words: if self.speech_error != "" { self.speech_error } else { "quick_chat_listening" },

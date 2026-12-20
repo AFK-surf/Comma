@@ -1361,6 +1361,7 @@ defmodule SalixAgent.Tools.ImRouter do
     |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" or value == [] end)
     |> Map.new()
     |> put_reply_origin(ctx)
+    |> Map.merge(SalixAgent.PolicyDecoder.extract_policies(ctx))
   end
 
   # A call that bound the acting person apart (`requester_source_message_ids`)

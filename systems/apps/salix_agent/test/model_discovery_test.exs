@@ -170,4 +170,39 @@ defmodule SalixAgent.ModelDiscoveryTest do
                "api_key" => "key"
              })
   end
+
+  describe "the production egress policy" do
+    # The permissive test destination (systems/config/test.exs) stands aside:
+    # these run against the real policy, under the test resolver (no name
+    # server), so a refused destination is the policy's own refusal.
+    setup do
+      previous = SystemsRuntime.get_env(:salix_agent, :egress_destination)
+
+      on_exit(fn ->
+        SystemsRuntime.put_env(:salix_agent, :egress_destination, previous)
+      end)
+
+      SystemsRuntime.put_env(:salix_agent, :egress_destination, SalixAgent.Egress.Destination)
+      :ok
+    end
+
+    test "refuses a member's endpoint that is not a public destination" do
+      for base <- [
+            # Loopback and this machine's own names.
+            "http://127.0.0.1:11434/v1",
+            "https://localhost/v1",
+            # RFC 1918 and link-local space, and a cloud metadata endpoint.
+            "http://10.1.2.3/v1",
+            "http://192.168.1.10:8080/v1",
+            "http://169.254.169.254/latest/meta-data",
+            # An internal cluster name.
+            "http://gateway.internal/v1"
+        ] do
+        assert {:error, :model_discovery_blocked_destination} =
+                 ModelDiscovery.connection(%{"base_url" => base, "api_key" => "key"})
+
+        refute ModelDiscovery.public_endpoint?(base)
+      end
+    end
+  end
 end

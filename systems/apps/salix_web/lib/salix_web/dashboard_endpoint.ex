@@ -19,7 +19,12 @@ defmodule SalixWeb.DashboardEndpoint do
     store: :cookie,
     key: "_salix_dash_key",
     signing_salt: "salix-dash-cookie",
-    same_site: "Lax"
+    same_site: "Lax",
+    # The admin session rides only a secure connection, never plain http —
+    # and only the dashboard's own paths (/dash), never the same origin's
+    # other routes.
+    secure: true,
+    path: "/dash"
   ]
 
   socket("/dash/live", Phoenix.LiveView.Socket,

@@ -84,8 +84,8 @@ fn im_alert(card : view::View, words : () -> String) -> Unit {
 
 // While the send waits or is being sent: who sends it, to whom (the label the server checked, else the kind of chat
 // and its id with the warning that it is not checked), what it replies to; the message itself (`max-h-56`, scrolling)
-// with its attribution; the digest refused; trusting the target from now on (only one with a checked label); what
-// failed; and its foot: Sending… or the time left, then Decline and Confirm & send (only with the digest matching).
+// with its attribution; trusting the target from now on (only one with a checked label); what
+// failed; and its foot: Sending… or the time left, then Decline and Confirm & send.
 fn personal_im_card(card : view::View, m : comma_app_state::AppModel, a : comma_app_state::AgentAsk, im : comma_app_state::PersonalImAsk, seconds : signals::Signal[Int], local : () -> comma_app_state::AskLocal) -> Unit {
   let ask = fn(act : comma_app_state::AskAct) { m.act(comma_app_state::AppAction::Ask(act)) }
   let pending = a.status == "pending"
@@ -147,9 +147,6 @@ fn personal_im_card(card : view::View, m : comma_app_state::AppModel, a : comma_
       }
     })
   })
-  if !im.digest_matches {
-    im_alert(card, fn() { msg("agent_request_personal_im_digest_mismatch") })
-  }
   if pending && im.target_label_verified {
     // (`px-xl pt-md`: a sm checkbox with its label)
     let _ = card.box(fn(tr : view::View) -> Unit {
@@ -176,7 +173,7 @@ fn personal_im_card(card : view::View, m : comma_app_state::AppModel, a : comma_
     let _ = comma_ui::button_node(f, fn() { msg("agent_request_decline") }, fn() { ask(comma_app_state::AskAct::AskImSend(a, false, false)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
     let _ = comma_ui::button_node(f, fn() { msg(if sending() { "agent_request_personal_im_sending" } else { "agent_request_personal_im_confirm" }) }, fn() {
       ask(comma_app_state::AskAct::AskImSend(a, true, signals::untracked(fn() { trust.get() })))
-    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { busy() || !im.digest_matches })
+    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=busy)
   })
 }
 

@@ -6,7 +6,7 @@
 /// What a personal IM send asks (`AgentPersonalImSendRequest.personalImSend`): feishu | lark; who sends it (name, open
 /// id; "" each not said); where (chat_id | open_id, its id, its label and whether the server checked that label); the
 /// message it replies to ("" none) and whether in its thread; the words and whether the attribution is added (its
-/// words, "" the default); the digest the server gave and whether the one recomputed here matches it; once ended, the
+/// words, "" the default); the digest the server gave; once ended, the
 /// message's id and why it failed ("" each none).
 #derive(Eq)
 pub struct PersonalImAsk {
@@ -23,7 +23,6 @@ pub struct PersonalImAsk {
   attribution_applied : Bool
   attribution_text : String
   content_sha256 : String
-  digest_matches : Bool
   message_id : String
   error : String
 }
@@ -34,9 +33,8 @@ pub fn PersonalImAsk::target_display(self : PersonalImAsk) -> String {
   if self.target_label_verified && self.target_label != "" { self.target_label } else { self.target_id }
 }
 
-// (PersonalImSendRequestCard `approve` / `decline`: only while it waits and nothing is on its way; a send only with its
-// digest matching, its target trusted only when the server checked its label; the digest sent is the server's, now
-// known to be the one recomputed here)
+// (PersonalImSendRequestCard `approve` / `decline`: only while it waits and nothing is on its way; its target
+// trusted only when the server checked its label; echoes the server's digest on approval)
 fn AppModel::decide_personal_im(self : AppModel, a : AgentAsk, approved : Bool, trust : Bool, now : Int64) -> Array[Effect] {
   let none : Array[Effect] = []
   let im = match a.kind {
@@ -44,9 +42,6 @@ fn AppModel::decide_personal_im(self : AppModel, a : AgentAsk, approved : Bool, 
     _ => return none
   }
   if a.end(now) != AskEnd::AskOpen || a.status != "pending" || a.busy {
-    return none
-  }
-  if approved && !im.digest_matches {
     return none
   }
   self.edit_ask(a.id, fn(l : AskLocal) { AskLocal::{ ..l, note: "", last: if approved { "im_send" } else { "decline" } } })

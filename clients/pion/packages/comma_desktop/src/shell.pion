@@ -337,7 +337,7 @@ pub struct Shell {
   pub mut cua : Option[QuickCuaHost]
   pub mut point_ask : Option[PointAskHost]
   mut audio : Option[AudioHost]
-  // Settings › Voice's samples played on this Mac (voice_sample_host.pion; None where none plays them).
+  // Settings › Voice's samples played on this computer (voice_sample_host.pion; None where none plays them).
   mut voice_sample : Option[VoiceSampleHost]
   // Desktop Router voice call audio host (voice_call_host.pion).
   voice_call : VoiceCallHost

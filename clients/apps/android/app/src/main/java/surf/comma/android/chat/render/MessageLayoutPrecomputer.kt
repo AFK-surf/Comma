@@ -356,9 +356,10 @@ class MessageLayoutPrecomputer(
         messages.mapIndexed { index, message ->
             val previousRole = if (index == 0) firstPreviousRole else messages[index - 1].role
             val preceding = prior
-            val precedingTail = if (bubbles && preceding?.tailable == true && (preceding.message.role != message.role || message.cardKind == TimelineBlockKinds.REPLY_ERROR ||
+            val precedingTail = (if (bubbles && preceding?.tailable == true && (preceding.message.role != message.role || message.cardKind == TimelineBlockKinds.REPLY_ERROR ||
                     message.cardPayload == TimelineBlockKinds.LIVE_STATUS_SKELETON || message.replyPreviewText != null))
-                (BubbleTail.DEPTH_DP * density).toInt() else 0
+                (BubbleTail.DEPTH_DP * density).toInt() else 0) +
+                ((preceding?.message?.cardKind?.let(ChatCardRendererRegistry::forKind)?.bottomSlackDp() ?: 0f) * density).toInt()
             val key = buildKey(message, previousRole, viewportWidthPx, fontScale, darkTheme, palette) + ":gap$precedingTail"
             // A row whose tail came or went is still unchanged underneath; the tail is put back below.
             val unchanged = previousById[message.id]?.takeIf { it.cacheKey.removeSuffix(TAIL_KEY) == key }

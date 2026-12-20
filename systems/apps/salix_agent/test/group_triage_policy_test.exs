@@ -230,7 +230,8 @@ defmodule SalixAgent.GroupTriagePolicyTest do
 
     :ok = SalixAgent.SkillProjection.invalidate_cache()
 
-    assert GroupTriagePolicy.skills_visible?(%{})
+    refute GroupTriagePolicy.skills_visible?(%{})
+    assert GroupTriagePolicy.skills_visible?(%{group_triage_policy: :ordinary})
 
     {:ok, internal_config} =
       RoundConfig.build_runtime_session_config(ctx.worker["agent_id"], "worker", %{

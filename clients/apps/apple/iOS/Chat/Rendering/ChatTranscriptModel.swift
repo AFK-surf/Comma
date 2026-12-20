@@ -40,6 +40,8 @@ struct ChatRow: Identifiable, Equatable {
     var activityLabel: String?
     /// Tasks presented under this message: 1–2 as cards, 3+ as a compact list view.
     var taskPresentation: ChatTaskPresentation? = nil
+    /// A Router chat root whose replies are folded: the bar under it that opens its thread.
+    var threadBar: ThreadBarState? = nil
 
     init(id: String, relationshipID: String, content: Content, isUser: Bool, actorRole: ChatActorRole?,
          actorID: String? = nil, participantID: String? = nil, createdBy: String? = nil, threadRoot: String, createdAt: Double? = nil) {
@@ -86,6 +88,16 @@ struct ChatRow: Identifiable, Equatable {
     }
 }
 
+/// What a folded thread's bar shows: its summary once it has replies, and the reply streaming into it.
+struct ThreadBarState: Equatable {
+    let rootID: String
+    var summary: ChatThreadSummary?
+    /// The Router's reply on its way into the thread: its words so far, empty while it has none.
+    var streaming: String?
+
+    var replyCount: Int { summary?.replyCount ?? 0 }
+}
+
 struct ChatReply: Equatable {
     enum Presentation: Equatable { case line, preview }
     /// Row whose avatar or first bubble starts the connector.
@@ -96,6 +108,8 @@ struct ChatReply: Equatable {
     /// A preview's quote: the target's text on one line, at most 180 characters, a Task mention as `@Title` as its
     /// bubble shows it. Nil while the target is not loaded.
     var targetText: String?
+    /// The thread the reply belongs to, which a preview's pill opens in the Router chat.
+    var threadRootID: String? = nil
 }
 
 /// Row ids that outlive one row's content. A reply's thinking bubble, its streamed draft and its committed
@@ -128,19 +142,25 @@ enum ChatTranscriptModel {
     /// The rows of an open conversation, with its reply identity. Build them once per view update.
     @MainActor static func rows(for pane: ConversationPane) -> [ChatRow] {
         rows(timeline: pane.state.timeline, isTask: pane.isTask, activity: pane.replyActivity, identity: pane.replyRows,
-             selfID: pane.store?.session?.user.id)
+             selfID: pane.store?.session?.user.id, foldsThreads: pane.foldsThreads,
+             threads: pane.store?.router.routerThreadsEnabled == true)
     }
 
     /// Port of the desktop `messageRelationships`: one pass groups consecutive rows by sender and thread,
     /// then connects each non-user group to the last group of the same thread.
     /// `selfID` is the account's user id: a Task stores each writer's id, and a message by anyone else is another
     /// person's. The Router's chat calls its one user `current`.
+    /// `foldsThreads`: the Router chat shows thread roots only; a root with replies, or with a reply streaming into
+    /// it, carries its thread bar, and that reply streams there instead of as a row. `threads`: Router chat threads
+    /// are on, so a member's reply another thread cuts off quotes its target in a pill that opens the thread.
     static func rows(timeline: [ChatEntry], isTask: Bool, activity: String? = nil,
-                     identity: ReplyRowIdentity = ReplyRowIdentity(), selfID: String? = nil) -> [ChatRow] {
+                     identity: ReplyRowIdentity = ReplyRowIdentity(), selfID: String? = nil,
+                     foldsThreads: Bool = false, threads: Bool = true) -> [ChatRow] {
         var rows: [ChatRow] = []
         var messages: [String: ChatItem] = [:]
         var lastUser: String?
         var hasDraft = false
+        var threadDrafts: [String: ChatDraft] = [:]
         for entry in timeline {
             switch entry {
             case .message(_, let message):
@@ -166,6 +186,10 @@ enum ChatTranscriptModel {
                 rows.append(ChatRow(id: pending.clientRequestID, relationshipID: pending.clientRequestID, content: .pending(pending),
                                     isUser: true, actorRole: nil, createdBy: lastUser, threadRoot: root))
             case .draft(_, let draft):
+                if foldsThreads, !isTask, let root = draft.threadRootMessageID {
+                    threadDrafts[root] = draft
+                    continue
+                }
                 hasDraft = true
                 let parent = draft.sourceMessageIDs.last
                 let root = parent.flatMap { messages[$0] }.map { $0.threadRootMessageID ?? $0.id } ?? parent ?? draft.draftID
@@ -175,7 +199,16 @@ enum ChatTranscriptModel {
                 continue
             }
         }
-        var related = relate(rows, hidesRouterIdentity: !isTask)
+        if foldsThreads, !isTask {
+            for index in rows.indices {
+                guard let message = rows[index].message else { continue }
+                let draft = threadDrafts[message.id]
+                guard message.threadSummary != nil || draft != nil else { continue }
+                rows[index].threadBar = ThreadBarState(rootID: message.id, summary: message.threadSummary,
+                                                       streaming: draft.map { $0.ended ? "" : $0.text })
+            }
+        }
+        var related = relate(rows, hidesRouterIdentity: !isTask, threadPills: threads)
         let presentations = ChatTaskPresentations.compute(for: related)
         for index in related.indices {
             if let messageID = related[index].message?.id {
@@ -184,7 +217,8 @@ enum ChatTranscriptModel {
         }
         if hasDraft, let last = related.indices.last {
             related[last].activityLabel = String(localized: "Typing…")
-        } else if let activity {
+        } else if let activity, threadDrafts.isEmpty {
+            // Folded, a reply streaming into a thread shows on its root's bar, not as a bubble under the chat.
             // Status feedback is not a message: it joins no reply chain. It shares the draft row's
             // identity so the thinking bubble becomes the streamed reply in place.
             var row = ChatRow(id: identity.live, relationshipID: "activity", content: .draft(nil), isUser: false,
@@ -206,7 +240,7 @@ enum ChatTranscriptModel {
         }
     }
 
-    private static func relate(_ input: [ChatRow], hidesRouterIdentity: Bool = false) -> [ChatRow] {
+    private static func relate(_ input: [ChatRow], hidesRouterIdentity: Bool = false, threadPills: Bool = false) -> [ChatRow] {
         var rows = input
         var groups: [[Int]] = []
         for index in rows.indices {
@@ -261,8 +295,22 @@ enum ChatTranscriptModel {
                 && ((anchor! + 1)..<first).contains { !rows[$0].isUser }
             // Extend a thread from its last group. Another thread's connector or an obstructing left bubble forces a preview.
             let lined = anchor.map { $0 >= occupied && !obstructedByLeftBubble } ?? false
-            // A member's reply has no preview slot: it connects only when the line is clear.
-            if rows[first].isUser && !lined { continue }
+            // A member's reply connects only when the line is clear. In a Task it has no preview slot; in the Router
+            // chat it quotes the message it answers in a compact pill, which opens the thread, rather than losing
+            // where it belongs.
+            if rows[first].isUser && !lined {
+                if hidesRouterIdentity, threadPills {
+                    let target = position[root].map { rows[$0] }
+                    rows[first].reply = ChatReply(sourceAnchorID: rows[last].id, targetID: target?.id ?? root, presentation: .preview,
+                                                  targetText: target.map { quote(ModelMention.project($0.text).text) }
+                                                      ?? rows[first].message?.replyPreview.flatMap { preview in
+                                                          preview.messageID == root
+                                                              ? quote(preview.text.isEmpty ? (preview.attachmentName ?? "") : preview.text) : nil
+                                                      },
+                                                  threadRootID: root)
+                }
+                continue
+            }
             if rows[first].isUser, let anchor { memberReplies[last] = (first, anchor, occupiedThrough) }
             occupiedThrough = last
             if lined, let anchor {
@@ -278,7 +326,7 @@ enum ChatTranscriptModel {
                 }
                 rows[first].reply = ChatReply(sourceAnchorID: rows[last].id, targetID: target?.id ?? root, presentation: .preview,
                                               // A model mention quotes as the name its bubble reads.
-                                              targetText: targetText)
+                                              targetText: targetText, threadRootID: threadPills ? root : nil)
             }
         }
         return rows

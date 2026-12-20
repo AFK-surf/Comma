@@ -1,6 +1,7 @@
 import type {
   ChatConversationFile,
   ChatTaskRunChoice,
+  ChatThreadScope,
   ManualTaskStatus,
 } from "@comma/chat-contract";
 import type {
@@ -52,6 +53,8 @@ export interface ChatChannel {
    * with them (`chatView.attachScreen`). Fails when the chat cannot load.
    */
   attachScreen?(screen: ChatScreenShare): Promise<unknown>;
+  /** Folds a Router chat's thread replies behind their roots (`main`) or shows them inline (`all`). */
+  setScope?(scope: ChatThreadScope | undefined): void;
   /** Message attachments for the draft, by reference: the server stores each one's blob as a composer file. */
   attachConversationFiles?(files: ChatConversationFile[]): unknown;
   /** Whether this host re-encodes HEIC/HEIF into JPEG before upload. */

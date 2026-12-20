@@ -418,6 +418,8 @@ export function createChatApi(
       if (query.after !== undefined) params.set("after", String(query.after));
       if (query.view !== undefined) params.set("view", query.view);
       if (query.scope !== undefined) params.set("scope", query.scope);
+      if (query.openQuestionIds?.length)
+        params.set("open_question_ids", query.openQuestionIds.join(","));
       return json(
         "GET",
         () => `${conversationPath(task)}/messages?${params}`,
@@ -435,6 +437,9 @@ export function createChatApi(
             : {}),
           ...(page.applied_scope !== undefined
             ? { appliedScope: page.applied_scope }
+            : {}),
+          ...(page.question_answers !== undefined
+            ? { questionAnswers: page.question_answers }
             : {}),
         }))
       );
@@ -677,6 +682,8 @@ export function createChatApi(
       if (opts.afterSeq !== undefined) query.set("after_seq", String(opts.afterSeq));
       if (opts.waitMs !== undefined) query.set("wait", String(opts.waitMs));
       if (opts.scope !== undefined) query.set("scope", opts.scope);
+      if (opts.openQuestionIds?.length)
+        query.set("open_question_ids", opts.openQuestionIds.join(","));
       return stream(
         () => `${conversationPath(task)}/events?${query}`,
         (value, name) => opts.onEvent(parseConversationEvent(value), name),

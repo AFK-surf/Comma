@@ -81,7 +81,7 @@
       "execution": {
         "transactional": false,
         "idempotent": true,
-        "timeoutSeconds": 2100
+        "timeoutSeconds": 1800
       },
       "safety": {
         "destructive": true,
@@ -4172,7 +4172,7 @@
       "execution": {
         "transactional": false,
         "idempotent": true,
-        "timeoutSeconds": 2100
+        "timeoutSeconds": 1800
       },
       "safety": {
         "destructive": false,
@@ -4242,7 +4242,7 @@
       "execution": {
         "transactional": false,
         "idempotent": true,
-        "timeoutSeconds": 2100
+        "timeoutSeconds": 1800
       },
       "safety": {
         "destructive": false,
@@ -4662,7 +4662,7 @@
       "execution": {
         "transactional": false,
         "idempotent": true,
-        "timeoutSeconds": 2100
+        "timeoutSeconds": 1800
       },
       "safety": {
         "destructive": true,
@@ -8953,6 +8953,79 @@
         "postgres.column/salix_conversation_threads.latest_task_conversation_id=present"
       ],
       "repair": "rerun_step"
+    },
+    {
+      "id": "billing-20261220000001",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261220000001,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261220000001_seed_jev_1_16_prices.exs",
+      "checksum": "sha256:bc88b5ee5f8f84b6c68e0dae8e309dfb9b6678e79a998e14d1b76921cdc75d75",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.migration-ledger/20261220000001=jev-1.16-prices-seeded"
+      ]
+    },
+    {
+      "id": "comma-20261220010000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261220010000,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261220010000_add_thread_root_to_router_notification_messages.exs",
+      "checksum": "sha256:ed508be1c8f0a909e48694a5bac4506fab525b13ff3f2e8eb52ee149c86bc64e",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 600
+      },
+      "postconditions": [
+        "postgres.column/comma_router_notification_messages.thread_root_message_id=present-nullable",
+        "postgres.index/comma_router_notification_messages_thread_root_seq_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "salix-20261220150000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261220150000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261220150000_add_question_state_projections.exs",
+      "checksum": "sha256:975773c74abdccf440a14307089e9dde548ff720d2d8f3c312b583cea8d95e28",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.table/salix_conversation_question_deciders=present",
+        "postgres.table/salix_conversation_thread_backfill=present",
+        "postgres.column/salix_conversation_threads.pending_question_state=present",
+        "postgres.column/salix_conversations.question_state_indexed_seq=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261220150100",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261220150100,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261220150100_index_conversation_question_state_backfill.exs",
+      "checksum": "sha256:a45ad81a87c5c0bba47b3240d9857fa47b5a18d1db766f85f8f140e2c5496749",
+      "execution": {
+        "transactional": false,
+        "idempotent": true,
+        "timeoutSeconds": 1800
+      },
+      "postconditions": [
+        "postgres.index/salix_conversations_qstate_backfill_idx=valid"
+      ],
+      "repair": "concurrent_index_retry"
     }
   ],
   "orderingConstraints": [
@@ -9123,6 +9196,14 @@
     {
       "before": "salix-20261218070000",
       "after": "salix-20261219010000"
+    },
+    {
+      "before": "salix-20261218070000",
+      "after": "salix-20261220150000"
+    },
+    {
+      "before": "salix-20261220150000",
+      "after": "salix-20261220150100"
     }
   ]
 }

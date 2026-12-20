@@ -1358,10 +1358,27 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       [first_choice, second_choice, _dismiss] = question["choices"]
       assert first_choice["label"] == "发这版回复到 #release-ops"
-      assert first_choice["recommended"] == true
+      # Outbound Slack send must never be pre-selected as `recommended`.
+      refute first_choice["recommended"] == true
       assert first_choice["description"] == "「#{exact_180}」"
       assert second_choice["label"] == "云端 Sandbox 处理 PR #418"
       refute second_choice["recommended"] == true
+
+      # Signals skip post-decision 3-part briefing rewrite so they stay crisp.
+      refute ProactiveBriefing.eligible?(
+               Map.put(slack_item, "decision", "signal"),
+               "PR #871 merged a fix for #farview."
+             )
+
+      assert ProactiveBriefing.eligible?(
+               Map.put(slack_item, "decision", "interrupt"),
+               "Please confirm."
+             )
+
+      assert ProactiveBriefing.eligible?(
+               Map.put(slack_item, "decision", "ask"),
+               "Is this yours?"
+             )
 
       # Same priority for Gmail drafts ahead of secondary coding actions.
       gmail_item = %{
@@ -1472,6 +1489,96 @@ defmodule CommaWeb.ProactiveBriefingTest do
         bad_item = Map.put(base_gmail, "facts", %{"from" => bad_from})
         assert nil == ProactiveBriefing.ground_reply_draft(bad_item, %{"body" => "Approved."})
       end
+    end
+
+    test "blocks automated no-reply, alerting, notification, and Google Group via senders from Gmail reply eligibility and grounding" do
+      base_gmail = %{
+        "sourceId" => "src_gmail",
+        "toolkit" => "gmail",
+        "decision" => "interrupt",
+        "role" => "act",
+        "url" => "https://mail.google.com/mail/u/0/?authuser=peng@acme.com#inbox/msg_auto",
+        "title" => "Account alert"
+      }
+
+      for automated_sender <- [
+            "Google Play <googleplay-noreply@google.com>",
+            "Steam Support <noreply@steampowered.com>",
+            "no-reply-gBZVIgbrIj3jhJSPbLcQfQ@mail.anthropic.com",
+            "no_reply@example.com",
+            "do_not_reply@example.com",
+            "Cloud Monitoring <alerting@example.com>",
+            "GitHub <notifications@github.com>",
+            "PagerDuty <alerts@pagerduty.example>",
+            "\"'Google Cloud Alerting' via Developer\" <developer@cue.surf>",
+            "\"'Alice' via Developer\" <developer@cue.surf>"
+          ] do
+        item = Map.put(base_gmail, "facts", %{"sender" => automated_sender})
+        refute ProactiveBriefing.reply_eligible?(item)
+        assert nil == ProactiveBriefing.ground_reply_draft(item, %{"body" => "Acknowledged."})
+      end
+
+      for {human_sender, expected_email} <- [
+            {"Alice <alice@example.com>", "alice@example.com"},
+            {"Alice <alice+alerts@example.com>", "alice+alerts@example.com"},
+            {"Alberton <alberton@example.com>", "alberton@example.com"}
+          ] do
+        human_item = Map.put(base_gmail, "facts", %{"sender" => human_sender})
+        assert ProactiveBriefing.reply_eligible?(human_item)
+
+        assert %{"kind" => "draft_gmail", "to" => ^expected_email} =
+                 ProactiveBriefing.ground_reply_draft(human_item, %{"body" => "Sounds good."})
+      end
+    end
+
+    test "allows grounded Slack reply drafts for agent/bot decision threads and attaches a non-recommended card button" do
+      bot_item = %{
+        "sourceId" => "src_slack",
+        "toolkit" => "slack",
+        "decision" => "interrupt",
+        "role" => "act",
+        "url" => "https://acme.slack.com/archives/C0DEPLOY01/p1795000010000100",
+        "title" => "Staging cutover approval",
+        "facts" => %{"channelName" => "comma-deploy", "sender" => "gemini-monoid"}
+      }
+
+      assert ProactiveBriefing.reply_eligible?(bot_item)
+
+      draft =
+        ProactiveBriefing.ground_reply_draft(bot_item, %{
+          "body" => "Approved — go ahead with the staging cutover."
+        })
+
+      assert %{
+               "kind" => "reply_slack",
+               "channel_id" => "C0DEPLOY01",
+               "thread_ts" => "1795000010.000100",
+               "body" => "Approved — go ahead with the staging cutover."
+             } = draft
+
+      direct =
+        CommaWeb.ProactiveDirectHome.build(%{
+          home: "cnv_home_bot",
+          item: bot_item,
+          message: "gemini-monoid is waiting for your approval on the staging cutover.",
+          evidence: %{
+            "linked" => [],
+            "execution" => %{"actionable" => true, "suggested_actions" => [draft]}
+          },
+          profile: %{id: "prof_bot"},
+          read_recipe: %{},
+          channel: "#comma-deploy",
+          continues: nil,
+          snapshot_tail_seq: 1,
+          locale: "en"
+        })
+
+      q = Enum.find(direct["content"], &(&1["type"] == "question"))
+      assert is_map(q)
+      reply_choice = Enum.find(q["choices"], &(&1["id"] == "action_1"))
+      assert is_map(reply_choice)
+      assert reply_choice["description"] =~ "Approved — go ahead with the staging cutover."
+      refute reply_choice["recommended"] == true
     end
   end
 end

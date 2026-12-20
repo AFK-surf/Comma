@@ -910,13 +910,11 @@ defmodule SalixIM.LarkProviderTest do
       @group => %{"chat_id" => @group, "external" => false}
     })
 
-    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
-
     ExUnit.Callbacks.on_exit(fn ->
       restore(:salix_im, :group_triage_scope, previous)
 
       for sql <- [
-            "DELETE FROM triage_channel_context_entries WHERE project_id = 'lark-mention-project'",
+            "DELETE FROM triage_context_entries WHERE project_id = 'lark-mention-project'",
             "DELETE FROM lark_suite_triage_chats WHERE tenant_id = $1",
             "DELETE FROM lark_suite_triage_sources WHERE tenant_id = $1"
           ],
@@ -942,7 +940,7 @@ defmodule SalixIM.LarkProviderTest do
         now: ~U[2026-02-02 00:00:00Z]
       )
 
-    {:ok, chat} =
+    {:ok, _chat} =
       SalixStore.GroupTriage.add_or_enable_chat(
         Map.merge(scope, %{
           chat_id: @group,
@@ -975,15 +973,7 @@ defmodule SalixIM.LarkProviderTest do
               }
             ]
           }
-        ],
-        channel: %{
-          tenant_id: ctx.tenant,
-          provider: "lark",
-          connect_id: connect_id,
-          chat_id: @group,
-          channel_key: "lark:" <> @group,
-          authority_generation: chat.authority_generation
-        }
+        ]
       )
 
     :ok
@@ -999,7 +989,8 @@ defmodule SalixIM.LarkProviderTest do
   end
 
   describe "webhook" do
-    test "a direct mention in a watched group chat carries the chat's own knowledge", ctx do
+    test "a direct mention in a watched group chat carries the project's unified knowledge",
+         ctx do
       watch_group_chat!(ctx)
 
       post = fn id, nodes ->

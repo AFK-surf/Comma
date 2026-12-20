@@ -111,6 +111,28 @@ defmodule Comma.TelegramLinks do
 
   def take_oidc_attempt(_state), do: {:error, :invalid_telegram_oidc_attempt}
 
+  @doc """
+  The unexpired attempt for `state`, without consuming it: for the public
+  callback to check who started it before completing anything.
+  """
+  def peek_oidc_attempt(state) when is_binary(state) do
+    now = SystemsClock.utc_now()
+
+    Repo.one(
+      from(row in TelegramOIDCAttempt,
+        where:
+          row.state_hash == ^state_hash(state) and row.expires_at > ^now and
+            is_nil(row.consumed_at)
+      )
+    )
+    |> case do
+      %TelegramOIDCAttempt{} = attempt -> {:ok, attempt}
+      nil -> {:error, :invalid_telegram_oidc_attempt}
+    end
+  end
+
+  def peek_oidc_attempt(_state), do: {:error, :invalid_telegram_oidc_attempt}
+
   def take_claim(code) when is_binary(code) do
     now = SystemsClock.utc_now()
     normalized_code = normalize_code(code)

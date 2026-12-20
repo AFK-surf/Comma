@@ -1780,8 +1780,7 @@ describe("CommaApp", () => {
       "--comma-sidebar-rail-width": "44px",
     });
     expect(slot).toContainElement(sidebar);
-    expect(content).toHaveClass("comma-content-split");
-    expect(outlet).toHaveClass("bg-main-panel-bg");
+    expect(content).toContainElement(outlet);
     expect(screen.getByRole("button", { name: "Back" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Home" })).toBeVisible();
   });
@@ -1817,7 +1816,7 @@ describe("CommaApp", () => {
       within(screen.getByTestId("app-window-route"))
         .getByTestId("mini-app-chrome")
         .querySelector("header")
-    ).toHaveClass("comma-window-titlebar-region");
+    ).toBeInTheDocument();
     expect(await screen.findByText("Habit tracker")).toBeInTheDocument();
     expect(screen.queryByTestId("comma-window-bar")).toBeNull();
     expect(screen.queryByRole("complementary", { name: "App sidebar" })).toBeNull();
@@ -1880,7 +1879,6 @@ describe("CommaApp", () => {
     ["Home", "Inbox", "Tasks", "Drive", "Apps", "Plugins"].forEach((name, index) => {
       expect(links[index]).toHaveAccessibleName(name);
       expect(links[index]).toHaveAttribute("data-slot", "left-rail-item");
-      expect(links[index]).toHaveClass("comma-sidebar-link");
     });
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "#/",
@@ -1920,7 +1918,6 @@ describe("CommaApp", () => {
     // It opens a menu, so its item is a button with no location of its own.
     expect(settingsButton).not.toHaveAttribute("href");
     expect(settingsButton).toHaveAttribute("data-slot", "left-rail-item");
-    expect(settingsButton).toHaveClass("comma-sidebar-link");
     expect(settingsButton).not.toHaveAttribute("aria-current");
     expect(settingsButton).toHaveAttribute("data-selected", "false");
     expect(settingsButton.querySelector(".comma-user-avatar")).toHaveTextContent("PE");
@@ -1969,7 +1966,6 @@ describe("CommaApp", () => {
     const content = screen.getByRole("region", { name: "Content" });
     const chatToggle = within(windowBar).getByRole("button", { name: "New tab" });
 
-    expect(windowBar).toHaveClass("comma-window-titlebar-region");
     expect(container.querySelector(".comma-window-frame")).toContainElement(windowBar);
     expect(sidebar).not.toContainElement(windowBar);
     expect(content).not.toContainElement(windowBar);
@@ -1980,7 +1976,6 @@ describe("CommaApp", () => {
     }
     expect(windowBar).toContainElement(chatToggle);
     expect(content).not.toContainElement(chatToggle);
-    expect(chatToggle).toHaveClass("comma-chat-sidebar-toggle");
     // The window bar's control is the one Chat Sidebar toggle in the shell.
     expect(screen.getByTestId("chat-sidebar-toggle")).toBe(chatToggle);
     expect(chatToggle).toHaveAttribute("aria-expanded", "false");

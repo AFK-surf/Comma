@@ -352,13 +352,32 @@ defmodule SalixAgent.SkillCatalog do
   end
 
   defp catalog_context(agent_id) do
-    with {:ok, ctx} <- AgentRuntimeConfig.complete_context(%{agent_id: agent_id}),
+    with {:ok, runtime_config} <- AgentRuntimeConfig.resolve(agent_id),
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- runtime_config[:tenant_id],
+         group_id when is_binary(group_id) and group_id != "" <- runtime_config[:group_id],
          {:ok, projection} <-
            PluginStore.runtime_projection(%{
-             "tenant_id" => ctx.tenant_id,
-             "group_id" => ctx.group_id
+             "tenant_id" => tenant_id,
+             "group_id" => group_id
            }) do
-      {:ok, Map.put(ctx, :plugin_projection, projection)}
+      {policies, _scope} =
+        SalixAgent.PolicyDecoder.resolve_agent_policies(%{
+          agent_id: agent_id,
+          tenant_id: tenant_id,
+          group_id: group_id,
+          purpose: runtime_config[:purpose]
+        })
+
+      {:ok,
+       Map.merge(policies, %{
+         agent_id: agent_id,
+         tenant_id: tenant_id,
+         group_id: group_id,
+         plugin_projection: projection
+       })}
+    else
+      {:error, _} = err -> err
+      _ -> {:error, :missing_agent_runtime_context}
     end
   end
 

@@ -70,7 +70,15 @@ fn over_ground(top : Int64, bottom : Int64) -> Int64 {
 /// rounded-full bg-brand-solid` in its track); the second line (`gap-xxs` under it, `flex items-center gap-lg`) is
 /// `subtitle` (`truncate font-normal text-tertiary`) and `time` at its end (`shrink-0 font-normal text-quaternary
 /// tabular-nums`), seen as `time_shown` says. `badge_by`: a badge read as it changes, in place of `badge`. The title is a
-/// TitleSwap (`title_swap_node`) of `title_identity` (InboxItem's `titleIdentity`). The node.
+/// TitleSwap (`title_swap_node`) of `title_identity` (InboxItem's `titleIdentity`).
+/// Around the title (inboxRowContext.ts): `eyebrow`, a small line over it (`text-xs leading-4 text-tertiary`, its words
+/// `text-secondary`), the time at its end, the title then the message itself (full ink, `quiet` a muted thread's
+/// secondary) and the row three lines (`py-[10px] items-start`, the avatar `mt-[2px]`); `footer`, a small line saying
+/// where the row is (its 12 glyph and words, `text-xs leading-4 text-tertiary`): under the title (`mt-[2px]`) in a row
+/// of three, else the second line itself beside the time where `subtitle_shown` is false; `footer_room` the room it
+/// keeps at its end for the row's actions (`pr-[24px]` while they show). `title_ink`: the title's ink in place of its
+/// tone (what waits for the reader, `text-warning-primary`); `time_lead`: what goes before the time (a muted thread's
+/// bell). The node.
 pub fn inbox_item_node(
   parent : view::View,
   avatar : (view::View) -> Unit,
@@ -84,14 +92,65 @@ pub fn inbox_item_node(
   badge_by? : () -> Option[InboxBadge],
   time_shown~ : () -> Double = fn() { 1.0 },
   title_identity~ : () -> String = fn() { "" },
+  eyebrow? : () -> String,
+  footer? : (comma_icons::Icon, () -> String),
+  subtitle_shown~ : Bool = true,
+  footer_room~ : () -> Double = fn() { 0.0 },
+  quiet~ : () -> Bool = fn() { false },
+  title_ink? : () -> Int64,
+  time_lead? : (view::View) -> Unit,
 ) -> view::View {
   let role = with_tracking(with_line(comma_tokens::type_small, tw(5.0)), -0.14 / comma_tokens::type_small.size)
+  // (`text-xs leading-4`)
+  let small = with_line(comma_tokens::type_scale_text_xs, tw(4.0))
+  let layered = eyebrow is Some(_)
+  // (two lines: the footer takes the subtitle's place when there is none)
+  let footer_second = !layered && !subtitle_shown && footer is Some(_)
+  // (`py-[10px]` for a row of three)
+  let pad_y = if layered { 10.0 } else { comma_tokens::space_md }
+  let time_node = fn(at : view::View) {
+    let _ = at.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(0.0))
+      match time_lead {
+        Some(lead) => {
+          // (`flex items-center gap-sm`: the bell beside the time leaves the line its height)
+          let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).alpha(view::Live::By(time_shown))
+          lead(w)
+          let _ = w.box(fn(t : view::View) -> Unit {
+            let _ = t.words(view::Live::By(time), look=words_in(role)).ink(view::Live::By(fn() { colors().text_quaternary }))
+          })
+        }
+        None => {
+          let _ = w.words(view::Live::By(time), look=words_in(role))
+          .ink(view::Live::By(fn() { colors().text_quaternary }))
+          .alpha(view::Live::By(time_shown))
+        }
+      }
+    })
+  }
+  let footer_node = fn(at : view::View, f : (comma_icons::Icon, () -> String)) {
+    let _ = at.box(fn(ft : view::View) -> Unit {
+      // (`flex min-w-0 items-center gap-xs text-xs leading-4 text-tertiary`; `mt-[2px]` under a third line, `flex-1`
+      // as the second)
+      let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+      .padding(view::Live::By(fn() { (0.0, if layered { 2.0 } else { 0.0 }, footer_room(), 0.0) }))
+      if footer_second {
+        let _ = ft.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+      }
+      let _ = icon_node(ft, f.0, tw(3.0), fn() { colors().text_tertiary })
+      let _ = ft.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        .words(view::Live::By(f.1), look=words_in(small, max_lines=1))
+        .ink(view::Live::By(fn() { colors().text_tertiary }))
+      })
+    })
+  }
   parent.box(fn(row : view::View) -> Unit {
     let _ = row
     .row(view::Live::Is(true))
-    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lines_up(view::Live::Is(Some(if layered { view::Along::Start } else { view::Along::Middle })))
     .gap(view::Live::Is(comma_tokens::space_lg))
-    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+    .padding(view::Live::Is((comma_tokens::space_lg, pad_y, comma_tokens::space_lg, pad_y)))
     .radius(view::Live::Is(comma_tokens::radius_xl))
     .clips(view::Live::Is(true))
     .min_width(view::Live::Is(Some(0.0)))
@@ -104,6 +163,10 @@ pub fn inbox_item_node(
       .shrink(view::Live::Is(0.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
+      if layered {
+        // (`mt-[2px]`: level with the eyebrow's line)
+        let _ = slot.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+      }
       avatar(slot)
       match badge {
         Some(b) => {
@@ -160,6 +223,21 @@ pub fn inbox_item_node(
     // (`flex min-w-0 flex-1 flex-col gap-xxs`)
     let _ = row.box(fn(lines : view::View) -> Unit {
       let _ = lines.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      match eyebrow {
+        Some(eb) => {
+          // (`flex min-w-0 items-center gap-lg text-xs leading-4 text-tertiary`: its words, the time at its end)
+          let _ = lines.box(fn(e : view::View) -> Unit {
+            let _ = e.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0)))
+            let _ = e.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              .words(view::Live::By(eb), look=words_in(small, max_lines=1))
+              .ink(view::Live::By(fn() { colors().text_secondary }))
+            })
+            time_node(e)
+          })
+        }
+        None => ()
+      }
       let _ = lines.box(fn(top : view::View) -> Unit {
         // (`flex min-w-0 flex-1 items-center overflow-clip` round the dot and the title)
         let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
@@ -171,23 +249,41 @@ pub fn inbox_item_node(
           })
         })
         // (the title as a TitleSwap (`identity={titleIdentity}`): renamed for the same row, the new title swaps in)
-        let w = title_swap_node(top, title, fn() { words_in(role, weight=if unread() { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1) }, fn() { if unread() { colors().text_primary } else { colors().text_secondary } }, identity=title_identity)
+        // (under an eyebrow the title is the message: full ink, read or not, a muted thread's quieter)
+        let ink = match title_ink {
+          Some(f) => f
+          None =>
+            if layered {
+              fn() { if quiet() { colors().text_secondary } else { colors().text_primary } }
+            } else {
+              fn() { if unread() { colors().text_primary } else { colors().text_secondary } }
+            }
+        }
+        let w = title_swap_node(top, title, fn() { words_in(role, weight=if unread() { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, max_lines=1) }, ink, identity=title_identity)
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
       })
-      let _ = lines.box(fn(bottom : view::View) -> Unit {
-        let _ = bottom.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0)))
-        let _ = bottom.box(fn(w : view::View) -> Unit {
-          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-          .words(view::Live::By(subtitle), look=words_in(role, max_lines=1))
-          .ink(view::Live::By(fn() { colors().text_tertiary }))
+      if !(layered && !subtitle_shown) {
+        let _ = lines.box(fn(bottom : view::View) -> Unit {
+          let _ = bottom.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_width(view::Live::Is(Some(0.0)))
+          match footer {
+            Some(f) if footer_second => footer_node(bottom, f)
+            _ => {
+              let _ = bottom.box(fn(w : view::View) -> Unit {
+                let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                .words(view::Live::By(subtitle), look=words_in(role, max_lines=1))
+                .ink(view::Live::By(fn() { colors().text_tertiary }))
+              })
+            }
+          }
+          if !layered {
+            time_node(bottom)
+          }
         })
-        let _ = bottom.box(fn(w : view::View) -> Unit {
-          let _ = w.shrink(view::Live::Is(0.0))
-          .words(view::Live::By(time), look=words_in(role))
-          .ink(view::Live::By(fn() { colors().text_quaternary }))
-          .alpha(view::Live::By(time_shown))
-        })
-      })
+      }
+      match footer {
+        Some(f) if !footer_second => footer_node(lines, f)
+        _ => ()
+      }
     })
   })
 }

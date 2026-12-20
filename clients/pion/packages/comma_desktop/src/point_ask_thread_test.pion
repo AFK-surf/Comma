@@ -1,0 +1,80 @@
+// Point-to-Ask's answers in a folded Router thread (0839504e96 `point-to-ask.ts` `subscribeThread`, `project`).
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "json"
+import "ui"
+
+fn pat_msg(id : String, actor : String, text : String, root~ : String = "", sources~ : String = "") -> comma_protocol::SalixMessage {
+  let r = if root == "" { "" } else { ",\"thread_root_message_id\":\"" + root + "\"" }
+  let s = if sources == "" { "" } else { ",\"metadata\":{\"source_message_ids\":[\"" + sources + "\"]}" }
+  let raw = "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}]" + r + s + "}"
+  match json::parse(raw) {
+    Ok(v) => match comma_protocol::decode_message(v, "$") { Ok(m) => m; Err(e) => panic(e.to_string()) }
+    Err(_) => panic("bad json")
+  }
+}
+
+test "point to ask: the thread followed is the first question's, or for a follow-up its parent's thread, never guessed" {
+  debug_assert(point_thread_root("q-1", false, Some("r-9")) == "q-1", "the first question confirmed roots it")
+  debug_assert(point_thread_root("q-2", true, Some("q-1")) == "q-1", "a follow-up: the thread its parent is in")
+  debug_assert(point_thread_root("q-2", true, None) == "", "its parent's thread not known: none followed")
+}
+
+test "point to ask: an answer folded into the question's thread is found there, Home's rows kept, nothing twice" {
+  let q = pat_msg("q-1", "user", "What is this chart?")
+  let home : Array[comma_core::ChatRow] = [comma_core::ChatRow::Message(q)]
+  let answer = pat_msg("a-1", "agent", "Q4 revenue by region.", root="q-1", sources="q-1")
+  let empty = comma_core::RouterThreadMessagesView::{ status: "loading", root: None, summary: None, messages: [], pending: [], assistant_draft: None, has_older: false, loading_older: false, draft: "", error: None }
+  debug_assert(point_answer_rows(home, empty).length() == 1, "nothing followed yet: Home's rows")
+  let rows = point_answer_rows(home, comma_core::RouterThreadMessagesView::{ ..empty, status: "ready", messages: [q, answer] })
+  debug_assert(rows.length() == 2, "the question once, its answer after: \{rows.length()}")
+  let turn = comma_core::PointTurn::new(home)
+  turn.current_turn_msg_id = "q-1"
+  match turn.answer(rows, ["q-1"]) {
+    comma_core::PointAnswer::Answer(id, words) => debug_assert(id == "a-1" && words == "Q4 revenue by region.", "answered from the thread")
+    _ => debug_assert(false, "answered from the thread")
+  }
+  match turn.answer(home, ["q-1"]) {
+    comma_core::PointAnswer::Waiting => ()
+    _ => debug_assert(false, "Home alone still waits")
+  }
+}
+
+test "point to ask: the round's first question roots its thread with threads off; a follow-up once they are on is in it, its parent's thread never read; a cancel lets it go" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () }, comma_app_state::Platform::MacOS, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(.TypeEmail("lin@example.com"))
+  b.act(.SubmitEmail)
+  b.act(.TypeCode("424242"))
+  let worker : ui::Worker[PointCmd, PointEv] = ui::Worker::inline(fn(_c, _) { () })
+  let hosts : Array[PointAskHost] = []
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    hosts.push(install_point_ask(b, app.host.core, fn(cmd) { app.host.cmd(cmd) }, worker, AtomicInt::new(0), comma_app_state::point_to_ask_default))
+  })
+  t.frame(ms=16.0)
+  let h = hosts[0]
+  h.ws = "ws_demo"
+  h.home = "r-demo"
+  // (threads off: the first question taken roots the round, nothing followed)
+  h.question_taken("q-1", "g_demo")
+  debug_assert(h.round_root == "q-1" && h.thread_root == "", "off: the round's root kept, no thread followed")
+  // (the Router answered twice, A then B, folded nowhere; the follow-up asked after A, its thread never read here)
+  h.parent = Some("a-1")
+  b.act(.Settings(.Do(.SetPref(comma_app_state::router_threads_pref, "true"))))
+  app.settle()
+  debug_assert(app.host.core.router_thread_root_of("r-demo", "a-1") is None, "A's thread not known to the core")
+  h.question_taken("q-2", "g_demo")
+  debug_assert(h.thread_root == "q-1", "on: the follow-up's answers followed in the round's thread: \{h.thread_root}")
+  debug_assert(app.host.has_request("GET", "/v1/comma/groups/g_demo/conversations/r-demo/threads/q-1/messages"), "its thread read")
+  // (the round over: its root let go with it)
+  h.cancel()
+  debug_assert(h.round_root == "" && h.thread_root == "", "cancelled: no root kept")
+  h.shutdown()
+  t.dispose()
+}

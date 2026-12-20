@@ -1,7 +1,7 @@
 import type { CommaLocale } from "@comma/i18n";
 import { useCommaMessages } from "@comma/i18n/react";
 import { cx } from "@comma/ui/components/utils";
-import { Fragment, useCallback, type ReactNode } from "react";
+import { Fragment, useCallback, useContext, type ReactNode } from "react";
 import {
   continuesTurnRole,
   emptyThreadTurnKey,
@@ -10,6 +10,10 @@ import {
 } from "../layout/conversationLayout";
 import { AssistantResponseRow } from "../rows/assistant/AssistantResponseRow";
 import { MessageRow } from "../rows/MessageRow";
+import {
+  RouterThreadBarContext,
+  TranscriptThreadReplyBar,
+} from "../../../router-threads/ThreadReplyBar";
 import { ConversationTimestamp } from "./ConversationTimestamp";
 import { ConversationTurnEntries } from "./ConversationTurnEntries";
 import type { ThreadTurnsProps } from "./threadTurns";
@@ -55,6 +59,10 @@ export function DefaultTurns({
   showMessageActions: boolean;
 }) {
   const messagesApi = useCommaMessages();
+  const threadBarContext = useContext(RouterThreadBarContext);
+  const streamingThreadRootId = threadBarContext?.host.folded
+    ? threadBarContext.streamingRootId
+    : undefined;
   const firstEntryKey = suppressFirstTimestamp
     ? visibleTurns[0]?.entries[0]?.key
     : undefined;
@@ -130,7 +138,21 @@ export function DefaultTurns({
           />
         );
       }
-      return [...precedingRows, keyedRow];
+      // A Router chat root whose replies are folded away shows its thread's bar under it,
+      // including while its very first reply is streaming before `threadSummary` arrives.
+      const threadBar =
+        entry.message &&
+        (entry.message.threadSummary ||
+          (streamingThreadRootId !== undefined &&
+            streamingThreadRootId === entry.message.messageId)) ? (
+          <TranscriptThreadReplyBar
+            key={`thread-bar:${entry.key}`}
+            message={entry.message}
+          />
+        ) : null;
+      return threadBar
+        ? [...precedingRows, keyedRow, threadBar]
+        : [...precedingRows, keyedRow];
     },
     [
       firstEntryKey,
@@ -152,6 +174,7 @@ export function DefaultTurns({
       replyChainState,
       rowRelationshipProps,
       showMessageActions,
+      streamingThreadRootId,
       workspaceId,
     ]
   );

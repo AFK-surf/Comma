@@ -574,7 +574,8 @@ defmodule CommaWeb.ProactiveRoutine do
                args,
                ctx,
                entrypoint: "proactive_routine_recall",
-               admission_deadline: deadline
+               admission_deadline: deadline,
+               settlement: "record"
              ) do
           {:ok, %{"answers" => answers}} when is_map(answers) ->
             {next_promoted, next_failed} =

@@ -142,6 +142,13 @@ const inView = (target: Element, visible: boolean) => cross("0px", target, visib
 
 /** What the core keeps of each widget's saved state, by its key (`dynamicUiState`). */
 const savedStates = new Map<string, { state: string | null; cards: string | null }>();
+/** While set, the core has not read the saved state yet. */
+let savedHeld = false;
+/** What the core keeps for a key it holds nothing under. */
+let savedNone: { state: string | null; cards: string | null } = {
+  state: null,
+  cards: null,
+};
 /** Another window saves for the widget with this key: the core tells every surface. */
 function savedElsewhere(key: string, kind: "state" | "cards", value: unknown) {
   savedStates.set(key, {
@@ -158,12 +165,16 @@ beforeEach(() => {
   widgetValue = () => ({ status: "ready", ui: widgetUi });
   widgetReads.length = 0;
   savedStates.clear();
+  savedHeld = false;
+  savedNone = { state: null, cards: null };
   widgetCore = createScriptedCore({
     values: (topic) =>
       topic.topic === "dynamicUi"
         ? widgetValue(topic)
         : topic.topic === "dynamicUiState"
-          ? (savedStates.get(String(topic.key)) ?? { state: null, cards: null })
+          ? savedHeld
+            ? undefined
+            : (savedStates.get(String(topic.key)) ?? savedNone)
           : undefined,
     calls: (name, params) => {
       if (name === "dynamicUiState.save") {
@@ -903,6 +914,32 @@ describe("DynamicUiWidget host boundary", () => {
     expect(view.container.querySelector("iframe")).toBeNull();
     expect(screen.getByText(part.summary)).toBeTruthy();
   });
+});
+
+it("draws a view keyed to saved state only once that state is read, never its defaults first", async () => {
+  // A view drawn before its saved state came showed its defaults, then jumped,
+  // and the late restore overwrote what the user had just changed.
+  widgetValue = () => ({
+    status: "ready",
+    ui: {
+      version: dynamicUiLevel,
+      state: { servings: 3 },
+      view: { type: "text", text: "Servings {servings}" },
+      summary: "Servings",
+    },
+  });
+  savedHeld = true;
+  const view = render(
+    <DynamicUiWidget part={part} live groupId="group" workspaceId="workspace" />
+  );
+  await waitFor(() => expect(widgetReads.length).toBeGreaterThan(0));
+  expect(screen.queryByText("Servings 3")).toBeNull();
+  savedNone = { state: JSON.stringify({ servings: 9 }), cards: null };
+  savedHeld = false;
+  act(() => widgetCore.changed("dynamicUiState"));
+  await waitFor(() => expect(screen.getByText("Servings 9")).toBeTruthy());
+  expect(screen.queryByText("Servings 3")).toBeNull();
+  view.unmount();
 });
 
 it("shows a widget of this client's runtime level and the summary of one above it", async () => {

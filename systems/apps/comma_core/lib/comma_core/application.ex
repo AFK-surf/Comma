@@ -38,8 +38,6 @@ defmodule CommaCore.Application do
 
   defp oban_children do
     if SystemsRuntime.get_env(:comma_core, :start_oban, true) do
-      :ok = Comma.ObanTelemetry.attach()
-
       [{Comma.ObanBootstrap, SystemsRuntime.fetch_env!(:comma_core, Oban)}] ++
         backlog_sampler_children()
     else

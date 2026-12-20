@@ -39,7 +39,7 @@
     "generate:native-bridge": "node scripts/generate-native-capability-artifacts.mjs && pnpm --filter @comma/native-bridge generate:partners",
     "check:foundation": "node scripts/generate-native-capability-artifacts.mjs && node --no-warnings --experimental-strip-types scripts/check-foundation-kernel.mjs",
     "tsgo": "node scripts/tsgo.ts",
-    "typecheck": "pnpm i18n:check && node scripts/generate-native-capability-artifacts.mjs && pnpm --filter @comma/session-contract generate:schema:check && node scripts/tsgo.ts -b --builders 1 --checkers 1 && node scripts/check-typecheck-coverage.ts",
+    "typecheck": "pnpm i18n:check && node scripts/generate-native-capability-artifacts.mjs && node packages/core/scripts/dynamic-ui-pion-bundle.mjs --check && pnpm --filter @comma/session-contract generate:schema:check && node scripts/tsgo.ts -b --builders 1 --checkers 1 && node scripts/check-typecheck-coverage.ts",
     "lint": "oxlint . && node scripts/check-window-breakpoints.ts",
     "format": "prettier --write . --ignore-unknown",
     "format:check": "prettier --check . --ignore-unknown"

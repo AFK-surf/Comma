@@ -622,6 +622,9 @@ defmodule CommaWeb.MiniAppEndpoints do
   defp error_reason(conn, :invalid_review_version),
     do: json(conn, 409, %{error: "invalid_review_version"})
 
+  defp error_reason(conn, :source_too_large),
+    do: json(conn, 413, %{error: "too_large", message: "the source archive is too large"})
+
   defp error_reason(conn, reason) do
     Logger.info("mini app request failed: #{inspect(reason) |> String.slice(0, 300)}")
     json(conn, 503, %{error: "temporarily_unavailable"})

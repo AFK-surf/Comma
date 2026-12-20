@@ -106,6 +106,28 @@ function setup(surface = "win_main") {
   };
 }
 
+function makeQuestionBlock(prompt: string, independent?: boolean) {
+  return {
+    type: "question",
+    prompt,
+    choices: [
+      { id: "c1", label: "Yes", recommended: true },
+      { id: "c2", label: "No" },
+    ],
+    multi_select: false,
+    allow_other: true,
+    ...(independent ? { independent: true } : {}),
+  };
+}
+
+function questionStateOf(
+  msgs: NonNullable<ChatViewValue["state"]>["messages"],
+  id: string
+) {
+  return msgs.find((m) => m.messageId === id)?.parts?.find((p) => p.kind === "question")
+    ?.state;
+}
+
 describe("Router Chat Threads — shared core engine", () => {
   it("switches chatView scope main <-> all without losing composer draft or view lease", async () => {
     const t = setup();
@@ -1089,7 +1111,26 @@ describe("Router Chat Threads — shared core engine", () => {
     });
     await t.time.pass(50);
 
-    // Server sends non-contiguous root seqs AND degraded applied_scope="all" with a reply mixed in.
+    // Server sends non-contiguous root seqs on ready main scope.
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [root1, root10, root20],
+        threads_indexed: true,
+        applied_scope: "main",
+      },
+      "snapshot"
+    );
+    await t.time.pass(150);
+
+    // P1-1: coverage bridged as a single contiguous range [1, 20] -> 0 spurious fillGaps GET /messages!
+    expect(view.get()?.state?.history?.ranges).toEqual([[1, 20]]);
+    expect(t.api.seen("GET", `${BASE}/messages`)).toEqual([]);
+
+    // P1-2: degraded applied_scope="all" with a reply mixed in still folds the reply in main scope.
     t.sendEvent(
       {
         type: "snapshot",
@@ -1102,12 +1143,7 @@ describe("Router Chat Threads — shared core engine", () => {
       },
       "snapshot"
     );
-    await t.time.pass(150);
-
-    // P1-1: coverage bridged as a single contiguous range [1, 20] -> 0 spurious fillGaps GET /messages!
-    expect(view.get()?.state?.history?.ranges).toEqual([[1, 20]]);
-    expect(t.api.seen("GET", `${BASE}/messages`)).toEqual([]);
-    // P1-2: reply is still folded despite applied_scope="all".
+    await t.time.pass(50);
     expect(view.get()?.state?.messages.map((m) => m.messageId)).toEqual([
       "m_r1",
       "m_r10",
@@ -2590,5 +2626,2079 @@ describe("Router Chat Threads — shared core engine", () => {
     detailBetween.stop();
     detailOlder.stop();
     unreadList.stop();
+  });
+
+  it("PR2: maintains QuestionCard lifecycle in scope=main (sending/failed/retry/SSE/snapshot/loadOlder/independent) and evaluates questionStates in RouterThreadMessages", async () => {
+    const t = setup();
+
+    const qOlder = makeMsg("m_q_older", 1, "assistant", "", {
+      agent_id: "agt_1",
+      thread_root_message_id: "m_q_older",
+      content: [makeQuestionBlock("Older question?")],
+    });
+    const ansOlder = makeMsg("m_ans_older", 2, "user", "Yes", {
+      reply_to_message_id: "m_q_older",
+      thread_root_message_id: "m_q_older",
+      client_request_id: "question-answer:m_q_older",
+      content: [
+        { type: "text", text: "Yes" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_older",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+    const qIndep = makeMsg("m_q_indep", 5, "assistant", "", {
+      agent_id: "agt_1",
+      thread_root_message_id: "m_q_indep",
+      content: [makeQuestionBlock("Station sync card?", true)],
+    });
+    const ansIndep = makeMsg("m_ans_indep", 6, "user", "", {
+      reply_to_message_id: "m_q_indep",
+      thread_root_message_id: "m_q_indep",
+      client_request_id: "sf-card-sync:m_q_indep",
+      content: [
+        {
+          type: "question_answer",
+          question_message_id: "m_q_indep",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+    const qLive = makeMsg("m_q_live", 10, "assistant", "", {
+      agent_id: "agt_1",
+      thread_root_message_id: "m_q_live",
+      content: [makeQuestionBlock("Deploy now?")],
+    });
+
+    let postAttempt = 0;
+    let resolvePost: ((res: ReturnType<typeof json>) => void) | undefined;
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [qIndep, qLive],
+    });
+    t.api.on("GET", `${BASE}/messages`, (req) => {
+      const url = new URL(req.path, "https://api.comma.test");
+      if (url.searchParams.get("before") === "5") {
+        return json(200, {
+          data: [qOlder],
+          question_answers: [ansOlder],
+          covered: { first: 1, last: 1 },
+          bounds: { first: 1, last: 10 },
+          has_older: false,
+          has_newer: true,
+          threads_indexed: true,
+          applied_scope: "main",
+        });
+      }
+      return json(200, {
+        data: [qIndep, qLive],
+        question_answers: [ansIndep],
+        covered: { first: 5, last: 10 },
+        bounds: { first: 1, last: 10 },
+        has_older: true,
+        has_newer: false,
+        threads_indexed: true,
+        applied_scope: "main",
+      });
+    });
+    t.api.on("POST", `${BASE}/messages`, () => {
+      postAttempt += 1;
+      if (postAttempt === 1) {
+        return new Promise((resolve) => {
+          resolvePost = resolve;
+        });
+      }
+      const committedAns = makeMsg("m_ans_live", 11, "user", "Yes", {
+        reply_to_message_id: "m_q_live",
+        thread_root_message_id: "m_q_live",
+        client_request_id: "question-answer:m_q_live",
+        content: [
+          { type: "text", text: "Yes" },
+          {
+            type: "question_answer",
+            question_message_id: "m_q_live",
+            choice_ids: ["c1"],
+          },
+        ],
+      });
+      return json(202, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        messages: [qIndep, qLive, committedAns],
+      });
+    });
+    t.api.on("GET", `${BASE}/threads/m_q_indep/messages`, () =>
+      json(200, {
+        root: qIndep,
+        thread_summary: null,
+        data: [
+          ansIndep,
+          makeMsg("m_visible_reply", 7, "user", "Normal follow-up", {
+            reply_to_message_id: "m_q_indep",
+            thread_root_message_id: "m_q_indep",
+          }),
+        ],
+        covered: { first: 5, last: 7 },
+        has_older: false,
+        has_newer: false,
+      })
+    );
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [qIndep, qLive],
+        question_answers: [ansIndep],
+        threads_indexed: true,
+        applied_scope: "main",
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+
+    // 1. Snapshot sidecar question_answers closes independent card without showing answer bubble in main
+    expect(view.get()?.state?.messages.map((m) => m.messageId)).toEqual([
+      "m_q_indep",
+      "m_q_live",
+    ]);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_indep")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_live")).toEqual({
+      status: "open",
+    });
+
+    // 2. Answering qLive enters sending (no loose bubble), then fails -> failed, then retries -> answered
+    const answerPromise = t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q_live",
+      choiceIds: ["c1"],
+      skipped: false,
+    });
+    await t.time.pass(20);
+    expect(view.get()?.state?.messages.map((m) => m.messageId)).toEqual([
+      "m_q_indep",
+      "m_q_live",
+    ]);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_live")).toEqual({
+      status: "sending",
+      choiceIds: ["c1"],
+    });
+
+    // Fail the first attempt
+    resolvePost!(json(500, { error: "temporary_error" }));
+    await answerPromise.catch(() => undefined);
+    await t.time.pass(20);
+    expect(
+      questionStateOf(view.get()?.state?.messages ?? [], "m_q_live")
+    ).toMatchObject({
+      status: "failed",
+      choiceIds: ["c1"],
+    });
+
+    // Retry succeeds -> transitions to answered without rendering answer bubble in main
+    await t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q_live",
+      choiceIds: ["c1"],
+      skipped: false,
+    });
+    await t.time.pass(50);
+    expect(view.get()?.state?.messages.map((m) => m.messageId)).toEqual([
+      "m_q_indep",
+      "m_q_live",
+    ]);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_live")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // 3. loadOlder brings in m_q_older with question_answers sidecar -> immediately answered
+    await t.client.call("chatView.older", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+    });
+    await t.time.pass(50);
+    expect(view.get()?.state?.messages.map((m) => m.messageId)).toEqual([
+      "m_q_older",
+      "m_q_indep",
+      "m_q_live",
+    ]);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_older")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // 4. RouterThreadMessages runs createQuestionStates: root QuestionCard is answered, silent sf-card-sync is hidden, normal reply stays visible
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_q_indep",
+    });
+    await t.time.pass(100);
+    const snap1 = detail.get();
+    expect(snap1?.root?.parts?.find((p) => p.kind === "question")?.state).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(snap1?.messages.map((m) => m.messageId)).toEqual(["m_visible_reply"]);
+
+    detail.stop();
+    view.stop();
+  });
+
+  it("PR2 R2: handles live SSE folded answer, 409 after_seq question_answers recovery, 520-reply eviction guard, long-thread root sidecar, and answering a question inside a thread", async () => {
+    const t = setup();
+    const qIndep = makeMsg("m_q_indep", 1, "assistant", "Independent?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_indep",
+      content: [makeQuestionBlock("Independent?", true)],
+    });
+    const ansIndep = makeMsg("m_ans_indep", 2, "user", "Yes", {
+      reply_to_message_id: "m_q_indep",
+      thread_root_message_id: "m_q_indep",
+      client_request_id: "question-answer:m_q_indep",
+      content: [
+        { type: "text", text: "Yes" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_indep",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+    const qSse = makeMsg("m_q_sse", 3, "assistant", "Live SSE?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_sse",
+      content: [makeQuestionBlock("Live SSE?")],
+    });
+    const qConflict = makeMsg("m_q_conflict", 4, "assistant", "Conflict?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_conflict",
+      content: [makeQuestionBlock("Conflict?")],
+    });
+    const qInThread = makeMsg("m_q_in_thread", 60, "assistant", "In-thread card?", {
+      agent_id: "agt_router",
+      reply_to_message_id: "m_q_indep",
+      thread_root_message_id: "m_q_indep",
+      content: [makeQuestionBlock("In-thread card?")],
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [qIndep, qSse, qConflict],
+    });
+    t.api.on("GET", `${BASE}/messages`, (req) => {
+      const url = new URL(req.path, "https://api.comma.test");
+      if (url.searchParams.get("after")) {
+        return json(200, {
+          data: [],
+          covered: { first: 620, last: 700 },
+          bounds: { first: 1, last: 701 },
+          has_older: false,
+          has_newer: false,
+          threads_indexed: true,
+          applied_scope: "main",
+        });
+      }
+      return json(200, {
+        data: [qIndep, qSse, qConflict],
+        question_answers: [ansIndep],
+        covered: { first: 1, last: 4 },
+        bounds: { first: 1, last: 4 },
+        has_older: false,
+        has_newer: false,
+        threads_indexed: true,
+        applied_scope: "main",
+      });
+    });
+    // Long thread (>50 replies): ansIndep is NOT in `data`, arrives via `question_answers` sidecar; also includes qInThread.
+    t.api.on("GET", `${BASE}/threads/m_q_indep/messages`, () =>
+      json(200, {
+        root: qIndep,
+        thread_summary: makeSummary("m_q_indep", 1, {
+          reply_count: 55,
+          last_reply_seq: 60,
+          last_reply_message_id: "m_q_in_thread",
+        }),
+        data: [qInThread],
+        question_answers: [ansIndep],
+        covered: { first: 60, last: 60 },
+        has_older: true,
+        has_newer: false,
+      })
+    );
+
+    let threadPostAttempt = 0;
+    let resolveThreadPost: ((res: ReturnType<typeof json>) => void) | undefined;
+    t.api.on("POST", `${BASE}/messages`, (req) => {
+      const body = req.body as { client_request_id?: string };
+      if (body.client_request_id === "question-answer:m_q_conflict") {
+        return json(409, { error: "conflict" });
+      }
+      threadPostAttempt += 1;
+      if (threadPostAttempt === 1) {
+        return new Promise((resolve) => {
+          resolveThreadPost = resolve;
+        });
+      }
+      const committed = makeMsg("m_ans_in_thread", 701, "user", "Yes", {
+        reply_to_message_id: "m_q_in_thread",
+        thread_root_message_id: "m_q_indep",
+        client_request_id: "question-answer:m_q_in_thread",
+        content: [
+          { type: "text", text: "Yes" },
+          {
+            type: "question_answer",
+            question_message_id: "m_q_in_thread",
+            choice_ids: ["c1"],
+          },
+        ],
+      });
+      return json(202, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        messages: [committed],
+      });
+    });
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [qIndep, qSse, qConflict],
+        question_answers: [ansIndep],
+        threads_indexed: true,
+        applied_scope: "main",
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+
+    // 1. P2 #3: Independent live SSE `event: message` folds qSse in scope="main"
+    t.sendEvent(
+      {
+        type: "message",
+        conversation_id: "cnv_1",
+        message: makeMsg("m_ans_sse", 5, "user", "Yes", {
+          reply_to_message_id: "m_q_sse",
+          thread_root_message_id: "m_q_sse",
+          client_request_id: "question-answer:m_q_sse",
+          content: [
+            { type: "text", text: "Yes" },
+            {
+              type: "question_answer",
+              question_message_id: "m_q_sse",
+              choice_ids: ["c1"],
+            },
+          ],
+        }),
+      },
+      "message"
+    );
+    await t.time.pass(50);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_sse")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // 2. P1 #6: 520 unrelated trusted question-answer replies actually trigger >512 eviction without evicting on-screen independent card answer
+    for (let i = 0; i < 520; i += 1) {
+      t.sendEvent(
+        {
+          type: "message",
+          conversation_id: "cnv_1",
+          message: makeMsg(`m_unrel_${i}`, 100 + i, "user", `Answer ${i}`, {
+            reply_to_message_id: `m_off_root_${i}`,
+            thread_root_message_id: `m_off_root_${i}`,
+            content: [
+              { type: "text", text: `Answer ${i}` },
+              {
+                type: "question_answer",
+                question_message_id: `m_off_root_${i}`,
+                choice_ids: ["c1"],
+              },
+            ],
+          }),
+        },
+        "message"
+      );
+    }
+    await t.time.pass(50);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_indep")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // 3. P1 #2: 409 conflict reconnect carries exact after_seq=619 & open_question_ids and reconciles pending with later-seq answer
+    const streamBefore = t.api.open(EVENTS);
+    await expect(
+      t.client.call("chatView.answerQuestion", {
+        workspace: "wsp_1",
+        group: "grp_1",
+        conversation: "cnv_1",
+        surface: "win_main",
+        questionMessageId: "m_q_conflict",
+        choiceIds: ["c1"],
+        skipped: false,
+      })
+    ).rejects.toThrow();
+    await t.time.pass(100);
+    const streamAfter = t.api.open(EVENTS);
+    expect(streamAfter).toBeDefined();
+    expect(streamAfter).not.toBe(streamBefore);
+    const reconnectUrl = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(Number(reconnectUrl.searchParams.get("after_seq"))).toBe(619);
+    expect(reconnectUrl.searchParams.get("open_question_ids")?.split(",")).toContain(
+      "m_q_conflict"
+    );
+    streamAfter!.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 619,
+      messages: [],
+      question_answers: [
+        makeMsg("m_ans_conflict", 700, "user", "No", {
+          reply_to_message_id: "m_q_conflict",
+          thread_root_message_id: "m_q_conflict",
+          client_request_id: "question-answer:m_q_conflict",
+          content: [
+            { type: "text", text: "No" },
+            {
+              type: "question_answer",
+              question_message_id: "m_q_conflict",
+              choice_ids: ["c2"],
+            },
+          ],
+        }),
+      ],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+    expect(view.get()?.state?.pending).toEqual([]);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_conflict")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
+    });
+
+    // 4. P1 #4: Long thread root QuestionCard is answered on initial open via sidecar question_answers
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_q_indep",
+    });
+    await t.time.pass(100);
+    expect(
+      detail.get()?.root?.parts?.find((p) => p.kind === "question")?.state
+    ).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_in_thread")).toEqual({
+      status: "open",
+    });
+
+    // 5. P1 #5: Answering a QuestionCard inside a thread via chatView.answerQuestion sends POST and drives sending -> failed -> retry -> answered
+    const inThreadPromise = t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q_in_thread",
+      choiceIds: ["c1"],
+      skipped: false,
+    });
+    await t.time.pass(20);
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_in_thread")).toEqual({
+      status: "sending",
+      choiceIds: ["c1"],
+    });
+
+    resolveThreadPost!(json(500, { error: "temporary_error" }));
+    await inThreadPromise.catch(() => undefined);
+    await t.time.pass(20);
+    expect(
+      questionStateOf(detail.get()?.messages ?? [], "m_q_in_thread")
+    ).toMatchObject({
+      status: "failed",
+      choiceIds: ["c1"],
+    });
+
+    await t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q_in_thread",
+      choiceIds: ["c1"],
+      skipped: false,
+    });
+    await t.time.pass(20);
+    // P1 #3: Immediately answered from POST response BEFORE SSE arrives (never flashes back to open)
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_in_thread")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    // Late SSE message arrives for the same thread reply -> deduped cleanly
+    t.api.open(EVENTS)!.named("message", {
+      type: "message",
+      conversation_id: "cnv_1",
+      message: makeMsg("m_ans_in_thread", 701, "user", "Yes", {
+        reply_to_message_id: "m_q_in_thread",
+        thread_root_message_id: "m_q_indep",
+        client_request_id: "question-answer:m_q_in_thread",
+        content: [
+          { type: "text", text: "Yes" },
+          {
+            type: "question_answer",
+            question_message_id: "m_q_in_thread",
+            choice_ids: ["c1"],
+          },
+        ],
+      }),
+    });
+    await t.time.pass(50);
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_in_thread")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(
+      (detail.get()?.messages ?? []).filter((m) => m.messageId === "m_ans_in_thread")
+    ).toHaveLength(1);
+
+    detail.stop();
+    view.stop();
+  });
+
+  it("PR2 R4: scope=all thread answerQuestion updates detail immediately on POST before SSE and dedupes late SSE", async () => {
+    const t = setup();
+    const root = makeMsg("m_root", 1, "user", "Thread root", {
+      thread_root_message_id: "m_root",
+    });
+    const qInThread = makeMsg("m_q_all", 2, "assistant", "Approve in scope=all?", {
+      agent_id: "agt_router",
+      reply_to_message_id: "m_root",
+      thread_root_message_id: "m_root",
+      content: [makeQuestionBlock("Approve in scope=all?")],
+    });
+    const committed = makeMsg("m_ans_all", 3, "user", "Yes", {
+      reply_to_message_id: "m_q_all",
+      thread_root_message_id: "m_root",
+      client_request_id: "question-answer:m_q_all",
+      content: [
+        { type: "text", text: "Yes" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_all",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [root, qInThread],
+    });
+    t.api.on("GET", `${BASE}/threads/m_root/messages`, () =>
+      json(200, {
+        root,
+        thread_summary: makeSummary("m_root", 1, {
+          reply_count: 1,
+          last_reply_seq: 2,
+          last_reply_message_id: "m_q_all",
+        }),
+        data: [qInThread],
+        covered: { first: 2, last: 2 },
+        has_older: false,
+        has_newer: false,
+      })
+    );
+    t.api.on("POST", `${BASE}/messages`, () =>
+      json(202, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        messages: [root, qInThread, committed],
+      })
+    );
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "all",
+    });
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_root",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [root, qInThread],
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+
+    await t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q_all",
+      choiceIds: ["c1"],
+      skipped: false,
+    });
+    await t.time.pass(20);
+    // Answered immediately on POST before SSE arrives (never flashes back to open).
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_all")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // Late SSE message arrives for the same reply -> deduped by messageId.
+    t.api.open(EVENTS)!.named("message", {
+      type: "message",
+      conversation_id: "cnv_1",
+      message: committed,
+    });
+    await t.time.pass(50);
+    expect(
+      (detail.get()?.messages ?? []).filter((m) => m.messageId === "m_ans_all")
+    ).toHaveLength(1);
+    detail.stop();
+    view.stop();
+  });
+
+  it("PR2 R4: scope=main reconnect passes open_question_ids and drops closed cards on the subsequent reconnect", async () => {
+    const t = setup();
+    const qOpen = makeMsg("m_q_reconn", 1, "assistant", "Reconnect card?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_reconn",
+      content: [makeQuestionBlock("Reconnect card?")],
+    });
+    const ansReconn = makeMsg("m_ans_reconn", 2, "user", "Yes", {
+      reply_to_message_id: "m_q_reconn",
+      thread_root_message_id: "m_q_reconn",
+      client_request_id: "question-answer:m_q_reconn",
+      content: [
+        { type: "text", text: "Yes" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_reconn",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [qOpen],
+    });
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+    const s1 = t.api.open(EVENTS)!;
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [qOpen],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+
+    // Close stream #1 -> reconnect #2 must carry after_seq=1 and open_question_ids=m_q_reconn.
+    s1.end();
+    await t.time.pass(10_000);
+    const req2Url = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(req2Url.searchParams.get("after_seq")).toBe("1");
+    expect(req2Url.searchParams.get("open_question_ids")).toBe("m_q_reconn");
+
+    // Reconnect #2 returns empty messages + question_answers closing m_q_reconn.
+    const s2 = t.api.open(EVENTS)!;
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 1,
+      messages: [],
+      question_answers: [ansReconn],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_reconn")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // Close stream #2 -> reconnect #3 must NOT carry open_question_ids (card is now closed).
+    s2.end();
+    await t.time.pass(10_000);
+    const req3Url = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(req3Url.searchParams.get("open_question_ids")).toBeNull();
+    view.stop();
+  });
+
+  it("PR2 R5: aligns thread detail R -> Q -> reply-to-R (open) -> reply-to-Q (replied), upgrades replied -> answered on reconnect, and prioritizes pending card #1 across 205 open independent cards", async () => {
+    const t = setup();
+    // 1. P1 #1: R -> Q -> user direct reply to R keeps Q open; direct reply to Q closes Q as replied.
+    const root = makeMsg("m_r_align", 1, "user", "Root prompt", {
+      thread_root_message_id: "m_r_align",
+    });
+    const qInThread = makeMsg("m_q_align", 2, "assistant", "Pick one?", {
+      agent_id: "agt_router",
+      reply_to_message_id: "m_r_align",
+      thread_root_message_id: "m_r_align",
+      content: [makeQuestionBlock("Pick one?")],
+    });
+    const replyToRoot = makeMsg("m_u_root", 3, "user", "Comment on root", {
+      reply_to_message_id: "m_r_align",
+      thread_root_message_id: "m_r_align",
+    });
+    const replyToQ = makeMsg("m_u_q", 4, "user", "Do option B", {
+      reply_to_message_id: "m_q_align",
+      thread_root_message_id: "m_r_align",
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [root],
+    });
+    t.api.on("GET", `${BASE}/threads/m_r_align/messages`, () =>
+      json(200, {
+        root,
+        thread_summary: makeSummary("m_r_align", 1, {
+          reply_count: 2,
+          last_reply_seq: 3,
+          last_reply_message_id: "m_u_root",
+        }),
+        data: [qInThread, replyToRoot],
+        covered: { first: 2, last: 3 },
+        has_older: false,
+        has_newer: false,
+      })
+    );
+
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_r_align",
+    });
+    await t.time.pass(100);
+    t.sendEvent(
+      {
+        type: "snapshot",
+        group_id: "grp_1",
+        conversation_id: "cnv_1",
+        status: "completed",
+        messages: [root],
+      },
+      "snapshot"
+    );
+    await t.time.pass(50);
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_align")).toEqual({
+      status: "open",
+    });
+
+    t.api.open(EVENTS)!.named("message", {
+      type: "message",
+      conversation_id: "cnv_1",
+      message: replyToQ,
+    });
+    await t.time.pass(50);
+    expect(questionStateOf(detail.get()?.messages ?? [], "m_q_align")).toEqual({
+      status: "replied",
+    });
+    detail.stop();
+
+    // 2. P1 #4a: replied card stays in open_question_ids on reconnect and upgrades to answered.
+    const qUpgrade = makeMsg("m_q_upgrade", 10, "assistant", "Upgrade me?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_upgrade",
+      content: [makeQuestionBlock("Upgrade me?")],
+    });
+    const directReply = makeMsg("m_dir_upgrade", 11, "user", "Wait a second", {
+      reply_to_message_id: "m_q_upgrade",
+      thread_root_message_id: "m_q_upgrade",
+    });
+    const explicitAns = makeMsg("m_exp_upgrade", 12, "user", "Yes", {
+      reply_to_message_id: "m_q_upgrade",
+      thread_root_message_id: "m_q_upgrade",
+      client_request_id: "question-answer:m_q_upgrade",
+      content: [
+        { type: "text", text: "Yes" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_upgrade",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+    const s1 = t.api.open(EVENTS)!;
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [qUpgrade],
+      question_answers: [directReply],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_upgrade")).toEqual({
+      status: "replied",
+    });
+
+    s1.end();
+    await t.time.pass(10_000);
+    const reqUpgradeUrl = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(reqUpgradeUrl.searchParams.get("open_question_ids")).toBe("m_q_upgrade");
+
+    const s2 = t.api.open(EVENTS)!;
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 10,
+      messages: [],
+      question_answers: [explicitAns],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_upgrade")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // 3. P1 #4b: 205 open independent cards with pending on card #1 -> pending #1 is ALWAYS first and never truncated.
+    const cards205 = Array.from({ length: 205 }, (_, i) =>
+      makeMsg(`m_q_batch_${i}`, 100 + i, "assistant", `Card ${i}`, {
+        agent_id: "agt_router",
+        thread_root_message_id: `m_q_batch_${i}`,
+        content: [makeQuestionBlock(`Card ${i}`, true)],
+      })
+    );
+    t.api.on("POST", `${BASE}/messages`, () => json(500, { error: "offline" }));
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: cards205,
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+
+    await t.client
+      .call("chatView.answerQuestion", {
+        workspace: "wsp_1",
+        group: "grp_1",
+        conversation: "cnv_1",
+        surface: "win_main",
+        questionMessageId: "m_q_batch_0",
+        choiceIds: ["c1"],
+        skipped: false,
+      })
+      .catch(() => undefined);
+    await t.time.pass(50);
+
+    s2.end();
+    await t.time.pass(10_000);
+    const batch1Url = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    const batch1Ids = batch1Url.searchParams.get("open_question_ids")!.split(",");
+    expect(batch1Ids).toHaveLength(200);
+    expect(batch1Ids[0]).toBe("m_q_batch_0");
+
+    // Next reconnect rotates remaining open cards while STILL keeping pending m_q_batch_0 first!
+    const s3 = t.api.open(EVENTS)!;
+    s3.end();
+    await t.time.pass(10_000);
+    const batch2Url = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    const batch2Ids = batch2Url.searchParams.get("open_question_ids")!.split(",");
+    expect(batch2Ids).toHaveLength(200);
+    expect(batch2Ids[0]).toBe("m_q_batch_0");
+    expect(batch2Ids).toContain("m_q_batch_204");
+    view.stop();
+  });
+
+  it("PR2 R6: long-thread dual-answer preserves earliest sidecar A(c1) over tail B(c2) before/after loadOlder, and rotates >200 pending questionAnswers across reconnects", async () => {
+    const t = setup();
+
+    // 1. P1 #2: Tail page has later B(c2) + sidecar first answer A(c1) -> shows c1 immediately and keeps c1 after loadOlder brings A.
+    const rootQ = makeMsg("m_q_dual", 1, "assistant", "Pick first?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_dual",
+      content: [makeQuestionBlock("Pick first?")],
+    });
+    const ansA = makeMsg("m_ans_a", 2, "user", "First", {
+      reply_to_message_id: "m_q_dual",
+      thread_root_message_id: "m_q_dual",
+      client_request_id: "custom-first-ans",
+      content: [
+        { type: "text", text: "First" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_dual",
+          choice_ids: ["c1"],
+        },
+      ],
+    });
+    const ansB = makeMsg("m_ans_b", 58, "user", "Second", {
+      reply_to_message_id: "m_q_dual",
+      thread_root_message_id: "m_q_dual",
+      client_request_id: "question-answer:m_q_dual",
+      content: [
+        { type: "text", text: "Second" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_dual",
+          choice_ids: ["c2"],
+        },
+      ],
+    });
+
+    t.api.on("GET", `${BASE}/threads/m_q_dual/messages`, (req) => {
+      const url = new URL(req.path, "https://api.comma.test");
+      if (url.searchParams.has("before")) {
+        return json(200, {
+          root: rootQ,
+          thread_summary: makeSummary("m_q_dual", 1, {
+            reply_count: 57,
+            last_reply_seq: 58,
+            last_reply_message_id: "m_ans_b",
+          }),
+          data: [ansA],
+          covered: { first: 2, last: 57 },
+          has_older: false,
+          has_newer: true,
+        });
+      }
+      return json(200, {
+        root: rootQ,
+        thread_summary: makeSummary("m_q_dual", 1, {
+          reply_count: 57,
+          last_reply_seq: 58,
+          last_reply_message_id: "m_ans_b",
+        }),
+        data: [ansB],
+        question_answers: [ansA],
+        covered: { first: 58, last: 58 },
+        has_older: true,
+        has_newer: false,
+      });
+    });
+
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_q_dual",
+    });
+    await t.time.pass(100);
+    expect(
+      questionStateOf(detail.get()?.root ? [detail.get()!.root!] : [], "m_q_dual")
+    ).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    await t.client.call("routerThreads.loadOlder", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_q_dual",
+    });
+    await t.time.pass(100);
+    expect(
+      questionStateOf(detail.get()?.root ? [detail.get()!.root!] : [], "m_q_dual")
+    ).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    detail.stop();
+
+    // 2. P2 #2: 205 pending questionAnswers + 5 ordinary open cards share 160/40 quota across reconnects without starving either group.
+    const cards205 = Array.from({ length: 205 }, (_, i) =>
+      makeMsg(`m_p_${i}`, 200 + i, "assistant", `Pending ${i}`, {
+        agent_id: "agt_router",
+        thread_root_message_id: `m_p_${i}`,
+        content: [makeQuestionBlock(`Pending ${i}`, true)],
+      })
+    );
+    const ordinary5 = Array.from({ length: 5 }, (_, i) =>
+      makeMsg(`m_ord_${i}`, 500 + i, "assistant", `Ordinary ${i}`, {
+        agent_id: "agt_router",
+        thread_root_message_id: `m_ord_${i}`,
+        content: [makeQuestionBlock(`Ordinary ${i}`, true)],
+      })
+    );
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [],
+    });
+    t.api.on("GET", `${BASE}/messages`, () =>
+      json(200, {
+        data: [],
+        covered: { first: 200, last: 504 },
+        has_older: false,
+        has_newer: false,
+        applied_scope: "main",
+        threads_indexed: true,
+      })
+    );
+    t.api.on("POST", `${BASE}/messages`, () => json(500, { error: "offline" }));
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+    const s1 = t.api.open(EVENTS)!;
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [...cards205, ...ordinary5],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+
+    for (let i = 0; i < 205; i += 1) {
+      await t.client
+        .call("chatView.answerQuestion", {
+          workspace: "wsp_1",
+          group: "grp_1",
+          conversation: "cnv_1",
+          surface: "win_main",
+          questionMessageId: `m_p_${i}`,
+          choiceIds: ["c1"],
+          skipped: false,
+        })
+        .catch(() => undefined);
+    }
+    await t.time.pass(50);
+
+    s1.end();
+    await t.time.pass(10_000);
+    const p1Ids = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    ).searchParams
+      .get("open_question_ids")!
+      .split(",");
+    expect(p1Ids.length).toBeLessThanOrEqual(200);
+    expect(p1Ids.filter((id) => id.startsWith("m_p_"))).toHaveLength(160);
+    for (let i = 0; i < 5; i += 1) {
+      expect(p1Ids).toContain(`m_ord_${i}`);
+    }
+
+    const s2 = t.api.open(EVENTS)!;
+    s2.end();
+    await t.time.pass(10_000);
+    const p2Ids = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    ).searchParams
+      .get("open_question_ids")!
+      .split(",");
+    expect(p2Ids.length).toBeLessThanOrEqual(200);
+    expect(p2Ids.filter((id) => id.startsWith("m_p_"))).toHaveLength(160);
+
+    const union = new Set([...p1Ids, ...p2Ids]);
+    for (let i = 0; i < 205; i += 1) {
+      expect(union.has(`m_p_${i}`)).toBe(true);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      expect(union.has(`m_ord_${i}`)).toBe(true);
+    }
+    view.stop();
+  });
+
+  it("PR2 R8: P1-2 degraded snapshot does not poison qDeciders or bridge gap; P2-1 503 question_state_indexing auto-retries on ready snapshot", async () => {
+    const t = setup();
+
+    const rootQ = makeMsg("m_q_deg", 1, "assistant", "Pick one?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_deg",
+      content: [makeQuestionBlock("Pick one?")],
+    });
+    const ansA = makeMsg("m_ans_a_deg", 2, "user", "First", {
+      reply_to_message_id: "m_q_deg",
+      thread_root_message_id: "m_q_deg",
+      client_request_id: "custom-a",
+      content: [
+        { type: "text", text: "First" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_deg",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    });
+    const ansB = makeMsg("m_ans_b_deg", 30, "user", "Second", {
+      reply_to_message_id: "m_q_deg",
+      thread_root_message_id: "m_q_deg",
+      client_request_id: "question-answer:m_q_deg",
+      content: [
+        { type: "text", text: "Second" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_deg",
+          choice_ids: ["c2"],
+          skipped: false,
+        },
+      ],
+    });
+
+    // 1. P1-2: Start with Q(seq 1) in main scope, then receive a degraded snapshot (applied_scope: "all", threads_indexed: false)
+    // carrying only the late tail answer B(c2). Q MUST NOT lock to c2 and coverage MUST NOT bridge [1..30].
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [rootQ],
+    });
+    t.api.on("GET", `${BASE}/messages`, () =>
+      json(503, { error: "question_state_indexing" })
+    );
+    let threadCalls = 0;
+    t.api.on("GET", `${BASE}/threads/m_q_deg/messages`, () => {
+      threadCalls += 1;
+      if (threadCalls === 1) {
+        return json(503, { error: "question_state_indexing" });
+      }
+      return json(200, {
+        root: rootQ,
+        data: [ansB],
+        question_answers: [ansA],
+        has_older: true,
+        has_newer: false,
+        covered: { first: 30, last: 30 },
+        bounds: { head_seq: 1, tail_seq: 30 },
+      });
+    });
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+
+    const s1 = t.api.open(EVENTS)!;
+    // First seed Q(seq 1)
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [rootQ],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+    // Reconnect and get degraded snapshot with only late B(c2)
+    s1.end();
+    await t.time.pass(10_000);
+    const s2 = t.api.open(EVENTS)!;
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 1,
+      messages: [ansB],
+      threads_indexed: false,
+      applied_scope: "all",
+    });
+    await t.time.pass(50);
+
+    // Q MUST remain open (never poisoned by late B(c2)) and coverage MUST NOT bridge [1..30]
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_deg")).toEqual({
+      status: "open",
+    });
+    expect(view.get()?.state?.history?.ranges).toEqual([
+      [1, 1],
+      [30, 30],
+    ]);
+
+    // P2-1: Open thread detail while indexing -> hits 503 question_state_indexing -> error state awaiting ready snapshot
+    const detail = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_q_deg",
+    });
+    await t.time.pass(50);
+    expect(threadCalls).toBe(1);
+    expect(detail.get()?.status).toBe("error");
+
+    // Now watermark catches up -> reconnect sends open_question_ids=m_q_deg and receives ready snapshot with A(c1)
+    s2.end();
+    await t.time.pass(10_000);
+    const readyReqUrl = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(readyReqUrl.searchParams.get("open_question_ids")).toBe("m_q_deg");
+
+    const s3 = t.api.open(EVENTS)!;
+    s3.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 30,
+      messages: [],
+      question_answers: [ansA],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+
+    // Main timeline resolves to authoritative first answer c1!
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_deg")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    // P2-1: Thread detail automatically retried after ready snapshot and loaded c1!
+    expect(threadCalls).toBe(2);
+    expect(detail.get()?.status).toBe("ready");
+    expect(
+      questionStateOf(detail.get()?.root ? [detail.get()!.root!] : [], "m_q_deg")
+    ).toEqual({ status: "answered", choiceIds: ["c1"] });
+
+    detail.stop();
+    view.stop();
+  });
+
+  it("PR2 R9: P1-2 POST truncated tail never poisons qDeciders or bridges gap; P2-1 scope=all auto-retries 503 on threads_indexed=true", async () => {
+    const t = setup();
+
+    const rootQ = makeMsg("m_q_r9", 1, "assistant", "Pick R9?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q_r9",
+      content: [{ ...makeQuestionBlock("Pick R9?"), independent: true }],
+    });
+    const ansA = makeMsg("m_ans_a_r9", 2, "user", "First", {
+      reply_to_message_id: "m_q_r9",
+      thread_root_message_id: "m_q_r9",
+      client_request_id: "custom-a-r9",
+      content: [
+        { type: "text", text: "First" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_r9",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    });
+    const ansB = makeMsg("m_ans_b_r9", 30, "user", "Second", {
+      reply_to_message_id: "m_q_r9",
+      thread_root_message_id: "m_q_r9",
+      client_request_id: "question-answer:m_q_r9",
+      content: [
+        { type: "text", text: "Second" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q_r9",
+          choice_ids: ["c2"],
+          skipped: false,
+        },
+      ],
+    });
+    const ordinary31 = makeMsg("m_ord_31", 31, "user", "hello", {
+      thread_root_message_id: "m_ord_31",
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [rootQ],
+    });
+    t.api.on("POST", `${BASE}/messages`, () =>
+      json(200, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        // Truncated tail from POST omits A2(c1) and contains late B30(c2) + ordinary31!
+        messages: [ansB, ordinary31],
+      })
+    );
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+
+    const s1 = t.api.open(EVENTS)!;
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [rootQ],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+
+    // Degraded snapshot arrives first
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 1,
+      messages: [ansB],
+      threads_indexed: false,
+      applied_scope: "all",
+    });
+    await t.time.pass(30);
+
+    // Send an ordinary message whose POST response returns truncated tail [ansB, ordinary31]
+    await t.client.call("chatView.send", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      text: "hello",
+    });
+    await t.time.pass(50);
+
+    // Q MUST remain open (never poisoned by ansB from POST!) and coverage MUST NOT bridge [1..31]
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_r9")).toEqual({
+      status: "open",
+    });
+    expect(view.get()?.state?.history?.ranges).toEqual([[30, 31]]);
+
+    // Ready reconnect sends open_question_ids=m_q_r9 and converges to authoritative first answer c1!
+    s1.end();
+    await t.time.pass(10_000);
+    const readyReqUrl = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(readyReqUrl.searchParams.get("open_question_ids")).toBe("m_q_r9");
+    const s2 = t.api.open(EVENTS)!;
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 31,
+      messages: [],
+      question_answers: [ansA],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(50);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q_r9")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    view.stop();
+
+    // P2-1: Explicit scope="all" view opens thread -> 503 -> receives threads_indexed:true, applied_scope:"all" -> auto-retries!
+    let allThreadCalls = 0;
+    t.api.on("GET", `${BASE}/threads/m_q_r9/messages`, () => {
+      allThreadCalls += 1;
+      if (allThreadCalls === 1) {
+        return json(503, { error: "question_state_indexing" });
+      }
+      return json(200, {
+        root: rootQ,
+        data: [ansB],
+        question_answers: [ansA],
+        has_older: true,
+        has_newer: false,
+        covered: { first: 30, last: 30 },
+        bounds: { head_seq: 1, tail_seq: 30 },
+      });
+    });
+
+    const viewAll = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_all",
+      scope: "all",
+    });
+    const detailAll = t.watch<RouterThreadMessagesValue>({
+      topic: "routerThreadMessages",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      rootMessageId: "m_q_r9",
+    });
+    await t.time.pass(100);
+    expect(allThreadCalls).toBe(1);
+    expect(detailAll.get()?.status).toBe("error");
+
+    const sAll = t.api.open(EVENTS)!;
+    sAll.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [rootQ, ansB],
+      threads_indexed: true,
+      applied_scope: "all",
+    });
+    await t.time.pass(50);
+    expect(allThreadCalls).toBe(2);
+    expect(detailAll.get()?.status).toBe("ready");
+
+    detailAll.stop();
+    viewAll.stop();
+  });
+
+  it("PR2 R10: P1-1 degraded own answer/skip never bounces (POST-first & SSE-first); P1-2 gapped live reply stays unverified until sidecar", async () => {
+    const t = setup();
+
+    const q1 = makeMsg("m_q1_r10", 1, "assistant", "Q1?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q1_r10",
+      content: [{ ...makeQuestionBlock("Q1?"), independent: true }],
+    });
+    const q2 = makeMsg("m_q2_r10", 2, "assistant", "Q2?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q2_r10",
+      content: [{ ...makeQuestionBlock("Q2?"), independent: true }],
+    });
+    const authQ1 = makeMsg("m_auth_q1", 3, "user", "First c1", {
+      reply_to_message_id: "m_q1_r10",
+      thread_root_message_id: "m_q1_r10",
+      client_request_id: "custom-first-q1",
+      content: [
+        { type: "text", text: "First c1" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q1_r10",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [q1, q2],
+    });
+
+    let skipPostResolve: ((res: ReturnType<typeof json>) => void) | undefined;
+    let skipReqId = "";
+    t.api.on("POST", `${BASE}/messages`, (req) => {
+      const body = req.body as {
+        client_request_id: string;
+        question_answer?: { question_message_id?: string };
+      };
+      const targetId =
+        body.question_answer?.question_message_id ??
+        body.client_request_id.replace(/^question-answer:/, "");
+      if (targetId === "m_q1_r10") {
+        // Path 1: POST resolves immediately BEFORE SSE
+        const ownAns = makeMsg("m_own_q1", 10, "user", "c2", {
+          reply_to_message_id: "m_q1_r10",
+          thread_root_message_id: "m_q1_r10",
+          client_request_id: body.client_request_id,
+          content: [
+            { type: "text", text: "c2" },
+            {
+              type: "question_answer",
+              question_message_id: "m_q1_r10",
+              choice_ids: ["c2"],
+              skipped: false,
+            },
+          ],
+        });
+        return json(200, {
+          group_id: "grp_1",
+          id: "cnv_1",
+          kind: "user_chat",
+          title: "Router",
+          status: "completed",
+          messages: [q1, q2, ownAns],
+        });
+      }
+      // Path 2: SSE arrives BEFORE POST resolves (skip on Q2)
+      skipReqId = body.client_request_id;
+      return new Promise<ReturnType<typeof json>>((resolve) => {
+        skipPostResolve = resolve;
+      });
+    });
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+
+    const s1 = t.api.open(EVENTS)!;
+    // Degraded snapshot (threads_indexed: false, applied_scope: "all")
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [q1, q2],
+      threads_indexed: false,
+      applied_scope: "all",
+    });
+    await t.time.pass(30);
+
+    // 1. Degraded own answer (POST-before-SSE): must immediately show answered(c2), NEVER bounce to open!
+    await t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q1_r10",
+      choiceIds: ["c2"],
+      skipped: false,
+    });
+    await t.time.pass(30);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q1_r10")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
+    });
+
+    // 2. Degraded own skip (SSE-before-POST): fire call, emit live SSE first, then resolve POST
+    const skipPromise = t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q2_r10",
+      choiceIds: [],
+      skipped: true,
+    });
+    await t.time.pass(20);
+    expect(skipReqId).not.toBe("");
+    const ownSkip = makeMsg("m_own_q2", 11, "user", "", {
+      reply_to_message_id: "m_q2_r10",
+      thread_root_message_id: "m_q2_r10",
+      client_request_id: skipReqId,
+      content: [
+        {
+          type: "question_answer",
+          question_message_id: "m_q2_r10",
+          choice_ids: [],
+          skipped: true,
+        },
+      ],
+    });
+    s1.named("message", {
+      type: "message",
+      conversation_id: "cnv_1",
+      message: ownSkip,
+    });
+    await t.time.pass(20);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q2_r10")).toEqual({
+      status: "skipped",
+    });
+    skipPostResolve!(
+      json(200, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        messages: [q1, q2, ownSkip],
+      })
+    );
+    await skipPromise;
+    await t.time.pass(20);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q2_r10")).toEqual({
+      status: "skipped",
+    });
+
+    // Reconnect when ready: BOTH m_q1_r10 and m_q2_r10 MUST still be in open_question_ids!
+    s1.end();
+    await t.time.pass(10_000);
+    const reqUrl = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    const openIds = (reqUrl.searchParams.get("open_question_ids") ?? "").split(",");
+    expect(openIds).toContain("m_q1_r10");
+    expect(openIds).toContain("m_q2_r10");
+
+    const s2 = t.api.open(EVENTS)!;
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 11,
+      messages: [],
+      question_answers: [authQ1, ownSkip],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+    // Q1 converges to authoritative earlier c1, Q2 confirms skipped!
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q1_r10")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q2_r10")).toEqual({
+      status: "skipped",
+    });
+
+    // 3. P1-2: Gapped live reply B(c2) on ready scope=main shows c2 immediately but stays unverified until sidecar A(c1)
+    const q3 = makeMsg("m_q3_r10", 12, "assistant", "Q3?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q3_r10",
+      content: [{ ...makeQuestionBlock("Q3?"), independent: true }],
+    });
+    const ans3A = makeMsg("m_a3_13", 13, "user", "First 3", {
+      reply_to_message_id: "m_q3_r10",
+      thread_root_message_id: "m_q3_r10",
+      client_request_id: "custom-a3",
+      content: [
+        { type: "text", text: "First 3" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q3_r10",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    });
+    const ans3B = makeMsg("m_b3_15", 15, "user", "Late 3", {
+      reply_to_message_id: "m_q3_r10",
+      thread_root_message_id: "m_q3_r10",
+      client_request_id: "question-answer:m_q3_r10",
+      content: [
+        { type: "text", text: "Late 3" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q3_r10",
+          choice_ids: ["c2"],
+          skipped: false,
+        },
+      ],
+    });
+    s2.named("message", { type: "message", conversation_id: "cnv_1", message: q3 });
+    await t.time.pass(20);
+    // Skip seq 13..14 and emit gapped live B(seq 15, c2)
+    s2.named("message", { type: "message", conversation_id: "cnv_1", message: ans3B });
+    await t.time.pass(20);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q3_r10")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
+    });
+
+    // Reconnect MUST still send open_question_ids=m_q3_r10 (and NOT already-verified m_q1_r10/m_q2_r10)!
+    s2.end();
+    await t.time.pass(10_000);
+    const req3 = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(req3.searchParams.get("open_question_ids")).toBe("m_q3_r10");
+
+    const s3 = t.api.open(EVENTS)!;
+    s3.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 15,
+      messages: [],
+      question_answers: [ans3A],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q3_r10")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+    view.stop();
+  });
+
+  it("PR2 R11: P1 stale losing direct sidecar D2 never clears unverified B4; same-ID authoritative sidecar clears uqd", async () => {
+    const t = setup();
+
+    const q1 = makeMsg("m_q1_r11", 1, "assistant", "Q1?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q1_r11",
+      content: [{ ...makeQuestionBlock("Q1?"), independent: true }],
+    });
+    const d2 = makeMsg("m_d2_r11", 2, "user", "just chatting", {
+      reply_to_message_id: "m_q1_r11",
+      thread_root_message_id: "m_q1_r11",
+      content: [{ type: "text", text: "just chatting" }],
+    });
+    const a3 = makeMsg("m_a3_r11", 3, "user", "First c1", {
+      reply_to_message_id: "m_q1_r11",
+      thread_root_message_id: "m_q1_r11",
+      client_request_id: "custom-a3-r11",
+      content: [
+        { type: "text", text: "First c1" },
+        {
+          type: "question_answer",
+          question_message_id: "m_q1_r11",
+          choice_ids: ["c1"],
+          skipped: false,
+        },
+      ],
+    });
+    const q2 = makeMsg("m_q2_r11", 5, "assistant", "Q2?", {
+      agent_id: "agt_router",
+      thread_root_message_id: "m_q2_r11",
+      content: [{ ...makeQuestionBlock("Q2?"), independent: true }],
+    });
+
+    t.api.on("GET", BASE, {
+      group_id: "grp_1",
+      id: "cnv_1",
+      kind: "user_chat",
+      title: "Router",
+      status: "completed",
+      messages: [q1],
+    });
+
+    let b6Msg: ReturnType<typeof makeMsg> | undefined;
+    t.api.on("POST", `${BASE}/messages`, (req) => {
+      const body = req.body as {
+        client_request_id: string;
+        question_answer?: { question_message_id?: string };
+      };
+      const targetId =
+        body.question_answer?.question_message_id ??
+        body.client_request_id.replace(/^question-answer:/, "");
+      if (targetId === "m_q1_r11") {
+        const b4 = makeMsg("m_b4_r11", 4, "user", "Second c2", {
+          reply_to_message_id: "m_q1_r11",
+          thread_root_message_id: "m_q1_r11",
+          client_request_id: body.client_request_id,
+          content: [
+            { type: "text", text: "Second c2" },
+            {
+              type: "question_answer",
+              question_message_id: "m_q1_r11",
+              choice_ids: ["c2"],
+              skipped: false,
+            },
+          ],
+        });
+        return json(200, {
+          group_id: "grp_1",
+          id: "cnv_1",
+          kind: "user_chat",
+          title: "Router",
+          status: "completed",
+          messages: [q1, d2, a3, b4],
+        });
+      }
+      b6Msg = makeMsg("m_b6_r11", 6, "user", "Only c2", {
+        reply_to_message_id: "m_q2_r11",
+        thread_root_message_id: "m_q2_r11",
+        client_request_id: body.client_request_id,
+        content: [
+          { type: "text", text: "Only c2" },
+          {
+            type: "question_answer",
+            question_message_id: "m_q2_r11",
+            choice_ids: ["c2"],
+            skipped: false,
+          },
+        ],
+      });
+      return json(200, {
+        group_id: "grp_1",
+        id: "cnv_1",
+        kind: "user_chat",
+        title: "Router",
+        status: "completed",
+        messages: [q1, q2, b6Msg],
+      });
+    });
+
+    const view = t.watch<ChatViewValue>({
+      topic: "chatView",
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      scope: "main",
+    });
+    await t.time.pass(100);
+
+    const s1 = t.api.open(EVENTS)!;
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      messages: [q1],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+
+    // 1. Submit B4(c2) on Q1 -> recorded as unverified, coverage advances to 4
+    await t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q1_r11",
+      choiceIds: ["c2"],
+      skipped: false,
+    });
+    await t.time.pass(30);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q1_r11")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
+    });
+
+    // Late stale sidecar with plain direct reply D2 loses to explicit B4 and MUST NOT clear B4's unverified flag
+    s1.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 1,
+      messages: [],
+      question_answers: [d2],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q1_r11")).toEqual({
+      status: "answered",
+      choiceIds: ["c2"],
+    });
+
+    // Reconnect MUST send after_seq=4 AND still include open_question_ids=m_q1_r11
+    s1.end();
+    await t.time.pass(10_000);
+    const req1 = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(Number(req1.searchParams.get("after_seq"))).toBe(4);
+    expect(req1.searchParams.get("open_question_ids")).toBe("m_q1_r11");
+
+    // Authoritative sidecar A3(c1) converges Q1 to c1 and delivers Q2(seq 5)
+    const s2 = t.api.open(EVENTS)!;
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 4,
+      messages: [q2],
+      question_answers: [a3],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+    expect(questionStateOf(view.get()?.state?.messages ?? [], "m_q1_r11")).toEqual({
+      status: "answered",
+      choiceIds: ["c1"],
+    });
+
+    // 2. Same-ID confirmation: submit B6(c2) on Q2, receive authoritative sidecar [B6(c2)], next reconnect omits open_question_ids
+    await t.client.call("chatView.answerQuestion", {
+      workspace: "wsp_1",
+      group: "grp_1",
+      conversation: "cnv_1",
+      surface: "win_main",
+      questionMessageId: "m_q2_r11",
+      choiceIds: ["c2"],
+      skipped: false,
+    });
+    await t.time.pass(30);
+    expect(b6Msg).toBeDefined();
+
+    s2.named("snapshot", {
+      type: "snapshot",
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      status: "completed",
+      after_seq: 6,
+      messages: [],
+      question_answers: [b6Msg!],
+      threads_indexed: true,
+      applied_scope: "main",
+    });
+    await t.time.pass(30);
+
+    s2.end();
+    await t.time.pass(10_000);
+    const req2 = new URL(
+      t.api.seen("GET", EVENTS).at(-1)!.path,
+      "https://api.comma.test"
+    );
+    expect(req2.searchParams.get("open_question_ids")).toBeNull();
+    view.stop();
   });
 });

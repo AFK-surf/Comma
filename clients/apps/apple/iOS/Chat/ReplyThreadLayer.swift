@@ -13,6 +13,11 @@ extension ChatTranscriptView {
 
     func openThread(_ row: ChatRow) {
         guard let message = row.message else { return }
+        // The Router chat pushes the thread as a page of its own; a Task gathers it over the transcript.
+        if !pane.isTask, pane === store.router.pane, store.router.routerThreadsEnabled {
+            store.router.openThread(message.threadRootMessageID ?? message.id)
+            return
+        }
         replyFrames.opening = replyFrames.current
         withAnimation(CommaMotion.replyThread(reduced: reduceMotion)) { pane.openReplyThread(on: message) }
         onReplyOpened()

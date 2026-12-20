@@ -80,7 +80,8 @@ fn Bridge::areas_from_model(self : Bridge, route : comma_app_state::Route) -> Un
 fn Bridge::router_notices_from_core(self : Bridge) -> Unit {
   // (one notification batch for each read that brought them: its first banner sounds, message-notifications.ts `show`)
   for batch in self.ports.core.take_chat_notices() {
-    let out : Array[comma_app_state::RouterNotice] = []
+    let out : Array[(comma_app_state::RouterNotice, String, Bool)] = []
+    let threads = signals::untracked(fn() { self.model.rt_enabled() })
     for n in batch {
       let title = if n.home {
         comma_app::msg("electron_notification_router_title")
@@ -89,14 +90,20 @@ fn Bridge::router_notices_from_core(self : Bridge) -> Unit {
       } else {
         self.ports.core.config().product_name
       }
-      out.push(comma_app_state::RouterNotice::{
+      // (a reply in a Router thread opens that thread, with threads on: message-notifications.ts `routerNotificationRoute`)
+      let notice = comma_app_state::RouterNotice::{
         tag: "reply:" + n.message_id,
         title,
         body: n.preview,
-        opens: comma_app_state::router_notice_opens(n.workspace_id),
-      })
+        opens: comma_app_state::router_notice_opens_thread(n.workspace_id, n.thread_root, n.message_id, threads),
+      }
+      out.push((notice, n.thread_root, n.thread_muted))
     }
-    self.model_do(comma_app_state::AppAction::RouterSaid(out))
+    // (a reply in a muted thread notifies nothing: conversationChannel.ts `emitCanonicalMessagesAppended`)
+    let heard = if threads { comma_app_state::router_notices_heard(out) } else { let all : Array[comma_app_state::RouterNotice] = []; for x in out { all.push(x.0) }; all }
+    if heard.length() > 0 {
+      self.model_do(comma_app_state::AppAction::RouterSaid(heard))
+    }
   }
 }
 
@@ -207,10 +214,16 @@ fn Bridge::inbox_from_core(self : Bridge) -> Unit {
   let v = core.inbox()
   let rows : Array[comma_app_state::TaskItem] = []
   let unread : Array[String] = []
+  let said : Array[comma_app_state::InboxTaskSaid] = []
   self.inbox_ids.clear()
   for it in v.items {
     match state_of(it.task) {
       Some(st) => {
+        // (who last spoke in a Task together, and what: its row reads it, inboxRowContext.ts `taskRowLayout`)
+        match it.task.latest_collab_message {
+          Some(c) => said.push(comma_app_state::InboxTaskSaid::{ id: it.task.id, text: c.text, user_id: c.user_id.unwrap_or(""), user_name: c.user_name.unwrap_or("") })
+          None => ()
+        }
         // (a row's second line is what its Agent last said (tasks.ts `latestAgentText`), never another's last message)
         let row = task_item(it.task, st)
         rows.push(if it.task.latest_agent_text.unwrap_or("").trim() == "" { comma_app_state::TaskItem::{ ..row, report: "" } } else { row })
@@ -221,6 +234,10 @@ fn Bridge::inbox_from_core(self : Bridge) -> Unit {
       }
       None => ()
     }
+  }
+  if said != self.inbox_said_seen {
+    self.inbox_said_seen = said
+    self.model_do(comma_app_state::AppAction::InboxTaskSaid(said))
   }
   let feed = comma_app_state::InboxFeed::{ rows, unread, has_more: v.has_more, loading_more: v.loading_more, more_error: v.more_error.unwrap_or(""), source: v.source, synced_at: v.read_at }
   let same = match self.inbox_seen {
@@ -740,7 +757,6 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
         attribution_applied: s.attribution_applied,
         attribution_text: s.attribution_text.unwrap_or(""),
         content_sha256: s.content_sha256,
-        digest_matches: s.digest_matches,
         message_id: s.message_id.unwrap_or(""),
         error: s.error.unwrap_or(""),
       }
@@ -778,8 +794,11 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
 // Each request's card in the reply that owns it, after its text (`groupAgentRequestsByAnchor`): the Agent's first reply
 // after the message its turn served. One still asked whose reply has not come is the newest turn's: a message of the
 // Agent's own at the thread's end. A finished one whose turn is not among the messages shows nowhere.
-fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message], group : String, conv : String, cards : comma_core::ChatCards, refs : Map[String, CardRef]) -> Unit {
+fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message], group : String, conv : String, cards : comma_core::ChatCards, refs : Map[String, CardRef], pane~ : Bool = false) -> Unit {
   if group == "" || cards.requests.length() == 0 {
+    if !pane && physical_equal(refs, self.home_refs) && conv == self.rt.conv {
+      self.rt_folded_requests([], [])
+    }
     return
   }
   let shown : Array[(String, Bool)] = []
@@ -800,8 +819,29 @@ fn Bridge::attach_requests(self : Bridge, msgs : Array[comma_app_state::Message]
       break
     }
   }
+  // (Home's Router chat folding thread replies: a request a thread raised is the thread's, in its pane and in the
+  // dock, never in the chat's turns)
+  let in_chat : Array[comma_protocol::AgentRequest] = []
+  let folded : Array[comma_app_state::Message] = []
+  let roots : Array[(String, String)] = []
+  let home_folded = !pane && physical_equal(refs, self.home_refs) && self.model.rt_folded()
+  for r in cards.requests {
+    match (if home_folded { self.rt_request_root(conv, r) } else { None }) {
+      Some(root) => {
+        let card = comma_app_state::Card::Agent(self.request_card(r, cards))
+        refs.set(card.id(), CardRef::AskRef(group, conv, r.id))
+        let src = r.source_message_id.unwrap_or("")
+        attach_all(folded, src, [comma_app_state::Part::Card(card)])
+        roots.push((src, root))
+      }
+      None => in_chat.push(r)
+    }
+  }
+  if !pane && physical_equal(refs, self.home_refs) {
+    self.rt_folded_requests(folded, roots)
+  }
   let tail : Array[comma_app_state::Part] = []
-  for x in comma_protocol::anchor_agent_requests(cards.requests, shown) {
+  for x in comma_protocol::anchor_agent_requests(in_chat, shown) {
     let card = comma_app_state::Card::Agent(self.request_card(x.0, cards))
     refs.set(card.id(), CardRef::AskRef(group, conv, x.0.id))
     match x.1 {
@@ -1124,8 +1164,15 @@ fn Bridge::marks_from_core(self : Bridge, conv : String) -> Unit {
 // and Other words, as its receipt says them; skipped or dismissed), a request no longer pending.
 fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::CardMark] {
   let cards = self.ports.core.chat_cards(conv)
+  // (Home's: its folded threads' questions too, what became of each as the chat's are told)
+  let questions = cards.questions.copy()
+  if physical_equal(refs, self.home_refs) && conv == self.rt.conv {
+    for q in self.rt_thread_questions() {
+      questions.push(q)
+    }
+  }
   let marks : Array[comma_app_state::CardMark] = []
-  for q in cards.questions {
+  for q in questions {
     match q.state {
       comma_core::CardState::Answered(a) => {
         let pick = if a.choice_ids.length() > 0 { a.choice_ids[0] } else { "" }

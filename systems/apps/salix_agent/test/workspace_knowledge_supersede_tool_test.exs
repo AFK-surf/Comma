@@ -180,6 +180,68 @@ defmodule SalixAgent.WorkspaceKnowledgeSupersedeToolTest do
     assert found_b["entries"] == []
   end
 
+  test "cross-kind supersede between follow_up and decision via supersedes_entry_id", %{
+    ctx_a: ctx_a
+  } do
+    now_ms = SystemsClock.system_time(:millisecond)
+    base_ms = now_ms - 60_000
+    next_ms = now_ms + 3_600_000
+
+    fu =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Beta rollout",
+          "value" => "Wait for QA sign-off",
+          "next_check_at" => next_ms,
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_fu1", "timestamp" => base_ms}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert fu["disposition"] == "created"
+
+    dec =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "decision",
+          "subject" => "Beta rollout",
+          "value" => "Shipped to 100% after QA sign-off",
+          "supersedes_entry_id" => fu["entry_id"],
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_fu2", "timestamp" => base_ms + 5_000}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert dec["disposition"] == "superseded"
+    assert dec["superseded_entry_id"] == fu["entry_id"]
+    refute Map.has_key?(dec, "next_check_at")
+
+    fu2 =
+      WorkspaceKnowledge.record(
+        %{
+          "kind" => "follow_up",
+          "subject" => "Beta rollout",
+          "value" => "Verify 24h error budget",
+          "next_check_at" => next_ms + 86_400_000,
+          "supersedes_entry_id" => dec["entry_id"],
+          "sources" => [%{"ref" => "feishu://imc1/oc_1/om_fu3", "timestamp" => base_ms + 10_000}]
+        },
+        ctx_a
+      )
+      |> Jason.decode!()
+
+    assert fu2["disposition"] == "superseded"
+    assert fu2["superseded_entry_id"] == dec["entry_id"]
+    assert is_binary(fu2["next_check_at"])
+
+    found = WorkspaceKnowledge.search(%{"query" => "Beta rollout"}, ctx_a) |> Jason.decode!()
+    assert [%{"entry_id" => id, "kind" => "follow_up", "next_check_at" => _}] = found["entries"]
+    assert id == fu2["entry_id"]
+  end
+
   defp make_actor(tag) do
     tenant_id = Ids.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)

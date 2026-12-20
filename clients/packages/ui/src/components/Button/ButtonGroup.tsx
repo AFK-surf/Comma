@@ -20,6 +20,8 @@ export interface ButtonGroupProps {
   size?: "md" | "sm";
   /** `segmented` is a quiet track with the chosen part raised on it, for a switch between views. */
   variant?: "outline" | "segmented";
+  /** `pill` draws a segmented track, its chosen part and each part as full pills. */
+  shape?: "rounded" | "pill";
   className?: string;
   "aria-label"?: string;
 }
@@ -31,6 +33,7 @@ export const ButtonGroup = ({
   onChange,
   size = "md",
   variant = "outline",
+  shape = "rounded",
   className,
   "aria-label": ariaLabel,
 }: ButtonGroupProps) => {
@@ -43,6 +46,7 @@ export const ButtonGroup = ({
       : items[0]?.id;
   const selected = value !== undefined ? value : uncontrolledSelected;
   const segmented = variant === "segmented";
+  const pill = segmented && shape === "pill";
   const { containerRef, indicatorRef, ready } =
     useSegmentedIndicator<HTMLFieldSetElement>(selected, { enabled: segmented });
 
@@ -57,7 +61,10 @@ export const ButtonGroup = ({
       className={cx(
         "m-0 inline-flex min-w-0",
         segmented
-          ? "comma-segmented-track flex-wrap items-center gap-xxs rounded-lg border-0 bg-quaternary p-xxs dark:bg-secondary"
+          ? cx(
+              "comma-segmented-track flex-wrap items-center gap-xxs border-0 bg-quaternary p-xxs dark:bg-secondary",
+              pill ? "rounded-full" : "rounded-lg"
+            )
           : "overflow-hidden rounded-md border border-primary p-0 shadow-xs",
         className
       )}
@@ -66,7 +73,10 @@ export const ButtonGroup = ({
     >
       {segmented ? (
         <SegmentedIndicator
-          className="rounded-md bg-primary shadow-xs dark:bg-quaternary"
+          className={cx(
+            "bg-primary shadow-xs dark:bg-quaternary",
+            pill ? "rounded-full" : "rounded-md"
+          )}
           indicatorRef={indicatorRef}
         />
       ) : null}
@@ -83,12 +93,17 @@ export const ButtonGroup = ({
             className={cx(
               "inline-flex items-center justify-center gap-2 text-sm transition-colors",
               size === "sm"
-                ? cx("px-3 py-1 font-medium", segmented ? "min-h-7" : "min-h-8")
+                ? cx(
+                    "py-1 font-medium",
+                    pill ? "px-3.5" : "px-3",
+                    segmented ? "min-h-7" : "min-h-8"
+                  )
                 : "min-h-10 px-4 py-2 font-semibold",
               "focus-visible:z-10 focus-visible:shadow-focus-gray-shadow-xs focus:outline-none",
               segmented
                 ? cx(
-                    "rounded-md border-0 whitespace-nowrap",
+                    "border-0 whitespace-nowrap",
+                    pill ? "rounded-full" : "rounded-md",
                     isCurrent
                       ? ready
                         ? "bg-transparent text-primary"

@@ -123,6 +123,7 @@ defmodule CommaWeb.StationMcp do
     web.http_request
     knowledge.search
     knowledge.record
+    knowledge.resolve
     loop.quiet
   )
 

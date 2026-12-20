@@ -136,9 +136,11 @@ defmodule SalixAgent.Tools.OAuth do
       {:ok, %{group_id: group_id}} when is_binary(group_id) and group_id != "" ->
         case OAuthStore.bindings_for_group(group_id) do
           {:ok, bindings} ->
+            {acting_for, acting_origin} = OAuthCredentials.acting_context(ctx)
+
             entries =
               bindings
-              |> Enum.map(&credential_entry(&1, OAuthCredentials.acting_for(ctx)))
+              |> Enum.map(&credential_entry(&1, acting_for, group_id, acting_origin))
               |> Enum.sort_by(fn e -> {e["provider"], e["alias"]} end)
 
             Jason.encode!(%{"credentials" => entries})
@@ -153,7 +155,7 @@ defmodule SalixAgent.Tools.OAuth do
     end
   end
 
-  defp credential_entry(binding, acting_for) do
+  defp credential_entry(binding, acting_for, group_id, acting_origin) do
     provider = to_string(binding["provider"] || "")
     alias_ = to_string(binding["alias"] || "")
     enabled = Map.get(binding, "enabled", true) != false
@@ -169,7 +171,7 @@ defmodule SalixAgent.Tools.OAuth do
     |> Map.put("personal", binding["owner"] not in [nil, ""])
     |> Map.put(
       "usable",
-      OAuthCredentials.usable_by?(binding, acting_for) and
+      OAuthCredentials.usable_by?(binding, acting_for, group_id, acting_origin: acting_origin) and
         binding["status"] not in ~w(reauthorization_required revoked)
     )
     |> put_scopes(binding["scopes"])

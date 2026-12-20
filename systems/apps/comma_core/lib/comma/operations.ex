@@ -326,12 +326,6 @@ defmodule Comma.Operations do
   defp finalize_transaction({:error, reason}), do: {:error, reason}
 
   defp emit_transition(operation, status) do
-    SystemsRuntime.Telemetry.execute(
-      [:comma, :operation, :transition],
-      %{attempt: operation.attempt},
-      %{status: status}
-    )
-
     case status do
       "retryable" ->
         CommaProduct.Telemetry.emit_backlog_retry(queue_for(operation.operation_type))

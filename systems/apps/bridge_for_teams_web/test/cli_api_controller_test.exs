@@ -8,6 +8,7 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
 
   alias BridgeForTeams.{
     Environments,
+    FeishuAppBindings,
     FeishuScopes,
     Memberships,
     Observability,
@@ -608,6 +609,43 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
 
     assert %{"ok" => false, "error" => %{"code" => "runner_not_found"}} =
              Jason.decode!(conn.resp_body)
+  end
+
+  test "a CLI session reaches only its granted organizations' runners", %{
+    org: org,
+    token: token,
+    session: session,
+    user: user
+  } do
+    suffix = SystemsRuntime.Proc.unique_integer([:positive])
+    {:ok, member_org} = Orgs.create_org(%{"name" => "Member", "slug" => "member-#{suffix}"})
+    {:ok, _} = Memberships.put_org_member(member_org.id, user.id, "admin")
+
+    assert {:ok, runner} =
+             Environments.register_mac_mini_provisioner(member_org.id, %{
+               "stable_id" => "member-org-runner-#{suffix}",
+               "name" => "Member org runner"
+             })
+
+    # The user is an admin of the second organization, but this CLI session was
+    # granted only the first: its runners stay out of reach.
+    conn = api(:get, "/v1/orgs/#{member_org.slug}/runners", token)
+    assert conn.status == 403
+
+    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} =
+             Jason.decode!(conn.resp_body)
+
+    conn2 =
+      api(:post, "/v1/orgs/#{member_org.slug}/runners/install-command?runner=#{runner.stable_id}", token)
+
+    assert conn2.status == 403
+
+    # Granted the second organization as well, the same session lists it.
+    {:ok, _} = CLILogin.grant_cli_session_orgs(session, [member_org.id], user.id)
+    listed = api(:get, "/v1/orgs/#{member_org.slug}/runners", token)
+    assert listed.status == 200
+    assert %{"ok" => true, "data" => data} = Jason.decode!(listed.resp_body)
+    assert Enum.any?(data["runners"], &(&1["id"] == runner.id))
   end
 
   test "public bft CLI installer downloads the configured artifact" do
@@ -2136,6 +2174,81 @@ defmodule BridgeForTeamsWeb.CLIControllerTest do
 
     assert conn.status == 403
     assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = Jason.decode!(conn.resp_body)
+  end
+
+  test "Feishu app upsert keeps SSO changes owners-only, even for an org admin", %{
+    org: org,
+    token: token
+  } do
+    admin = user_fixture(email: "org-admin-sso@example.com")
+    {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+    {:ok, %{token: admin_token, session: admin_session}} = Sessions.create(admin, device: "bft-cli")
+    {:ok, _} = CLILogin.grant_cli_session_orgs(admin_session, [org.id], admin.id)
+
+    # An org admin may still manage a plain (bot) binding.
+    bot_conn =
+      api(:post, "/v1/cli/feishu/apps", admin_token, %{
+        "org" => org.slug,
+        "attrs" => %{"app_id" => "admin_bot", "display_name" => "Admin Bot"}
+      })
+
+    assert bot_conn.status == 200
+
+    # But an SSO enable needs the owner, whatever boolean spelling arrives.
+    for value <- [true, "true", "1", 1] do
+      sso_conn =
+        api(:post, "/v1/cli/feishu/apps", admin_token, %{
+          "org" => org.slug,
+          "attrs" => %{"app_id" => "admin_bot", "sso_enabled" => value}
+        })
+
+      assert sso_conn.status == 403
+      assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = Jason.decode!(sso_conn.resp_body)
+    end
+
+    # The owner's own upsert passes the gate.
+    owner_conn =
+      api(:post, "/v1/cli/feishu/apps", token, %{
+        "org" => org.slug,
+        "attrs" => %{"app_id" => "admin_bot", "display_name" => "Admin Bot"}
+      })
+
+    assert owner_conn.status == 200
+
+    # An empty id is the upsert's own spelling for "the binding the app_id
+    # names": paired with a binding_id that names the admin's own bot
+    # binding, it must still resolve the SSO binding for the owner check,
+    # not the bot binding the binding_id dangles.
+    {:ok, sso_binding} =
+      FeishuAppBindings.upsert_binding(org.id, %{
+        "app_id" => "owner_sso_app",
+        "display_name" => "Owner SSO",
+        "app_secret" => "owner-secret",
+        "sso_enabled" => true,
+        "bot_enabled" => false
+      })
+
+    bot_binding = FeishuAppBindings.get_binding_for_app(org.id, "admin_bot")
+
+    bypass_conn =
+      api(:post, "/v1/cli/feishu/apps", admin_token, %{
+        "org" => org.slug,
+        "attrs" => %{
+          "id" => "",
+          "binding_id" => bot_binding.id,
+          "app_id" => "owner_sso_app",
+          "sso_enabled" => false
+        }
+      })
+
+    assert bypass_conn.status == 403
+    assert %{"ok" => false, "error" => %{"code" => "forbidden"}} = Jason.decode!(bypass_conn.resp_body)
+
+    # And the SSO binding is untouched.
+    assert %{id: id, sso_enabled: true} =
+             FeishuAppBindings.get_binding_for_app(org.id, "owner_sso_app")
+
+    assert id == sso_binding.id and id != bot_binding.id
   end
 
   test "SSO checks report Feishu config and current admin login evidence", %{

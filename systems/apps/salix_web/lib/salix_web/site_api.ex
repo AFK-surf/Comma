@@ -133,7 +133,7 @@ defmodule SalixWeb.SiteAPI do
   defp check_storage_access(conn, cfg, key, op) do
     case match_storage_rule(cfg, key) do
       nil ->
-        if (cfg.storage.default_policy || "deny") == "deny" do
+        if cfg.storage.default_policy != "allow" do
           {:denied, Site.site_error(conn, 403, "Access denied")}
         else
           :ok
@@ -234,7 +234,9 @@ defmodule SalixWeb.SiteAPI do
     %{
       auth: %{bearer_tokens: List.wrap(auth["bearer_tokens"])},
       storage: %{
-        default_policy: storage["default_policy"] || "",
+        # Only an explicit "allow" opens unmatched documents; anything else
+        # (omitted, empty, unknown) is deny, the fail-closed default.
+        default_policy: if(storage["default_policy"] == "allow", do: "allow", else: "deny"),
         rules:
           for rule <- List.wrap(storage["rules"]), is_map(rule) do
             %{

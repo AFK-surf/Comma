@@ -90,6 +90,10 @@ class AppShell(
     private var focusAfterOpening = false
     private var dockMinimized = false
     private var dockRaised = false
+    /** The server's Router Chat read position, moved while the main chat is on screen. */
+    private val routerRead = surf.comma.android.auth.AuthGraph.core(activity)?.let {
+        surf.comma.android.conversation.RouterReadSync(activity.lifecycleScope, surf.comma.android.conversation.RouterReadSync.core(it))
+    }
     /** Whether [layoutInsets] last laid the card out above a settled Task bar. */
     private var footSettled = false
     /** Whether the app is on screen; the router chat keeps its stream only while it is and no Task covers it. */
@@ -168,6 +172,10 @@ class AppShell(
         // As on iOS, a Task's card in the router chat opens the Task in the dock, over the chat.
         router.onOpenTaskCard = { id, summary -> store.openTask(id, summary?.groupId ?: router.referencedTaskGroup(id)) }
         router.onOpenBrowser = ::openRouterBrowser
+        router.onOpenThreadTask = { id, group -> store.openTask(id, group) }
+        // A thread page over the main chat reads that thread; the main chat's read position waits until it goes.
+        router.onThreadsShown = { syncRouterRead() }
+        inbox.onOpenThread = { scope, rootMessageId -> openInboxThread(scope, rootMessageId) }
         // While the chat is out of its circle or on its way, its shape stands in for the circle.
         routerLayer.onShown = { shown ->
             tabBar.setRouterHidden(shown)
@@ -217,11 +225,12 @@ class AppShell(
     }
 
     private fun bind() {
+        activity.lifecycleScope.launch { store.auth.conversationScope.collect(::closeThreadsOutside) }
         activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    combine(store.tasks.state, store.inboxMarks, inbox.hasWaiting) { state, marks, waiting ->
-                        waiting || InboxProjection.hasUnread(state.snapshot.tasks, marks)
+                    combine(store.tasks.state, store.inboxMarks, inbox.hasWaiting, inbox.hasUnreadThreads) { state, marks, waiting, threads ->
+                        waiting || threads || InboxProjection.hasUnread(state.snapshot.tasks, marks)
                     }.collect(tabBar::setInboxUnread)
                 }
                 launch {
@@ -232,6 +241,14 @@ class AppShell(
                     }
                 }
                 launch { routerRepository.state.collect(::routerChanged) }
+                // Showing thread replies inline reads them too: the server's read position follows the setting.
+                launch {
+                    SettingsGraph.local(activity).state.collect { local ->
+                        // The Router Chat's threads turned off (Settings › Advanced › Debug): no thread page stays open.
+                        if (!local.routerThreads) closeAllThreads()
+                        syncRouterRead()
+                    }
+                }
                 launch { ReplyNotifications.get(activity).enabled.collect { updateSettingsAttention() } }
                 // The store lets the Task go on sign-out or another account or Workspace: so does the dock.
                 launch { store.openTask.collect { open -> if (open.id == null) dock.dismissNow() } }
@@ -455,7 +472,21 @@ class AppShell(
         dock.setForeground(visible)
     }
 
-    private fun applyForeground() = routerRepository.setForeground(foreground && !dockRaised)
+    private fun applyForeground() {
+        routerRepository.setForeground(foreground && !dockRaised)
+        syncRouterRead()
+    }
+
+    /**
+     * The main Router Chat is in front of the member now: open, the app shown, no Task raised over it and no thread page
+     * over it (a thread page reads its own thread).
+     */
+    private val routerMainShown get() = routerOpen && foreground && !dockRaised && router.shownThread == null
+
+    private fun syncRouterRead() {
+        routerRead?.update(routerRepository.state.value, routerMainShown,
+            SettingsGraph.local(activity).state.value.showThreadRepliesInMain)
+    }
 
     /** The activity ends: the open Task's conversation, its chat and their streams stop with it. */
     fun release() {
@@ -471,6 +502,7 @@ class AppShell(
      */
     private fun updateBack() {
         routerBack.isEnabled = routerOpen && !dockRaised
+        router.setThreadBackEnabled(routerOpen && !dockRaised)
         search?.setBackEnabled(!routerOpen && !dockRaised)
     }
 
@@ -599,6 +631,7 @@ class AppShell(
         val unread = if (routerOpen || seenReplySeq == Long.MAX_VALUE) 0 else replies.count { it.message.seq > seenReplySeq }
         val replying = state.reply.pending || state.timeline.any { it is TimelineEntry.Draft }
         tabBar.setRouter(unread, replying)
+        syncRouterRead()
     }
 
     private fun markRepliesSeen() {
@@ -681,6 +714,51 @@ class AppShell(
     fun revealRouter() {
         if (dock.isOpen) dock.minimize()
         openRouter()
+    }
+
+    /**
+     * A tapped thread reply's notification: the Router Chat comes forward with that thread open over it, in [scope]
+     * (which the chat may not have taken up yet).
+     */
+    fun revealRouterThread(scope: ConversationScope, rootMessageId: String) {
+        revealRouter()
+        // With the threads off the chat opens no thread page: the reply shows in place.
+        router.openThread(rootMessageId, animate = false, scope = scope)
+    }
+
+    /** Every thread page, over the Router Chat or the Inbox, closes. */
+    private fun closeAllThreads() {
+        if (inboxTab.host.pages().any { it is surf.comma.android.chat.live.RouterThreadScreen }) inboxTab.host.popToRoot()
+        router.closeThreads()
+    }
+
+    /** A tapped main-chat reply's notification: no thread page stays over the reply it scrolls to. */
+    fun closeRouterThreads() = router.closeThreads()
+
+    /** A thread in the Inbox's Threads list: its page pushes over the Inbox, in the Workspace the list was read in. */
+    private fun openInboxThread(scope: ConversationScope, rootMessageId: String) {
+        val core = surf.comma.android.auth.AuthGraph.core(activity)
+        inboxTab.open(surf.comma.android.chat.live.RouterThreadScreen(activity, surf.comma.android.conversation.RouterThreads(core),
+            scope, rootMessageId, onBack = { inboxTab.back() }, onOpenTask = { id, group -> store.openTask(id, group) },
+            onOpenInChat = { showThreadInChat(rootMessageId) }, cards = router.threadCards))
+    }
+
+    /**
+     * "View in chat" on a thread opened from the Inbox: the Inbox goes back to its list, no thread page stays over the
+     * Router Chat, and the chat comes forward at the thread's root, where it was written.
+     */
+    private fun showThreadInChat(rootMessageId: String) {
+        inboxTab.host.popToRoot()
+        router.closeThreads()
+        revealRouter()
+        router.reveal(rootMessageId)
+    }
+
+    /** Thread pages belong to the Workspace they opened in: another Workspace or account closes them at once. */
+    private fun closeThreadsOutside(scope: ConversationScope?) {
+        if (inboxTab.host.pages().any { it is surf.comma.android.chat.live.RouterThreadScreen &&
+                !surf.comma.android.conversation.sameRouterChat(it.scope, scope) }) inboxTab.host.popToRoot()
+        if (router.shownThread?.let { !surf.comma.android.conversation.sameRouterChat(it.scope, scope) } == true) router.closeThreads()
     }
 
     companion object {

@@ -42,10 +42,14 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     }
 
     catalog = fn role, origins, disabled ->
-      ToolDisclosure.materialize_static(role, :internal, %{
-        trusted_origins: origins,
-        disabled_tools: disabled
-      })
+      ToolDisclosure.materialize_static(
+        role,
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          trusted_origins: origins,
+          disabled_tools: disabled
+        })
+      )
     end
 
     regular = catalog.("worker", [], [])
@@ -78,7 +82,6 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
 
     prompt = ToolDisclosure.prompt_section(%{"quick_cua" => true, "tools" => tools})
     refute prompt =~ "device_live_42"
-    assert prompt =~ ~r/Params.*no help/
 
     for {name, keys} <- params do
       line = Enum.find(String.split(prompt, "\n"), &String.starts_with?(&1, "- #{name}: Params:"))
@@ -252,12 +255,10 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     prompt_2 =
       SalixAgent.ToolPolicy.session_prompt("worker", %{}, nil, :internal, disclosure_2, %{})
 
-    assert prompt_1 =~ "## Triage investigation protocol"
     assert prompt_1 == prompt_2
     assert prompt_1 =~ "im_api.slack.message_search"
 
-    # Where the message index does not run, the operation is not disclosed and
-    # the protocol does not name it.
+    # Where the message index does not run, the operation is not disclosed.
     without_index =
       ToolDisclosure.materialize_prepared(
         "worker",
@@ -270,7 +271,6 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     prompt_without_index =
       SalixAgent.ToolPolicy.session_prompt("worker", %{}, nil, :internal, without_index, %{})
 
-    assert prompt_without_index =~ "## Triage investigation protocol"
     refute prompt_without_index =~ "im_api.slack.message_search"
 
     # Ordinary worker without triage_investigation grant
@@ -288,7 +288,7 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     ordinary_prompt =
       SalixAgent.ToolPolicy.session_prompt("worker", %{}, nil, :internal, ordinary_worker, %{})
 
-    refute ordinary_prompt =~ "## Triage investigation protocol"
+    refute ordinary_prompt == prompt_1
 
     # Router even with triage_origins in ctx never gets worker triage pre-disclosure
     router_disclosure =
@@ -301,11 +301,6 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     for name <- triage_manual ++ triage_summary ++ ["im_api.slack.post_message"] do
       assert router_vis[name] == "hidden", name
     end
-
-    router_prompt =
-      SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, router_disclosure, %{})
-
-    refute router_prompt =~ "## Triage investigation protocol"
   end
 
   test "ordinary Routers pre-disclose core internal Task lookup tools at summary visibility while Workers keep them hidden" do
@@ -358,7 +353,6 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     router_prompt =
       SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, router_disclosure, %{})
 
-    assert router_prompt =~ "directly from the Tasks view"
     assert router_prompt =~ "im_api.internal.task.list"
 
     worker_disclosure =

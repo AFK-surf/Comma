@@ -783,9 +783,6 @@ defmodule SalixAgent.ToolDisclosure do
       group = group_id(ctx)
 
       cond do
-        not SalixAgent.GuestPolicy.allowed_tool?(ctx, "colab.status") ->
-          Enum.reject(candidates, &String.starts_with?(&1["name"], "colab."))
-
         tenant == "" or group == "" ->
           candidates
 
@@ -827,10 +824,6 @@ defmodule SalixAgent.ToolDisclosure do
       plugin_only = SalixAgent.Tools.AppStoreConnect.plugin_only_tools()
 
       cond do
-        not SalixAgent.GuestPolicy.allowed_tool?(ctx, "asc.status") or
-            not SalixAgent.CollaborationPolicy.allowed_tool?(ctx, "asc.status") ->
-          Enum.reject(candidates, &String.starts_with?(&1["name"], "asc."))
-
         tenant == "" or group == "" ->
           candidates
 

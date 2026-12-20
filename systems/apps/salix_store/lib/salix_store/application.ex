@@ -61,7 +61,16 @@ defmodule SalixStore.Application do
         {SalixStore.AgentVMMSettlementSweeper,
          interval_ms:
            SystemsRuntime.get_env(:salix_store, :agent_vmm_settlement_sweep_interval_ms, 5_000)}
-      ]
+      ] ++ triage_context_sweeper_children()
+    else
+      []
+    end
+  end
+
+  defp triage_context_sweeper_children do
+    if SystemsRuntime.get_env(:salix_store, SalixStore.TriageContextSweeper, [])
+       |> Keyword.get(:enabled, true) do
+      [SalixStore.TriageContextSweeper]
     else
       []
     end

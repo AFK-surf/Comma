@@ -486,13 +486,17 @@ export class Core {
     this.chat = new Chat(ctx, this.workspaces);
     this.routerThreads = new RouterThreads(ctx, this.chat);
     this.chat.onThreadEvent = (input) => this.routerThreads.observeThreadEvent(input);
+    this.chat.findExternalQuestion = (target, messageId) =>
+      this.routerThreads.findQuestion(target, messageId);
     this.chat.hosted = this.stationConversations;
     // Each message the person sends carries this device's position only while the target workspace shares it.
     this.chat.clientLocation = (groupId) => this.locationSharing.current(groupId);
     // A Task's own conversation, as a chat read it, is the newest word on the Task: its cards and docks take it.
     this.chat.onTaskRead = (task) => this.taskSummaries.record(task);
-    this.chat.onConversationStateChanged = (snapshot) =>
+    this.chat.onConversationStateChanged = (snapshot) => {
       this.chatSuggestions.observeSnapshot(snapshot);
+      this.routerThreads.observeChatSnapshot(snapshot);
+    };
     this.quickChat.chat = this.chat;
     // What a Task's list and page do to one a station hosts is done on its station.
     this.tasksArchive.hosted = this.stationConversations;

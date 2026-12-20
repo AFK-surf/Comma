@@ -19,9 +19,9 @@ defmodule SalixAgent.Loops.Reconciler do
     * `object_terminal/3` settles an object that exited or faulted: exit
       pauses the Loop (with the object's last failed host call, which the
       Host adds to the status), while a fault — or a non-zero exit whose
-      last failed host call was a transient store `:unavailable` on a Loop
-      built-in — reloads it from its checkpoint within the restart budget
-      or marks it failed.
+      last failed host call was a transient store, delivery, or control-plane
+      error on a Loop built-in — reloads it from its checkpoint within the
+      restart budget or marks it failed.
     * a periodic sweep re-checks ownership for every resident Agent and
       adopts every locally served Agent, so a lost notification cannot leave
       a Loop stranded or a superseded node running a Loop.
@@ -83,6 +83,15 @@ defmodule SalixAgent.Loops.Reconciler do
     :ok
   end
 
+  @doc "Adopt active Loops for every Agent currently served on this node. Asynchronous, idempotent."
+  @spec adopt_local() :: :ok
+  def adopt_local do
+    if SystemsRuntime.Proc.whereis(__MODULE__),
+      do: SystemsRuntime.Server.cast(__MODULE__, :adopt_local)
+
+    :ok
+  end
+
   @doc "Stop and unload every object of the Agent on this node. Synchronous."
   @spec release(String.t()) :: :ok
   def release(agent_id) when is_binary(agent_id), do: release_here(agent_id, nil)
@@ -124,7 +133,7 @@ defmodule SalixAgent.Loops.Reconciler do
     code = get_in(status, ["outcome", "exit_code"])
     last_host_error = status["last_host_error"]
 
-    if is_integer(code) and code != 0 and Capabilities.transient_store_error?(last_host_error) do
+    if is_integer(code) and code != 0 and Capabilities.transient_exit_error?(last_host_error) do
       diagnostic =
         "exited with code #{code}; last failed host call #{last_host_error["capability"]}: #{last_host_error["message"]}"
 
@@ -189,6 +198,10 @@ defmodule SalixAgent.Loops.Reconciler do
   def handle_cast(:host_ready, state) do
     # A fresh spinfoam session holds nothing: every locally served Agent
     # needs its Loops back, each at a new incarnation.
+    {:noreply, Enum.reduce(local_agents(), state, &start_adoption(&2, &1))}
+  end
+
+  def handle_cast(:adopt_local, state) do
     {:noreply, Enum.reduce(local_agents(), state, &start_adoption(&2, &1))}
   end
 
@@ -434,30 +447,39 @@ defmodule SalixAgent.Loops.Reconciler do
   end
 
   defp load_loop(loop, host_session) do
-    if map_size(Host.objects()) >= max_objects() do
-      Logger.warning(
-        "spinfoam object capacity reached on this node; loop #{loop["id"]} stays unloaded until capacity frees"
-      )
+    cond do
+      Capabilities.product_adapter_pending?(loop) ->
+        Logger.info(
+          "deferring product loop #{loop["id"]} adoption until loop_authorization_adapter is registered"
+        )
 
-      {:error, :capacity}
-    else
-      with {:ok, record} <-
-             Loops.begin_incarnation(loop["id"], Atom.to_string(node()), host_session) do
-        ref = loop_ref(record)
-        config = load_config(record)
-        # No per-Loop grants: every object is loaded with the whole allowlist
-        # and the tools its product binding pins; the tool dispatch applies the
-        # Agent's own disclosure per call.
-        capabilities = Capabilities.load_capabilities(record)
+        {:error, :product_adapter_pending}
 
-        case Loops.artifact(record) do
-          {:ok, elf} ->
-            load_object(ref, elf, config, capabilities)
+      map_size(Host.objects()) >= max_objects() ->
+        Logger.warning(
+          "spinfoam object capacity reached on this node; loop #{loop["id"]} stays unloaded until capacity frees"
+        )
 
-          {:error, reason} ->
-            settle_load_failure(ref, "artifact #{ref.elf_path}: #{inspect(reason)}")
+        {:error, :capacity}
+
+      true ->
+        with {:ok, record} <-
+               Loops.begin_incarnation(loop["id"], Atom.to_string(node()), host_session) do
+          ref = loop_ref(record)
+          config = load_config(record)
+          # No per-Loop grants: every object is loaded with the whole allowlist
+          # and the tools its product binding pins; the tool dispatch applies the
+          # Agent's own disclosure per call.
+          capabilities = Capabilities.load_capabilities(record)
+
+          case Loops.artifact(record) do
+            {:ok, elf} ->
+              load_object(ref, elf, config, capabilities)
+
+            {:error, reason} ->
+              settle_load_failure(ref, "artifact #{ref.elf_path}: #{inspect(reason)}")
+          end
         end
-      end
     end
   end
 

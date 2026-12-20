@@ -125,6 +125,20 @@ test("the guests of a host share snapshots through its store", async () => {
     assert.ok(statSync(join(guest, "native", "helper")).mode & 0o100);
     const archive = join(store, `Darwin-${(await run("uname", ["-m"])).stdout.trim()}`, helperFamily, helpers.KEY + ".tar");
     assert.equal(statSync(archive).mode & 0o777, 0o644);
+    const legacy = join(root, "legacy");
+    mkdirSync(legacy);
+    await run("tar", ["-xf", archive, "-C", legacy]);
+    assert.equal(readFileSync(join(legacy, "digest"), "utf8"), "digest");
+    writeFileSync(join(legacy, "digest"), "legacy");
+    await run("tar", ["-cf", archive, "-C", legacy, "native", "digest"]);
+    const previous = readFileSync(archive);
+    writeFileSync(join(legacy, "dd"), "#!/bin/sh\ncat >/dev/null\nexit 1\n", { mode: 0o755 });
+    const failed = await job("writer", { ...helpers, PATH: legacy + ":" + process.env.PATH });
+    assert.match(failed.stdout, /could not save/);
+    assert.deepEqual(readdirSync(join(archive, "..")), [helpers.KEY + ".tar"]);
+    assert.deepEqual(readFileSync(archive), previous);
+    assert.equal((await restore()).outputs["cache-hit"], "true");
+    assert.equal(readFileSync(join(guest, "digest"), "utf8"), "legacy");
     for (const PATHS of ["native/../digest", "/digest"]) {
       const invalid = await job("reader", {
         ...helpers, MODE: "restore", SNAPSHOT_ROOT: guest, PATHS,
@@ -458,5 +472,83 @@ fi
     assert.match(none.stdout, /no snapshot store on this runner/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("native checks reuse only complete matching SwiftPM builds from main pushes", async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "swift builds-")));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const helper = "systems/station/computer-use/native/macos/ComputerUseHost";
+  const apps = "clients/apps/electron/native/macos/MacAppsHost";
+  const vendor = "systems/station/vendor/serve-sim";
+  const store = join(cwd, "comma-snapshots");
+  mkdirSync(store);
+  for (const tool of ["xcodebuild", "sw_vers", "xcrun"]) {
+    writeFileSync(join(cwd, tool), '#!/bin/sh\necho "$0 $*"\n', { mode: 0o755 });
+  }
+  writeFileSync(join(cwd, "swift"), '#!/bin/sh\necho "$SWIFT_VERSION"\n', { mode: 0o755 });
+  await run("git", ["init", "-q"], { cwd });
+  const inputs = [
+    helper + "/Package.swift",
+    helper + "/Sources/main.swift",
+    vendor + "/Sources/Sim.swift",
+    apps + "/Package.resolved",
+    apps + "/Info.plist",
+  ];
+  const track = async (file, data) => {
+    mkdirSync(join(cwd, file, ".."), { recursive: true });
+    writeFileSync(join(cwd, file), data);
+    await run("git", ["add", file], { cwd });
+  };
+  for (const file of inputs) await track(file, "original");
+  const snapshot = (mode, family, env = {}) =>
+    run("bash", [join(script, "..", "computer-use.sh"), mode, family], {
+      cwd,
+      env: {
+        ...process.env,
+        PATH: cwd + ":" + process.env.PATH,
+        RUNNER_OS: "macOS",
+        RUNNER_TEMP: cwd,
+        SYNCH_CACHE_SHARED_DIRECTORY: cwd,
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_EVENT_NAME: "push",
+        SWIFT_VERSION: "6.2",
+        ...env,
+      },
+    });
+  for (const [family, pkg] of [["computer-use-host", helper], ["mac-apps-host", apps]]) {
+    const build = join(cwd, pkg, ".build");
+    const output = join(build, "compiled");
+    const restore = (env) => snapshot("restore", family, env);
+    await restore();
+    assert.ok(!existsSync(build));
+    mkdirSync(build);
+    writeFileSync(output, "product");
+    for (const env of [
+      { GITHUB_REF: "refs/heads/garden-mq/1", GITHUB_EVENT_NAME: "workflow_dispatch" },
+      { GITHUB_REF: "refs/heads/feature" },
+      { GITHUB_EVENT_NAME: "pull_request" },
+      { GITHUB_EVENT_NAME: "workflow_dispatch" },
+    ]) {
+      await snapshot("save", family, env);
+      assert.ok(!readdirSync(store, { recursive: true }).includes(family));
+    }
+    await snapshot("save", family);
+    rmSync(build, { recursive: true });
+    await restore({ GITHUB_REF: "refs/heads/garden-mq/1", GITHUB_EVENT_NAME: "workflow_dispatch" });
+    assert.equal(readFileSync(output, "utf8"), "product");
+    writeFileSync(output, "changed after hit");
+    await snapshot("save", family);
+    rmSync(build, { recursive: true });
+    await restore({ SWIFT_VERSION: "6.3" });
+    assert.ok(!existsSync(build));
+    for (const file of inputs.filter((file) => file.startsWith(apps) === (pkg === apps))) {
+      await track(file, "changed");
+      await restore();
+      assert.ok(!existsSync(build), file);
+      await track(file, "original");
+    }
+    await restore();
+    assert.equal(readFileSync(output, "utf8"), "product");
   }
 });

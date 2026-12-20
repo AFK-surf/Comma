@@ -206,23 +206,9 @@ defmodule SalixAgent.GroupTriagePolicy do
     end
   end
 
-  defp policy(ctx) when is_map(ctx) do
-    case value(ctx, :group_triage_policy) ||
-           nested_value(ctx, :tool_disclosure, :group_triage_policy) do
-      value when value in [:ordinary, "ordinary", nil] -> :ordinary
-      value when value in [:read_only, "read_only"] -> :read_only
-      _ -> :unresolved
-    end
+  defp policy(ctx) do
+    SalixAgent.PolicyDecoder.decode(ctx, :group_triage_policy, [:ordinary, :read_only])
   end
-
-  defp policy(_ctx), do: :ordinary
 
   defp value(map, key), do: Map.get(map, key) || Map.get(map, to_string(key))
-
-  defp nested_value(map, parent_key, child_key) do
-    case value(map, parent_key) do
-      nested when is_map(nested) -> value(nested, child_key)
-      _ -> nil
-    end
-  end
 end

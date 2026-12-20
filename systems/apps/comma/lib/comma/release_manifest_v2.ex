@@ -229,10 +229,9 @@ defmodule Comma.ReleaseManifestV2 do
   @rollback_strategies MapSet.new(["none", "compensating", "reversible_manual"])
   # A release Job (comma-release `ReleaseJobActiveDeadlineSeconds`, 2100 s) runs
   # every pending step of its stage. `timeoutSeconds` is also the step's
-  # Postgres `statement_timeout`, so a step may use at most the Go
-  # `MaxStepTimeoutSeconds` (1800 s) of it. Steps before this version were
-  # authored under the older contract; comma-release still rejects any of them
-  # that is pending with a longer timeout.
+  # Postgres `statement_timeout`, so every step is unconditionally capped at the
+  # Go `MaxStepTimeoutSeconds` (1800 s). `@guarded_since_version` is used only
+  # by `Comma.ReleaseMigrationLint` (release_migration_lint.ex:53).
   @guarded_since_version 20_261_208_000_000
   @max_step_timeout_seconds 1_800
 
@@ -268,53 +267,6 @@ defmodule Comma.ReleaseManifestV2 do
     case validate(manifest, inventory) do
       :ok -> :ok
       {:error, reason} -> raise "invalid migration manifest V2: #{inspect(reason)}"
-    end
-  end
-
-  def diagnose(step_id, ledger_applied, postcondition_results, manifest \\ @manifest)
-      when is_boolean(ledger_applied) and is_map(postcondition_results) do
-    diagnose(step_id, ledger_applied, postcondition_results, manifest, source_inventory())
-  end
-
-  def diagnose(step_id, ledger_applied, postcondition_results, manifest, inventory)
-      when is_boolean(ledger_applied) and is_map(postcondition_results) do
-    with :ok <- validate(manifest, inventory),
-         %{} = step <-
-           Enum.find(manifest["steps"], &(&1["id"] == step_id)) || {:error, :unknown_step},
-         true <-
-           Map.keys(postcondition_results) |> Enum.sort() == Enum.sort(step["postconditions"]) ||
-             {:error, :postcondition_set_drift} do
-      values = Map.values(postcondition_results)
-
-      cond do
-        step["source"] == "historical-ledger-only" and Enum.all?(values) ->
-          {:ok, :complete}
-
-        step["source"] == "historical-ledger-only" ->
-          {:error, :historical_ledger_postcondition_drift}
-
-        ledger_applied and Enum.all?(values) ->
-          {:ok, :complete}
-
-        ledger_applied ->
-          {:error, :ledger_postcondition_drift}
-
-        Enum.any?(values) and not Enum.all?(values) ->
-          {:ok, {:repair_partial_apply, step["repair"]}}
-
-        true ->
-          {:ok, {:retry_exact_version, step["repair"]}}
-      end
-    else
-      {:error, _reason} = error -> error
-    end
-  end
-
-  def rollback_contract(step_id, manifest \\ @manifest) do
-    case Enum.find(manifest["steps"], &(&1["id"] == step_id)) do
-      nil -> {:error, :unknown_step}
-      %{"safety" => %{"rollbackStrategy" => "none"}} -> {:error, :automatic_down_forbidden}
-      step -> {:ok, step["safety"]["rollbackStrategy"]}
     end
   end
 
@@ -422,8 +374,7 @@ defmodule Comma.ReleaseManifestV2 do
           end) ->
         {:error, :nontransactional_step_requires_schema_postcondition}
 
-      step["version"] >= @guarded_since_version and
-          execution["timeoutSeconds"] > @max_step_timeout_seconds ->
+      execution["timeoutSeconds"] > @max_step_timeout_seconds ->
         {:error, :timeout_exceeds_release_job_step_budget}
 
       safety["rollbackStrategy"] != "none" and step["phase"] == "expand" ->

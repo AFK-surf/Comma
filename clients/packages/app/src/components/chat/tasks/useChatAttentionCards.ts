@@ -41,6 +41,11 @@ export type ChatAttentionCard = {
   title: string;
   /** Fallback turn key when revealing. */
   turnKey: string | undefined;
+  /**
+   * The card shows inside a folded Router thread rather than in the chat itself, so answering it opens that
+   * thread. Questions and label proposals always show in the chat.
+   */
+  inFoldedThread?: boolean | undefined;
 };
 
 const NO_CARDS: readonly ChatAttentionCard[] = [];
@@ -120,11 +125,13 @@ export function useChatAttentionCards({
   labelCatalog,
   messages,
   requests,
+  threadsFolded = false,
 }: {
   conversationId: string | undefined;
   labelCatalog: CommaTaskLabelCatalog | undefined;
   messages: readonly ChatMessage[];
   requests: readonly AgentRequest[] | undefined;
+  threadsFolded?: boolean | undefined;
 }): readonly ChatAttentionCard[] {
   const copy = useCommaMessages();
   const locale = useCommaLocale();
@@ -182,6 +189,7 @@ export function useChatAttentionCards({
           actionLabel: copy.chat_dock_action_answer(),
           expiresAt: null,
           id: `question:${question.messageId}`,
+          inFoldedThread: false,
           kind: "question",
           kindLabel: copy.chat_dock_card_question(),
           messageId: message.messageId,
@@ -195,18 +203,35 @@ export function useChatAttentionCards({
 
     // 2. Pending AgentRequests (OAuth, CLI login, secrets, location, device, plugin).
     if (requests?.length) {
+      const messageById = threadsFolded
+        ? new Map(messages.map((message) => [message.messageId, message]))
+        : undefined;
       const anchored = groupAgentRequestsByAnchor(requests, messages);
       for (const group of anchored) {
         for (const request of group.requests) {
           if (request.status !== "pending") continue;
           if (request.expiresAt !== null && request.expiresAt <= now) continue;
           const meta = classifyRequest(request, copy);
-          const targetMessageId =
-            group.messageId ?? request.sourceMessageId ?? latestMessageId;
+          const sourceMessage =
+            messageById && request.sourceMessageId !== null
+              ? messageById.get(request.sourceMessageId)
+              : undefined;
+          const foldedThreadSource =
+            (sourceMessage?.threadSummary?.replyCount ?? 0) > 0;
+          // The chat hides exactly these from its own transcript (useAgentRequests): a folded thread's card, or
+          // one whose source the chat does not show.
+          const inFoldedThread =
+            threadsFolded &&
+            request.sourceMessageId !== null &&
+            (sourceMessage === undefined || foldedThreadSource);
+          const targetMessageId = foldedThreadSource
+            ? (request.sourceMessageId ?? undefined)
+            : (group.messageId ?? request.sourceMessageId ?? latestMessageId);
           collected.push({
             actionLabel: meta.actionLabel,
             expiresAt: request.expiresAt,
             id: `request:${request.id}`,
+            inFoldedThread,
             kind: meta.kind,
             kindLabel: meta.kindLabel,
             messageId: targetMessageId,
@@ -277,6 +302,7 @@ export function useChatAttentionCards({
             actionLabel: copy.chat_dock_action_review(),
             expiresAt: null,
             id: `labels:${group.messageId ?? "tail"}`,
+            inFoldedThread: false,
             kind: "labels",
             kindLabel: copy.chat_dock_card_labels(),
             messageId: targetMessageId,
@@ -314,6 +340,7 @@ export function useChatAttentionCards({
         before &&
         before.actionLabel === card.actionLabel &&
         before.expiresAt === card.expiresAt &&
+        before.inFoldedThread === card.inFoldedThread &&
         before.kind === card.kind &&
         before.kindLabel === card.kindLabel &&
         before.messageId === card.messageId &&
@@ -331,7 +358,16 @@ export function useChatAttentionCards({
       next.every((card, index) => card === previous[index]);
     return unchanged ? previous : next;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId, copy, expiryTick, labelCatalog, locale, messages, requests]);
+  }, [
+    conversationId,
+    copy,
+    expiryTick,
+    labelCatalog,
+    locale,
+    messages,
+    requests,
+    threadsFolded,
+  ]);
 
   useEffect(() => {
     previousRef.current = cards;

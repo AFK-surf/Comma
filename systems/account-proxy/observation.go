@@ -139,6 +139,11 @@ func sdkFailureClass(err error) string {
 		return "stream_missing_terminal"
 	case "stream error: upstream terminated with incomplete empty response (0 tokens)":
 		return "empty_incomplete_response"
+	case "upstream stream closed before message_stop",
+		"claude executor: upstream stream response ended before message completion":
+		// A Claude stream that ended without its terminal event, streamed or
+		// read whole for a non-streaming call.
+		return "stream_missing_message_stop"
 	}
 	// Check only structured fields, never arbitrary message substrings.
 	for _, path := range []string{"error.code", "error.type"} {
@@ -151,7 +156,9 @@ func sdkFailureClass(err error) string {
 
 // structuredFailureClasses are the error.code and error.type values that
 // become a failure class. model_not_found, invalid_value and cyber_policy are
-// Codex refusals that the pinned SDK's executor tests reproduce. Salix keeps
+// Codex refusals that the pinned SDK's executor tests reproduce. The *_error
+// types after server_is_overloaded are those of a Claude error event, which the
+// SDK passes on as the error text. Salix keeps
 // only the classes @failure_classes in salix_agent's SubscriptionLog lists;
 // TestHostKnowsEveryFailureClass checks the two lists agree.
-var structuredFailureClasses = []string{"model_not_found", "invalid_value", "cyber_policy", "server_error", "rate_limit_exceeded", "rate_limit_error", "usage_limit_reached", "auth_unavailable", "authentication_error", "invalid_request_error", "context_too_large", "context_length_exceeded", "thinking_signature_invalid", "previous_response_not_found", "service_unavailable_error", "server_is_overloaded"}
+var structuredFailureClasses = []string{"model_not_found", "invalid_value", "cyber_policy", "server_error", "rate_limit_exceeded", "rate_limit_error", "usage_limit_reached", "auth_unavailable", "authentication_error", "invalid_request_error", "context_too_large", "context_length_exceeded", "thinking_signature_invalid", "previous_response_not_found", "service_unavailable_error", "server_is_overloaded", "overloaded_error", "api_error", "request_too_large", "not_found_error", "permission_error", "billing_error", "timeout_error"}

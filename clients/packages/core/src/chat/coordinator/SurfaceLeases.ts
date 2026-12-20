@@ -180,18 +180,17 @@ export class SurfaceLeases {
 
   #syncMessageScope(entry: ChatEntry): void {
     if (entry.subscribers.size === 0) return;
-    let allMain = true;
     let hasExplicitAll = false;
+    let hasExplicitMain = false;
     for (const subscriberId of entry.subscribers.keys()) {
       const scope = entry.subscriberScopes.get(subscriberId);
-      if (scope === "main") continue;
-      allMain = false;
       if (scope === "all") hasExplicitAll = true;
+      else if (scope === "main") hasExplicitMain = true;
     }
-    const nextScope: ChatThreadScope | undefined = allMain
-      ? "main"
-      : hasExplicitAll
-        ? "all"
+    const nextScope: ChatThreadScope | undefined = hasExplicitAll
+      ? "all"
+      : hasExplicitMain
+        ? "main"
         : undefined;
     entry.channel.setMessageScope(nextScope);
   }

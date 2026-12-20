@@ -1,6 +1,7 @@
 defmodule SalixAgent.Tools.DynamicUI do
   @moduledoc "Agent-authored, immutable Conversation UI attachments."
   alias SalixAgent.StorageAuthorization
+  alias SalixAgent.Tools.DynamicUIView
   @limit 256 * 1024
   # The data contract of the client card templates (comma.card), generated from
   # clients/packages/chat-contract/src/dynamic-ui/cardContract.ts: a JSON Schema
@@ -14,6 +15,14 @@ defmodule SalixAgent.Tools.DynamicUI do
                 end)
   @card_manual Enum.join(@card_contract["manual"], "\n")
   @levels @card_contract["levels"]
+  # The highest level a legacy html/script widget can need: its card kinds and
+  # features. A level that adds only view tree features does not raise it, so a
+  # client that predates the view tree still shows every legacy widget.
+  @legacy_level Enum.max(
+                  [@levels["base"]] ++
+                    Map.values(@levels["kinds"]) ++
+                    Map.values(Map.delete(@levels["features"], "viewTree"))
+                )
   # comma.card sends its data in one Worker message, and the client stops a
   # widget whose message passes 32 KiB; this leaves room for the call's id,
   # kind and variant.
@@ -24,11 +33,11 @@ defmodule SalixAgent.Tools.DynamicUI do
   # The first paragraph is the summary every Worker prompt shows, so it names
   # the card kinds: a Worker that never opens help still knows they exist.
   @description """
-  Show a structured result as a Comma card (#{Enum.join(@card_kinds, ", ")}): the card template supplies the layout and design, the call supplies plain data. Custom HTML covers results that no card kind fits.
+  Show a structured or interactive result as native Comma UI. Compose a declarative `view` tree with optional `state`: layout (stack, row, grid, surface, divider), content (text, metric, badge, progress, kv, table, chart, diff, range_bar, svg, link), and controls (stepper, segmented, slider, toggle, tabs, collapse, button). The card templates (#{Enum.join(@card_kinds, ", ")}) are frozen: they stay in legacy `html`/`script`/`data` widgets (comma.card), which still render; a view has no card node.
 
   Returns a content block for delivery through the Task result path.
-  Widgets can present and filter data, but cannot fetch it or perform business actions.
-  No credentials or private data in external resource URLs. Help lists each card kind's fields and the SDK.
+  Widgets can present, compute, and filter data locally, but cannot fetch data or perform business actions.
+  No credentials or private data in external resource URLs. Help lists each node type, card kind, and the SDK.
   """
 
   @presentation """
@@ -63,16 +72,63 @@ defmodule SalixAgent.Tools.DynamicUI do
     ]
   end
 
+  @views_manual """
+
+  ## Views
+
+  A `view` tree is the default for every new widget. Comma draws each node natively, with its
+  own type, spacing and colour: quiet neutrals, figures in ink, one accent at most. Compose a
+  few nodes; do not restyle them. State keys hold scalars; `{expr}` reads them in any text.
+  - surface {title?, subtitle?, meta?, badge?, tone?, source?, observedAt?, children}: the one frame.
+    Do not nest surfaces.
+  - stack {gap?, align?, children}, row {gap?, align?, justify?, wrap?, children},
+    grid {cols 1..4, gap?, children}, divider.
+  - text {text, role? title|heading|body|caption|mono, tone?, muted?, bold?}.
+  - metric {label, value, unit?, delta? {value, direction?, good?}, caption?}: a headline
+    figure. Several metrics sit in a grid.
+  - kv {items: [{label, value, mono?, tone?, badge?}]} (1..24), table {columns (1..6),
+    rows (0..24), align?}, badge {label, tone?}, progress {label?, value, max?, valueText?, tone?}.
+  - chart {chart bar|line, labels (1..64), values | series (1..4 {name, values, tone?}),
+    title?, unit?}: a line is a smooth ink curve with its latest point marked; bars are
+    pills with the peak solid. Values close together start from a floor under them.
+  - diff {title?, segments: [{kind same|add|del, text}]}: a draft against its revision.
+  - range_bar {label?, min, max, ranges: [{label?, start, end, tone?}] (1..8), ticks?}: one
+    row per range on a shared scale, such as working hours across time zones.
+  - svg {viewBox "minX minY w h", ariaLabel?, shapes (1..64)}: a small diagram. Shapes:
+    path {d}, circle {cx, cy, r}, line {x1, y1, x2, y2}, rect {x, y, width, height, rx?},
+    polyline|polygon {points}, text {x, y, text, anchor?, size?}; each with tone? (neutral,
+    muted, brand, success, warning, error), fill?, dash?, strokeWidth?, opacity?. No colours,
+    URLs, styles or scripts.
+  - Controls bind a state key: stepper {bind, label, min, max, step?, unit?} for a small
+    count, slider {bind, label, min, max, step?, unit?} for a wide range,
+    segmented {bind, options: [{value, label}] (2..6), label?} to switch what `when` shows,
+    toggle {bind, label, note?, style? switch|check}, tabs {id, bind?, active?, items:
+    [{id, label, body}]}, collapse {title, subtitle?, open?, bind?, body}.
+  - button {label, variant? primary|secondary|ghost, action: set|toggle|inc {by, min, max}|
+    request|openUrl}: one primary button at most. link {label, href, detail?}.
+  - card {kind, data, variant?}: a frozen card template inside the tree.
+  """
+
   def schema do
     %{
       "type" => "object",
       "additionalProperties" => false,
-      "required" => ["html", "script", "data", "summary"],
+      "required" => ["summary"],
       "properties" => %{
+        "view" => %{
+          "type" => "object",
+          "description" =>
+            "The default for every new widget: a native declarative view tree (Level 4, mutually exclusive with html/script). Root node with `type`: stack, row, grid, surface, divider, text, metric, badge, progress, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports reactive `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation (arithmetic + - * / () round floor ceil abs min max over state keys), and button actions (set, toggle, inc, request, openUrl). Help lists each node's fields."
+        },
+        "state" => %{
+          "type" => "object",
+          "description" =>
+            "Optional initial flat JSON object of scalar values (string, number, boolean, null; <= 128 keys, <= 32 KiB) for declarative `view` interactivity."
+        },
         "html" => %{
           "type" => "string",
           "description" =>
-            "Comma HTML fragment. A card needs one empty element, such as <section id=\"card\"></section>. Elements: section, div, p, span, h2, h3, strong, small, label, button, input, select, option, ul, li, table, thead, tbody, tr, th, td, br, progress, comma-chart, comma-icon, img, link, script, a. Attributes: id, title, aria-label, for, type (button/text/number/range/checkbox), value, min, max, step, checked, disabled, selected, hidden, src (img/script, HTTPS), alt (img), href (link/a, HTTPS), rel (link, stylesheet). name (clock/check/info/sun/moon/cloud/partly-cloudy/rain/snow/train for comma-icon). class tokens: stack, row, grid, muted, metric, card, widget-grid, span-2, widget-head, widget-title, widget-meta, widget-body, widget-footer, hero, unit, sub, divider, list-item, grow, badge, primary, success, danger, icon-lg, icon-hero, tone-warm, tone-cool, feature, compact-grid, motion-enter, motion-stagger, spread, align-end, strip. External stylesheet class names are also allowed. HTTPS resource URLs only; no inline style or event handlers."
+            "Legacy Comma HTML fragment (omit when using `view`). A card needs one empty element, such as <section id=\"card\"></section>. Elements: section, div, p, span, h2, h3, strong, small, label, button, input, select, option, ul, li, table, thead, tbody, tr, th, td, br, progress, comma-chart, comma-icon, img, link, script, a. Attributes: id, title, aria-label, for, type (button/text/number/range/checkbox), value, min, max, step, checked, disabled, selected, hidden, src (img/script, HTTPS), alt (img), href (link/a, HTTPS), rel (link, stylesheet). name (clock/check/info/sun/moon/cloud/partly-cloudy/rain/snow/train for comma-icon). class tokens: stack, row, grid, muted, metric, card, widget-grid, span-2, widget-head, widget-title, widget-meta, widget-body, widget-footer, hero, unit, sub, divider, list-item, grow, badge, primary, success, danger, icon-lg, icon-hero, tone-warm, tone-cool, feature, compact-grid, motion-enter, motion-stagger, spread, align-end, strip. External stylesheet class names are also allowed. HTTPS resource URLs only; no inline style or event handlers."
         },
         # A static widget passes an empty script, as the manual and the
         # correction below advise. The shared required-param check treats ""
@@ -117,11 +173,68 @@ defmodule SalixAgent.Tools.DynamicUI do
   end
 
   def validate(args) when is_map(args) do
+    if Map.has_key?(args, "view") and not is_nil(args["view"]) do
+      validate_declarative(args)
+    else
+      validate_legacy(args)
+    end
+  end
+
+  def validate(_), do: {:error, "payload", "An object is required", "Use the ui.create schema"}
+
+  defp validate_declarative(args) do
+    has_legacy_markup =
+      (is_binary(args["html"]) and String.trim(args["html"]) != "") or
+        (is_binary(args["script"]) and String.trim(args["script"]) != "")
+
+    payload =
+      args
+      |> Map.take(~w(view state summary previous_ui_ref))
+      |> Map.reject(fn {key, value} -> key in ["state", "previous_ui_ref"] and is_nil(value) end)
+      |> Map.put("version", @levels["features"]["viewTree"] || @levels["level"])
+
+    cond do
+      has_legacy_markup ->
+        {:error, "view", "Provide either view or html/script, not both",
+         "Omit html and script when authoring a declarative view"}
+
+      present_data?(args["data"]) ->
+        {:error, "data", "A view reads state, not data",
+         "Put the view's initial values in state, as flat scalar keys its {expr} reads"}
+
+      not is_binary(args["summary"]) or String.trim(args["summary"] || "") == "" or
+          String.length(args["summary"]) > 4000 ->
+        {:error, "summary", "A summary of 1 to 4000 characters is required",
+         "Supply a standalone answer"}
+
+      not is_nil(args["previous_ui_ref"]) and
+          (not is_binary(args["previous_ui_ref"]) or
+             not Regex.match?(~r/^[A-Za-z0-9_-]{1,100}$/, args["previous_ui_ref"])) ->
+        {:error, "previous_ui_ref", "Invalid UI reference",
+         "Use the ui_ref returned by ui.create"}
+
+      byte_size(Jason.encode!(payload)) > @limit ->
+        {:error, "payload", "The UI exceeds 256 KiB", "Reduce view nodes and state"}
+
+      true ->
+        case DynamicUIView.validate(args["view"], args["state"]) do
+          :ok -> {:ok, payload}
+          error -> error
+        end
+    end
+  end
+
+  defp present_data?(nil), do: false
+  defp present_data?(data) when is_map(data), do: map_size(data) > 0
+  defp present_data?(data) when is_list(data), do: data != []
+  defp present_data?(_), do: true
+
+  defp validate_legacy(args) do
     payload =
       args
       |> Map.take(~w(html script data summary previous_ui_ref))
       |> Map.reject(fn {key, value} -> key == "previous_ui_ref" and is_nil(value) end)
-      |> Map.put("version", @levels["level"])
+      |> Map.put("version", @legacy_level)
 
     cond do
       not is_binary(args["html"]) or String.trim(args["html"] || "") == "" ->
@@ -191,8 +304,6 @@ defmodule SalixAgent.Tools.DynamicUI do
         end
     end
   end
-
-  def validate(_), do: {:error, "payload", "An object is required", "Use the ui.create schema"}
 
   # The element each SDK call needs, as the runtime requires it: the runtime
   # stops the whole widget for an update whose target is missing or of another
@@ -278,7 +389,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   # block and of the payload. A client below it shows the summary, so an older
   # client never draws a widget in part. A card kind the script computes, or a
   # card or chart reached other than by a literal call, cannot be read here, so
-  # that widget takes the current level.
+  # that widget takes the highest legacy level.
   defp level(script, data) do
     kinds = script |> card_calls() |> Enum.map(&Enum.at(&1, 1))
     charts = Regex.scan(~r/\bcomma\.chart\s*\(/, script)
@@ -288,7 +399,7 @@ defmodule SalixAgent.Tools.DynamicUI do
     if Regex.match?(~r/(?<![\w$.-])comma(?![\w$-])(?!\s*\.\s*[A-Za-z_$])/, script) or
          length(kinds) < length(Regex.scan(~r/\bcomma\s*\.\s*card\b/, script)) or
          length(charts) < length(Regex.scan(~r/\bcomma\s*\.\s*chart\b/, script)) do
-      @levels["level"]
+      @legacy_level
     else
       features =
         [
@@ -587,9 +698,14 @@ defmodule SalixAgent.Tools.DynamicUI do
     @description <>
       "\n" <>
       @presentation <>
+      @views_manual <>
       """
 
-      ## Cards
+      ## Cards (frozen)
+
+      The card templates below are frozen for compatibility: no kind is added. Prefer a
+      `view` tree for a new widget; embed a card as {type: "card", kind, data} only when a
+      kind already fits the result.
 
       A card presents any result that fits a kind below. Comma renders it natively: layout,
       type, color, icons, theme and narrow widths come from the template, the same in every
@@ -696,41 +812,40 @@ defmodule SalixAgent.Tools.DynamicUI do
       """
   end
 
-  @doc "The complete call that help shows for ui.create: one card from plain data."
+  @doc "The complete call that help shows for ui.create: a declarative view with its state."
   def example_params do
     %{
-      "html" => ~s(<section id="card"></section>),
-      "script" => "comma.card('card', 'place', comma.data.place);",
-      "data" => %{
-        "place" => %{
-          "title" => "Cafés near Jing'an Temple",
-          "source" => "Amap",
-          "observedAt" => "2026-10-21T09:00:00Z",
-          "places" => [
-            %{
-              "name" => "Seesaw Yuyuan Road",
-              "category" => "Café",
-              "note" => "Roastery in an old villa, quiet on weekends",
-              "rating" => 4.5,
-              "reviews" => "1,120 reviews",
-              "status" => %{"label" => "Open", "tone" => "success"},
-              "distance" => "1.6 km",
-              "eta" => "8 min by bike"
-            },
-            %{
-              "name" => "% Arabica Jing'an",
-              "category" => "Café",
-              "note" => "Kyoto-style lattes, mostly takeaway",
-              "rating" => 4.5,
-              "reviews" => "1,842 reviews",
-              "distance" => "900 m",
-              "eta" => "12 min walk"
-            }
-          ]
-        }
+      "state" => %{"servings" => 7},
+      "view" => %{
+        "type" => "surface",
+        "title" => "Bagel Recipe Scaler",
+        "subtitle" => "Scaled from the 12-bagel base",
+        "children" => [
+          %{
+            "type" => "stepper",
+            "bind" => "servings",
+            "label" => "Bagels",
+            "min" => 1,
+            "max" => 24
+          },
+          %{"type" => "divider"},
+          %{
+            "type" => "kv",
+            "items" => [
+              %{"label" => "Bread flour", "value" => "{round(servings * 62.5)} g"},
+              %{"label" => "Warm water", "value" => "{round(servings * 35)} g"},
+              %{"label" => "Salt", "value" => "{round(servings * 1.5)} g"}
+            ]
+          },
+          %{
+            "type" => "button",
+            "label" => "Add to list",
+            "variant" => "primary",
+            "action" => %{"request" => "Add the ingredients for {servings} bagels to my list"}
+          }
+        ]
       },
-      "summary" =>
-        "Two cafés near Jing'an Temple: Seesaw Yuyuan Road (4.5, open, 1.6 km) and % Arabica Jing'an (4.5, 900 m). Source: Amap."
+      "summary" => "Bagels for 7: 438 g bread flour, 245 g warm water, 11 g salt."
     }
   end
 
@@ -876,13 +991,17 @@ defmodule SalixAgent.Tools.DynamicUI do
   end
 
   defp extract_title(payload) when is_map(payload) do
-    script = payload["script"] || ""
-    data = payload["data"] || %{}
-    html = payload["html"] || ""
+    if is_map(payload["view"]) do
+      DynamicUIView.extract_title(payload["view"])
+    else
+      script = payload["script"] || ""
+      data = payload["data"] || %{}
+      html = payload["html"] || ""
 
-    card_title(script, data) ||
-      normalize_title(data["title"]) ||
-      html_title(html)
+      card_title(script, data) ||
+        normalize_title(data["title"]) ||
+        html_title(html)
+    end
   end
 
   defp extract_title(_payload), do: nil

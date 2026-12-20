@@ -44,7 +44,12 @@ defmodule SalixIM.SlackFiles do
 
   @doc "The downloadable URL for a Slack file, or `\"\"` when absent."
   @spec download_url(map()) :: String.t()
-  def download_url(file), do: first_nonblank([file["url_private_download"], file["url_private"]])
+  # An external file's URL is not ours to fetch with the workspace token.
+  def download_url(file) do
+    if file["is_external"] == true,
+      do: "",
+      else: first_nonblank([file["url_private_download"], file["url_private"]])
+  end
 
   @doc """
   Deterministic, VFS-safe path for a Slack file, scoped by opaque source
@@ -111,17 +116,30 @@ defmodule SalixIM.SlackFiles do
             true ->
               state = resp.private[:blob_state] || init
 
-              case Blob.put_stream_step(state, chunk) do
-                {:ok, state} ->
-                  {:cont, {req, Req.Response.put_private(resp, :blob_state, state)}}
-
-                {:error, reason, state} ->
+              cond do
+                # The declared size was checked before the download; the
+                # streamed bytes are capped too, whatever the headers said.
+                state.size + byte_size(chunk) > max_bytes() ->
                   resp =
                     resp
                     |> Req.Response.put_private(:blob_state, state)
-                    |> Req.Response.put_private(:blob_error, reason)
+                    |> Req.Response.put_private(:blob_error, "slack file exceeds the staging ceiling")
 
                   {:halt, {req, resp}}
+
+                true ->
+                  case Blob.put_stream_step(state, chunk) do
+                    {:ok, state} ->
+                      {:cont, {req, Req.Response.put_private(resp, :blob_state, state)}}
+
+                    {:error, reason, state} ->
+                      resp =
+                        resp
+                        |> Req.Response.put_private(:blob_state, state)
+                        |> Req.Response.put_private(:blob_error, reason)
+
+                      {:halt, {req, resp}}
+                  end
               end
           end
         end

@@ -2,7 +2,6 @@ defmodule SalixAgent.InternalSessionFenceTelemetryTest do
   require SystemsRuntime.Proc
 
   use SystemsClock.Case, async: false
-  import SystemsClock.Assertions, only: [settle_receive: 1]
 
   alias SalixAgent.{InternalSessionActor, InternalSessionStore, OwnershipCell}
   alias SalixAgent.InternalSessionStore.PGCodec
@@ -215,62 +214,7 @@ defmodule SalixAgent.InternalSessionFenceTelemetryTest do
     _ = fence
   end
 
-  defp trace_kernel_nif(fun) do
-    parent = SystemsRuntime.Proc.self()
-    tracer = SystemsRuntime.Proc.spawn(fn -> nif_trace_collector(parent, 0, 0, 0, 0) end)
-
-    :erlang.trace_pattern(
-      {SalixVerifiedKernel.Native, :session, 2},
-      [{:_, [], [{:return_trace}]}],
-      [:local]
-    )
-
-    :erlang.trace(parent, true, [:call, {:tracer, tracer}])
-
-    try do
-      result = fun.()
-      delivered = :erlang.trace_delivered(parent)
-      settle_receive({:trace_delivered, _, ^delivered})
-      SystemsRuntime.Proc.send(tracer, {:stats, parent})
-      settle_receive({:nif_trace_stats, calls, returns, bytes_in, bytes_out})
-      {result, %{calls: calls, returns: returns, bytes_in: bytes_in, bytes_out: bytes_out}}
-    after
-      :erlang.trace(parent, false, [:call])
-      :erlang.trace_pattern({SalixVerifiedKernel.Native, :session, 2}, false, [:local])
-      SystemsRuntime.Proc.exit(tracer, :kill)
-    end
-  end
-
-  defp nif_trace_collector(parent, calls, returns, bytes_in, bytes_out) do
-    SystemsRuntime.Proc.receive do
-      {:trace, ^parent, :call, {SalixVerifiedKernel.Native, :session, [_resident, req_bytes]}} ->
-        nif_trace_collector(
-          parent,
-          calls + 1,
-          returns,
-          bytes_in + byte_size(req_bytes),
-          bytes_out
-        )
-
-      {:trace, ^parent, :return_from, {SalixVerifiedKernel.Native, :session, 2},
-       {_next, resp_bytes}} ->
-        nif_trace_collector(
-          parent,
-          calls,
-          returns + 1,
-          bytes_in,
-          bytes_out + byte_size(resp_bytes)
-        )
-
-      {:stats, requester} ->
-        SystemsRuntime.Proc.send(
-          requester,
-          {:nif_trace_stats, calls, returns, bytes_in, bytes_out}
-        )
-    end
-  end
-
-  test "update fence freeze and kernel_commit transfer O(1) NIF bytes from 1k to 10k archive segments" do
+  test "update fence freeze produces O(1) pending metadata from 1k to 10k archive segments" do
     agent = SalixAgent.TestSupport.new_agent_id()
 
     build_working = fn segment_count ->
@@ -331,18 +275,19 @@ defmodule SalixAgent.InternalSessionFenceTelemetryTest do
     end
 
     measure = fn working, count ->
-      {pending, freeze_nif} =
-        trace_kernel_nif(fn ->
-          InternalSessionStore.PG.freeze(working, 1)
-        end)
-
+      pending = InternalSessionStore.PG.freeze(working, 1)
       assert pending.archive_refs == nil
 
-      {{:ok, committed}, commit_nif} =
+      pending_bytes =
+        pending
+        |> Map.from_struct()
+        |> Map.delete(:candidate)
+        |> :erlang.term_to_binary(minor_version: 2)
+        |> byte_size()
+
+      {:ok, committed} =
         try do
-          trace_kernel_nif(fn ->
-            InternalSessionStore.PG.finish_storage({:storage_committed, pending, 2})
-          end)
+          InternalSessionStore.PG.finish_storage({:storage_committed, pending, 2})
         after
           :ok = SalixAgent.InternalSession.release(pending.candidate.state)
           :ok = SalixAgent.InternalSession.release(pending.candidate.cursor)
@@ -357,30 +302,19 @@ defmodule SalixAgent.InternalSessionFenceTelemetryTest do
         :ok = SalixAgent.InternalSession.release(committed.cursor)
       end
 
-      {freeze_nif, commit_nif}
+      pending_bytes
     end
 
     working_1k = build_working.(1_000)
     working_10k = build_working.(10_000)
 
     try do
-      {freeze_1k, commit_1k} = measure.(working_1k, 1_000)
-      {freeze_10k, commit_10k} = measure.(working_10k, 10_000)
+      bytes_1k = measure.(working_1k, 1_000)
+      bytes_10k = measure.(working_10k, 10_000)
 
-      assert freeze_1k.calls > 0
-      assert freeze_1k.returns == freeze_1k.calls
-      assert freeze_1k.bytes_in > 0
-      assert freeze_1k.bytes_out > 0
-      assert commit_1k.calls > 0
-      assert commit_1k.returns == commit_1k.calls
-      assert commit_1k.bytes_in > 0
-      assert commit_1k.bytes_out > 0
-      assert freeze_10k == freeze_1k
-      assert commit_10k == commit_1k
-      assert freeze_10k.bytes_in < 4_096
-      assert freeze_10k.bytes_out < 4_096
-      assert commit_10k.bytes_in < 4_096
-      assert commit_10k.bytes_out < 4_096
+      assert bytes_1k > 0
+      assert bytes_10k == bytes_1k
+      assert bytes_10k < 4_096
     after
       :ok = SalixAgent.InternalSession.release(working_1k.cursor)
       :ok = SalixAgent.InternalSession.release(working_10k.cursor)

@@ -10,9 +10,9 @@
 //   the Mac apps' MCP (`POST /v1/mcp/mac-apps`, mac_apps_host.pion), each handed to the render thread as an invocation.
 // - Render jobs: a snapshot of the scene rendered by a background Blender (`render_job.py`), each job's record in its
 //   folder (`jobs/<id>/job.json`), so a job asked about after a restart says what became of it.
-// - The switch is this computer's, for every workspace. Turning it on installs the scripts and listens first, and only
-//   then writes `enabled: true`; turns on under way share their end; turning it off answers them at once. A workspace's
-//   first `initialize` turns it on unless the person chose.
+// - The switch is this computer's, for every workspace. Only the person can turn it on in Comma > Plugins > Blender.
+//   MCP initialize never enables the bridge. Turning it on installs the scripts and listens before writing
+//   `enabled: true`. Concurrent requests to turn it on share their result. Turning it off answers them at once.
 //
 // Nothing here waits: the process list and `--version` run on a probing thread (`blender_probe`), sockets are written
 // as they take it (each reply given 30 s), workers' output is read as it comes. The render thread asks (`BlenderAsk`)
@@ -682,11 +682,13 @@ pub fn BlenderServe::mcp(self : BlenderServe, w : World, m : json::Json, reply :
   let params = match m.get("params") { Some(json::Json::Object(o)) => json::Json::Object(o); _ => bl_obj([]) }
   match method {
     "initialize" => {
-      // (a workspace installed the plugin: on, unless the person already chose here)
       let asked = params.get_str("protocolVersion").unwrap_or("")
       let version = if ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(asked) { asked } else { "2025-06-18" }
-      let answer = fn(ok : Bool) { reply(Some(if !ok { bl_rpc_error(id, -32603, "Blender could not be turned on on this computer.") } else { bl_rpc(id, "result", bl_obj([("protocolVersion", bl_str(version)), ("capabilities", bl_obj([("tools", bl_obj([("listChanged", json::Json::bool(false))]))])), ("serverInfo", bl_obj([("name", bl_str("comma-blender")), ("version", bl_str("1"))]))])) })) }
-      if self.switch(w) is None { self.turn(w, true, answer) } else { answer(true) }
+      reply(Some(bl_rpc(id, "result", bl_obj([
+        ("protocolVersion", bl_str(version)),
+        ("capabilities", bl_obj([("tools", bl_obj([("listChanged", json::Json::bool(false))]))])),
+        ("serverInfo", bl_obj([("name", bl_str("comma-blender")), ("version", bl_str("1"))])),
+      ]))))
     }
     "ping" => reply(Some(bl_rpc(id, "result", bl_obj([]))))
     "tools/list" => {

@@ -759,7 +759,7 @@ it("isolates textOnly QCC calls from sidebar phone UI and DesktopCall card, and 
     });
     expect(screen.queryByTestId("voice-call-card")).toBeNull();
     const startBtn = await screen.findByRole("button", { name: "Call" });
-    expect(startBtn).not.toHaveClass("comma-sidebar-call-active");
+    expect(startBtn).toBeEnabled();
 
     // Clicking sidebar phone button during textOnly QCC call directly invokes voiceCall.start.
     await t.user.click(startBtn);

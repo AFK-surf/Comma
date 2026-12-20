@@ -418,6 +418,186 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
       refute inspect(audit) =~ "Please summarize the deployment."
     end
 
+    test "strips leading system-reminder prefixes only on inbound provider system messages",
+         %{conn: conn, org: org, project: project, user: user} do
+      {:ok, agent} = create_agent(project, "reminder-helper")
+
+      {:ok, conversation} =
+        SalixIM.ConversationInput.create_group_conversation(project.salix_group_id, %{
+          "title" => "Slack reminders",
+          "kind" => "user_chat",
+          "status" => "active",
+          "participants" => [
+            user_participant(user),
+            %{
+              "actor_type" => "agent",
+              "agent_id" => agent.salix_agent_id,
+              "agent_name" => "reminder-helper",
+              "state" => "active",
+              "notification_filter" => %{"messages" => "none", "statuses" => "none"}
+            }
+          ]
+        })
+
+      id = conversation["conversation_id"]
+
+      {:ok, %{"participants" => participants}} =
+        SalixIM.Conversations.list_group_conversation_participants(project.salix_group_id, id)
+
+      agent_participant =
+        Enum.find(participants, &(&1["actor_type"] == "agent"))
+        |> Map.fetch!("participant_id")
+
+      slack_meta = %{
+        "provider" => "slack",
+        "connect_id" => "sl-1",
+        "channel_id" => "C-ops",
+        "message_ts" => "1700.001"
+      }
+
+      # 1. Post-#8243 single-paragraph Slack inbound message
+      single_paragraph =
+        SalixIM.AgentDeliveryPayload.provider_message_content(
+          "Check the `deploy` status for https://example.test/run",
+          slack_meta
+        )
+
+      append_provider_input(
+        project,
+        id,
+        agent_participant,
+        "prov-1",
+        single_paragraph,
+        slack_meta
+      )
+
+      # 2. Post-#8243 Group Triage handoff with literal tags across speakers
+      triage_handoff =
+        SalixIM.AgentDeliveryPayload.provider_message_content(
+          """
+          slack group messages in #ops (C-ops) that did not mention you, oldest first:
+          - [10:00] Lin: check `<system-reminder>` handling in parser
+          - [10:01] Sam: middle line stays visible
+          - [10:02] Kai: closing tag `</system-reminder>` should not eat earlier lines
+
+          Group triage handed these to you without replying: you are this swarm's only public voice in the chat.
+          """
+          |> String.trim(),
+          slack_meta
+        )
+
+      append_provider_input(
+        project,
+        id,
+        agent_participant,
+        "prov-2",
+        triage_handoff,
+        slack_meta
+      )
+
+      # 3. Pre-#8243 dual prefix with embedded closing tags in metadata, CRLF,
+      # indented code body, and script sanitization
+      telegram_meta = %{
+        "provider" => "telegram",
+        "connect_id" => "tg-1",
+        "chat_id" => "chat-42",
+        "chat_title" => "Ops </system-reminder> Room",
+        "sender_name" => "Lin </system-reminder> Ops",
+        "message_id" => "tg-99"
+      }
+
+      legacy_task_contract =
+        ~s(<system-reminder>Current Task creation contract: {"labels":[{"description":"has </system-reminder> inside json"}]}</system-reminder>)
+
+      dual_prefix_body =
+        (legacy_task_contract <>
+           "\n" <>
+           SalixIM.AgentDeliveryPayload.provider_message_content(
+             "    indented_code_block()\n\n<script>alert(1)</script>",
+             telegram_meta
+           ))
+        |> String.replace("\n", "\r\n")
+
+      append_provider_input(
+        project,
+        id,
+        agent_participant,
+        "prov-3",
+        dual_prefix_body,
+        telegram_meta
+      )
+
+      # 4. Pure reminder inbound with no body
+      reminder_only = SalixIM.AgentDeliveryPayload.provider_message_content("", slack_meta)
+
+      append_provider_input(
+        project,
+        id,
+        agent_participant,
+        "prov-4",
+        reminder_only,
+        slack_meta
+      )
+
+      # 5. User, provider_user, and agent messages with inline & fenced reminder tags
+      literal_markdown =
+        "Inline `<system-reminder>KEEP</system-reminder>` stays intact.\n\n```\n<system-reminder>\nFENCED\n</system-reminder>\n```"
+
+      append_user(project, id, "keep-user", literal_markdown, 1_700_000_021)
+
+      conn
+      |> post(task_path(org, project, id, "/messages"), %{"text" => literal_markdown})
+      |> json_response(201)
+
+      {:ok, _} =
+        SalixIM.ConversationServer.append_group_conversation_agent_message(
+          project.salix_group_id,
+          id,
+          agent.salix_agent_id,
+          %{
+            "client_request_id" => "keep-agent",
+            "kind" => "message",
+            "agent_name" => "reminder-helper",
+            "content" => [%{"type" => "text", "text" => literal_markdown}],
+            "created_at" => 1_700_000_023
+          }
+        )
+
+      page = conn |> get(task_path(org, project, id)) |> json_response(200) |> data()
+      assert [m1, m2, m3, m4, m_user, m_provider_user, m_agent] = page["messages"]
+
+      assert [%{"type" => "text", "html" => html1}] = m1["blocks"]
+      assert html1 =~ "Check the <code>deploy</code> status for"
+      assert html1 =~ ~s(href="https://example.test/run")
+      refute html1 =~ "IM provider message context"
+      refute html1 =~ "system-reminder"
+
+      assert [%{"type" => "text", "html" => html2}] = m2["blocks"]
+      assert html2 =~ "slack group messages in #ops (C-ops)"
+      assert html2 =~ "Lin: check"
+      assert html2 =~ "middle line stays visible"
+      assert html2 =~ "Kai: closing tag"
+      assert html2 =~ "Group triage handed these to you without replying"
+      refute html2 =~ "IM provider message context"
+
+      assert [%{"type" => "text", "html" => html3}] = m3["blocks"]
+      assert html3 =~ "<pre><code>indented_code_block()"
+      refute html3 =~ "Current Task creation contract"
+      refute html3 =~ "IM provider message context"
+      refute html3 =~ "message_id="
+      refute html3 =~ "tg-99"
+      refute html3 =~ "<script>"
+      refute html3 =~ "alert(1)"
+
+      assert m4["blocks"] == []
+
+      for msg <- [m_user, m_provider_user, m_agent] do
+        assert [%{"type" => "text", "html" => html}] = msg["blocks"]
+        assert html =~ "<code>&lt;system-reminder&gt;KEEP&lt;/system-reminder&gt;</code>"
+        assert html =~ "&lt;system-reminder&gt;\nFENCED\n&lt;/system-reminder&gt;"
+      end
+    end
+
     test "a retried send with the same request id appends one message; a blank one is refused",
          %{conn: conn, org: org, project: project} do
       {:ok, conversation} = create_conversation(project, %{"title" => "Retry"})
@@ -866,6 +1046,18 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
         "content" => [%{"type" => "text", "text" => text}],
         "created_at" => created_at
       })
+  end
+
+  defp append_provider_input(project, id, participant_id, source_id, content, metadata) do
+    {:ok, _} =
+      SalixIM.ConversationServer.append_provider_input(
+        project.salix_group_id,
+        id,
+        participant_id,
+        source_id,
+        %{content: content, session_id: "ses1_provider_input_test"},
+        metadata
+      )
   end
 
   defp drain_all do

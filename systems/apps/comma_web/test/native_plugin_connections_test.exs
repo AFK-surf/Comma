@@ -877,8 +877,11 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       }
     }
 
-    assert {:error, {:missing_oauth, mcp_err}} = Salix.Bindings.MCPCredentials.resolve(member_ref)
-    assert mcp_err =~ "IM send scopes cannot be injected into MCP servers"
+    # In a personal sole-owner Workspace, MCPCredentials.resolve allows the
+    # owner's scanned member credential (including IM send scopes) and refreshes
+    # it with the member's own app.
+    assert {:ok, %{"TOKEN" => "member-token-2"}} =
+             Salix.Bindings.MCPCredentials.resolve(member_ref)
 
     assert {:ok, %{"TOKEN" => "member-token-2"}} =
              Salix.Bindings.MCPCredentials.resolve_internal(member_ref)
@@ -1593,6 +1596,27 @@ defmodule CommaWeb.NativePluginConnectionsTest do
       assert binding["provider_account_id"] == "ou_member"
       {:ok, grant} = SalixStore.OAuth.get(binding["connection_id"])
       assert %{"kind" => "lark_im_connect"} = grant["app_source"]
+
+      team_member_ref = %{
+        "tenant_id" => w["salix_tenant_id"],
+        "group_id" => w["default_group_id"],
+        "owner" => binding["owner"],
+        "oauth_binding_refs" => %{
+          "TOKEN" => %{
+            "binding_id" => binding["binding_id"],
+            "provider" => provider,
+            "credential" => "access_token"
+          }
+        }
+      }
+
+      assert {:error, {:missing_oauth, mcp_err}} =
+               Salix.Bindings.MCPCredentials.resolve(team_member_ref)
+
+      assert mcp_err =~ "IM send scopes cannot be injected into MCP servers"
+
+      assert {:ok, %{"TOKEN" => "member-token"}} =
+               Salix.Bindings.MCPCredentials.resolve_internal(team_member_ref)
 
       # A sign-in with the member's own bot is no member connect: the bot is
       # the Group's connect.

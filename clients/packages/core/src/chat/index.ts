@@ -31,6 +31,7 @@ import {
   type ChatLocalPathFile,
   type ChatLocalPathMode,
   type ChatPickAttachmentsResult,
+  type ChatQuestionPart,
   type ChatReadGroupImageInput,
   type ChatRetainInput,
   type ChatRuntimeSnapshot,
@@ -119,6 +120,7 @@ export type ChatNotice = {
   title: string;
   body: string;
   replyPlaceholder: string;
+  threadRootMessageId?: string;
 };
 
 /** The notices for the messages one conversation gained (`chatAppended`). */
@@ -155,18 +157,23 @@ function noticesFor(
 ): ChatNotice[] {
   const title = conversationName(conversation, locale, productName);
   const replyPlaceholder = i18n.electron_notification_reply_placeholder({}, { locale });
-  return messages.flatMap((message) =>
-    message.notice?.preview
-      ? [
-          {
-            messageId: message.messageId,
-            title,
-            body: message.notice.preview,
-            replyPlaceholder,
-          },
-        ]
-      : []
-  );
+  return messages.flatMap((message) => {
+    if (!message.notice?.preview) return [];
+    const threadRootMessageId = message.threadRootMessageId?.trim();
+    return [
+      {
+        messageId: message.messageId,
+        title,
+        body: message.notice.preview,
+        replyPlaceholder,
+        ...(conversation.kind === "user_chat" &&
+        threadRootMessageId &&
+        threadRootMessageId !== message.messageId
+          ? { threadRootMessageId }
+          : {}),
+      },
+    ];
+  });
 }
 
 function callFileDeliveriesFor(
@@ -284,6 +291,9 @@ export class Chat {
   /** Published conversation state for live suggestion cache invalidation and deferred retries. */
   onConversationStateChanged: ((snapshot: ChatRuntimeSnapshot) => void) | undefined;
   /** Real-time thread message, summary, snapshot, and draft events from active channels. */
+  findExternalQuestion:
+    | ((target: ChatTarget, messageId: string) => ChatQuestionPart | undefined)
+    | undefined;
   onThreadEvent:
     | ((input: { target: ChatTarget; event: ConversationThreadEvent }) => void)
     | undefined;
@@ -905,6 +915,8 @@ export class Chat {
           },
         };
       },
+      findExternalQuestion: (target, messageId) =>
+        this.findExternalQuestion?.(target, messageId),
       getClientDeviceId: (workspaceId) => this.#deviceIds.get(workspaceId),
       onThreadEvent: (input) => this.onThreadEvent?.(input),
       onCanonicalMessagesAppended: ({ conversation, messages, target }) => {
@@ -1160,7 +1172,10 @@ export class Chat {
       },
       /** A reply sent without a view (Main's notification banner). */
       "chat.sendDetached": sync(
-        chatTargetSchema.extend({ text: z.string().min(1) }),
+        chatTargetSchema.extend({
+          text: z.string().min(1),
+          replyToMessageId: z.string().trim().min(1).max(256).optional(),
+        }),
         (i) =>
           c().sendDetachedMessage(
             {
@@ -1168,7 +1183,8 @@ export class Chat {
               groupId: i.groupId,
               conversationId: i.conversationId,
             },
-            i.text
+            i.text,
+            i.replyToMessageId
           )
       ),
       /**

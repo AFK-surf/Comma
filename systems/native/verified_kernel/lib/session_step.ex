@@ -1,7 +1,7 @@
 defmodule SalixVerifiedKernel.SessionStep do
   @moduledoc """
   The host side of the held values of the session driver (`session_step`,
-  `VerifiedKernel.Session.Drive`). The host keeps the large values of a round
+  `SalixVerifiedKernel.Session.Drive`). The host keeps the large values of a round
   (the loop state and the input of the last loop step that emitted a commit)
   in the machine's `"held"` map. A step receives the machine without them and
   reads one with `{:held, key}`, answered in the external term format: a held

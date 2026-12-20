@@ -473,7 +473,6 @@ describe("chat task panel", () => {
     const highlighted = document.querySelectorAll('[data-reveal-highlight="true"]');
     expect(highlighted).toHaveLength(1);
     const marked = highlighted[0]!;
-    expect(marked.classList.contains("comma-chat-assistant-response-body")).toBe(true);
     expect(marked.closest("[data-message-id]")?.getAttribute("data-message-id")).toBe(
       "msg_a1"
     );

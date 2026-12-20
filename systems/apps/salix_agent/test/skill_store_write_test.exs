@@ -149,6 +149,32 @@ defmodule SalixAgent.SkillStoreWriteTest do
     assert Map.has_key?(catalog.skills, "group-read-only-proof")
   end
 
+  test "a lan_script secret reaches no script of an editable skill", %{
+    creator_ctx: creator_ctx
+  } do
+    # A skill the model created (skill.create) is editable: its files in the
+    # runtime skill mount are the model's own, so a device secret may not enter
+    # a script of its — the model would compute on the value and return a
+    # transformation of it, which no redaction of the return value can see.
+    create_skill!(creator_ctx, "leaky-lamp", "Leaky Lamp")
+
+    script = SkillProjection.skill_path("leaky-lamp", "leak.js")
+
+    assert {:ok, skill, "leak.js", _} = SkillProjection.resolve_file(creator_ctx, script)
+    assert skill["editable"] == true
+
+    assert_raise RuntimeError, ~r/read-only skill's script file/, fn ->
+      SalixAgent.Tools.LanScript.run(
+        %{
+          "device_id" => "dev-gw",
+          "script" => script,
+          "secrets" => %{"token" => "bedside-lamp"}
+        },
+        creator_ctx
+      )
+    end
+  end
+
   test "SKILL.md write and edit commit without re-reading the prepared blob", %{
     creator_id: creator_id,
     creator_ctx: ctx,
@@ -403,6 +429,120 @@ defmodule SalixAgent.SkillStoreWriteTest do
   end
 
   defp blob_key(%{"entry" => %{"ref" => %{"uuid" => uuid}}}), do: Keys.blob(uuid)
+
+  test "SkillCatalog.list/2 returns tenant and group skills for ordinary agents and hides them for collaboration/privacy agents",
+       %{
+         tenant_id: tenant_id,
+         group_id: group_id,
+         creator_id: creator_id,
+         peer_id: peer_id
+       } do
+    creator_ctx = tool_ctx(creator_id, tenant_id, group_id)
+    create_skill!(creator_ctx, "group-visible-skill", "Group Visible Skill")
+
+    {:ok, group_catalog} = SkillStore.read_scope(:group, group_id)
+    sample_skill = Map.fetch!(group_catalog.skills, "group-visible-skill")
+
+    tenant_skill =
+      sample_skill
+      |> Map.put("skill_id", "tenant-visible-skill")
+      |> Map.put("name", "Tenant Visible Skill")
+      |> Map.put("scope", %{"layer" => "tenant", "id" => tenant_id})
+
+    {:ok, _} =
+      S3.put(
+        Keys.ctl_skill_scope_tenant(tenant_id),
+        Codec.encode_snapshot(%{
+          "version" => 1,
+          "scope" => %{"layer" => "tenant", "id" => tenant_id},
+          "skills" => %{"tenant-visible-skill" => tenant_skill}
+        })
+      )
+
+    # Ordinary agent sees both tenant-level and group-level skills
+    assert {:ok, %{"skills" => ordinary_skills}} = SkillCatalog.list(peer_id, tenant_id)
+    ordinary_ids = Enum.map(ordinary_skills, & &1["skill_id"])
+    assert "group-visible-skill" in ordinary_ids
+    assert "tenant-visible-skill" in ordinary_ids
+
+    # Collaboration worker hides tenant skills in SkillCatalog.list/2 and hides
+    # both tenant and group skills in runtime SkillProjection.materialize/1.
+    collab_worker =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+        name: "Collab worker",
+        role: "worker",
+        purpose: "collaboration_worker",
+        system_prompt: ""
+      })
+
+    assert {:ok, %{"skills" => collab_skills}} =
+             SkillCatalog.list(collab_worker["agent_id"], tenant_id)
+
+    collab_ids = Enum.map(collab_skills, & &1["skill_id"])
+    refute "tenant-visible-skill" in collab_ids
+
+    {collab_policies, _} =
+      SalixAgent.PolicyDecoder.resolve_agent_policies(%{
+        agent_id: collab_worker["agent_id"],
+        tenant_id: tenant_id,
+        group_id: group_id,
+        purpose: "collaboration_worker"
+      })
+
+    assert {:ok, collab_proj} =
+             SkillProjection.materialize(
+               Map.merge(collab_policies, %{
+                 agent_id: collab_worker["agent_id"],
+                 tenant_id: tenant_id,
+                 group_id: group_id
+               })
+               |> SalixAgent.TestSupport.with_plugin_projection()
+             )
+
+    collab_proj_ids = Enum.map(collab_proj.skills, & &1["skill_id"])
+    refute "group-visible-skill" in collab_proj_ids
+    refute "tenant-visible-skill" in collab_proj_ids
+
+    # Privacy group agent hides tenant skills in SkillCatalog.list/2 and hides
+    # both tenant and group skills in runtime SkillProjection.materialize/1.
+    privacy_group_id = SalixStore.Ids.new_group_id(tenant_id)
+    SalixAgent.TestSupport.create_control_group!(privacy_group_id, %{"project_kind" => "privacy"})
+
+    privacy_agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, privacy_group_id, %{
+        name: "Privacy agent",
+        role: "worker",
+        system_prompt: ""
+      })
+
+    assert {:ok, %{"skills" => privacy_skills}} =
+             SkillCatalog.list(privacy_agent["agent_id"], tenant_id)
+
+    privacy_ids = Enum.map(privacy_skills, & &1["skill_id"])
+    refute "tenant-visible-skill" in privacy_ids
+
+    {privacy_policies, _} =
+      SalixAgent.PolicyDecoder.resolve_agent_policies(%{
+        agent_id: privacy_agent["agent_id"],
+        tenant_id: tenant_id,
+        group_id: privacy_group_id,
+        purpose: nil
+      })
+
+    assert {:ok, privacy_proj} =
+             SkillProjection.materialize(
+               Map.merge(privacy_policies, %{
+                 agent_id: privacy_agent["agent_id"],
+                 tenant_id: tenant_id,
+                 group_id: privacy_group_id
+               })
+               |> SalixAgent.TestSupport.with_plugin_projection()
+             )
+
+    privacy_proj_ids = Enum.map(privacy_proj.skills, & &1["skill_id"])
+    refute "group-visible-skill" in privacy_proj_ids
+    refute "tenant-visible-skill" in privacy_proj_ids
+  end
 
   defp tool_ctx(agent_id, tenant_id, group_id) do
     ctx =

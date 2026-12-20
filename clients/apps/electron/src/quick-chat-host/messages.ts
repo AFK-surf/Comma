@@ -25,6 +25,10 @@ export interface QuickCuaStrings {
   stop: string;
   stopped: string;
   /** Skydive's confirmation card: its title, and its two buttons. */
+  controls?: Record<
+    "resume" | "paused" | "mute" | "unmute" | "clear" | "type" | "send" | "copied",
+    string
+  >;
   confirmTitle?: string;
   confirmContinue?: string;
   confirmCancel?: string;
@@ -84,6 +88,11 @@ export type HostCommand =
       epoch: number;
       taskTitle?: string;
       /** Skydive: the microphone's level, 0 to 1. */
+      draft?: string;
+      draftNonce?: number;
+      drafts?: string[];
+      draftSession?: number;
+      controls?: { paused: boolean; micOn: boolean; annotationsCount: number };
       level?: number;
       /** Skydive: an action waiting for the person's Continue or Cancel; null once there is none. */
       confirm?: QuickCuaConfirm | null;
@@ -115,6 +124,7 @@ export type QuickCuaHostEvent = {
  * failure, or the run stopped; with the Task it belongs to, when known.
  */
 export interface QuickCuaStep {
+  copyText?: string;
   text: string;
   state: "working" | "past" | "done" | "failed" | "stopped";
   taskId?: string;

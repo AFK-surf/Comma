@@ -124,6 +124,8 @@ defmodule Comma.ComputeAgentAccessTest do
   end
 
   defp execute(name, args, ctx) do
+    ctx = SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+
     ctx =
       Map.put(
         ctx,

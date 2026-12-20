@@ -182,5 +182,28 @@ export function buildTelemetryPipeline(environment: DashboardEnvironment) {
         { x: 16, y: 21, w: 8, h: 8 },
       ),
     )
+    .withPanel(
+      timeSeriesPanel(
+        environment,
+        231,
+        "Event archive lost events",
+        "Lazy failure series for event archive drops. Interpret an empty window with application scrape up; missing scrape data is alerted separately.",
+        { x: 0, y: 29, w: 24, h: 7 },
+        [
+          {
+            refId: "A",
+            expression:
+              'sum by (workload) (rate(salix_analytics_event_archive_lost_total{namespace="comma",workload="comma"}[5m]))',
+            legend: "{{workload}} lost",
+          },
+          {
+            refId: "B",
+            expression: 'min by (workload) (up{namespace="comma",job="comma"})',
+            legend: "{{workload}} scrape up",
+          },
+        ],
+        "ops",
+      ),
+    )
     .build();
 }

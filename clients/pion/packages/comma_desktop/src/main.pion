@@ -630,10 +630,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   if inherited_layout && !fs_exists(w, inherited_computer_use_path(res)) {
     io_eprintln("comma_desktop: Computer Use (Cua Driver) is not in this inheriting build's place: " + inherited_computer_use_path(res))
   }
-  // (Settings › Voice's samples on this Mac: a player and its stopper, each a thread of its own (voice_sample_host.pion))
+  // (Settings › Voice's samples: on a Mac a player and its stopper, each a thread of its own; on Windows the system's
+  // player in a native view (voice_sample_host.pion))
   let (sample_worker, sample_ctx) : (ui::Worker[SampleCmd, SampleEv], ui::WorkerCtx[SampleCmd, SampleEv]) = ui::Worker::pair()
   let (sample_stop_worker, sample_stop_ctx) : (ui::Worker[SampleStopCmd, SampleEv], ui::WorkerCtx[SampleStopCmd, SampleEv]) = ui::Worker::pair()
-  let voice_sample = if mac { Some(VoiceSampleHost::new(bridge, sample_worker, sample_stop_worker, dir)) } else { None }
+  let voice_sample = voice_sample_host_for(desktop_os(), bridge, sample_worker, sample_stop_worker, dir)
   match voice_sample {
     Some(vs) => shell.attach(desk~, quick~, audio~, mac=mac_apps, voice_sample=vs, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
     None => shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
@@ -1023,6 +1024,12 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
       spawn(s, fn() -> Unit {
         vs_slot.run(fn() { sample_stop_ctx.run_loop(fn(cmd : SampleStopCmd, emit : (SampleEv) -> Unit) { sample_stop_step(w, cmd, emit) }) })
       })
+    } else {
+      // (the system's player on this thread: the sample playing stopped and its view let go of)
+      match voice_sample {
+        Some(vs) => quit_ctl.reg.on_quit("voice_sample", fn() { vs.stop() })
+        None => ()
+      }
     }
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { passkey_tunnels_run(w, passkey_ctx) })

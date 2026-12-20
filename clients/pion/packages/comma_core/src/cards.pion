@@ -85,6 +85,11 @@ fn Core::card_state(self : Core, c : ChatState, question : String) -> CardState 
     Some(a) => return CardState::Answered(a)
     None => ()
   }
+  // (a question in a folded Router thread, answered in it)
+  match self.rt_answered(c.conversation_id, question) {
+    Some(a) => return CardState::Answered(a)
+    None => ()
+  }
   let crid = comma_protocol::question_answer_request_id(question)
   for s in c.sends {
     if s.client_request_id == crid {
@@ -137,10 +142,26 @@ fn question_of(m : comma_protocol::SalixMessage) -> Option[comma_protocol::Quest
 // Agent's input, a runtime note, an internal event, the client's context) is none of these, and a platform's message
 // is the person's or an Agent's as its platform says (`platform_message.role`).
 fn settled_questions(c : ChatState) -> Map[String, CardState] {
+  let mut sending = false
+  for s in c.sends {
+    let plain = !s.client_request_id.starts_with("question-answer:")
+    // (one accepted is among the messages, or soon is: it is read there, where it stands)
+    match s.status {
+      SendStatus::Sending => if plain { sending = true }
+      _ => ()
+    }
+  }
+  settled_questions_in(c.messages, sending)
+}
+
+// (what the conversation after each question says became of it, read over `msgs` in order (a chat's, or one thread's
+// root and replies): answered on its card, replied to, or replaced by a later one; `sending`: a person's words on their
+// way after the last of them)
+fn settled_questions_in(msgs : Array[comma_protocol::SalixMessage], sending : Bool) -> Map[String, CardState] {
   let out : Map[String, CardState] = Map::new()
   let answered : Map[String, Bool] = Map::new()
   let replied_to : Map[String, Bool] = Map::new()
-  for m in c.messages {
+  for m in msgs {
     if m.is_hidden_in_chat() || !m.is_effective_user() {
       continue
     }
@@ -161,19 +182,11 @@ fn settled_questions(c : ChatState) -> Map[String, CardState] {
       }
     }
   }
-  let mut person = false
+  let mut person = sending
   let mut later = false
-  for s in c.sends {
-    let plain = !s.client_request_id.starts_with("question-answer:")
-    // (one accepted is among the messages, or soon is: it is read there, where it stands)
-    match s.status {
-      SendStatus::Sending => if plain { person = true }
-      _ => ()
-    }
-  }
-  let mut i = c.messages.length() - 1
+  let mut i = msgs.length() - 1
   while i >= 0 {
-    let m = c.messages[i]
+    let m = msgs[i]
     if m.is_hidden_in_chat() {
       i -= 1
       continue
@@ -341,7 +354,12 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
   }
   let card = match question_in(c, answer.question_message_id) {
     Some(q) => q
-    None => return
+    // (a question a folded Router thread holds, the chat not)
+    None =>
+      match self.rt_question_in(c.conversation_id, answer.question_message_id) {
+        Some(q) => q
+        None => return
+      }
   }
   let crid = comma_protocol::question_answer_request_id(card.message_id)
   match self.card_state(c, card.message_id) {

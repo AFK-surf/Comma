@@ -103,6 +103,17 @@ pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : co
     let _ = n.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_md))
     let height = signals::signal(ui_height_of(load_scope))
     let proposal = signals::signal("")
+    match parse_declarative_view(w.payload_json) {
+      DeclarativeParse::Declarative(view_root, init_state) => {
+        declarative_ui_view_node(n, m, w, view_root, init_state, proposal)
+      }
+      // (a view this client cannot draw: its summary and the failure notice, as DeclarativeUiView.tsx's budget
+      // failure shows; never the host's web view)
+      DeclarativeParse::Unshowable(_) => {
+        let _ = words_node(n, fn() { w.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        let _ = ui_failure_notice(n, false, fn() { () })
+      }
+      DeclarativeParse::NotDeclarative => {
     // (0 running, 1 its place taken in view (Reload), 2 failed (Retry), 3 waiting out of view; with the attempt it is)
     // (in what scrolls, it waits to be laid out in view before it takes one of the host's pages)
     let phase : signals::Signal[(Int, Int, String)] = signals::signal((if has_web_views() && n.scroll_holding() is Some(_) { 3 } else { 0 }, 0, ""))
@@ -186,6 +197,8 @@ pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : co
         summary(slot_box)
       }
     })
+      }
+    }
     // (the words the page proposed, and Add to chat putting them in the thread's composer (DynamicUiWidget.tsx:741))
     n.switch_by(fn() { proposal.get() }, fn(pv : view::View, words : String) -> Unit {
       if words == "" {

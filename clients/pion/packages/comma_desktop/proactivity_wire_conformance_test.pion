@@ -1,0 +1,379 @@
+// Replays the shared cross-client on-demand wire cases (`clients/shared/proactivity-wire-cases.json`)
+// through Pion's real `anchor_trigger_json`, `parse_trigger_answer_json`, and `ProactivityService`.
+
+import "comma_protocol"
+import "fs"
+import "json"
+
+fn pwc_cases_json(w : World) -> json::Json {
+  for path in [
+    "../shared/proactivity-wire-cases.json",
+    "../../../shared/proactivity-wire-cases.json",
+    "clients/shared/proactivity-wire-cases.json",
+  ] {
+    match fs::read_to_string(w, path) {
+      Ok(text) =>
+        match json::parse(text) {
+          Ok(v) => return v
+          Err(_) => abort("proactivity-wire-cases.json does not parse")
+        }
+      Err(_) => ()
+    }
+  }
+  abort("clients/shared/proactivity-wire-cases.json not found from the test's directory")
+}
+
+fn pwc_opt_str(v : json::Json, key : String) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn pwc_intent_from_wire(s : String) -> Option[LocalWritingIntent] {
+  match s {
+    "prd" => Some(LocalWritingIntent::Prd)
+    "comparison" => Some(LocalWritingIntent::Comparison)
+    "summary" => Some(LocalWritingIntent::Summary)
+    "reply_draft" => Some(LocalWritingIntent::ReplyDraft)
+    "prototype" => Some(LocalWritingIntent::Prototype)
+    _ => None
+  }
+}
+
+fn pwc_breakpoint_from_wire(s : String) -> BreakpointKind {
+  match s {
+    "window_switch" => BreakpointKind::WindowSwitch
+    "tab_switch" => BreakpointKind::TabSwitch
+    "copy_then_switch" => BreakpointKind::CopyThenSwitch
+    "idle_pause" => BreakpointKind::IdlePause
+    "selection_pause" => BreakpointKind::SelectionPause
+    _ => BreakpointKind::SelectionPause
+  }
+}
+
+fn pwc_service(now_ms : Int64) -> ProactivityService {
+  let svc = ProactivityService::new(true, now_ms)
+  let _ = svc.sync_config(ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-wire-1",
+    session_id: "sess-wire-1",
+    device_id: "mac-wire-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+    locale: "en",
+  })
+  let _ = svc.on_sensor_admitted(now_ms)
+  let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), now_ms + 10L)
+  svc
+}
+
+test "proactivity wire: anchor_trigger_json sets on_demand_draft only for local writing" (w : World) {
+  let root = pwc_cases_json(w)
+  let cases = root.get_array("cases").unwrap_or([])
+  debug_assert(cases.length() == 9, "expected 9 shared wire cases")
+
+  let empty_ctx = TriggerContext::{
+    companions: ImmArray::from_array([]),
+    docs: ImmArray::from_array([]),
+    live: None,
+  }
+
+  for c in cases {
+    let cid = c.get_str("id").unwrap_or("unknown")
+    let req = match c.get("trigger_request") {
+      Some(o) => o
+      None => abort("missing trigger_request: " + cid)
+    }
+    let atype = match AnchorType::from_wire(req.get_str("anchor_type").unwrap_or("")) {
+      Some(a) => a
+      None => abort("bad anchor_type: " + cid)
+    }
+    let akey = req.get_str("anchor_key").unwrap_or("")
+    let dev_id = req.get_str("device_id").unwrap_or("")
+    let auth_epoch = req.get_i64("auth_epoch").unwrap_or(1L).to_int()
+    let bp_kind = pwc_breakpoint_from_wire(req.get_str("breakpoint_kind").unwrap_or("selection_pause"))
+    let lw_obj = match req.get("local_writing") {
+      Some(o) => o
+      None => abort("missing local_writing: " + cid)
+    }
+    let lw = LocalWritingPayload::{
+      app_name: lw_obj.get_str("app_name").unwrap_or(""),
+      title: pwc_opt_str(lw_obj, "title"),
+      text: lw_obj.get_str("text").unwrap_or(""),
+      selection_mode: lw_obj.get_bool("selection_mode").unwrap_or(false),
+      intent_hint: match pwc_opt_str(lw_obj, "intent_hint") {
+        Some(ih) => pwc_intent_from_wire(ih)
+        None => None
+      },
+    }
+    let encoded = anchor_trigger_json(
+      "ws-wire-1",
+      atype,
+      akey,
+      dev_id,
+      auth_epoch,
+      1_796_920_000_000L,
+      bp_kind,
+      empty_ctx,
+      Some(lw),
+    )
+    let parsed = match json::parse(encoded) {
+      Ok(v) => v
+      Err(_) => abort("anchor_trigger_json produced invalid JSON: " + cid)
+    }
+    debug_assert(
+      parsed.get_bool("on_demand_draft") == Some(true),
+      "local writing trigger must set on_demand_draft=true: " + cid,
+    )
+    debug_assert(parsed.get("local_writing").is_some(), "local_writing present: " + cid)
+  }
+
+  // Remote discussion trigger (lw is None) must NOT include on_demand_draft.
+  let remote_encoded = anchor_trigger_json(
+    "ws-wire-1",
+    AnchorType::Github,
+    "github:acme/docs/pull/101",
+    "mac-wire-1",
+    1,
+    1_796_920_000_000L,
+    BreakpointKind::IdlePause,
+    empty_ctx,
+    None,
+  )
+  let remote_parsed = match json::parse(remote_encoded) {
+    Ok(v) => v
+    Err(_) => abort("remote anchor_trigger_json invalid")
+  }
+  debug_assert(
+    remote_parsed.get("on_demand_draft") is None,
+    "remote discussion trigger must omit on_demand_draft",
+  )
+}
+
+test "proactivity wire: parse_trigger_answer_json and on_trigger_answer replay all cases with singleflight preview" (w : World) {
+  let root = pwc_cases_json(w)
+  let cases = root.get_array("cases").unwrap_or([])
+  debug_assert(cases.length() == 9, "expected 9 shared wire cases")
+
+  let wall_ms = 1_796_920_000_000L
+
+  for c in cases {
+    let cid = c.get_str("id").unwrap_or("unknown")
+    let req = match c.get("trigger_request") {
+      Some(o) => o
+      None => abort("missing trigger_request: " + cid)
+    }
+    let full = match c.get("full_trigger_response") {
+      Some(o) => o
+      None => abort("missing full_trigger_response: " + cid)
+    }
+    let full_prop = match full.get("proposal") {
+      Some(o) => o
+      None => abort("missing full_trigger_response.proposal: " + cid)
+    }
+
+    let body = comma_protocol::encode(full)
+    let answer = parse_trigger_answer_json(200, body)
+    debug_assert(answer.ok, "answer.ok: " + cid)
+    debug_assert(answer.lane == Some(ProposalLane::LaneR), "answer.lane R: " + cid)
+
+    let prop = match answer.proposal {
+      Some(p) => p
+      None => abort("parse_trigger_answer_json returned None proposal: " + cid)
+    }
+    debug_assert(prop.intent_only, "prop.intent_only must be true: " + cid)
+    debug_assert(prop.draft_rev is None, "wire draft_rev=0 must parse to None (never Some(0)): " + cid)
+    debug_assert(
+      prop.artifact_kind == pwc_opt_str(full_prop, "artifact_kind"),
+      "artifact_kind mismatch: " + cid,
+    )
+    debug_assert(
+      prop.deliverable_format == pwc_opt_str(full_prop, "deliverable_format"),
+      "deliverable_format mismatch: " + cid,
+    )
+
+    let akey = req.get_str("anchor_key").unwrap_or("")
+    let bp_kind = pwc_breakpoint_from_wire(req.get_str("breakpoint_kind").unwrap_or("selection_pause"))
+    let anchor = StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: akey, document_edge: true }
+
+    let svc = pwc_service(1_000L)
+    svc.set_active_local_writing_anchor(Some(akey))
+    let show_fx = svc.on_trigger_answer(
+      anchor,
+      bp_kind,
+      svc.governance.auth_epoch,
+      answer,
+      1_200L,
+      wall_ms=wall_ms,
+      has_local_writing=true,
+    )
+    debug_assert(show_fx.length() >= 1, "on_trigger_answer emits show effect: " + cid)
+    let items = svc.shown_proposal_items()
+    debug_assert(items.length() == 1, "exactly one proposal item shown: " + cid)
+    let shown = items[0]
+    debug_assert(shown.draft_rev is None, "shown item draft_rev must be None for intent_only: " + cid)
+
+    // Close Pion -> Swift bridge loop: encode the real ShowProposals effect with
+    // `encode_main_to_file_card_host` and compare field-by-field against `bridge_payload.items[0]`.
+    let bridge_fixture = match c.get("bridge_payload") {
+      Some(o) => o
+      None => abort("missing bridge_payload: " + cid)
+    }
+    let fixture_items = bridge_fixture.get_array("items").unwrap_or([])
+    debug_assert(fixture_items.length() == 1, "bridge_payload has 1 item: " + cid)
+    let fixture_item = fixture_items[0]
+
+    let mut saw_show_proposals = false
+    for fx in show_fx {
+      match fx {
+        ProactivityEffect::SendFileCardHost(MainToFileCardHost::ShowProposals(show)) => {
+          saw_show_proposals = true
+          let wire_line = encode_main_to_file_card_host(MainToFileCardHost::ShowProposals(show))
+          let wire_json = match json::parse(wire_line) {
+            Ok(v) => v
+            Err(_) => abort("encode_main_to_file_card_host produced invalid JSON: " + cid)
+          }
+          debug_assert(wire_json.get_str("type") == Some("showProposals"), "bridge type: " + cid)
+          let wire_items = wire_json.get_array("items").unwrap_or([])
+          debug_assert(wire_items.length() == 1, "encoded bridge has 1 item: " + cid)
+          let wire_item = wire_items[0]
+          debug_assert(
+            wire_item.get_str("lane") == fixture_item.get_str("lane"),
+            "bridge lane matches fixture: " + cid,
+          )
+          debug_assert(
+            pwc_opt_str(wire_item, "artifactKind") == pwc_opt_str(fixture_item, "artifactKind"),
+            "bridge artifactKind matches fixture: " + cid,
+          )
+          debug_assert(
+            pwc_opt_str(wire_item, "deliverableFormat") == pwc_opt_str(fixture_item, "deliverableFormat"),
+            "bridge deliverableFormat matches fixture: " + cid,
+          )
+          debug_assert(
+            wire_item.get_bool("intentOnly") == fixture_item.get_bool("intentOnly"),
+            "bridge intentOnly matches fixture: " + cid,
+          )
+          debug_assert(
+            wire_item.get("draftRev") is None && fixture_item.get("draftRev") is None,
+            "bridge must omit draftRev for intent_only (never 0): " + cid,
+          )
+        }
+        _ => ()
+      }
+    }
+    debug_assert(saw_show_proposals, "on_trigger_answer must emit ShowProposals: " + cid)
+
+    // First click on Preview emits OpenDraftPreview(draft_id, None) — never Some(0).
+    let expected_did = full_prop.get_str("draft_id").unwrap_or("")
+    let click1 = svc.on_file_card_host_event(
+      FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+        action: ProposalActionKind::Preview,
+        item_id: Some(shown.id),
+        mail_key: Some(shown.mail_key),
+        draft_id: shown.draft_id,
+        draft_rev: None,
+        row_generation: None,
+      }),
+      1_300L,
+    )
+    let mut open_count = 0
+    for fx in click1 {
+      match fx {
+        ProactivityEffect::OpenDraftPreview(did, rev) => {
+          open_count = open_count + 1
+          debug_assert(did == expected_did, "OpenDraftPreview draft_id matches: " + cid)
+          debug_assert(rev is None, "OpenDraftPreview expected_draft_rev must be None (never Some(0)): " + cid)
+        }
+        _ => ()
+      }
+    }
+    debug_assert(open_count == 1, "first Preview click opens draft preview once: " + cid)
+
+    // Double-click immediately after must emit 0 additional OpenDraftPreview effects.
+    let click2 = svc.on_file_card_host_event(
+      FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+        action: ProposalActionKind::Preview,
+        item_id: Some(shown.id),
+        mail_key: Some(shown.mail_key),
+        draft_id: shown.draft_id,
+        draft_rev: None,
+        row_generation: None,
+      }),
+      1_305L,
+    )
+    let mut open_count2 = 0
+    for fx in click2 {
+      match fx {
+        ProactivityEffect::OpenDraftPreview(_, _) => open_count2 = open_count2 + 1
+        _ => ()
+      }
+    }
+    debug_assert(open_count2 == 0, "double-click Preview must not re-open (singleflight): " + cid)
+  }
+}
+
+test "proactivity wire: intent_only image and demo with explicit Some(0) never emit Some(0)" {
+  for kind in ["image", "demo"] {
+    let akey = "desktop_note:wire-" + kind
+    let anchor = StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: akey, document_edge: true }
+    let svc = pwc_service(1_000L)
+    svc.set_active_local_writing_anchor(Some(akey))
+
+    let prop = ProposalWire::{
+      key: "tr:" + akey,
+      lane: ProposalLane::LaneR,
+      root_key: akey,
+      intent_epoch: "ie-" + kind,
+      draft_id: Some("draft-" + kind),
+      draft_rev: Some(0),
+      artifact_kind: Some(kind),
+      deliverable_format: None,
+      intent_only: true,
+      title: "On-demand " + kind,
+      source_kind: Some(AnchorType::DesktopNote),
+      expires_at_ms: 120_000L,
+      require_at_anchor: true,
+    }
+    let answer = TriggerAnswer::{
+      ok: true,
+      skipped_reason: None,
+      lane: Some(ProposalLane::LaneR),
+      root_key: Some(akey),
+      proposal: Some(prop),
+    }
+    let _ = svc.on_trigger_answer(
+      anchor,
+      BreakpointKind::SelectionPause,
+      svc.governance.auth_epoch,
+      answer,
+      1_200L,
+      has_local_writing=true,
+    )
+    let items = svc.shown_proposal_items()
+    debug_assert(items.length() == 1, "shown for " + kind)
+    debug_assert(items[0].draft_rev is None, "normalized draft_rev is None for " + kind)
+
+    let fx = svc.on_file_card_host_event(
+      FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+        action: ProposalActionKind::Preview,
+        item_id: Some(items[0].id),
+        mail_key: Some(items[0].mail_key),
+        draft_id: Some("draft-" + kind),
+        draft_rev: None,
+        row_generation: None,
+      }),
+      1_300L,
+    )
+    debug_assert(
+      fx.contains(ProactivityEffect::OpenDraftPreview("draft-" + kind, None)),
+      "OpenDraftPreview must pass None, never Some(0), for " + kind,
+    )
+    debug_assert(
+      !fx.contains(ProactivityEffect::OpenDraftPreview("draft-" + kind, Some(0))),
+      "OpenDraftPreview must never pass Some(0) for " + kind,
+    )
+  }
+}

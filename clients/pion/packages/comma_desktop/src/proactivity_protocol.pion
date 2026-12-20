@@ -1002,6 +1002,8 @@ pub struct ProactiveProposalFloatItem {
   pub draft_id : Option[String]
   pub draft_rev : Option[Int]
   pub artifact_kind : Option[String]
+  pub deliverable_format : Option[String]
+  pub intent_only : Bool
   pub intent_epoch : String
   pub source_kind : String
   pub state : Option[ProposalItemState]
@@ -1132,6 +1134,13 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
         match it.artifact_kind {
           Some(ak) => ip.push(("artifactKind", comma_protocol::jstr(ak)))
           None => ()
+        }
+        match it.deliverable_format {
+          Some(df) => ip.push(("deliverableFormat", comma_protocol::jstr(df)))
+          None => ()
+        }
+        if it.intent_only {
+          ip.push(("intentOnly", json::Json::Bool(true)))
         }
         ip.push(("intentEpoch", comma_protocol::jstr(it.intent_epoch)))
         ip.push(("sourceKind", comma_protocol::jstr(it.source_kind)))

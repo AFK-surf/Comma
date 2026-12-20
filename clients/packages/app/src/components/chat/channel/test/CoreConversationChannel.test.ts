@@ -142,6 +142,57 @@ describe("a window's channel on a conversation", () => {
     channel.stop();
   });
 
+  it("holds the view under a new thread scope before letting the old one go, keeping the draft", async () => {
+    installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
+    const scopes: unknown[] = [];
+    let value: ChatViewValue | undefined;
+    const core = createScriptedCore({
+      values: (topic) => (topic.topic === "chatView" ? value : undefined),
+      calls: () => ({ revision: 1 }),
+      onSubscribe: (topic) => scopes.push(["+", topic.scope]),
+      onUnsubscribe: (topic) => scopes.push(["-", topic.scope]),
+    });
+    const channel = new CoreConversationChannel({
+      bridge: getNativeBridge(),
+      client: core.client,
+      conversationId: "cnv_1",
+      groupId: "grp_1",
+      locale: "en",
+      scope: "main",
+      session: testProductLease,
+      workspaceId: "wsp_1",
+    });
+    channel.start();
+    value = {
+      session,
+      revision: 1,
+      draftEpoch: 0,
+      lease: { leaseId: "lease_1", subscriberId: "win_main:grp_1/cnv_1" },
+      state: {
+        ...idleConversationChannelState,
+        draft: "half written",
+        status: "ready",
+      },
+    };
+    core.changed("chatView");
+    await flush();
+
+    channel.setScope("all");
+    channel.setScope("all");
+    await flush();
+    // The new view is held first: the core never sees the conversation let go between the two.
+    expect(scopes).toEqual([
+      ["+", "main"],
+      ["+", "all"],
+      ["-", "main"],
+    ]);
+    expect(channel.getSnapshot().draft).toBe("half written");
+
+    channel.stop();
+    await flush();
+    expect(scopes.at(-1)).toEqual(["-", "all"]);
+  });
+
   it("shows the core's view for its own session only, and lets the view go when it stops", async () => {
     installNativeBridgeMock({ self: { role: "main-window", windowId: "win_main" } });
     const view = scriptView();

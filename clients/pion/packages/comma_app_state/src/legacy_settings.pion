@@ -408,7 +408,7 @@ fn ls_client_settings(c : json::Json) -> Bool {
   let allowed = [
     "appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "sessionHistoryEnabled",
     "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled",
-    "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerEngine", "quickControlComputerDryRun", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
+    "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerEngine", "quickControlComputerReasoning", "quickControlComputerDryRun", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
     "requestSound", "slashNewTaskRemember", "openCommaShortcut", "pointToAskShortcut", "quickControlComputerShortcut", "quickChatShortcut", "sidebarNavOrder",
     "onboardingCompletedUserIds", "routerProfileNoticeSeen", "usageAnalyticsEnabled", "proactivity",
   ]
@@ -427,6 +427,7 @@ fn ls_client_settings(c : json::Json) -> Bool {
   ls_enum(c.get("localePreference"), ["system", "en", "zh-CN"], required=true) &&
   ls_enum(c.get("defaultHomeView"), ["home", "inbox", "people", "tasks", "drive", "apps", "plugins"]) &&
   ls_enum(c.get("computerMesh"), ["off", "on", "salix"]) &&
+  ls_enum(c.get("quickControlComputerReasoning"), ["low", "medium", "high"]) &&
   ls_enum(c.get("quickControlComputerEngine"), ["live_control", "skydive"]) &&
   ls_enum(c.get("meetingStartRecording"), ["reminder", "auto"]) &&
   ls_global_binding(c.get("openCommaShortcut")) &&
@@ -769,6 +770,10 @@ pub fn legacy_settings(text : String) -> LegacySettings {
       for k in ["requestSound", "meetingHideRecorder", "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "slashNewTaskRemember"] {
         put_bool(c.get(k), k)
       }
+      match c.get_str("quickControlComputerReasoning") {
+        Some(s) if s == "low" || s == "medium" || s == "high" => prefs.push(("quickControlComputerReasoning", s))
+        _ => ()
+      }
       match c.get("quickControlComputerEngine") {
         Some(json::Json::Str(s)) if s == "live_control" || s == "skydive" => prefs.push(("quickControlComputerEngine", s))
         _ => ()
@@ -931,7 +936,7 @@ pub fn global_settings_patch_ok(v : json::Json) -> Bool {
 /// consent (`usageAnalyticsEnabled`) are not among them). `appearance` and `proactivity` name only what they change.
 pub fn client_settings_patch_ok(v : json::Json) -> Bool {
   let bools = ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "quickControlComputerDryRun", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember"]
-  let allowed = ["appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "quickControlComputerEngine", "computerMesh", "meetingStartRecording", "openCommaShortcut", "pointToAskShortcut", "quickControlComputerShortcut", "quickChatShortcut", "sidebarNavOrder", "proactivity"]
+  let allowed = ["appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "quickControlComputerEngine", "quickControlComputerReasoning", "computerMesh", "meetingStartRecording", "openCommaShortcut", "pointToAskShortcut", "quickControlComputerShortcut", "quickChatShortcut", "sidebarNavOrder", "proactivity"]
   for k in bools {
     allowed.push(k)
   }
@@ -941,6 +946,7 @@ pub fn client_settings_patch_ok(v : json::Json) -> Bool {
   ls_enum(v.get("localePreference"), ["system", "en", "zh-CN"]) &&
   ls_enum(v.get("defaultHomeView"), ls_rail_ids) &&
   ls_enum(v.get("computerMesh"), ["off", "on", "salix"]) &&
+  ls_enum(v.get("quickControlComputerReasoning"), ["low", "medium", "high"]) &&
   ls_enum(v.get("quickControlComputerEngine"), ["live_control", "skydive"]) &&
   ls_enum(v.get("meetingStartRecording"), ["reminder", "auto"]) &&
   ls_global_binding(v.get("openCommaShortcut")) &&

@@ -72,9 +72,10 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
     repo,
     "clients/apps/electron/native/macos/NotchKit/Package.swift"
   );
-  for (const path of helperInputs) mkdirSync(join(repo, path), { recursive: true });
+  for (const path of helperInputs(false))
+    mkdirSync(join(repo, path), { recursive: true });
   writeFileSync(source, "one");
-  const read = () => helperKey(repo, ["swift-a"]);
+  const read = () => helperKey(repo, undefined, ["swift-a"]);
   const swiftPM = join(
     repo,
     "clients/apps/electron/native/macos/MenuBarHost/Comma.xcodeproj/project.xcworkspace/xcshareddata/swiftpm"
@@ -90,17 +91,10 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
   );
   rmSync(config, { recursive: true });
   expect(before.key).toMatch(/^[a-f0-9]{64}$/);
-  expect(helperKey(repo, ["swift-b"]).key).not.toBe(before.key);
+  expect(helperKey(repo, undefined, ["swift-b"]).key).not.toBe(before.key);
   vi.stubEnv("SWIFTFLAGS", "-DHELPER_TEST");
   try {
     expect(() => assertUnchanged(before, read())).toThrow("env:SWIFTFLAGS");
-  } finally {
-    vi.unstubAllEnvs();
-  }
-  // SkydiveHost is compiled by the pinned Pion toolchain: a new pin is a new key.
-  vi.stubEnv("PION_SHA", "b".repeat(40));
-  try {
-    expect(() => assertUnchanged(before, read())).toThrow("env:PION_SHA");
   } finally {
     vi.unstubAllEnvs();
   }
@@ -121,63 +115,68 @@ it("changes the helper key with source bytes and toolchain inputs", () => {
   );
 });
 
-it("refuses partial output, changed modes and links outside the snapshot", () => {
-  const root = fixture();
-  const native = join(root, "native");
-  const dest = join(root, "installed");
-  mkdirSync(native);
-  const file = join(native, "helper");
-  writeFileSync(file, "one", { mode: 0o755 });
-  const key = "abc";
-  writeFileSync(join(root, "digest"), helperDigest(native, key));
-  chmodSync(file, 0o644);
-  expect(() => installHelpers(root, dest, key)).toThrow();
-  rmSync(file);
-  expect(() => installHelpers(root, dest, key)).toThrow();
-  symlinkSync("../digest", file);
-  expect(() => helperDigest(native, key)).toThrow();
-  expect(existsSync(dest)).toBe(false);
-  expect(() => stageHelpers(native, join(root, "cold"), key)).toThrow();
-  expect(existsSync(join(root, "cold/digest"))).toBe(false);
+it("keys the Pion compiler, pin and dependencies only when building Skydive", () => {
+  const repo = fixture();
+  for (const path of helperInputs(true))
+    mkdirSync(join(repo, path), { recursive: true });
+  const compiler = join(repo, "pionc");
+  writeFileSync(compiler, "compiler");
+  const read = (pionc?: string) => helperKey(repo, pionc, ["swift"]);
+  const plain = read();
+  const full = read(compiler);
+  expect(full.key).not.toBe(plain.key);
+  vi.stubEnv("PION_SHA", "b".repeat(40));
+  try {
+    expect(() => assertUnchanged(full, read(compiler))).toThrow("env:PION_SHA");
+    expect(read().key).toBe(plain.key);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  for (const path of [
+    "clients/pion/packages/comma_tls",
+    "clients/pion/packages/comma_skydive_host",
+    "clients/apps/electron/native/skydive-rtc",
+  ]) {
+    const before = read(compiler);
+    writeFileSync(join(repo, path, "source"), "changed");
+    expect(read(compiler).key).not.toBe(before.key);
+    expect(read().key).toBe(plain.key);
+  }
+  const before = read(compiler);
+  writeFileSync(compiler, "new compiler");
+  expect(() => assertUnchanged(before, read(compiler))).toThrow("pionc");
 });
 
-it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
-  "restores ad-hoc apps from tar and rejects a broken signature even with a fresh digest",
-  () => {
-    const root = fixture();
-    const cold = join(root, "cold");
-    mkdirSync(join(cold, "macos"), { recursive: true });
-    const binary = join(root, "binary");
-    execFileSync("xcrun", ["clang", "-x", "c", "-", "-o", binary], {
-      input: "int main(void){return 0;}",
-    });
-    for (const name of [
-      "NotchHost",
-      "MacAppsHost",
-      "MicCaptureHost",
-      "QuickChatHost",
-      "ProactiveFileCardHost",
-      "CommaSleepGuard",
-    ]) {
-      copyFileSync(binary, join(cold, "macos", name));
-    }
-    mkdirSync(join(cold, "darwin/arm64"), { recursive: true });
-    copyFileSync(binary, join(cold, "darwin/arm64/SkydiveHost"));
-    writeFileSync(join(cold, "darwin/arm64/libskydive_rtc.dylib"), "dylib");
-    const menu = "macos/CommaMenuBarHost.app";
-    const computer = `darwin/arm64/native/macos/${computerUseAppName}.app`;
-    const resources = join(cold, computer, "Contents/Resources");
-    for (const bundle of [
-      "ComputerUseHost_CommaComputerUseDaemon",
-      "ComputerUseHost_CUShared",
-    ]) {
-      const dir = join(resources, bundle + ".bundle");
-      mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "data"), "resource");
-    }
-    writeFileSync(join(resources, "CommaComputerUse.icns"), "icon");
-    const duo = join(resources, "comma-duo-hid");
-    copyFileSync(binary, duo);
+function helperFixture(root: string, binary: string) {
+  const cold = join(root, "cold");
+  mkdirSync(join(cold, "macos"), { recursive: true });
+  for (const name of [
+    "NotchHost",
+    "MacAppsHost",
+    "MicCaptureHost",
+    "QuickChatHost",
+    "ProactiveFileCardHost",
+    "CommaSleepGuard",
+  ]) {
+    copyFileSync(binary, join(cold, "macos", name));
+  }
+  mkdirSync(join(cold, "darwin/arm64"), { recursive: true });
+
+  const menu = "macos/CommaMenuBarHost.app";
+  const computer = `darwin/arm64/native/macos/${computerUseAppName}.app`;
+  const resources = join(cold, computer, "Contents/Resources");
+  for (const bundle of [
+    "ComputerUseHost_CommaComputerUseDaemon",
+    "ComputerUseHost_CUShared",
+  ]) {
+    const dir = join(resources, bundle + ".bundle");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "data"), "resource");
+  }
+  writeFileSync(join(resources, "CommaComputerUse.icns"), "icon");
+  const duo = join(resources, "comma-duo-hid");
+  copyFileSync(binary, duo);
+  if (process.platform === "darwin")
     execFileSync("codesign", [
       "-f",
       "-s",
@@ -189,41 +188,148 @@ it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
       ),
       duo,
     ]);
-    for (const [app, name, id] of [
-      [menu, "CommaMenuBarHost", "side-chat"],
-      [computer, "CommaComputerUseDaemon", "computer-use"],
-    ] as const) {
-      const contents = join(cold, app, "Contents");
-      mkdirSync(join(contents, "MacOS"), { recursive: true });
-      copyFileSync(binary, join(contents, "MacOS", name));
-      writeFileSync(
-        join(contents, "Info.plist"),
-        `<plist version="1.0"><dict><key>CFBundleExecutable</key><string>${name}</string><key>CFBundleIdentifier</key><string>surf.comma.desktop.staging.${id}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`
-      );
+  for (const [app, name, id] of [
+    [menu, "CommaMenuBarHost", "side-chat"],
+    [computer, "CommaComputerUseDaemon", "computer-use"],
+  ] as const) {
+    const contents = join(cold, app, "Contents");
+    mkdirSync(join(contents, "MacOS"), { recursive: true });
+    copyFileSync(binary, join(contents, "MacOS", name));
+    writeFileSync(
+      join(contents, "Info.plist"),
+      `<plist version="1.0"><dict><key>CFBundleExecutable</key><string>${name}</string><key>CFBundleIdentifier</key><string>surf.comma.desktop.staging.${id}</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>`
+    );
+    if (process.platform === "darwin")
       execFileSync("codesign", ["--force", "--deep", "--sign", "-", join(cold, app)]);
+  }
+  return { cold, menu };
+}
+
+const skydive = "darwin/arm64/SkydiveHost";
+const rtc = "darwin/arm64/libskydive_rtc.dylib";
+
+it.skipIf(
+  process.platform === "win32" ||
+    (process.platform === "darwin" && process.arch !== "arm64")
+)(
+  "stages and restores only the selected helper set and rejects damaged snapshots",
+  () => {
+    const root = fixture();
+    const binary = join(root, "binary");
+    if (process.platform === "darwin") {
+      execFileSync("xcrun", ["clang", "-x", "c", "-", "-o", binary], {
+        input: "int main(void){return 0;}",
+      });
+    } else {
+      // Exercise the real copy, digest, layout and install paths without Xcode.
+      writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const tool = (name: string, body: string) =>
+        writeFileSync(join(root, name), "#!/bin/sh\n" + body, { mode: 0o755 });
+      tool("lipo", "echo arm64");
+      tool("codesign", "echo Signature=adhoc >&2");
+      tool(
+        "plutil",
+        `case "$*" in
+        -convert*) echo '{"com.apple.security.cs.allow-dyld-environment-variables":true}' ;;
+        *CFBundleIdentifier*CommaMenuBarHost*) echo surf.comma.desktop.staging.side-chat ;;
+        *CFBundleIdentifier*) echo surf.comma.desktop.staging.computer-use ;;
+        *CommaMenuBarHost*) echo CommaMenuBarHost ;;
+        *) echo CommaComputerUseDaemon ;;
+      esac`
+      );
+      vi.stubEnv("PATH", root + ":" + process.env.PATH);
     }
+    try {
+      const { cold, menu } = helperFixture(root, binary);
+      for (const path of helperInputs(true))
+        mkdirSync(join(root, path), { recursive: true });
+      const plain = helperKey(root, undefined, ["swift"]);
+      const full = helperKey(root, binary, ["swift"]);
+      const output = join(root, "output");
+      const stage = join(root, "stage");
+      const dist = join(root, "dist");
+      const native = join(stage, "native");
+      const extra = join(cold, "macos/NewHost");
+      copyFileSync(binary, extra);
+      expect(() => stageHelpers(cold, stage, plain, output)).toThrow("NewHost");
+      rmSync(extra);
+      stageHelpers(cold, stage, plain, output);
+      expect(readFileSync(output, "utf8")).toBe(
+        `helper-root=${stage}\nhelper-key=${plain.key}\n`
+      );
+      expect(() => installHelpers(stage, dist, full)).toThrow();
+      for (const file of [skydive, rtc, "darwin/arm64/unknown"]) {
+        copyFileSync(binary, join(native, file));
+        expect(() => helperDigest(native, plain)).toThrow();
+        rmSync(join(native, file));
+      }
+      const host = join(native, "macos/NotchHost");
+      chmodSync(host, 0o644);
+      expect(() => installHelpers(stage, dist, plain)).toThrow();
+      rmSync(host);
+      expect(() => installHelpers(stage, dist, plain)).toThrow();
+      symlinkSync("../../digest", host);
+      expect(() => helperDigest(native, plain)).toThrow();
+      rmSync(host);
+      copyFileSync(binary, host);
+      expect(existsSync(dist)).toBe(false);
+      installHelpers(stage, dist, plain);
+      expect(existsSync(join(dist, skydive))).toBe(false);
+      expect(existsSync(join(dist, rtc))).toBe(false);
+      expect(existsSync(join(dist, menu))).toBe(true);
+
+      const release = join(root, "release");
+      expect(() => stageHelpers(cold, release, full, output)).toThrow("SkydiveHost");
+      copyFileSync(binary, join(cold, skydive));
+      expect(() => stageHelpers(cold, release, full, output)).toThrow(
+        "libskydive_rtc.dylib"
+      );
+      expect(existsSync(join(release, "digest"))).toBe(false);
+      writeFileSync(join(cold, rtc), "dylib");
+      stageHelpers(cold, release, full, output);
+      const installed = join(root, "installed");
+      expect(() => installHelpers(release, installed, plain)).toThrow();
+      installHelpers(release, installed, full);
+      expect(statSync(join(installed, skydive)).mode & 0o111).toBeTruthy();
+      expect(readFileSync(join(installed, rtc), "utf8")).toBe("dylib");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+  30000
+);
+
+it.skipIf(process.platform !== "darwin" || process.arch !== "arm64")(
+  "restores ad-hoc apps from tar and rejects a broken signature even with a fresh digest",
+  () => {
+    const root = fixture();
+    const binary = join(root, "binary");
+    execFileSync("xcrun", ["clang", "-x", "c", "-", "-o", binary], {
+      input: "int main(void){return 0;}",
+    });
+    const { cold, menu } = helperFixture(root, binary);
+    copyFileSync(binary, join(cold, skydive));
+    writeFileSync(join(cold, rtc), "dylib");
+    const snapshot = { key: "key", includeSkydive: true };
+    const output = join(root, "output");
     const stage = join(root, "stage");
     const restore = join(root, "restore");
     const tar = join(root, "bundle.tar");
     const dist = join(root, "dist");
-    const extra = join(cold, "macos/NewHost");
-    copyFileSync(binary, extra);
-    expect(() => stageHelpers(cold, stage, "key")).toThrow("NewHost");
-    rmSync(extra);
-    stageHelpers(cold, stage, "key");
+    stageHelpers(cold, stage, snapshot, output);
     execFileSync("tar", ["-cf", tar, "-C", stage, "native", "digest"]);
     mkdirSync(restore);
     execFileSync("tar", ["-xf", tar, "-C", restore]);
-    installHelpers(restore, dist, "key");
+    installHelpers(restore, dist, snapshot);
     execFileSync(join(dist, menu, "Contents/MacOS/CommaMenuBarHost"));
     const native = join(stage, "native");
     rmSync(join(native, menu, "Contents/_CodeSignature"), { recursive: true });
-    writeFileSync(join(stage, "digest"), helperDigest(native, "key"));
+    writeFileSync(join(stage, "digest"), helperDigest(native, snapshot));
     const broken = join(root, "broken");
-    expect(() => installHelpers(stage, broken, "key")).toThrow();
+    expect(() => installHelpers(stage, broken, snapshot)).toThrow();
     expect(existsSync(broken)).toBe(false);
-    stageHelpers(cold, join(root, "rebuilt"), "key");
-    installHelpers(join(root, "rebuilt"), broken, "key");
+    stageHelpers(cold, join(root, "rebuilt"), snapshot, output);
+    installHelpers(join(root, "rebuilt"), broken, snapshot);
     execFileSync(join(broken, "macos", "NotchHost"));
   },
   30000
@@ -347,7 +453,8 @@ esac
     expect(builds).toContain("build");
     run("--package-only");
     expect(readFileSync(log, "utf8")).toBe(builds);
-    execFileSync("codesign", ["--verify", "--deep", "--strict", app]);
+    if (process.platform === "darwin")
+      execFileSync("codesign", ["--verify", "--deep", "--strict", app]);
     execFileSync(join(app, "Contents/MacOS/CommaComputerUseDaemon"));
     expect(
       readFileSync(

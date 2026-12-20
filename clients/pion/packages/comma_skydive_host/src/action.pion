@@ -1,0 +1,145 @@
+import "comma_skydive"
+
+// A single command owns all edges until its last release. Never run a second
+// command between a press and its release, including when a tick arrives late.
+enum ActionStep {
+  Drag(Int, (Int, Int), (Int, Int), Int)
+  Click(Int, Int, Int, Int, Int, Bool)
+  Release(Array[String])
+  Type(Bytes, Int)
+}
+
+struct ActiveAction {
+  id : String
+  due : Int64
+  step : ActionStep
+}
+
+fn HostState::schedule(self : HostState, id : String, due : Int64, step : ActionStep) -> Unit {
+  self.action = Some(ActiveAction::{ id, due, step })
+}
+
+fn HostState::interrupt_action(self : HostState) -> Unit {
+  let _ = sd_os_release_all()
+  if self.action is Some(a) {
+    self.action = None
+    let _ = self.send_dc_text(comma_skydive::command_result(a.id, "interrupted", sd_now_ms(), self.next_id("ev")))
+  }
+  self.focus_id = 0L
+  self.held = false
+}
+
+fn ripple_coord(pos : Int, origin : Int, extent : Int) -> Double {
+  if extent <= 0 || pos <= origin { return 0.0 }
+  let offset = pos.to_double() - origin.to_double()
+  if offset >= extent.to_double() { 1.0 } else { offset / extent.to_double() }
+}
+
+// A local overlay action consumes its own click/key without resuming a paused queue.
+fn HostState::consume_control_input(self : HostState) -> Unit {
+  self.quiet_until = 0L
+  self.expected_cursor = None
+  self.pending_cursors = []
+  let _ = sd_os_poll_user_input(self.mono_ptr)
+}
+
+fn HostState::poll_takeover(self : HostState, now : Int64) -> Unit {
+  let mask = sd_os_poll_user_input(self.mono_ptr)
+  if self.snap.paused_by_user || self.dry_run { return }
+  if (mask & 16) != 0 {
+    diag_log("input_monitor_lost", self.rtc)
+    self.snap.last_error = "Input monitoring unavailable."
+    self.trigger_takeover("", sd_now_ms())
+    return
+  }
+  if mask != 0 {
+    let last = ptr_read_i64(self.mono_ptr, 0L)
+    let end = last + (if (mask & 6) != 0 { 600L } else { 300L })
+    if end > self.quiet_until { self.quiet_until = end }
+  }
+  if !self.held && self.action is None && !self.queue.ready() && self.queue.wait_id == "" { return }
+  let focus = if self.focus_id != 0L { sd_os_frontmost_window_id() } else { 0L }
+  if mask != 0 || now < self.quiet_until || (focus != 0L && focus != self.focus_id) || self.user_intervened() {
+    self.trigger_takeover("", sd_now_ms())
+  }
+}
+
+fn HostState::advance_action(self : HostState, now : Int64) -> Unit {
+  let a = match self.action {
+    Some(v) if now >= v.due => v
+    _ => return
+  }
+  self.action = None
+  if self.blocked(a.id) { return }
+  let mut ok = true
+  match a.step {
+    ActionStep::Drag(btn, src, dst, i) => {
+      let t = if i <= 6 { i } else { 12 - i }
+      let n = 4 * t * t * t
+      let u = if i <= 6 { n } else { 1728 - n }
+      let x = src.0 + (dst.0 - src.0) * u / 1728
+      let y = src.1 + (dst.1 - src.1) * u / 1728
+      ok = self.move_cursor_to((x, y), now)
+      if ok && i < 12 {
+        self.schedule(a.id, now + 8L, ActionStep::Drag(btn, src, dst, i + 1))
+        return
+      }
+      if ok { ok = sd_os_mouse_button(btn, 0, x, y) == 0 }
+    }
+    ActionStep::Click(btn, x, y, i, total, down) => {
+      ok = sd_os_mouse_button_clicks(btn, if down { 1 } else { 0 }, x, y, i) == 0
+      if ok && down && !self.mock_mode {
+        let g = self.geom
+        sd_os_overlay_click_ripple(ripple_coord(x, g.screen_x, g.screen_w),
+          ripple_coord(y, g.screen_y, g.screen_h))
+      }
+      if ok && (down || i < total) {
+        let next = if down { i } else { i + 1 }
+        self.schedule(a.id, now + (if down { 12L } else { 44L }), ActionStep::Click(btn, x, y, next, total, !down))
+        return
+      }
+    }
+    ActionStep::Release(keys) => {
+      let mut i = keys.length()
+      while i > 0 {
+        i = i - 1
+        if sd_os_key_event(keys[i].as_cstr(), 0) != 0 { ok = false }
+      }
+    }
+    ActionStep::Type(bytes, start) => {
+      let mut end = start + 64
+      if end > bytes.length() { end = bytes.length() }
+      while end < bytes.length() && (bytes[end].to_int() & 192) == 128 { end = end - 1 }
+      if end < bytes.length() && bytes[end - 1].to_int() == 13 && bytes[end].to_int() == 10 {
+        end = end - 1
+      }
+      ok = sd_os_type_utf8(bytes.slice(start, end).to_string().as_cstr()) == 0
+      if !ok && self.blocked(a.id) { return }
+      if ok && end < bytes.length() {
+        self.schedule(a.id, now + 1L, ActionStep::Type(bytes, end))
+        return
+      }
+    }
+  }
+  if ok {
+    let _ = self.send_dc_text(comma_skydive::command_result(a.id, "succeeded", sd_now_ms(), self.next_id("ev")))
+  } else {
+    let _ = sd_os_release_all()
+    let _ = self.send_dc_text(comma_skydive::input_failed(a.id, sd_now_ms(), self.next_id("ev")))
+  }
+}
+
+// The scheduled edge has already been detached. Send exactly one failure for it.
+fn HostState::blocked(self : HostState, cid : String) -> Bool {
+  if self.dry_run { return false }
+  let p = self.os_message
+  let n = sd_os_check_input_guardrail(p, 256)
+  let reason = if n > 0 && n < 256 { bytes_from_ptr(p, n).to_string() } else { "" }
+  if n == 0 { return false }
+  self.interrupt_action()
+  self.snap.activity = reason
+  self.snap.last_error = reason
+  let _ = self.send_dc_text(comma_skydive::input_failed(cid, sd_now_ms(), self.next_id("ev")))
+  self.emit_snapshot()
+  true
+}

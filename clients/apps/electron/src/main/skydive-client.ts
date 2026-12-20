@@ -13,10 +13,11 @@ import type { SkydiveHost, SkydiveSnapshot } from "./skydive-host";
 // takes, the microphone's level and an action waiting for Continue or Cancel. No Comma call, dictation or Router
 // takes part. `QuickCuaRouter` gives Quick Chat the engine the person chose (`quickControlComputerEngine`).
 
-type Host = Pick<
-  SkydiveHost,
-  "available" | "start" | "stop" | "confirmReply" | "onSnapshot" | "authState"
->;
+type Host = Partial<Pick<SkydiveHost, "control" | "onTextStatus">> &
+  Pick<
+    SkydiveHost,
+    "available" | "start" | "stop" | "confirmReply" | "onSnapshot" | "authState"
+  >;
 
 export interface SkydiveClientOptions {
   host: Host;
@@ -28,8 +29,9 @@ export interface SkydiveClientOptions {
   locale?: MainLocaleSource;
 }
 
-const SHOWN_STEPS = 6;
+const SHOWN_STEPS = 3;
 const lifecycle = new Set([
+  "Paused",
   "Listening",
   "Connecting",
   "Connected",
@@ -47,12 +49,18 @@ export class SkydiveClient implements QuickChatCua {
   #epoch: number | undefined;
   #steps: QuickCuaStep[] = [];
   #gen = -1;
+  #stoppedGen = -1;
   #rev = -1;
   #activity = "";
   #speech = "";
   #phase: SkydiveSnapshot["phase"] = "idle";
   #level = 0;
+  #controls = { paused: false, micOn: false, annotationsCount: 0 };
   #confirm: QuickCuaConfirm | null = null;
+  #draftNonce = 0;
+  #draftSession = 0;
+  #drafts: string[] = [];
+  #unsubscribeText: (() => void) | undefined;
   #unsubscribe: (() => void) | undefined;
 
   constructor(private readonly opts: SkydiveClientOptions) {}
@@ -71,6 +79,24 @@ export class SkydiveClient implements QuickChatCua {
     this.#unsubscribe ??= this.opts.host.onSnapshot((snapshot) =>
       this.#receive(snapshot)
     );
+    this.#unsubscribeText ??= this.opts.host.onTextStatus?.((event) => {
+      if (
+        this.#epoch === undefined ||
+        event.sessionGen <= this.#stoppedGen ||
+        (this.#gen >= 0 && event.sessionGen !== this.#gen)
+      )
+        return;
+      if (event.status !== "failed" && event.status !== "unconfirmed") return;
+      this.#steps = this.#withStep(
+        event.error || "Failed to send follow-up.",
+        "failed"
+      );
+      if (event.text) {
+        this.#steps[this.#steps.length - 1]!.copyText = event.text;
+        this.#drafts = [...this.#drafts, event.text].slice(-32);
+      }
+      this.#status(event.text);
+    });
     void this.#start("");
   }
 
@@ -110,10 +136,9 @@ export class SkydiveClient implements QuickChatCua {
   }
 
   cancel() {
+    if (this.#gen > this.#stoppedGen) this.#stoppedGen = this.#gen;
     this.opts.host.stop();
-    this.#confirm = null;
-    this.#phase = "idle";
-    this.#speech = "";
+    this.#reset();
     this.#append(messages.quick_control_computer_stopped({}, this.#words()), "stopped");
     this.#epoch = undefined;
   }
@@ -136,18 +161,36 @@ export class SkydiveClient implements QuickChatCua {
 
   shutDown() {
     this.#end();
+    this.#stoppedGen = -1;
+    this.#unsubscribeText?.();
+    this.#unsubscribeText = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
   }
 
   #end() {
+    if (this.#gen > this.#stoppedGen) this.#stoppedGen = this.#gen;
     const listening = this.#epoch !== undefined;
     this.#epoch = undefined;
     if (listening) this.opts.host.stop();
     this.#reset();
   }
 
-  #reset() {
+  control(action: string, value: string) {
+    if (this.#epoch !== undefined) this.opts.host.control?.(action, value);
+  }
+
+  get active() {
+    return this.#epoch !== undefined;
+  }
+
+  #reset(keepDrafts = false) {
+    if (!keepDrafts) {
+      this.#draftSession++;
+      this.#draftNonce = 0;
+      this.#drafts = [];
+    }
+    this.#controls = { paused: false, micOn: false, annotationsCount: 0 };
     this.#steps = [];
     this.#activity = "";
     this.#speech = "";
@@ -160,10 +203,23 @@ export class SkydiveClient implements QuickChatCua {
 
   #receive(s: SkydiveSnapshot) {
     if (this.#epoch === undefined) return;
+    if (s.sessionGen <= this.#stoppedGen) return;
     // A later run's snapshots supersede; an earlier run's or an older revision's never show.
     if (s.sessionGen < this.#gen || (s.sessionGen === this.#gen && s.rev <= this.#rev))
       return;
-    if (s.sessionGen > this.#gen && this.#gen >= 0) this.#reset();
+    if (s.sessionGen === this.#gen && this.#phase !== "idle" && s.phase === "idle") {
+      this.#stoppedGen = this.#gen;
+      this.#epoch = undefined;
+      this.#reset();
+      this.opts.tell({ type: "cuaClose" });
+      return;
+    }
+    if (s.sessionGen > this.#gen && this.#gen >= 0) this.#reset(true);
+    this.#controls = {
+      paused: s.paused === true,
+      micOn: s.micOn,
+      annotationsCount: s.annotationsCount ?? 0,
+    };
     this.#speech = s.agentMessage;
     this.#gen = s.sessionGen;
     this.#rev = s.rev;
@@ -228,7 +284,7 @@ export class SkydiveClient implements QuickChatCua {
     this.#append(text, "failed");
   }
 
-  #status() {
+  #status(draft?: string) {
     const epoch = this.#epoch;
     if (epoch === undefined) return;
     const running =
@@ -242,6 +298,8 @@ export class SkydiveClient implements QuickChatCua {
       epoch,
       running,
       steps: this.#steps,
+      draftSession: this.#draftSession,
+      ...(draft ? { draft, draftNonce: ++this.#draftNonce, drafts: this.#drafts } : {}),
       speech: this.#speech,
       statusLabel:
         this.#phase === "done"
@@ -250,6 +308,7 @@ export class SkydiveClient implements QuickChatCua {
             ? messages.quick_control_computer_failed({}, this.#words())
             : "",
       level: Math.round(this.#level * 1000) / 1000,
+      controls: this.#controls,
       confirm: this.#confirm,
     });
   }
@@ -293,7 +352,10 @@ export class QuickCuaRouter implements QuickChatCua {
 
   listen(epoch: number, workspace: string | undefined) {
     const next = this.#chosen();
-    if (this.#active && this.#active !== next) this.#active.dismiss();
+    // A dismissed overlay can still have a running LiveControl command.
+    const other =
+      next === this.engines.skydive ? this.engines.liveControl : this.engines.skydive;
+    if (other && other !== next) void other.stop();
     this.#active = next;
     next?.listen(epoch, workspace);
   }
@@ -312,6 +374,11 @@ export class QuickCuaRouter implements QuickChatCua {
 
   confirmReply(commandId: string, proceed: boolean) {
     this.#current()?.confirmReply?.(commandId, proceed);
+  }
+
+  control(action: string, value: string) {
+    if (this.#active && this.#active === this.engines.skydive)
+      this.#active.control?.(action, value);
   }
 
   workspace() {

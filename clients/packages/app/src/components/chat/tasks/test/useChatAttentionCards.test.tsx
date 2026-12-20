@@ -212,6 +212,72 @@ describe("useChatAttentionCards", () => {
     });
   });
 
+  it("marks as inside a folded thread exactly the requests the chat hides, never a question", () => {
+    const threadSummary = {
+      hasPendingCard: true,
+      lastReplyAt: NOW,
+      lastReplyMessageId: "reply_1",
+      lastReplyPreview: "Connect GitHub",
+      lastReplySeq: 2,
+      muted: false,
+      participants: [],
+      readSeq: 1,
+      replyCount: 1,
+      rootMessageId: "root_1",
+      rootSeq: 1,
+      unread: true,
+    } as unknown as ChatMessage["threadSummary"];
+    const messages = [
+      chatMessage("root_1", "user", "Check this repo", { threadSummary }),
+      chatMessage("u2", "user", "Plan the trip"),
+      chatMessage("a2", "assistant", "Which day?", {
+        parts: [questionPart("a2", "Which day?", "open")],
+      }),
+    ];
+    const pending = (id: string, sourceMessageId: string | null): AgentRequest => ({
+      createdAt: NOW,
+      expiresAt: null,
+      id,
+      location: { reason: "Weather" },
+      outcome: null,
+      sourceMessageId,
+      status: "pending",
+      type: "location",
+    });
+    const requests = [
+      pending("on_folded_root", "root_1"),
+      pending("in_unloaded_reply", "reply_1"),
+      pending("on_main_message", "u2"),
+      pending("unanchored", null),
+    ];
+
+    const { rerender, result } = renderHook(
+      ({ threadsFolded }) =>
+        useChatAttentionCards({
+          conversationId: "cnv_1",
+          labelCatalog: undefined,
+          messages,
+          requests,
+          threadsFolded,
+        }),
+      { initialProps: { threadsFolded: true } }
+    );
+    const folded = Object.fromEntries(
+      result.current.map((card) => [card.id, card.inFoldedThread])
+    );
+    expect(folded).toEqual({
+      "question:a2": false,
+      "request:in_unloaded_reply": true,
+      "request:on_folded_root": true,
+      "request:on_main_message": false,
+      "request:unanchored": false,
+    });
+
+    // Without folded threads every card shows in the chat.
+    rerender({ threadsFolded: false });
+    expect(result.current.every((card) => card.inFoldedThread === false)).toBe(true);
+  });
+
   it("keeps array and item references stable across unrelated new messages", () => {
     const initialMessages = [
       chatMessage("u1", "user", "Start"),

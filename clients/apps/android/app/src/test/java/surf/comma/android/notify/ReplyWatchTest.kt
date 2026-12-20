@@ -41,6 +41,19 @@ class ReplyWatchTest {
         assertFalse(watch.holding)
     }
 
+    @Test fun `a thread's send on its way holds until its reply shows in the chat, then lands`() {
+        val held = scope()
+        assertFalse(ReplyWatch().chatHidden(state(userEntry(1), agentEntry(2), scope = held), 0, allowed = true))
+        assertFalse(ReplyWatch().chatHidden(state(userEntry(1), agentEntry(2), scope = held), 0, allowed = false, threadComing = true))
+        assertTrue(watch.chatHidden(state(userEntry(1), agentEntry(2), scope = held), 0, allowed = true, threadComing = true))
+        watch.update(state(userEntry(1), agentEntry(2), scope = held), 10)
+        assertTrue(watch.holding)
+        watch.update(state(userEntry(1), agentEntry(2), draftEntry(), scope = held), 20)
+        assertTrue(watch.holding)
+        watch.update(state(userEntry(1), agentEntry(2), agentEntry(3), scope = held), 30)
+        assertFalse(watch.holding)
+    }
+
     @Test fun `a reply that ends without an answer ends the hold`() {
         val held = scope()
         watch.chatHidden(state(userEntry(1), awaiting = true, scope = held), 0, allowed = true)

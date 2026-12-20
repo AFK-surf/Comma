@@ -239,7 +239,7 @@ defmodule BridgeForTeams.TeamWorkspaceInvites do
   defp classify_error(_reason), do: {:error, {:transient, :unknown}}
 
   defp hit(key, burst, rate) do
-    case RateLimit.hit(key, 1, burst: burst, rate: rate, policy: :team_workspace_invite) do
+    case RateLimit.hit(key, 1, burst: burst, rate: rate) do
       {:ok, _remaining} -> :ok
       {:error, :rate_limited} -> {:error, :invite_rate_limited}
       {:error, reason} -> {:error, reason}

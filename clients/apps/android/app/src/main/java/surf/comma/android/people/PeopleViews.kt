@@ -32,11 +32,12 @@ import surf.comma.android.ui.theme.DesignTypography.Level
 
 /**
  * Another person's face: their photo where the core has one for them ([source], a `files.read` source), else their
- * initials on a tint taken from their name, so one person keeps one colour on every list.
+ * initials on a tint taken from their name, so one person keeps one colour on every list. [quiet] initials, as the
+ * Inbox's rows show them, sit on one grey in secondary ink instead.
  */
-internal class PersonAvatarView(context: Context, private val sizeDp: Int) : FrameLayout(context) {
+internal class PersonAvatarView(context: Context, private val sizeDp: Int, private val quiet: Boolean = false) : FrameLayout(context) {
     private val letters = context.text(Level.REGULAR, R.color.token_text_primary, DesignFonts.semibold).apply {
-        setTextColor(Color.WHITE)
+        setTextColor(if (quiet) context.getColor(R.color.token_text_secondary) else Color.WHITE)
         textSize = sizeDp * 0.4f
         gravity = Gravity.CENTER
         includeFontPadding = false
@@ -53,7 +54,7 @@ internal class PersonAvatarView(context: Context, private val sizeDp: Int) : Fra
     }
 
     fun show(name: String, source: JSONObject? = null, core: CoreApi? = null) {
-        background = roundRect(tint(name), context.dp(sizeDp) / 2f)
+        background = roundRect(if (quiet) context.getColor(R.color.token_inbox_initials_bg) else tint(name), context.dp(sizeDp) / 2f)
         letters.text = initials(name)
         val key = source?.let(::canonicalKey)
         if (key == shownSource) return

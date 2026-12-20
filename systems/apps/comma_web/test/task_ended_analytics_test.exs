@@ -163,8 +163,8 @@ defmodule CommaWeb.TaskEndedAnalyticsTest do
     assert :ok = TaskEndedAnalytics.observe(%{snapshot | "agent_group_id" => other_group})
     other = Enum.find(jobs(), &(&1.args["group_id"] == other_group))
     assert :ok = TaskEndedAnalytics.perform(other)
-    # Nothing was queued: the queue holds only its sequence and drop counters.
-    assert :ets.info(Comma.Analytics.Worker, :size) == 2
+    # Nothing was queued: no pending observations wait in the analytics queue.
+    assert Comma.Analytics.Worker.pending_count() == 0
   end
 
   defp jobs do

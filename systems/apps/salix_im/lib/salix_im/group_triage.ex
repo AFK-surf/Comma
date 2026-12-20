@@ -412,6 +412,14 @@ defmodule SalixIM.GroupTriage do
          :ok <- stored_fresh(batch),
          true <- adapter.current?(batch, connect, opts) || {:stale, "target_changed"},
          :ok <- require_operator_internal_before_handoff(adapter, batch, connect, opts),
+         thread_history =
+           router_thread_history(
+             adapter,
+             batch,
+             connect,
+             wants_router_thread_context?(adapter, batch, connect),
+             recent_context
+           ),
          {:ok, _current_voice} <- grant_operator_handoff(batch, opts) do
       content = operator_wake_content(batch, adapter, session)
 
@@ -423,7 +431,9 @@ defmodule SalixIM.GroupTriage do
 
       # `assigned: false`: nobody asked the Router, so Feishu and Lark add no
       # receipt reaction and no progress card.
-      case enqueue_router(adapter, batch, connect, content, opts, assigned: false) do
+      enqueue_opts = with_thread_history([assigned: false], thread_history)
+
+      case enqueue_router(adapter, batch, connect, content, opts, enqueue_opts) do
         {:ok, _queued} ->
           Map.merge(base, %{state: "applied", reason_code: "operator_wake"})
 
@@ -650,7 +660,7 @@ defmodule SalixIM.GroupTriage do
            OperatorAudience.fetch_group_operator_status(batch.group_id, batch.tenant_id),
          true <- Knowledge.resolve_scope(batch, opts) == scope,
          :ok <- pre_commit_live_check(batch, snap_epoch) do
-      Knowledge.persist(scope, batch, candidates, Keyword.delete(opts, :channel))
+      Knowledge.persist(scope, batch, candidates, opts)
     else
       _denied -> :ok
     end
@@ -859,7 +869,19 @@ defmodule SalixIM.GroupTriage do
          {:ok, _session} <- coordination(adapter, batch, connect, opts),
          true <- adapter.router_allowed?(batch, connect) || {:error, "chat_not_allowed"},
          batch = adapter.sender_names(batch, connect, opts),
-         {:ok, router_signal} <- hand_to_router_gate(operator?, adapter, batch, connect, opts),
+         # One read of the recent messages serves the intake gate and the
+         # thread history the Router gets: with the gate on (the default),
+         # the history adds no Slack call; with the gate off, only a reply in
+         # a thread the Router has not joined reads it (mirror first, else
+         # `conversations.replies`). Sender names add no `users.info` call.
+         thread_context? = wants_router_thread_context?(adapter, batch, connect),
+         recent_context =
+           if(intake_gate_configured?(opts) or thread_context?,
+             do: adapter.recent_context(batch, connect, opts),
+             else: []
+           ),
+         {:ok, router_signal} <-
+           hand_to_router_gate(operator?, batch, connect, recent_context, opts),
          :ok <-
            if(operator?,
              do: :ok,
@@ -877,6 +899,8 @@ defmodule SalixIM.GroupTriage do
              do: require_operator_internal_before_handoff(adapter, batch, connect, opts),
              else: :ok
            ),
+         thread_history =
+           router_thread_history(adapter, batch, connect, thread_context?, recent_context),
          :ok <- grant_handoff(batch, opts) do
       # `assigned: false`: nobody asked the Router, so Feishu and Lark add no
       # receipt reaction or progress card while the Router decides whether to act.
@@ -889,6 +913,8 @@ defmodule SalixIM.GroupTriage do
             query -> [assigned: false, knowledge_query: query]
           end
         end
+
+      enqueue_opts = with_thread_history(enqueue_opts, thread_history)
 
       result =
         enqueue_router(
@@ -971,7 +997,7 @@ defmodule SalixIM.GroupTriage do
       |> adapter.router_metadata(connect)
       |> Map.put("triage_contains_app", batch_contains_app_message?(batch))
 
-    source_id = "im_provider:#{batch.provider}:#{batch.connect_id}:triage:#{batch.id}"
+    source_id = router_source_id(batch)
 
     case Keyword.get(opts, :router_handoff) do
       fun when is_function(fun, 5) ->
@@ -990,6 +1016,35 @@ defmodule SalixIM.GroupTriage do
         )
     end
   end
+
+  defp router_source_id(batch),
+    do: "im_provider:#{batch.provider}:#{batch.connect_id}:triage:#{batch.id}"
+
+  # A thread reply the Router has not joined carries the thread's recent
+  # messages as one untrusted input before the batch, read before the grant.
+  # No history, or an adapter without it, hands off as before.
+  defp wants_router_thread_context?(adapter, batch, connect),
+    do:
+      function_exported?(adapter, :wants_router_thread_context?, 2) and
+        adapter.wants_router_thread_context?(batch, connect)
+
+  defp router_thread_history(_adapter, _batch, _connect, false, _recent_context), do: nil
+
+  defp router_thread_history(adapter, batch, connect, true, recent_context) do
+    if function_exported?(adapter, :router_thread_pre_delivery, 4),
+      do:
+        adapter.router_thread_pre_delivery(
+          batch,
+          connect,
+          recent_context,
+          router_source_id(batch)
+        )
+  end
+
+  defp with_thread_history(enqueue_opts, %{} = delivery),
+    do: enqueue_opts ++ [pre_deliveries: [delivery]]
+
+  defp with_thread_history(enqueue_opts, _none), do: enqueue_opts
 
   # The last check before an AI colleague's wake-up: who speaks is read live
   # (still `:operator`), then one
@@ -1355,9 +1410,9 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  defp hand_to_router_gate(true, adapter, batch, connect, opts) do
+  defp hand_to_router_gate(true, batch, connect, recent_context, opts) do
     if intake_gate_configured?(opts) do
-      case intake_gate(batch, connect, adapter.recent_context(batch, connect, opts), opts) do
+      case intake_gate(batch, connect, recent_context, opts) do
         :ok -> {:ok, :actionable}
         {:silence, _reason} = silence -> silence
       end
@@ -1366,9 +1421,9 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  defp hand_to_router_gate(false, adapter, batch, connect, opts) do
+  defp hand_to_router_gate(false, batch, connect, recent_context, opts) do
     if intake_gate_configured?(opts) do
-      router_intake_gate(batch, connect, adapter.recent_context(batch, connect, opts), opts)
+      router_intake_gate(batch, connect, recent_context, opts)
     else
       {:ok, :actionable}
     end
@@ -1846,17 +1901,6 @@ defmodule SalixIM.GroupTriage do
   defp record_evaluation_failure(batch, mode, reason_tag, outcome) do
     Logger.warning(
       "group_triage_evaluation_failed provider=#{batch.provider} group_id=#{batch.group_id} batch_id=#{Map.get(batch, :id)} mode=#{mode} reason=#{reason_tag} outcome=#{outcome}"
-    )
-
-    SystemsRuntime.Telemetry.execute(
-      [:salix, :group_triage, :evaluation_failed],
-      %{count: 1},
-      %{
-        provider: batch.provider,
-        mode: mode,
-        reason: reason_tag,
-        outcome: outcome
-      }
     )
   end
 

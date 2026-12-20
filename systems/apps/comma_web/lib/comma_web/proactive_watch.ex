@@ -789,7 +789,10 @@ defmodule CommaWeb.ProactiveWatch do
   # Use the same disclosure, archive and provider implementation as an
   # ordinary Agent call. Product enrollment adds consent; it does not fork tools.
   defp execute(spec, ctx) do
-    ctx = Map.merge(ctx, %{role: "router", runtime_kind: :internal, llm_tool_envelope: false})
+    ctx =
+      ctx
+      |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
+      |> Map.merge(%{role: "router", runtime_kind: :internal, llm_tool_envelope: false})
 
     # The pinned managed MCP read is the one dynamic MCP tool this read may use.
     mcp_entries =

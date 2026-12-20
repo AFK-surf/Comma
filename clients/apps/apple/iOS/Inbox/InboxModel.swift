@@ -8,10 +8,23 @@ import CommaCore
 /// environment.
 @MainActor @Observable
 final class InboxModel {
+    /// The Inbox's lists: everything by day, Tasks with requests, invitations and joins, or the Router chat's threads.
+    enum Category: Hashable { case all, tasks, threads }
+
     private(set) var marks = InboxMarks()
+    /// The list shown, kept while the app runs and reset to All by another Workspace or account; a request or
+    /// invitation opened from a notification leaves Threads for All.
+    var category: Category = .all
+    /// The thread pushed over the Threads list, if one is open.
+    var openThread: RouterThreadRoute?
+    /// The active Workspace's Router chat threads, for the Threads list and its unread dot.
+    let threads = RouterThreadsModel()
     private(set) var people: PeopleModel?
     var filter = InboxProjection.defaultFilter
-    var unreadOnly = false
+    /// Unread only, for every list: the threads follow it too.
+    var unreadOnly = false {
+        didSet { if threads.unreadOnly != unreadOnly { threads.unreadOnly = unreadOnly } }
+    }
     @ObservationIgnored private var core: (any CoreAPI)?
     @ObservationIgnored private var watching: [Task<Void, Never>] = []
     @ObservationIgnored private var account: String?
@@ -24,6 +37,9 @@ final class InboxModel {
         watching = []
         marks = InboxMarks()
         people = nil
+        category = .all
+        openThread = nil
+        threads.stop()
         clearFilters()
         guard next != nil else { core = nil; return }
         core = store.core
@@ -145,12 +161,87 @@ final class InboxModel {
         InboxProjection.entries(tasks, people: peopleData, marks: marks, filter: filter, unreadOnly: unreadOnly)
     }
 
+    /// The Router threads All shows beside the other rows: a Platform filter keeps the threads its root came from,
+    /// and a filter on what only Tasks have (status, Loops, labels, devices) hides them, as it hides requests.
+    func filteredThreads() -> [ChatThreadSummary] {
+        guard showsThreadsInAll else { return [] }
+        let items = threads.list.items
+        guard let origins = filter.origins else { return items }
+        return items.filter { origins.contains(TaskListFilter.originKey($0.rootPlatformSource)) }
+    }
+
+    /// Whether All shows threads under the filter: a filter on what only Tasks have hides every one. A Platform filter
+    /// keeps them, since a later page can hold threads from that platform.
+    var showsThreadsInAll: Bool {
+        filter.statuses == nil && filter.schedules == nil && filter.labels == nil && filter.clientPlatforms == nil
+    }
+
+    /// All still waits on the threads' first page.
+    var allThreadsLoading: Bool {
+        category == .all && showsThreadsInAll && threads.chat != nil && threads.list.status == .loading
+    }
+
+    /// All has another page of threads to read.
+    var allThreadsHaveMore: Bool { category == .all && showsThreadsInAll && threads.list.hasMore }
+
+    /// Why All shows no rows: threads the filter hides count with the hidden rows, so Clear Filters shows; threads
+    /// already read count as arrived, so the Inbox says it is caught up rather than that nothing came.
+    func allEmptyState(tasks: [TaskSummary]) -> InboxEmptyState {
+        let base = emptyState(tasks: tasks)
+        let hiddenThreads = threads.list.items.count - filteredThreads().count
+        if case .filtered(let hidden) = base { return .filtered(hidden: hidden + hiddenThreads) }
+        if hiddenThreads > 0 { return .filtered(hidden: hiddenThreads) }
+        if base == .nothingYet, !threads.list.items.isEmpty || (unreadOnly && threads.chat != nil) { return .caughtUp }
+        return base
+    }
+
+    /// Whether Unread only is what empties All: with it on, the read threads it leaves out count too.
+    func allHidesRead(tasks: [TaskSummary]) -> Bool {
+        hidesRead(tasks: tasks) || (unreadOnly && showsThreadsInAll && threads.chat != nil)
+    }
+
+    /// What the list for `category` shows, newest first: All merges the threads into the other rows.
+    func feed(tasks: [TaskSummary], category: Category) -> [InboxFeedItem] {
+        switch category {
+        case .tasks: entries(tasks: tasks).map(InboxFeedItem.entry)
+        case .threads: threads.list.items.map(InboxFeedItem.thread)
+        case .all: InboxFeedItem.merge(entries(tasks: tasks), threads: filteredThreads())
+        }
+    }
+
+    /// Whether the Threads list holds an unread thread, for the dot on its pill.
+    var threadsUnread: Bool { threads.hasUnread }
+
+    /// All's Mark All as Read: every unread Task shown and every Router thread.
+    func markAllRead(tasks: [TaskSummary]) {
+        markRead(tasks)
+        if threads.hasUnread { threads.markAllRead() }
+    }
+
+    /// Threads turned off: Threads gives way to All, and an open thread closes.
+    func threadsTurnedOff() {
+        if category == .threads { category = .all }
+        openThread = nil
+    }
+
+    /// Another Workspace shows All again, with no thread open.
+    func workspaceChanged() {
+        category = .all
+        openThread = nil
+    }
+
     /// The rows before any filter, which the filter sheet counts.
     func listed(tasks: [TaskSummary]) -> [TaskSummary] { InboxProjection.listed(tasks, marks: marks) }
 
     /// The tab bar's dot: an unread Task, pending incoming request, or pending collaboration invitation waits.
     func hasUnread(tasks: [TaskSummary]) -> Bool {
         InboxProjection.hasUnread(tasks, people: peopleData, marks: marks)
+    }
+
+    /// The tab bar's Inbox dot: an unread task or request, or an unread thread in the active Workspace's Router chat.
+    /// A muted thread is never unread, and the threads let go on a Workspace switch or sign-out.
+    func tabUnread(tasks: [TaskSummary]) -> Bool {
+        hasUnread(tasks: tasks) || threads.hasUnread
     }
 
     func isUnread(_ task: TaskSummary) -> Bool { marks.isUnread(task) }
@@ -164,9 +255,9 @@ final class InboxModel {
         InboxProjection.hidesRead(tasks, people: peopleData, marks: marks, filter: filter, unreadOnly: unreadOnly)
     }
 
-    /// How many filters differ from the default Inbox, shown on the filter button.
+    /// How many filters differ from the default Inbox, shown on the filter button. Unread only has its own button.
     var appliedCount: Int {
-        [filter.statuses != InboxProjection.defaultFilter.statuses, filter.schedules != nil, filter.origins != nil, unreadOnly]
+        [filter.statuses != InboxProjection.defaultFilter.statuses, filter.schedules != nil, filter.origins != nil]
             .filter { $0 }.count
     }
 
@@ -228,6 +319,63 @@ final class InboxModel {
     }
 }
 
+/// One row of an Inbox list: a Task, request, invitation or join, or a Router thread.
+enum InboxFeedItem: Equatable, Identifiable {
+    case entry(InboxEntry)
+    case thread(ChatThreadSummary)
+
+    var id: String {
+        switch self {
+        case .entry(let entry): entry.id
+        case .thread(let thread): "thread:" + thread.rootMessageID
+        }
+    }
+
+    /// When the row last changed: a thread's newest reply.
+    var date: Date {
+        switch self {
+        case .entry(let entry): entry.date
+        case .thread(let thread): thread.lastReplyDate
+        }
+    }
+
+    /// Whether the row shows the unread dot. A Task asks the Inbox's marks and a request whether it waits on the
+    /// member; an invitation always does, a sent request or a join never, and a muted thread never counts.
+    func isUnread(task: (TaskSummary) -> Bool, incoming: (InboxIncomingRequest) -> Bool) -> Bool {
+        switch self {
+        case .entry(.task(let item)): task(item)
+        case .entry(.incomingRequest(let request)): incoming(request)
+        case .entry(.collaborationInvite): true
+        case .entry(.sentRequest), .entry(.peopleJoined): false
+        case .thread(let thread): thread.unread && !thread.muted
+        }
+    }
+
+    /// `entries` and `threads` together, newest first.
+    static func merge(_ entries: [InboxEntry], threads: [ChatThreadSummary]) -> [InboxFeedItem] {
+        (entries.map(InboxFeedItem.entry) + threads.map(InboxFeedItem.thread)).sorted { a, b in
+            if a.date != b.date { return a.date > b.date }
+            return a.id < b.id
+        }
+    }
+
+    /// `items`, in order, by calendar day.
+    static func days(_ items: [InboxFeedItem], calendar: Calendar) -> [InboxFeedDay] {
+        var out: [InboxFeedDay] = []
+        for item in items {
+            let day = calendar.startOfDay(for: item.date)
+            if out.last?.id == day { out[out.count - 1].items.append(item) } else { out.append(InboxFeedDay(id: day, items: [item])) }
+        }
+        return out
+    }
+}
+
+/// One day of an Inbox list, newest first.
+struct InboxFeedDay: Equatable, Identifiable {
+    let id: Date
+    var items: [InboxFeedItem]
+}
+
 extension View {
     /// Gives the tabs and the tab bar one `InboxModel`, kept on the signed-in account's Workspace. Viewing a
     /// Task, from any tab or a notification, reads it. Apply once inside the app card, beside `AppNavigation`.
@@ -250,6 +398,14 @@ private struct InboxProvider: ViewModifier {
         let boundary: Int
     }
 
+    /// The Router chat the Threads list follows: the active Workspace's, for the account shown, with threads on.
+    private var threadChat: RouterThreadsModel.Chat? {
+        guard store.router.routerThreadsEnabled, store.session != nil, let pane = store.router.pane,
+              pane.workspace.id == store.workspace?.id else { return nil }
+        return RouterThreadsModel.Chat(workspaceID: pane.workspace.id, groupID: pane.workspace.groupID,
+                                       conversationID: pane.conversationID)
+    }
+
     func body(content: Content) -> some View {
         let open = store.task?.summary
         content
@@ -258,6 +414,12 @@ private struct InboxProvider: ViewModifier {
             .task(id: PeopleKey(account: store.session?.user.id, workspace: store.workspace?.id, boundary: store.boundaryToken)) {
                 await inbox.followPeople(store: store)
             }
+            // Another Workspace's chat replaces the threads of the one before at once.
+            .onChange(of: threadChat, initial: true) { _, chat in
+                if let chat { inbox.threads.follow(chat, store: store, unreadOnly: inbox.unreadOnly) } else { inbox.threads.stop() }
+            }
+            .onChange(of: store.workspace?.id) { _, _ in inbox.workspaceChanged() }
+            .onChange(of: store.router.routerThreadsEnabled) { _, enabled in if !enabled { inbox.threadsTurnedOff() } }
             .onChange(of: open.map { Viewing(id: $0.id, revision: $0.updatedAt) }, initial: true) { _, _ in
                 if let open { inbox.markSeen(open) }
             }

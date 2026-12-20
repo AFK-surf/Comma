@@ -1074,11 +1074,12 @@ fn lightbox_body(
   })
   let _ = s.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false })
   // (the overlay: a press on it closes)
-  let _ = headless::button(s, fn() { "Dismiss preview" }, fn(_v : view::View) { close(false) }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+  let content = media_modal_content(s)
+  let _ = headless::button(content, fn() { "Dismiss preview" }, fn(_v : view::View) { close(false) }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
     let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { alpha(colors().bg_overlay, 0.8) })).alpha(view::Live::By(fn() { ov.shown(c) }))
   })
   let chrome = fn(v : view::View) { md.shown(v) }
-  let _ = s.box(fn(film : view::View) -> Unit {
+  let _ = content.box(fn(film : view::View) -> Unit {
     let _ = film.over(view::Live::Is(true), edges=(Some(comma_tokens::space_6xl), Some(comma_tokens::space_6xl), Some(comma_tokens::space_6xl), Some(comma_tokens::space_6xl))).points(view::Live::Is(false))
     .scale(view::Live::By(fn() { if scaled { comma_tokens::motion_scale_action_pressed + (1.0 - comma_tokens::motion_scale_action_pressed) * chrome(film) } else { 1.0 } }))
     // (the window on the strip: unseen while a card's picture flies; faded through a change with motion reduced; each
@@ -1141,7 +1142,7 @@ fn lightbox_body(
     })
   })
   // (the actions at the top's end: `xl` in from the overlay's `3xl` padding)
-  let _ = s.box(fn(top : view::View) -> Unit {
+  let _ = content.box(fn(top : view::View) -> Unit {
     let inset = comma_tokens::space_3xl + comma_tokens::space_xl
     let _ = top.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).alpha(view::Live::By(fn() { chrome(top) }))
     .scale(view::Live::By(fn() { if scaled { comma_tokens::motion_scale_action_pressed + (1.0 - comma_tokens::motion_scale_action_pressed) * chrome(top) } else { 1.0 } }))
@@ -1161,7 +1162,7 @@ fn lightbox_body(
     let _ = film_button(top, comma_icons::outlined_cross_large, fn() { "Close preview" }, fn() { close(false) })
   })
   // (the card's picture on its way: `object-fit: cover`, its corners from the card's to none and back)
-  let _ = s.box(fn(f : view::View) -> Unit {
+  let _ = content.box(fn(f : view::View) -> Unit {
     let rect = fn() { lerp_rect(fl_from.v, fl_to.v, curve_surface(fl.shown(f))) }
     let _ = f
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
@@ -2000,10 +2001,11 @@ fn full_window(s : view::View, open : () -> Bool, close : (Bool) -> Unit, size :
       false
     }
   })
-  let _ = headless::button(s, fn() { "Dismiss preview" }, fn(_v : view::View) { close(false) }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
+  let content = media_modal_content(s)
+  let _ = headless::button(content, fn() { "Dismiss preview" }, fn(_v : view::View) { close(false) }, focusable=false, fn(c : view::View, _b : headless::Button) -> Unit {
     let _ = c.over(view::Live::Is(true)).ground(view::Live::By(fn() { alpha(colors().bg_overlay, 0.8) })).alpha(view::Live::By(fn() { ov.shown(c) }))
   })
-  let _ = s.box(fn(m : view::View) -> Unit {
+  let _ = content.box(fn(m : view::View) -> Unit {
     let _ = m.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .alpha(view::Live::By(fn() { clamp01(md.shown(m)) })).scale(view::Live::By(fn() { comma_tokens::motion_scale_action_pressed + (1.0 - comma_tokens::motion_scale_action_pressed) * md.shown(m) }))
     let dims = fn() {
@@ -2033,7 +2035,7 @@ fn full_window(s : view::View, open : () -> Bool, close : (Bool) -> Unit, size :
       bar(stage)
     })
   })
-  let _ = s.box(fn(top : view::View) -> Unit {
+  let _ = content.box(fn(top : view::View) -> Unit {
     let inset = comma_tokens::space_3xl + comma_tokens::space_xl
     let _ = top.over(view::Live::Is(true), edges=(None, Some(inset), Some(inset), None)).alpha(view::Live::By(fn() { clamp01(md.shown(top)) }))
     let _ = headless::button(top, fn() { "Close preview" }, fn(_v : view::View) { close(false) }, fn(b : view::View, _h : headless::Button) -> Unit {
@@ -2158,4 +2160,16 @@ pub fn volume_control_node(parent : view::View, layer : Layer, volume : () -> Do
 /// The player's ways for a picture in a shot (its status pinned: `player::Media::pin`).
 pub fn media_status_at(position : Double, duration : Double, playing~ : Bool = false, width~ : Double = 1920.0, height~ : Double = 1080.0) -> player::MediaStatus {
   player::MediaStatus::{ state: 2, duration, position, buffered: duration, playing, buffering: false, ended: false, width, height }
+}
+
+// Reserve the last child before building controls: their tooltips resolve the holder at creation.
+fn media_modal_content(root : view::View) -> view::View {
+  let content = root.box(fn(c : view::View) -> Unit {
+    let _ = c.over(view::Live::Is(true)).points(view::Live::Is(false))
+  })
+  let modal_overlay = root.box(fn(o : view::View) -> Unit {
+    let _ = o.over(view::Live::Is(true)).points(view::Live::Is(false))
+  })
+  provide_modal_layer(root, modal_overlay)
+  content
 }

@@ -305,7 +305,13 @@ fn Core::mark_home_read(self : Core) -> Unit {
   match message {
     Some(m) =>
     if m != "" {
-      let _ = self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(m)), LiveReq::RouterRead(h.group))
+      // (what the reader saw: with thread replies folded the main chat's read position moves, each thread keeping its
+      // own unread state (useMarkHomeRouterRead.ts `scope`))
+      let read_scope = match self.home_conversation() {
+        Some(c) => match self.chats.get(c) { Some(chat) => match chat.message_scope { Some(sc) => Some(sc.as_str()); None => None }; None => None }
+        None => None
+      }
+      let _ = self.live_request("POST", comma_protocol::router_read_path(h.group), Some(comma_protocol::router_read_body(m, thread_scope=read_scope)), LiveReq::RouterRead(h.group))
     }
     None => ()
   }

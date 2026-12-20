@@ -982,27 +982,31 @@ defmodule CommaWeb.HomeMail do
     )
   end
 
-  defp due_text(value, locale, checked) do
+  @doc false
+  def due_text(value, locale, checked) do
     subject = value["subject"] || ""
+    url = value["source_url"]
+    inlined? = subject != "" and is_binary(url) and String.starts_with?(url, "https://")
+    linked_subject = if inlined?, do: CommaWeb.Proactive.link(subject, url), else: subject
 
     # The owner or the Router may have chosen this recheck, so the text does
     # not claim who asked for it.
     text =
       case {locale, checked} do
         {"zh-CN", true} ->
-          "提醒你一下：#{subject}。需要我帮忙就直接告诉我；如果已经处理好了，也跟我说一声。"
+          "提醒你一下：#{linked_subject}。需要我帮忙就直接告诉我；如果已经处理好了，也跟我说一声。"
 
         {"zh-CN", false} ->
-          "提醒你一下：#{subject}。我没能确认它现在的状态，可以先看看原文。需要我帮忙就直接告诉我。"
+          "提醒你一下：#{linked_subject}。我没能确认它现在的状态，可以先看看原文。需要我帮忙就直接告诉我。"
 
         {_, true} ->
-          "A reminder: #{subject}. Tell me if you want help with it, or tell me it is handled."
+          "A reminder: #{linked_subject}. Tell me if you want help with it, or tell me it is handled."
 
         {_, false} ->
-          "A reminder: #{subject}. I could not check its latest state, so take a look at the source. Tell me if you want help with it."
+          "A reminder: #{linked_subject}. I could not check its latest state, so take a look at the source. Tell me if you want help with it."
       end
 
-    CommaWeb.Proactive.message(text, subject, value["source_url"])
+    if inlined?, do: text, else: CommaWeb.Proactive.message(text, subject, url)
   end
 
   defp task_stopped(%{"task_id" => id}, ctx) when is_binary(id) do

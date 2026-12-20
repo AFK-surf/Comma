@@ -1,0 +1,32 @@
+{
+  "//": "Electron proactivity is frozen: bugfixes, security fixes and shared-rule conformance only. New desktop proactivity goes to clients/pion and the shared macOS host (ProactiveFileCardHost). No source file may be added under apps/electron/src/main/proactivity outside test/; this list only shrinks (check:foundation).",
+  "files": [
+    "apps/electron/src/main/proactivity/anchor-trigger.ts",
+    "apps/electron/src/main/proactivity/arbiter-and-governance.ts",
+    "apps/electron/src/main/proactivity/call-delivery-presenter.ts",
+    "apps/electron/src/main/proactivity/companion-context.ts",
+    "apps/electron/src/main/proactivity/e2e-local-run.ts",
+    "apps/electron/src/main/proactivity/ephemeral-preview-manager.ts",
+    "apps/electron/src/main/proactivity/file-card-host-bridge.ts",
+    "apps/electron/src/main/proactivity/file-card-presenter.ts",
+    "apps/electron/src/main/proactivity/file-intent-watchers.ts",
+    "apps/electron/src/main/proactivity/file-probes.ts",
+    "apps/electron/src/main/proactivity/file-target.ts",
+    "apps/electron/src/main/proactivity/hot-file-pool.ts",
+    "apps/electron/src/main/proactivity/index.ts",
+    "apps/electron/src/main/proactivity/labels.ts",
+    "apps/electron/src/main/proactivity/lane-f-engine.ts",
+    "apps/electron/src/main/proactivity/local-run.ts",
+    "apps/electron/src/main/proactivity/preview-window.ts",
+    "apps/electron/src/main/proactivity/proactive-api.ts",
+    "apps/electron/src/main/proactivity/proactivity-service.ts",
+    "apps/electron/src/main/proactivity/safe-paste-and-toctou.ts",
+    "apps/electron/src/main/proactivity/scope-and-veto.ts",
+    "apps/electron/src/main/proactivity/sensor-bridge.ts",
+    "apps/electron/src/main/proactivity/sensor-protocol.ts",
+    "apps/electron/src/main/proactivity/spotlight-prewarm.ts",
+    "apps/electron/src/main/proactivity/tr-orchestrator.ts",
+    "apps/electron/src/main/proactivity/working-set.ts",
+    "apps/electron/src/main/proactivity/workspace-sync.ts"
+  ]
+}

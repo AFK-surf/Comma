@@ -493,4 +493,206 @@ defmodule Salix.Bindings.IMUserAccountsPersonalTest do
     assert {:ok, []} = IMUserAccounts.list("slack", ctx.group_id, other_acting)
     assert {:ok, []} = IMUserAccounts.list("feishu", ctx.group_id, lin_acting)
   end
+
+  test "personal WS allows external IM turns to list owner accounts", ctx do
+    defmodule CrossChannelPersonalWorkspaces do
+      def get_by_group(_group_id), do: {:ok, %{"kind" => "standard", "status" => "active"}}
+      def sole_owner_user_id(_group_id), do: {:ok, "usr_lin"}
+
+      def sole_owner_identity(_group_id),
+        do: {:ok, %{user_id: "usr_lin", workspace_id: "ws_lin"}}
+    end
+
+    defmodule CrossChannelTeamWorkspaces do
+      def get_by_group(_group_id), do: {:ok, %{"kind" => "team", "status" => "active"}}
+      def sole_owner_user_id(_group_id), do: {:ok, "usr_lin"}
+
+      def sole_owner_identity(_group_id),
+        do: {:ok, %{user_id: "usr_lin", workspace_id: "ws_lin"}}
+    end
+
+    defmodule VerifiedOwnerPort do
+      def personal_provider_user_owner?(_group_id, connect_id, subject_id, owner_user_id) do
+        owner_user_id == "usr_lin" and
+          {connect_id, subject_id} in [{"imc_wx", "wx_owner"}, {"imc_tg", "tg_owner"}]
+      end
+    end
+
+    prev_ws = SystemsRuntime.get_env(:salix_agent, :workspaces_mod)
+    prev_port = SystemsRuntime.get_env(:salix_agent, :personal_im_send_mod)
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, CrossChannelPersonalWorkspaces)
+    SystemsRuntime.put_env(:salix_agent, :personal_im_send_mod, VerifiedOwnerPort)
+
+    on_exit(fn ->
+      if prev_ws,
+        do: SystemsRuntime.put_env(:salix_agent, :workspaces_mod, prev_ws),
+        else: SystemsRuntime.delete_env(:salix_agent, :workspaces_mod)
+
+      if prev_port,
+        do: SystemsRuntime.put_env(:salix_agent, :personal_im_send_mod, prev_port),
+        else: SystemsRuntime.delete_env(:salix_agent, :personal_im_send_mod)
+    end)
+
+    owner = "comma_user|usr_lin"
+    sign_in!(ctx, "feishu", "member", %{"owner" => owner})
+    sign_in!(ctx, "lark", "member", %{"owner" => owner})
+
+    conn_slack = "conn-" <> SystemsRuntime.Proc.uuid()
+
+    :ok =
+      SalixStore.OAuth.put(conn_slack, %{
+        "connection_id" => conn_slack,
+        "tenant" => ctx.tenant_id,
+        "provider" => "slack",
+        "owner" => nil,
+        "comma_member" => %{"user_id" => "usr_lin", "workspace_id" => "ws_lin"},
+        "access_token" => "xoxp-wx-slack",
+        "slack_user_token" => "xoxp-wx-slack",
+        "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+        "provider_account_id" => "U0LIN",
+        "provider_account_name" => "Lin",
+        "status" => "active"
+      })
+
+    {:ok, _, _} =
+      OAuthBindings.put(ctx.tenant_id, ctx.group_id, "slack", "slack", conn_slack)
+
+    wechat_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "provider" => "wechat",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{"wechat_id" => "wx_owner"},
+        "principal_ref" => %{"connect_id" => "imc_wx", "subject_id" => "wx_owner"}
+      }
+    }
+
+    other_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "principal_ref" => %{"kind" => "comma_user", "subject_id" => "usr_alex"}
+      }
+    }
+
+    nobody_acting = %{"group_id" => ctx.group_id, "personal_im" => true}
+
+    stranger_dm_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "provider" => "telegram",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{"chat_type" => "private"},
+        "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "tg_stranger"}
+      }
+    }
+
+    missing_chat_type_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "provider" => "telegram",
+        "source_actor_type" => "provider_user",
+        "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "tg_owner"}
+      }
+    }
+
+    mpim_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{"channel_type" => "mpim"},
+        "principal_ref" => %{"connect_id" => "imc_sl", "subject_id" => "sl_owner"}
+      }
+    }
+
+    no_origin_provider_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "person" => "provider_user|imc_wx|wx_owner"
+    }
+
+    group_chat_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "provider" => "telegram",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{"chat_type" => "group"},
+        "principal_ref" => %{"connect_id" => "imc_tg", "subject_id" => "tg_stranger"}
+      }
+    }
+
+    channel_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{"channel_type" => "channel"},
+        "principal_ref" => %{"connect_id" => "imc_sl", "subject_id" => "sl_stranger"}
+      }
+    }
+
+    cases = [
+      {"feishu", "feishu-member", "TOKEN", "token-member"},
+      {"lark", "lark-member", "TOKEN", "token-member"},
+      {"slack", "slack", "SLACK_USER_TOKEN", "xoxp-wx-slack"}
+    ]
+
+    for {provider, alias_name, env_key, expected_token} <- cases do
+      assert {:ok, [%{"alias" => ^alias_name}]} =
+               IMUserAccounts.list(provider, ctx.group_id, wechat_acting)
+
+      assert {:ok, ^expected_token} =
+               IMUserAccounts.access_token(
+                 provider,
+                 env_key,
+                 ctx.router_id,
+                 alias_name,
+                 wechat_acting
+               )
+
+      for denied <- [
+            other_acting,
+            nobody_acting,
+            group_chat_acting,
+            channel_acting,
+            stranger_dm_acting,
+            missing_chat_type_acting,
+            mpim_acting,
+            no_origin_provider_acting
+          ] do
+        assert {:ok, []} = IMUserAccounts.list(provider, ctx.group_id, denied)
+
+        assert {:error, :not_found} =
+                 IMUserAccounts.access_token(
+                   provider,
+                   env_key,
+                   ctx.router_id,
+                   alias_name,
+                   denied
+                 )
+      end
+    end
+
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, CrossChannelTeamWorkspaces)
+
+    for {provider, alias_name, env_key, _expected_token} <- cases do
+      assert {:ok, []} = IMUserAccounts.list(provider, ctx.group_id, wechat_acting)
+
+      assert {:error, :not_found} =
+               IMUserAccounts.access_token(
+                 provider,
+                 env_key,
+                 ctx.router_id,
+                 alias_name,
+                 wechat_acting
+               )
+    end
+  end
 end

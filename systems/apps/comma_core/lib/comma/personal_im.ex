@@ -143,23 +143,23 @@ defmodule Comma.PersonalIM do
     build_settings_view(raw, kind, org_id)
   end
 
-  @doc "Authorizes sole-owner access to `group_id` and returns effective personal IM settings."
+  @doc "Authorizes sole-owner Team Workspace access to `group_id` and returns effective personal IM settings."
   @spec get_settings_for_group(map(), map(), String.t()) ::
           {:ok, map()} | {:error, :forbidden | :not_found | term()}
   def get_settings_for_group(user, session, group_id) do
-    with {:ok, workspace} <- authorize_sole_owner(user, session, group_id) do
+    with {:ok, workspace} <- authorize_team_sole_owner(user, session, group_id) do
       {:ok, get_settings(workspace)}
     end
   end
 
   @doc """
   Updates the sole owner's personal IM settings (`attribution_suffix_enabled`,
-  `attribution_locale`, `trusted_targets`) for `group_id`.
+  `attribution_locale`, `trusted_targets`) for a Team Workspace `group_id`.
   """
   @spec update_settings(map(), map(), String.t(), map()) ::
           {:ok, map()} | {:error, :forbidden | :not_found | {:bad_request, String.t()} | term()}
   def update_settings(user, session, group_id, attrs) when is_map(attrs) do
-    with {:ok, workspace} <- authorize_sole_owner(user, session, group_id) do
+    with {:ok, workspace} <- authorize_team_sole_owner(user, session, group_id) do
       Repo.transaction(fn ->
         case Repo.one(from(w in Workspace, where: w.id == ^workspace.id, lock: "FOR UPDATE")) do
           nil ->
@@ -255,7 +255,7 @@ defmodule Comma.PersonalIM do
       true ->
         clean_id = String.trim(target_id)
 
-        with {:ok, workspace} <- authorize_sole_owner(user, session, group_id) do
+        with {:ok, workspace} <- authorize_team_sole_owner(user, session, group_id) do
           Repo.transaction(fn ->
             case Repo.one(from(w in Workspace, where: w.id == ^workspace.id, lock: "FOR UPDATE")) do
               nil ->
@@ -328,7 +328,7 @@ defmodule Comma.PersonalIM do
   @spec list_send_audits(map(), map(), String.t(), keyword()) ::
           {:ok, [map()]} | {:error, :forbidden | :not_found | term()}
   def list_send_audits(user, session, group_id, opts \\ []) do
-    with {:ok, _workspace} <- authorize_sole_owner(user, session, group_id) do
+    with {:ok, _workspace} <- authorize_team_sole_owner(user, session, group_id) do
       limit =
         opts
         |> Keyword.get(:limit, @default_audit_limit)
@@ -373,6 +373,16 @@ defmodule Comma.PersonalIM do
   end
 
   def authorize_sole_owner(_user, _session, _group_id), do: {:error, :forbidden}
+
+  defp authorize_team_sole_owner(user, session, group_id) do
+    with {:ok, %Workspace{kind: "team"} = workspace} <-
+           authorize_sole_owner(user, session, group_id) do
+      {:ok, workspace}
+    else
+      {:ok, %Workspace{}} -> {:error, :forbidden}
+      {:error, _} = err -> err
+    end
+  end
 
   defp build_settings_view(raw, kind, org_id) do
     case fetch_org_policy(kind, org_id) do

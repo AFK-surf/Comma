@@ -1,5 +1,10 @@
 import { screenContextSchema, type ScreenContext } from "@comma/chat-contract";
-import type { Calls, ChatViewValue, QuickChatMessage } from "@comma/core/contract";
+import type {
+  Calls,
+  ChatViewValue,
+  QuickChatMessage,
+  RouterThreadMessagesValue,
+} from "@comma/core/contract";
 import type { CommaLocalFileRef } from "@comma/core/chat";
 import {
   defaultPointToAskShortcut,
@@ -102,6 +107,7 @@ type Home = Pick<
   NonNullable<ChatViewValue["state"]>,
   "messages" | "assistantDraft" | "activity"
 >;
+type ThreadView = Pick<RouterThreadMessagesValue, "messages" | "assistantDraft">;
 type Send = Calls["quickChat.sendMessage"]["params"];
 export type PointToAskWindow = {
   originX: number;
@@ -131,6 +137,15 @@ export type PointToAskDeps = {
     update: (home: Home) => void,
     failed: () => void
   ): Promise<() => void>;
+  routerThreadsEnabled?: (() => boolean) | undefined;
+  subscribeThread?:
+    | ((
+        workspace: string,
+        rootMessageId: string,
+        update: (thread: ThreadView) => void,
+        failed: () => void
+      ) => Promise<() => void>)
+    | undefined;
   prepareScreenshotRef(
     workspace: string,
     png: string,
@@ -529,8 +544,19 @@ export class PointToAskController implements PointToAskProvider {
     // The window owns one selection. Closing it invalidates every async continuation.
     const current = () => this.#close === close;
     let unsubscribe: (() => void) | undefined;
+    let unsubscribeThread: (() => void) | undefined;
+    let threadRootId: string | undefined;
+    let threadView: ThreadView | undefined;
+    let threadSubGeneration = 0;
     let cancelHover: (() => void) | undefined;
     let cancelAutoClose: (() => void) | undefined;
+    const resetThreadSubscription = () => {
+      threadSubGeneration++;
+      unsubscribeThread?.();
+      unsubscribeThread = undefined;
+      threadView = undefined;
+      threadRootId = undefined;
+    };
     const close = () => {
       if (!current()) return;
       this.#close = this.#action = this.#session = undefined;
@@ -540,6 +566,7 @@ export class PointToAskController implements PointToAskProvider {
       cancelAutoClose = undefined;
       pointer.endSession();
       unsubscribe?.();
+      resetThreadSubscription();
       win.close();
       d.publish(null);
     };
@@ -595,16 +622,29 @@ export class PointToAskController implements PointToAskProvider {
     // A chatView is a complete snapshot, including replies that arrived before the ACK.
     // An unattributed reply counts only after the accepted question in transcript order.
     const project = () => {
-      if (!pending || !home) return;
+      if (!pending || (!home && !threadView)) return;
       const questionId = pending;
-      const question = home.messages.findIndex((m) => m.messageId === questionId);
-      const answer = home.messages.find(
-        (m) => m.role === "assistant" && m.sourceMessageIds?.includes(questionId)
+      const homeMessages = home?.messages ?? [];
+      const threadMessages = threadView?.messages ?? [];
+      const question = homeMessages.findIndex((m) => m.messageId === questionId);
+      const threadQuestion = threadMessages.findIndex(
+        (m) => m.messageId === questionId
       );
-      const draft = home.assistantDraft?.sourceMessageIds?.includes(questionId)
-        ? home.assistantDraft
-        : undefined;
-      const activity = home.activity?.sourceMessageIds?.includes(questionId)
+      const answer =
+        homeMessages.find(
+          (m) => m.role === "assistant" && m.sourceMessageIds?.includes(questionId)
+        ) ??
+        threadMessages.find(
+          (m) => m.role === "assistant" && m.sourceMessageIds?.includes(questionId)
+        );
+      const draft =
+        (home?.assistantDraft?.sourceMessageIds?.includes(questionId)
+          ? home.assistantDraft
+          : undefined) ??
+        (threadView?.assistantDraft?.sourceMessageIds?.includes(questionId)
+          ? threadView.assistantDraft
+          : undefined);
+      const activity = home?.activity?.sourceMessageIds?.includes(questionId)
         ? home.activity
         : undefined;
       const stream = draft ?? activity;
@@ -623,11 +663,18 @@ export class PointToAskController implements PointToAskProvider {
           ];
         }
       } else if (
-        question >= 0 &&
-        home.messages.some(
-          (m, i) =>
-            i > question && m.role === "assistant" && !m.sourceMessageIds?.length
-        )
+        (question >= 0 &&
+          homeMessages.some(
+            (m, i) =>
+              i > question && m.role === "assistant" && !m.sourceMessageIds?.length
+          )) ||
+        (threadQuestion >= 0 &&
+          threadMessages.some(
+            (m, i) =>
+              i > threadQuestion &&
+              m.role === "assistant" &&
+              !m.sourceMessageIds?.length
+          ))
       ) {
         view.status = "missing_source";
       } else if (stream) {
@@ -641,6 +688,37 @@ export class PointToAskController implements PointToAskProvider {
         }
       } else view.status = "sending";
       publish();
+    };
+    const ensureThreadSubscription = (rootMessageId: string) => {
+      if (
+        !(d.routerThreadsEnabled?.() ?? false) ||
+        !d.subscribeThread ||
+        threadRootId === rootMessageId
+      )
+        return;
+      resetThreadSubscription();
+      threadRootId = rootMessageId;
+      const subGen = threadSubGeneration;
+      void d
+        .subscribeThread(
+          workspace,
+          rootMessageId,
+          (v) => {
+            if (current() && subGen === threadSubGeneration) {
+              threadView = v;
+              project();
+            }
+          },
+          () => {}
+        )
+        .then((stop) => {
+          if (!current() || subGen !== threadSubGeneration) {
+            stop();
+            return;
+          }
+          unsubscribeThread = stop;
+        })
+        .catch(() => {});
     };
     const check = () => {
       if (!current() || workspace !== d.currentScope())
@@ -734,6 +812,9 @@ export class PointToAskController implements PointToAskProvider {
         if (reply.workspace_id !== workspace || !reply.message_id) return openMain();
         pending = reply.message_id;
         ids.add(pending);
+        if (!threadRootId) {
+          ensureThreadSubscription(pending);
+        }
         project();
       } catch {
         if (current()) {

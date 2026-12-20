@@ -85,3 +85,19 @@ test("buildExpression escapes invite inputs and emits machine-readable lines", (
   assert.match(expression, /COMMA_STAGING_SIGNUP_URL=/);
   assert.match(expression, /URI\.encode_www_form\(code\)/);
 });
+
+test("elixirString defuses interpolation in every input", () => {
+  const expression = buildExpression({
+    orgName: 'Org #{System.cmd("touch", ["/tmp/pwned"])}',
+    orgSlug: "comma-#{code}",
+    note: 'note #{File.read!("/etc/passwd")}',
+    ttlSeconds: 86400,
+    baseUrl: "https://teams-staging.bridge.surf",
+  });
+  // Every "#" of the inputs arrives escaped: a payload stays a plain string on
+  // the pod (the template's own #{inspect(changeset)} is the only interpolation).
+  const attrs = expression.split("base_url")[0];
+  assert.doesNotMatch(attrs, /[^\\]#\{/);
+  assert.match(expression, /org_name: "Org \\#\{System\.cmd/);
+  assert.match(expression, /org_slug: "comma-\\#\{code\}"/);
+});

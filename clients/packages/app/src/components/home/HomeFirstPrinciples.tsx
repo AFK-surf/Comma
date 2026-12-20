@@ -64,9 +64,20 @@ import {
 import {
   commaHomeGreetPreferredMinWidth,
   commaHomeRailFoldsOpen,
+  commaHomeThreadSidebarWidth,
   type CommaHomeRailFolds,
   type CommaHomeRailName,
 } from "../shellGeometry";
+import {
+  HomeThreadDrawer,
+  useHomeThreadInDrawer,
+} from "../router-threads/RouterThreadSidebar";
+import { HomeThreadResizeHandle } from "../router-threads/HomeThreadResizeHandle";
+import {
+  readHomeThreadWidth,
+  saveHomeThreadWidth,
+} from "../router-threads/homeThreadWidth";
+import { useRouterThreadHost } from "../router-threads/routerThreadHost";
 import { useOnboardingOpen } from "../onboarding/onboardingPresence";
 import type { TaskViewModel } from "../tasks/useWorkspaceTasks";
 import {
@@ -552,6 +563,9 @@ function markLiveAfterMount(node: HTMLElement) {
 /** Home's leading greeting/reminders rail. */
 const GREET_RAIL: CommaHomeRailName = "greet";
 const GREET_PANEL_ID = "comma-home-greet-panel";
+/** Home's trailing rail: the open Router thread rides it. */
+const THREAD_RAIL: CommaHomeRailName = "tasks";
+const THREAD_PANEL_ID = "comma-home-thread-panel";
 
 /** Router Chat inside the desk has no rails of its own: both fold away, so its
  * HomeLayout neither holds the chat's width nor animates a track. */
@@ -1169,19 +1183,57 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   // Home's leading rail (Greeting/Reminders) rides the shared Home rail
   // machinery; the trailing tasks track stays permanently folded because the
   // Decision Deck lives in its own modal window.
+  // The open Router thread takes the trailing rail beside the chat; Greeting yields its column first. Where the
+  // route cannot hold the thread beside the chat's floor, it slides over the chat instead (HomeThreadDrawer).
+  const threadHost = useRouterThreadHost();
+  // Without threads (no host) the trailing rail stays folded, as before them.
+  const threads = threadHost?.kind === "home";
+  const threadOpen = threads && threadHost.request !== undefined;
+  const threadDocked = threadOpen && !autoFolds.tasks;
+  const threadDrawn = threadOpen && autoFolds.tasks;
+  // The width the reader dragged the thread to, on this device: the rail and the drawer share it.
+  const [threadWidth, setThreadWidth] = useState(readHomeThreadWidth);
+  const changeThreadWidth = useCallback((width: number) => {
+    setThreadWidth(width);
+    saveHomeThreadWidth(width);
+  }, []);
   const deskRailState = useMemo<CommaHomeRailState>(
     () => ({
-      collapsed: { greet: userGreetCollapsed, tasks: true },
-      folds: { greet: autoFolds.greet, tasks: true },
+      // Closing the thread is a reader's collapse, not a fold the width forced. The chat widens with it as it
+      // slides out, as it narrowed when it slid in.
+      ...(threads ? { chatFollows: { tasks: true } } : {}),
+      collapsed: { greet: userGreetCollapsed, tasks: !threadOpen },
+      folds: { greet: autoFolds.greet, tasks: threads ? autoFolds.tasks : true },
       setWidth: (rail, width) => {
         if (rail === GREET_RAIL) setGreetWidth(width);
       },
       toggleCollapsed: (rail) => {
         if (rail === GREET_RAIL) toggleHomeGreetCollapsed();
       },
-      widths: { greet: greetWidth, tasks: 0 },
+      widths: { greet: greetWidth, tasks: threads ? threadWidth : 0 },
     }),
-    [autoFolds.greet, greetWidth, userGreetCollapsed]
+    [
+      autoFolds.greet,
+      autoFolds.tasks,
+      greetWidth,
+      threadOpen,
+      threadWidth,
+      threads,
+      userGreetCollapsed,
+    ]
+  );
+  // The thread mounts where it shows: in the rail beside the chat, or in the drawer over it.
+  const [threadDock, setThreadDock] = useState<HTMLElement | null>(null);
+  const [threadDrawer, setThreadDrawer] = useState<HTMLElement | null>(null);
+  const setThreadSlot = threadHost?.setSlot;
+  const threadSlotIsDrawer = useHomeThreadInDrawer(threadOpen, autoFolds.tasks);
+  useLayoutEffect(() => {
+    if (!setThreadSlot) return;
+    setThreadSlot(threadSlotIsDrawer ? threadDrawer : threadDock);
+  }, [setThreadSlot, threadDock, threadDrawer, threadSlotIsDrawer]);
+  useLayoutEffect(
+    () => (setThreadSlot ? () => setThreadSlot(null) : undefined),
+    [setThreadSlot]
   );
 
   // The new top card rises from the stack, or drops back on top for an Undo,
@@ -2383,7 +2435,42 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               {routerChat}
             </div>
           </section>
+          {/* Only while a thread shows (or leaves): otherwise Home keeps its two columns. */}
+          {threadHost?.kind === "home" && threadHost.shown ? (
+            <HomeRail
+              id={THREAD_PANEL_ID}
+              label={messages.router_thread_region()}
+              name={THREAD_RAIL}
+            >
+              <div
+                className="comma-home-thread-dock"
+                data-open={threadDocked ? "true" : undefined}
+                data-testid="home-thread-dock"
+                ref={setThreadDock}
+              />
+            </HomeRail>
+          ) : null}
+          {/* Mounted only while the thread is docked: a closing or folding thread leaves no edge behind. */}
+          {threadDocked ? (
+            <HomeThreadResizeHandle
+              edge="seam"
+              greetWidth={
+                autoFolds.greet || userGreetCollapsed ? undefined : greetWidth
+              }
+              onWidthChange={changeThreadWidth}
+              width={threadWidth}
+            />
+          ) : null}
         </HomeLayout>
+        {threadHost?.kind === "home" ? (
+          <HomeThreadDrawer
+            label={messages.router_thread_region()}
+            onWidthChange={changeThreadWidth}
+            open={threadDrawn}
+            ref={setThreadDrawer}
+            width={threadWidth}
+          />
+        ) : null}
         <HomeReel
           label={deckLabel}
           onClose={() => setDeckOpen(false)}
@@ -2424,7 +2511,12 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
         greetWidth={greetWidth}
         onStateChange={setAutoFolds}
         routeRef={deskRef}
-        tasksCollapsed
+        tasksCollapsed={!threadOpen}
+        /* The thread is Home's only trailing rail: judged open while closed too, so the thread opens in the slot
+           it keeps rather than move from the drawer to the rail on its first frame. */
+        tasksFirst={threads}
+        tasksMinWidth={threads ? commaHomeThreadSidebarWidth : undefined}
+        tasksWidth={threads ? threadWidth : undefined}
       />
     </HomeRailFoldProvider>
   );

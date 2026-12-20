@@ -1,0 +1,290 @@
+// The Inbox's Router threads as the reader sees and uses them (bc46b027b2 inbox/threads/test/InboxSectionTabs.chromium.test.tsx,
+// InboxThreadsList.test.tsx, InboxThreads.test.tsx; inbox/test/inboxRowContext.test.ts): off, the Inbox as before; on,
+// the section row's pills with their dots, a thread's row and what it says, the thread open beside the list with Open
+// in Home, a Task together's row, and the window's keys taken by the thread.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn itu_task(id : String, title : String, min : Int) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state: comma_app_state::TaskState::NeedsReview, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - min.to_int64() * 60000L, report: "Ready for review" }
+}
+
+fn itu_thread(root : String, reply : String, first : String, min : Int, unread~ : Bool = false, pending~ : Bool = false, muted~ : Bool = false, platform~ : String = "") -> comma_app_state::InboxThread {
+  comma_app_state::InboxThread::{
+    bar: comma_app_state::ThreadBar::{ root, replies: 2, last_reply_at_ms: comma_app_state::fixture_now_ms - min.to_int64() * 60000L, last_reply: root + "-r", last_reply_seq: 4L, read_seq: if unread { 0L } else { 4L }, unread, muted, pending_card: pending, faces: [] },
+    root_preview: first,
+    last_reply_preview: reply,
+    platform,
+    task_title: "",
+  }
+}
+
+fn itu_list(items : Array[comma_app_state::InboxThread]) -> comma_app_state::InboxThreadList {
+  comma_app_state::InboxThreadList::{ status: "ready", items, has_more: false, loading_more: false }
+}
+
+fn itu_model(on~ : Bool = true, unread_task~ : Bool = false) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+  if on {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  }
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{
+    rows: [itu_task("t-launch", "Draft the launch note", 3), itu_task("t-q4", "Q4 revenue", 30)],
+    unread: if unread_task { ["t-launch"] } else { [] },
+    has_more: false,
+    loading_more: false,
+    more_error: "",
+    source: "live-sync",
+    synced_at: comma_app_state::fixture_now_ms,
+  }))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  let threads = [
+    itu_thread("r-standup", "Summary posted to #team", "Summarize today's standup", 1, unread=true),
+    itu_thread("r-budget", "", "Check the budget sheet", 12, pending=true, platform="slack"),
+  ]
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxLists(itu_list(threads), itu_list(threads), true)))
+  m
+}
+
+fn itu_tab(t : ui::Tester, key : String) -> Bool {
+  match t.query(view::Role::Group, label=msg("inbox_tabs")) {
+    Some(g) => t.query(view::Role::Button, label=msg(key), within=g) is Some(_)
+    None => false
+  }
+}
+
+fn itu_press_tab(t : ui::Tester, key : String) -> Unit {
+  let g = t.get(view::Role::Group, label=msg("inbox_tabs"))
+  let b = t.get(view::Role::Button, label=msg(key), within=g)
+  t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
+}
+
+test "inbox off: no section row, the filter in the header, no thread listed" {
+  let m = itu_model(on=false)
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(!itu_tab(t, "inbox_tab_all") && !itu_tab(t, "inbox_tab_threads"), "no pills")
+  debug_assert(t.query(view::Role::Button, label=msg("inbox_filters_actions")) is Some(_), "the Inbox's filter as before")
+  debug_assert(t.query(view::Role::Button, label=msg("inbox_threads_unread_only")) is None, "no Unread only button")
+  debug_assert(shows(t, "Draft the launch note") && !shows(t, "Summary posted to #team"), "the Tasks, no thread")
+  t.dispose()
+}
+
+test "inbox sections: All mixes Tasks and threads by time; Threads lists only threads; Tasks none, the Threads pill's dot saying one is unread" {
+  let m = itu_model()
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(itu_tab(t, "inbox_tab_all") && itu_tab(t, "inbox_tab_tasks") && itu_tab(t, "inbox_tab_threads"), "the three pills")
+  debug_assert(shows(t, "Draft the launch note") && shows(t, "Summary posted to #team"), "All: both")
+  // (a thread's row: its latest reply over "in" its first words; one whose card waits says so, its first words beside)
+  debug_assert(shows(t, msg("inbox_row_thread_in") + " Summarize today's standup"), "where the reply is")
+  debug_assert(shows(t, msg("router_thread_pending_card")) && shows(t, msg("inbox_row_thread_in") + " Check the budget sheet"), "what waits for the reader")
+  // (by time: the thread a minute old above the Task three minutes old)
+  let thread_y = t.get(view::Role::Button, label="Summary posted to #team, " + msg("inbox_row_thread_in") + " Summarize today's standup, " + msg("router_thread_unread")).rect.1
+  let task_y = t.get(view::Role::Button, label="Draft the launch note").rect.1
+  debug_assert(thread_y < task_y, "newest first across both: \{thread_y} < \{task_y}")
+  itu_press_tab(t, "inbox_tab_threads")
+  t.run_shown(300.0)
+  debug_assert(m.rt_section() == comma_app_state::InboxSection::InboxThreads, "Threads chosen")
+  debug_assert(!shows(t, "Draft the launch note") && shows(t, "Summary posted to #team"), "Threads: only threads")
+  itu_press_tab(t, "inbox_tab_tasks")
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Draft the launch note") && !shows(t, "Summary posted to #team"), "Tasks: no thread")
+  debug_assert(!itu_tab(t, "inbox_tab_threads") && t.query(view::Role::Button, label=msg("inbox_tab_threads") + ", " + msg("router_thread_unread")) is Some(_), "the Threads pill carries the dot")
+  t.dispose()
+}
+
+test "inbox thread: pressed, it opens beside the list with Open in Home and the stepper; Escape goes back to the list; the window's keys are taken" {
+  let m = itu_model()
+  let t = page(m)
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label="Summary posted to #team, " + msg("inbox_row_thread_in") + " Summarize today's standup, " + msg("router_thread_unread"))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_thread_id("r-standup")), "open beside the list")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{
+    root_id: "r-standup",
+    status: "ready",
+    root: Some(comma_app_state::Message::{ id: "r-standup", from: "", at_ms: comma_app_state::fixture_now_ms - 600000L, parts: [comma_app_state::Part::Said("Summarize today's standup")] }),
+    replies: [comma_app_state::Message::{ id: "r-standup-r", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Markdown("Summary posted to the team channel")] }],
+    sending: [],
+    streaming: None,
+    has_older: false,
+    loading_older: false,
+    draft: "",
+    bar: Some(itu_thread("r-standup", "", "", 1).bar),
+  }))))
+  t.run_shown(400.0)
+  debug_assert(t.query(view::Role::Group, label=msg("router_thread_region")) is Some(_) && shows(t, "Summary posted to the team channel"), "the thread's pane")
+  debug_assert(t.query(view::Role::Button, label=msg("router_thread_open_in_home")) is Some(_), "Open in Home among its actions")
+  debug_assert(t.query(view::Role::Button, label=msg("router_thread_next")) is Some(_) && t.query(view::Role::Text, label=msg("router_thread_position", args=[("index", "1"), ("total", "2")])) is Some(_), "the stepper: 1 of 2")
+  t.click(view::Role::Button, label=msg("router_thread_next"))
+  t.run_shown(300.0)
+  debug_assert(m.rt_open_root() == "r-budget", "the next the list shows")
+  // (the window's keys as the host hands them: taken by the thread, none passed on)
+  let k0 = m.rt.keyed.get()
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK"), 0.0, false))
+  t.run_shown(300.0)
+  debug_assert(m.rt_open_root() == "r-standup" && m.rt.keyed.get() == k0 + 1, "K: back, taken")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, false))
+  t.run_shown(400.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && shows(t, msg("inbox_no_selection")), "the list alone")
+  itu_press_tab(t, "inbox_tab_threads")
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("inbox_thread_no_selection")), "under Threads it names a thread")
+  t.dispose()
+}
+
+test "inbox thread: Open in Home goes to Home with the thread open beside the Router chat" {
+  let m = itu_model()
+  let t = page(m)
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("r-budget")))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("router_thread_open_in_home"))
+  t.run_shown(400.0)
+  // (this device's settings not read yet: Home, the link held till they are)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.rt.link.get() is Some(l) && l.root == "r-budget" && l.workspace == "ws-1", "Home, the link held for its workspace")
+  m.act(comma_app_state::AppAction::PrefsReady)
+  debug_assert(m.rt.open.get() is Some(o) && o.root == "r-budget", "the thread open beside its chat")
+  t.dispose()
+}
+
+test "inbox row context: a Task someone spoke in reads who over what they said, in the Task; one nobody spoke in keeps its two lines" {
+  let m = itu_model(on=false)
+  m.act(comma_app_state::AppAction::InboxTaskSaid([comma_app_state::InboxTaskSaid::{ id: "t-q4", text: "Numbers look\nright to me", user_id: "u-sam", user_name: "Sam Rivera" }]))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(shows(t, "Sam Rivera") && shows(t, "Numbers look right to me") && shows(t, msg("inbox_row_collab_in") + " Q4 revenue"), "who, what they said, in the Task")
+  debug_assert(t.query(view::Role::Button, label="Sam Rivera, Numbers look right to me, " + msg("inbox_row_collab_in") + " Q4 revenue") is Some(_), "said as one")
+  debug_assert(shows(t, "Draft the launch note") && shows(t, "Ready for review"), "the other Task: its title over its latest line")
+  // (the reader's own words: You)
+  m.more.work.me.set("u-lin")
+  m.act(comma_app_state::AppAction::InboxTaskSaid([comma_app_state::InboxTaskSaid::{ id: "t-q4", text: "Shipped", user_id: "u-lin", user_name: "Lin" }]))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("inbox_speaker_you")) && shows(t, "Shipped"), "You")
+  t.dispose()
+}
+
+test "inbox threads: signed out and back in to the same account, the Inbox starts on All with no thread of before" {
+  let m = itu_model()
+  m.user_id.set("u-lin")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(comma_app_state::InboxSection::InboxThreads)))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("r-standup")))
+  m.act(comma_app_state::AppAction::SignedOut)
+  debug_assert(m.route.get() == comma_app_state::Route::Login, "signed out")
+  m.user_id.set("u-lin")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(m.rt_section() == comma_app_state::InboxSection::InboxAll, "All again")
+  debug_assert(!shows(t, "Summary posted to #team") && m.rt_open_root() == "", "nothing of before until the core tells it again")
+  t.dispose()
+}
+
+test "inbox threads R2: under All the platform filter counts the threads with the Tasks: Slack, which only a thread came from, is there to choose" {
+  let m = itu_model()
+  let t = page(m)
+  t.run_shown(300.0)
+  ib_open_section(t, msg("tasks_filter_platform"))
+  debug_assert(shows(t, origin_words("slack")), "Slack offered: \{joined(drawn_words(t))}")
+  debug_assert(t.query(view::Role::MenuItemCheckbox, label=origin_words("slack")) is Some(_), "a choice of its own")
+  ib_close_menus(t)
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_platform, Some(["slack"]))))
+  debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_inbox_rows()[0].bar.root == "r-budget", "Slack chosen: the Slack thread alone")
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("router_thread_pending_card")) && !shows(t, "Draft the launch note"), "listed: the Slack thread, no Task")
+  t.dispose()
+}
+
+test "inbox threads R2: All says nothing is there only once the threads' first read is over" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [], unread: [], has_more: false, loading_more: false, more_error: "", source: "live-sync", synced_at: comma_app_state::fixture_now_ms }))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxLists(comma_app_state::InboxThreadList::{ status: "loading", items: [], has_more: false, loading_more: false }, comma_app_state::inbox_threads_none, false)))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("inbox_empty")), "the threads still read: no empty state")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxLists(itu_list([]), itu_list([]), false)))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("inbox_empty")), "both read, none: the empty state")
+  t.dispose()
+}
+
+test "inbox threads R2: a Task together's face follows who last spoke; a Task's title as one line, Untitled where it has none" {
+  let m = itu_model(on=false)
+  m.act(comma_app_state::AppAction::InboxLoaded(comma_app_state::InboxFeed::{ rows: [itu_task("t-blank", "  \n ", 2), itu_task("t-q4", "Q4\n  revenue", 30)], unread: [], has_more: false, loading_more: false, more_error: "", source: "live-sync", synced_at: comma_app_state::fixture_now_ms }))
+  m.act(comma_app_state::AppAction::InboxTaskSaid([comma_app_state::InboxTaskSaid::{ id: "t-q4", text: "Looks right", user_id: "u-sam", user_name: "Sam Rivera" }]))
+  let t = page(m)
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("inbox_task_untitled")), "Untitled")
+  debug_assert(shows(t, msg("inbox_row_collab_in") + " Q4 revenue"), "its title as one line")
+  debug_assert(shows(t, "SR"), "Sam's initials")
+  m.act(comma_app_state::AppAction::InboxTaskSaid([comma_app_state::InboxTaskSaid::{ id: "t-q4", text: "Shipped", user_id: "u-kai", user_name: "Kai Tanaka" }]))
+  t.run_shown(400.0)
+  debug_assert(shows(t, "KT") && !shows(t, "SR"), "Kai's now")
+  t.dispose()
+}
+
+fn itu_more_asks(fx : Array[comma_app_state::Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    match e {
+      comma_app_state::Effect::RouterThreads(comma_app_state::RtFx::RtLoadMoreList(_, _)) => n += 1
+      _ => ()
+    }
+  }
+  n
+}
+
+fn itu_paging(m : comma_app_state::AppModel, status~ : String = "ready", loading~ : Bool = false) -> Unit {
+  let l = comma_app_state::InboxThreadList::{ status, items: [], has_more: true, loading_more: loading }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxLists(l, l, false)))
+}
+
+test "inbox threads R4: a next page that failed: the list's end asks no more by itself" {
+  let m = itu_model()
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(comma_app_state::InboxSection::InboxThreads)))
+  itu_paging(m)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(itu_more_asks(fx) == 1, "the end in view: the next page asked: \{itu_more_asks(fx)}")
+  itu_paging(m, loading=true)
+  t.run_shown(100.0)
+  itu_paging(m, status="error")
+  t.run_shown(600.0)
+  itu_paging(m, status="error")
+  t.run_shown(600.0)
+  debug_assert(itu_more_asks(fx) == 1, "failed: asked no more: \{itu_more_asks(fx)}")
+  t.dispose()
+}
+
+test "inbox threads R4: twenty empty pages stop the list's end; another filter there asks again at once" {
+  let m = itu_model()
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(comma_app_state::InboxSection::InboxThreads)))
+  itu_paging(m)
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_shown(300.0)
+  for _i in 0..<30 {
+    itu_paging(m, loading=true)
+    t.run_shown(50.0)
+    itu_paging(m)
+    t.run_shown(50.0)
+  }
+  let capped = itu_more_asks(fx)
+  debug_assert(capped >= 20 && capped <= 21, "about twenty pages, then no more: \{capped}")
+  itu_paging(m)
+  t.run_shown(300.0)
+  debug_assert(itu_more_asks(fx) == capped, "stopped: \{itu_more_asks(fx)}")
+  // (another filter, still at the list's end: asked at once)
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxPlatform("slack")))
+  itu_paging(m)
+  t.run_shown(300.0)
+  debug_assert(itu_more_asks(fx) == capped + 1, "another filter: asked again: \{itu_more_asks(fx)}")
+  t.dispose()
+}

@@ -10,7 +10,9 @@ import "comma_i18n"
 ///|
 /// A card in a conversation waiting for the person (useChatAttentionCards.ts ChatAttentionCard), as the dock over its
 /// composer names it: its id (`question:<card>`, `request:<card>`, `labels:<message or tail>`), the message holding it
-/// (brought into view as it is pressed), its title, its kind, when it expires (Unix ms) and its rank (lower first).
+/// (brought into view as it is pressed), its title, its kind, when it expires (Unix ms), its rank (lower first) and
+/// whether it shows inside a folded Router thread rather than in the chat itself (`inFoldedThread`: answering it opens
+/// that thread; questions and label proposals the chat shows itself never do).
 #derive(Eq)
 pub struct AttentionCard {
   id : String
@@ -19,6 +21,7 @@ pub struct AttentionCard {
   kind : String
   expires_at : Option[Int64]
   priority : Int
+  in_folded_thread : Bool
 }
 
 ///|
@@ -85,12 +88,22 @@ pub fn open_question_cards(messages : Array[comma_app_state::Message], state : (
 /// Every card `messages` waits on the person for at `now_ms` (0: no request's deadline read), in the dock's order:
 /// its open questions, its Agent's requests still asked (`status: pending`, their deadline not passed) and the label
 /// proposals still pending among `proposals` (the conversation's own, `labels` the catalog naming their labels), one
-/// card for each reply that filed them.
-pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : (comma_app_state::Card) -> comma_app_state::CardState, now_ms : Int64, proposals : Array[comma_app_state::LabelProposalRow], labels : Array[comma_app_state::LabelRow]) -> Array[AttentionCard] {
+/// card for each reply that filed them. `folded`: the cards folded Router threads hold, which the chat does not show
+/// (`allRequests`); only theirs are `in_folded_thread`, read after the chat's own in each kind.
+pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : (comma_app_state::Card) -> comma_app_state::CardState, now_ms : Int64, proposals : Array[comma_app_state::LabelProposalRow], labels : Array[comma_app_state::LabelRow], folded~ : Array[comma_app_state::Message] = []) -> Array[AttentionCard] {
   let collected : Array[(AttentionCard, Int)] = []
   let mut order = 0
-  // 1. Open or failed question cards in the transcript.
+  // (the chat's messages, then the folded threads' (`in_folded_thread`))
+  let held : Array[(comma_app_state::Message, Bool)] = []
   for m in messages {
+    held.push((m, false))
+  }
+  for m in folded {
+    held.push((m, true))
+  }
+  // 1. Open or failed question cards in the transcript.
+  for mf in held {
+    let (m, in_fold) = mf
     for p in m.parts {
       match p {
         comma_app_state::Part::Card(c) =>
@@ -98,7 +111,7 @@ pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : 
             comma_app_state::Card::Question(id, prompt, _, _) => {
               let st = state(c)
               if st.answer == comma_app_state::CardAnswer::Open || st.failed {
-                collected.push((AttentionCard::{ id: "question:" + id, message: m.id, title: prompt, kind: "question", expires_at: None, priority: 2 }, order))
+                collected.push((AttentionCard::{ id: "question:" + id, message: m.id, title: prompt, kind: "question", expires_at: None, priority: 2, in_folded_thread: in_fold }, order))
                 order += 1
               }
             }
@@ -109,12 +122,13 @@ pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : 
     }
   }
   // 2. The Agent's requests still asked, at the message that carries them.
-  for m in messages {
+  for mf in held {
+    let (m, in_fold) = mf
     for p in m.parts {
       match p {
         comma_app_state::Part::Card(comma_app_state::Card::Agent(a)) =>
           if a.status == "pending" && (now_ms <= 0L || a.seconds_left(now_ms) != Some(0)) {
-            collected.push((AttentionCard::{ id: "request:" + a.id, message: m.id, title: a.title, kind: request_kind(a), expires_at: a.expires_at, priority: if a.expires_at is Some(_) { 1 } else { 2 } }, order))
+            collected.push((AttentionCard::{ id: "request:" + a.id, message: m.id, title: a.title, kind: request_kind(a), expires_at: a.expires_at, priority: if a.expires_at is Some(_) { 1 } else { 2 }, in_folded_thread: in_fold }, order))
             order += 1
           }
         _ => ()
@@ -129,6 +143,7 @@ pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : 
     }
   }
   if pending.length() > 0 {
+    // (anchored among the chat's own messages alone: a label card is always the chat's, never a folded reply's)
     let latest = if messages.length() > 0 { messages[messages.length() - 1].id } else { "" }
     for g in label_proposal_groups(pending, messages) {
       let (mid, group) = g
@@ -144,7 +159,7 @@ pub fn chat_attention_cards(messages : Array[comma_app_state::Message], state : 
         Some(k) => comma_i18n::plural(locale(), k, n, [("count", "\{n}"), ("formattedCount", "\{n}"), ("labels", shown.join(", "))])
         None => ""
       }
-      collected.push((AttentionCard::{ id: "labels:" + (if mid != "" { mid } else { "tail" }), message: if mid != "" { mid } else { latest }, title, kind: "labels", expires_at: None, priority: 3 }, order))
+      collected.push((AttentionCard::{ id: "labels:" + (if mid != "" { mid } else { "tail" }), message: if mid != "" { mid } else { latest }, title, kind: "labels", expires_at: None, priority: 3, in_folded_thread: false }, order))
       order += 1
     }
   }

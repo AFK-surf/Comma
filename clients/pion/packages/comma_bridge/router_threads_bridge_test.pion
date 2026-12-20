@@ -1,0 +1,543 @@
+// Router Chat threads end to end over the demo core (bc46b027b2 `ConversationView.tsx`, `useAgentRequests.tsx`
+// `threadsFolded`, `useChatAttentionCards.ts`; 0839504e96 `message-notifications.ts`): with Debug › Router threads on,
+// Home's Router chat is read folded (`scope=main`), and the four things that live beside a thread's replies land where
+// the thread is, never in the main chat's turns. The folding truth table, each cell checked in the main chat and in the
+// thread: the first reply streaming, an Agent's request card, a question card, and a notification (hot and cold).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "comma_ui"
+import "json"
+import "ui"
+import "view"
+
+let RTB_THREADS : String = "/v1/comma/groups/g_demo/conversations/r-demo/threads"
+
+fn rtb_sum(root : String, replies : Int, last : String, last_seq : Int, unread~ : Bool = false, pending~ : Bool = false, muted~ : Bool = false) -> String {
+  "{\"root_message_id\":\"" + root + "\",\"root_seq\":1,\"reply_count\":" + replies.to_string() + ",\"last_reply_seq\":" + last_seq.to_string() + ",\"last_reply_message_id\":\"" + last + "\",\"last_reply_at\":1720000100,\"participants\":[{\"actor_type\":\"agent\"}],\"has_pending_card\":" + (if pending { "true" } else { "false" }) + ",\"unread\":" + (if unread { "true" } else { "false" }) + ",\"muted\":" + (if muted { "true" } else { "false" }) + ",\"read_seq\":0}"
+}
+
+fn rtb_msg(id : String, seq : Int, actor : String, text : String, root~ : String = "", summary~ : String = "", more~ : String = "", muted~ : Bool = false) -> String {
+  let r = if root == "" { "" } else { ",\"thread_root_message_id\":\"" + root + "\"" }
+  let s = if summary == "" { "" } else { ",\"thread_summary\":" + summary }
+  let ag = if actor == "agent" { ",\"agent_id\":\"ag_demo\"" } else { "" }
+  let mu = if muted { ",\"thread_muted\":true" } else { "" }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"" + actor + "\",\"created_at\":1720000000,\"content\":[{\"type\":\"text\",\"text\":\"" + text + "\"}" + more + "]" + r + s + ag + mu + "}"
+}
+
+// (the demo app signed in on a device of its own (`seed`), as `signed_in` is)
+fn rtb_signed_in(seed : Int64, hold~ : Hold = Hold::{ on: false }) -> Run {
+  let app = DemoApp::new(comma_core::HostInfo::{ ..test_info(), seed: seed }, fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let opened : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      // (while held the scripted API answers nothing: the test does)
+      if hold.on {
+        app.host.cmd(c)
+      } else {
+        app.dispatch(c)
+      }
+    },
+    open_url: fn(u : String) { opened.push(u) },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  Run::{ app, b, cmds, opened }
+}
+
+// (Home's chat live and Router threads turned on: read again folded, its snapshot the main chat's roots)
+fn rtb_home(main : Array[String], seed~ : Int64 = 7L, hold? : Hold) -> Run {
+  let r = match hold {
+    Some(h) => rtb_signed_in(seed, hold=h)
+    None => if seed == 7L { signed_in() } else { rtb_signed_in(seed) }
+  }
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + main.join(",") + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  r.app.settle()
+  let _ = r.app.host.stream_accept(HOME_EVENTS, 200, "")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + main.join(",") + "],\"applied_scope\":\"main\"}\n\n")
+  r.app.settle()
+  r
+}
+
+fn rtb_push(r : Run, event : String, data : String) -> Unit {
+  let _ = r.app.host.stream_push(HOME_EVENTS, "event: " + event + "\ndata: " + data + "\n\n")
+  r.app.settle()
+}
+
+// (the open thread read as the server answers it)
+fn rtb_open(r : Run, root : String, root_json : String, replies : Array[String], summary : String) -> Unit {
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Open(root, comma_app_state::ThreadIntent::ThreadBrowse, "")))
+  r.app.settle()
+  let _ = r.app.host.respond("GET", RTB_THREADS + "?", 200, "{\"data\":[" + summary + "],\"has_more\":false,\"unread_thread_count\":1,\"threads_read_all_seq\":0}")
+  // (every read of it asked so far answered: one read ahead, and the one opening it asks)
+  let page = "{\"root\":" + root_json + ",\"thread_summary\":" + summary + ",\"data\":[" + replies.join(",") + "],\"has_older\":false,\"has_newer\":false}"
+  let mut n = 0
+  while n < 4 && r.app.host.respond("GET", RTB_THREADS + "/" + root + "/messages", 200, page) {
+    n += 1
+  }
+  r.app.settle()
+}
+
+fn rtb_ids(msgs : Array[comma_app_state::Message]) -> Array[String] {
+  let out : Array[String] = []
+  for m in msgs {
+    out.push(m.id)
+  }
+  out
+}
+
+fn rtb_pane(r : Run) -> comma_app_state::ThreadPane {
+  match r.b.model.rt.pane.get() {
+    Some(p) => p
+    None => panic()
+  }
+}
+
+test "router threads e2e: off by default the chat is read as before; on, it is read folded, and off again unfolded" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  let _ = r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + rtb_msg("u-1", 1, "user", "Hi") + "]}\n\n")
+  r.app.settle()
+  debug_assert(r.app.host.core.chat_scope("r-demo") is None && asked(r, "GET", RTB_THREADS) == 0, "off: no scope, nothing of threads asked")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  r.app.settle()
+  debug_assert(r.app.host.core.chat_scope("r-demo") == Some(comma_protocol::ThreadScope::Main), "on: folded")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::thread_replies_in_main_pref, "true"))))
+  r.app.settle()
+  debug_assert(r.app.host.core.chat_scope("r-demo") == Some(comma_protocol::ThreadScope::All), "replies shown in the chat: all")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "false"))))
+  r.app.settle()
+  debug_assert(r.app.host.core.chat_scope("r-demo") is None, "off again: as before")
+}
+
+test "router threads e2e (truth table 1/4): the first reply streaming is the thread's: not in the main chat, its root's bar says it, its pane shows it" {
+  let root = rtb_msg("u-1", 1, "user", "Pull the Q4 numbers")
+  let r = rtb_home([root])
+  let m = r.b.model
+  rtb_push(r, "message_draft_started", "{\"type\":\"message_draft_started\",\"conversation_id\":\"r-demo\",\"draft_id\":\"d-1\",\"response_key\":\"k-1\",\"revision\":0,\"source_message_ids\":[\"u-1\"],\"text\":\"Pulling the sheet\",\"thread_root_message_id\":\"u-1\"}")
+  // (main)
+  let main_ids = rtb_ids(m.chat.get())
+  debug_assert(!main_ids.contains("draft:d-1"), "the main chat holds no streaming reply: " + main_ids.join(","))
+  debug_assert(m.rt.streaming.get() == "u-1", "its root's bar says a reply is being written")
+  // (thread)
+  rtb_open(r, "u-1", root, [], rtb_sum("u-1", 0, "u-1", 1))
+  match rtb_pane(r).streaming {
+    Some(d) => debug_assert(d.id == "draft:d-1", "the pane shows the reply being written")
+    None => debug_assert(false, "the pane shows the reply being written")
+  }
+}
+
+test "router threads e2e (truth table 2/4): an Agent's request raised in a folded thread is not in the chat's turns, is in the dock, opens its thread, and sits in the thread's reply" {
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Open the pull request", summary=sum)
+  let reply = rtb_msg("a-2", 2, "agent", "Sign in to GitHub first.", root="u-1")
+  let r = rtb_home([root])
+  let m = r.b.model
+  let device = "{\"id\":\"rq-gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"created_at\":10,\"source_message_id\":\"a-2\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"To open the pull request\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + device + "]}\n\n"), "the request streamed")
+  r.app.settle()
+  // (main: no turn holds it, the dock names it)
+  debug_assert(rp_ask(m.chat.get(), "rq:rq-gh") is None, "not in the main chat's turns")
+  debug_assert(rp_ask(m.rt.folded_cards.get(), "rq:rq-gh") is Some(_), "the dock's: in the message that raised it")
+  match rp_ask(m.rt.folded_cards.get(), "rq:rq-gh") {
+    Some((_, message)) => debug_assert(message == "a-2", "kept by the folded reply's id")
+    None => ()
+  }
+  debug_assert(m.rt_bar("u-1") is Some(_), "its root's bar")
+  // (the dock's card pressed: the thread opens, marking the reply)
+  debug_assert(m.rt_reveal_card("a-2") && m.rt_open_root() == "u-1", "its thread opened beside the chat")
+  rtb_open(r, "u-1", root, [reply], sum)
+  // (thread: in the reply that raised it)
+  debug_assert(rp_ask(rtb_pane(r).replies, "rq:rq-gh") is Some(_), "the thread's reply holds the card")
+}
+
+test "router threads e2e (truth table 3/4): a question a folded reply asks is not in the main chat; its root's bar says it waits; the thread shows the card and takes the answer" {
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
+  let question = rtb_msg("a-2", 2, "agent", "Pick a week", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"Which week?\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"},{\"id\":\"w2\",\"label\":\"Week 2\"}]}")
+  let r = rtb_home([root])
+  let m = r.b.model
+  // (main)
+  let mut in_main = false
+  for x in m.chat.get() {
+    for p in x.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::Question(_, _, _, _)) => in_main = true
+        _ => ()
+      }
+    }
+  }
+  debug_assert(!in_main, "no question card in the main chat")
+  match m.rt_bar("u-1") {
+    Some(b) => debug_assert(b.pending_card && b.unread, "its root's bar: waiting for you, unread")
+    None => debug_assert(false, "a bar")
+  }
+  // (thread)
+  rtb_open(r, "u-1", root, [question], sum)
+  let mut card = ""
+  for x in rtb_pane(r).replies {
+    for p in x.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::Question(id, prompt, _, _)) => if prompt == "Which week?" { card = id }
+        _ => ()
+      }
+    }
+  }
+  debug_assert(card == "a-2", "the thread shows the question in the reply that asks it")
+  let before = rtb_bodies(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages").length()
+  r.b.act(comma_app_state::AppAction::CardPick(card, "w2"))
+  r.b.act(comma_app_state::AppAction::CardSubmit(comma_app_state::Card::Question(card, "Which week?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })))
+  r.app.settle()
+  let bodies = rtb_bodies(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages")
+  debug_assert(bodies.length() == before + 1, "one answer sent")
+  let body = bodies[bodies.length() - 1]
+  debug_assert(body.contains("\"question_message_id\":\"a-2\"") && body.contains("\"w2\""), "the thread's question answered with the pick: " + body)
+}
+
+// (the bodies of the requests sent to a path, in order)
+fn rtb_bodies(r : Run, method : String, prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in r.app.host.sent {
+    if x.req.method == method && x.req.path.starts_with(prefix) {
+      out.push(x.req.body.unwrap_or(""))
+    }
+  }
+  out
+}
+
+test "router threads e2e (truth table 4/4): a reply in a thread notifies, opening that thread hot and cold; a muted thread's notifies nothing" {
+  let root = rtb_msg("u-1", 1, "user", "Pull the Q4 numbers", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let r = rtb_home([root])
+  let shell : Array[comma_app_state::Effect] = []
+  r.b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
+  // (main: a folded reply arrives on the stream; the chat does not hold it, its notification opens the thread)
+  rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("a-3", 3, "agent", "Q4 came in at 4.82M", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, unread=true) + "}")
+  debug_assert(!rtb_ids(r.b.model.chat.get()).contains("a-3"), "folded out of the main chat")
+  let mut opens = ""
+  for e in shell {
+    match e {
+      comma_app_state::Effect::NotifyRouter(ns) => { for n in ns { if n.tag == "reply:a-3" { opens = n.opens } } }
+      _ => ()
+    }
+  }
+  debug_assert(opens.starts_with("/?thread=u-1&workspace=") && opens.ends_with("&message=a-3"), "the thread's notification: \{opens}")
+  // (hot: the app running elsewhere, the click opens the thread in Home)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  r.b.act(comma_app_state::AppAction::PrefsReady)
+  r.b.act(comma_app_state::AppAction::NoticeOpened(opens))
+  r.app.settle()
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Home && r.b.model.rt_open_root() == "u-1", "hot: the thread open in Home")
+  // (a muted thread's reply: no notification; unmuted again, its replies notify)
+  let before = shell.length()
+  rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("a-4", 4, "agent", "Muted words", root="u-1", muted=true) + ",\"thread_summary\":" + rtb_sum("u-1", 3, "a-4", 4, unread=false, muted=true) + "}")
+  rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("a-5", 5, "agent", "Unmuted words", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 4, "a-5", 5, unread=true) + "}")
+  let said : Array[String] = []
+  for i, e in shell {
+    if i >= before {
+      match e {
+        comma_app_state::Effect::NotifyRouter(ns) => { for n in ns { said.push(n.tag) } }
+        _ => ()
+      }
+    }
+  }
+  debug_assert(!said.contains("reply:a-4") && said.contains("reply:a-5"), "muted: nothing; unmuted: said again: " + said.join(","))
+}
+
+test "router threads e2e: cold, a thread's notification clicked before sign-in opens that thread as Home's chat comes, its messages read" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::NoticeOpened("/?thread=u-1&workspace=ws_demo&message=a-3"))
+  debug_assert(b.model.rt.link.get() != None && b.model.rt_open_root() == "", "held while signed out")
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  b.act(comma_app_state::AppAction::PrefsReady)
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  let _ = app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + rtb_msg("u-1", 1, "user", "Root", summary=rtb_sum("u-1", 3, "a-3", 3)) + "]}\n\n")
+  app.settle()
+  debug_assert(b.model.route.get() == comma_app_state::Route::Home && b.model.rt_open_root() == "u-1", "the thread open in Home")
+  match b.model.rt.open.get() {
+    Some(o) => debug_assert(o.message == "a-3", "marking its message")
+    None => ()
+  }
+  debug_assert(app.host.has_request("GET", RTB_THREADS + "/u-1/messages"), "its messages read")
+}
+
+fn rtb_crids(r : Run) -> Array[String] {
+  let ids : Array[String] = []
+  for b in rtb_bodies(r, "POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages") {
+    match json::parse(b) {
+      Ok(v) => match v.get_str("client_request_id") { Some(c) => ids.push(c); None => () }
+      Err(_) => ()
+    }
+  }
+  ids
+}
+
+test "router threads e2e: two devices replying first in one thread send under request ids of their own; taken by the server, the next goes under another" {
+  let root = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let firsts : Array[String] = []
+  for seed in [7L, 1234L] {
+    let hold = Hold::{ on: false }
+    let r = rtb_home([root], seed~, hold~)
+    rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+    hold.on = true
+    r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send("first")))
+    let ids = rtb_crids(r)
+    debug_assert(ids.length() == 1 && ids[0] != "", "the first under an id: " + ids.join(","))
+    // (the server's receipt: the reply as it took it, under the id it was sent with)
+    let asked = "{\"message_id\":\"u-9\",\"seq\":9,\"kind\":\"message\",\"actor_type\":\"user\",\"client_request_id\":\"" + ids[0] + "\",\"thread_root_message_id\":\"u-1\",\"created_at\":1720000200,\"content\":[{\"type\":\"text\",\"text\":\"first\"}]}"
+    let receipt = "{\"group_id\":\"g_demo\",\"id\":\"r-demo\",\"title\":\"\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"u-9\",\"messages\":[" + asked + "]}"
+    debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages", 200, receipt), "taken")
+    hold.on = false
+    r.app.settle()
+    debug_assert(!r.b.model.rt.sending.get().contains("u-1"), "its composer free again once taken")
+    r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send("second")))
+    r.app.settle()
+    let both = rtb_crids(r)
+    debug_assert(both.length() == 2 && both[1] != "" && both[1] != both[0], "the next under another: " + both.join(","))
+    firsts.push(ids[0])
+  }
+  debug_assert(firsts[0] != firsts[1], "two devices' first replies, two ids: " + firsts.join(","))
+}
+
+test "router threads e2e: a reply refused after its thread closed and twenty others came and went gives its words back to that thread's draft" {
+  let root = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let hold = Hold::{ on: false }
+  let r = rtb_home([root], hold~)
+  rtb_open(r, "u-1", root, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+  hold.on = true
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Send("keep these words")))
+  // (closed, its way out over: the thread let go of)
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+  match r.b.model.rt.leaving.get() {
+    Some(o) => r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Left(o.seq)))
+    None => ()
+  }
+  r.b.sync()
+  let t = r.b.rt.target("u-1")
+  for k in 0..<20 {
+    let o = r.b.rt.target("u-o\{k}")
+    r.app.host.cmd(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::OpenThread(o)))
+    r.app.host.cmd(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::CloseThread(o)))
+  }
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/r-demo/messages", 500, "{\"error\":\"internal_error\"}"), "refused late")
+  hold.on = false
+  r.app.settle()
+  debug_assert(r.app.host.core.router_thread_messages(t).draft == "keep these words", "its words back in its draft: " + r.app.host.core.router_thread_messages(t).draft)
+  debug_assert(!r.b.model.rt.sending.get().contains("u-1"), "its composer free")
+}
+
+test "router threads e2e: signed out and in again to the same workspace, Home's threads are told afresh and a link opens" {
+  let root = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let r = rtb_home([root])
+  debug_assert(r.b.model.rt_bar("u-1") is Some(_), "its bar")
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.app.settle()
+  debug_assert(r.b.model.rt.target.get() == "" && r.b.model.rt_bar("u-1") is None, "signed out: nothing kept")
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  r.app.settle()
+  let _ = r.app.host.stream_accept(HOME_EVENTS, 200, "")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + root + "],\"applied_scope\":\"main\"}\n\n")
+  r.app.settle()
+  debug_assert(r.b.model.rt.target.get() != "", "Home's chat told again: " + r.b.model.rt.target.get())
+  debug_assert(r.b.model.rt_bar("u-1") is Some(_), "its bar told again")
+  r.b.act(comma_app_state::AppAction::PrefsReady)
+  r.b.act(comma_app_state::AppAction::NoticeOpened("/?thread=u-1&workspace=" + r.b.model.rt.workspace.get() + "&message=a-2"))
+  r.app.settle()
+  debug_assert(r.b.model.rt_open_root() == "u-1", "a link opens its thread")
+}
+
+test "router threads e2e: cold, a link to another workspace selects it once as soon as the shown one is known, Home's chat there or not" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let cmds : Array[String] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      cmds.push(cmd_name(c))
+      app.dispatch(c)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::NoticeOpened("/?thread=u-7&workspace=ws_other&message=a-8"))
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, "true"))))
+  b.act(comma_app_state::AppAction::PrefsReady)
+  app.settle()
+  // (Home's chat of the shown workspace never read: the link's workspace asked for all the same, once)
+  let selects = fn() { let mut n = 0; for c in cmds { if c == "SelectWorkspace" { n += 1 } }; n }
+  debug_assert(b.model.rt.workspace.get() != "", "the shown workspace told")
+  debug_assert(selects() == 1, "its workspace selected: \{selects()}")
+  app.settle()
+  b.sync()
+  debug_assert(selects() == 1, "once")
+}
+
+test "router threads e2e: the window's keys on an open thread: M, K and R taken, Escape left to its composer, the next one taken and closing it" {
+  let a = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let c = rtb_msg("u-3", 3, "user", "Budget", summary=rtb_sum("u-3", 1, "a-4", 4))
+  let r = rtb_home([a, c])
+  let mut root_ref : Option[view::View] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref = Some(root)
+    render_app(root, r.b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let root = match root_ref { Some(v) => v; None => panic() }
+  // (the keyboard in the chat's composer, then a thread opened to browse: the pane takes it)
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.run_shown(100.0)
+  rtb_open(r, "u-1", a, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+  t.run_shown(400.0)
+  debug_assert(!ui::focused_editor_in_node(root), "browsing: no field holds the keys")
+  debug_assert(handle_window_key(root, r.b, 1000 + 109, 0), "M taken")
+  t.run_shown(100.0)
+  debug_assert(handle_window_key(root, r.b, 1000 + 107, 0), "K taken")
+  t.run_shown(100.0)
+  debug_assert(handle_window_key(root, r.b, 1000 + 114, 0), "R taken")
+  t.run_shown(200.0)
+  debug_assert(ui::focused_editor_in_node(root), "R: the thread's composer holds the keys")
+  debug_assert(!handle_window_key(root, r.b, ui::key_escape, 0), "Escape in its composer: the composer's")
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  debug_assert(r.b.model.rt_open_root() != "" && !ui::focused_editor_in_node(root), "out of the composer, the thread open")
+  debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "the next Escape taken")
+  debug_assert(r.b.model.rt_open_root() == "", "and the thread closed")
+  t.dispose()
+}
+
+test "router threads e2e: a thread read ahead for its question, hovered and then another hovered, is read once and its question is in the dock" {
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
+  let other = rtb_msg("u-3", 3, "user", "Budget", summary=rtb_sum("u-3", 1, "a-4", 4))
+  let question = rtb_msg("a-2", 2, "agent", "Pick a week", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"Which week?\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}")
+  let r = rtb_home([root, other])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Prefetch(["u-1"])))
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Prefetch(["u-3"])))
+  r.app.settle()
+  debug_assert(asked(r, "GET", RTB_THREADS + "/u-1/messages") == 1, "u-1 read once: \{asked(r, "GET", RTB_THREADS + "/u-1/messages")}")
+  debug_assert(r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + question + "],\"has_older\":false,\"has_newer\":false}"), "its read answered")
+  r.app.settle()
+  let docked : Array[String] = []
+  for x in m.rt.folded_cards.get() {
+    for p in x.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::Question(id, _, _, _)) => docked.push(id)
+        _ => ()
+      }
+    }
+  }
+  debug_assert(docked == ["a-2"], "its question in the dock: " + docked.join(","))
+}
+
+test "router threads e2e: a folded thread's question answered in words, or replaced by another, leaves the dock" {
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
+  let q = fn(id : String, seq : Int, prompt : String) { rtb_msg(id, seq, "agent", "Pick", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"" + prompt + "\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}") }
+  let docked = fn(m : comma_app_state::AppModel) -> Array[String] {
+    let out : Array[String] = []
+    for x in m.rt.folded_cards.get() {
+      for p in x.parts {
+        match p {
+          comma_app_state::Part::Card(comma_app_state::Card::Question(id, _, _, _)) => out.push(id)
+          _ => ()
+        }
+      }
+    }
+    out
+  }
+  for case in ["replied", "replaced", "settled"] {
+    let r = rtb_home([root])
+    let m = r.b.model
+    let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + q("a-2", 2, "Which week?") + "],\"has_older\":false,\"has_newer\":false}")
+    r.app.settle()
+    debug_assert(docked(m) == ["a-2"], "Q1 in the dock")
+    if case == "replied" {
+      rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("u-3", 3, "user", "Week 2 please", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "u-3", 3, pending=true) + "}")
+      debug_assert(docked(m).length() == 0, "answered in words: gone: " + docked(m).join(","))
+    } else if case == "replaced" {
+      rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + q("a-3", 3, "Which day?") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=true) + "}")
+      let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=true) + ",\"data\":[" + q("a-2", 2, "Which week?") + "," + q("a-3", 3, "Which day?") + "],\"has_older\":false,\"has_newer\":false}")
+      r.app.settle()
+      debug_assert(docked(m) == ["a-3"], "replaced: Q2 alone: " + docked(m).join(","))
+    } else {
+      rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("a-3", 3, "agent", "Done", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "a-3", 3, pending=false) + "}")
+      debug_assert(docked(m).length() == 0, "no card waiting by its summary: gone")
+    }
+  }
+}
+
+test "router threads e2e: a request on an older reply of a folded thread is that thread's in the dock, the pane shows it as it comes, and a later reply moves nothing" {
+  let sum = rtb_sum("u-1", 3, "a-5", 5, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Open the pull request", summary=sum)
+  let older = rtb_msg("a-3", 3, "agent", "Sign in first.", root="u-1")
+  let latest = rtb_msg("a-5", 5, "agent", "Still waiting.", root="u-1")
+  let r = rtb_home([root])
+  let m = r.b.model
+  // (the thread with a card waiting read ahead)
+  let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + older + "," + latest + "],\"has_older\":false,\"has_newer\":false}")
+  r.app.settle()
+  let device = "{\"id\":\"rq-gh\",\"type\":\"oauth_authorization\",\"status\":\"pending\",\"created_at\":10,\"source_message_id\":\"a-3\",\"oauth\":{\"provider\":\"cli\",\"alias\":\"gh\",\"reason\":\"PR\",\"authorization_url\":\"https://github.com/login/device\",\"input\":{\"kind\":\"device\",\"code\":\"ABCD-1234\"}}}"
+  debug_assert(r.app.host.stream_push(RP_HOME_REQUESTS, "event: snapshot\ndata: {\"data\":[" + device + "]}\n\n"), "the request streamed")
+  r.app.settle()
+  debug_assert(rp_ask(m.chat.get(), "rq:rq-gh") is None && rp_ask(m.rt.folded_cards.get(), "rq:rq-gh") is Some(_), "the thread's, in the dock")
+  // (a newer reply: the older one's card stays its thread's)
+  rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("a-6", 6, "agent", "Any news?", root="u-1") + ",\"thread_summary\":" + rtb_sum("u-1", 4, "a-6", 6, pending=true) + "}")
+  debug_assert(rp_ask(m.rt.folded_cards.get(), "rq:rq-gh") is Some(_) && m.rt_reveal_card("a-3") && m.rt_open_root() == "u-1", "still its thread's, and it opens it")
+  r.app.settle()
+  debug_assert(rp_ask(rtb_pane(r).replies, "rq:rq-gh") is Some(_), "the pane holds the card in the reply that raised it")
+}
+
+test "router threads e2e: a folded thread's open question is in the dock; answered in the thread, the card says so" {
+  let sum = rtb_sum("u-1", 1, "a-2", 2, unread=true, pending=true)
+  let root = rtb_msg("u-1", 1, "user", "Plan the offsite", summary=sum)
+  let question = rtb_msg("a-2", 2, "agent", "Pick a week", root="u-1", more=",{\"type\":\"question\",\"prompt\":\"Which week?\",\"choices\":[{\"id\":\"w1\",\"label\":\"Week 1\"}]}")
+  let r = rtb_home([root])
+  let m = r.b.model
+  let _ = r.app.host.respond("GET", RTB_THREADS + "/u-1/messages", 200, "{\"root\":" + root + ",\"thread_summary\":" + sum + ",\"data\":[" + question + "],\"has_older\":false,\"has_newer\":false}")
+  r.app.settle()
+  let mut in_dock = false
+  for x in m.rt.folded_cards.get() {
+    for p in x.parts {
+      match p {
+        comma_app_state::Part::Card(comma_app_state::Card::Question(id, _, _, _)) => if id == "a-2" && x.id == "a-2" { in_dock = true }
+        _ => ()
+      }
+    }
+  }
+  debug_assert(in_dock && m.rt_reveal_card("a-2") && m.rt_open_root() == "u-1", "in the dock, opening its thread")
+  // (answered in the thread: the answer arrives on the stream)
+  rtb_push(r, "message", "{\"type\":\"message\",\"message\":" + rtb_msg("u-3", 3, "user", "Week 1", root="u-1", more=",{\"type\":\"question_answer\",\"question_message_id\":\"a-2\",\"choice_ids\":[\"w1\"],\"summary\":\"Week 1\"}") + ",\"thread_summary\":" + rtb_sum("u-1", 2, "u-3", 3) + "}")
+  let card = comma_app_state::Card::Question("a-2", "Which week?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })
+  debug_assert(m.card_state(card).answer != comma_app_state::CardAnswer::Open, "answered")
+}

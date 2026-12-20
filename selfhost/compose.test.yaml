@@ -9,6 +9,8 @@ services:
       COMMA_LLM_PROTOCOL: chat_completions
   llm-mock:
     image: node:24-alpine
+    # Forward SIGTERM to Node as a child so the fixture exits on compose down.
+    init: true
     command: ["node", "/local-llm-mock.mjs"]
     volumes:
       - ./systems/scripts/local-llm-mock.mjs:/local-llm-mock.mjs:ro

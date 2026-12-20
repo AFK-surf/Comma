@@ -69,6 +69,10 @@ test("only Electron jobs fetch its archive and peers reuse it before job cleanup
       join(source, "scripts/synch-lock.sh"),
       join(repo, "scripts/synch-lock.sh"),
     );
+    cpSync(
+      join(source, "scripts/synch-s3-env.sh"),
+      join(repo, "scripts/synch-s3-env.sh"),
+    );
     writeFileSync(
       join(repo, "pnpm-lock.yaml"),
       "packages:\n  electron@45.0.0:\n",
@@ -113,11 +117,14 @@ test("only Electron jobs fetch its archive and peers reuse it before job cleanup
       );
       return {
         ...process.env,
+        // The peers publish and reuse snapshots: a trusted run. The CI job's
+        // own pull_request event must not keep the snapshots to themselves.
+        GITHUB_EVENT_NAME: "push",
         HOME: home,
         PATH: `${bin}:${process.env.PATH}`,
         RUNNER_OS: "macOS",
         RUNNER_NAME: name,
-        SYNCH_CACHE_SLOT: "",
+        SYNCH_CACHE_SLOT: name,
         SYNCH_CACHE_SHARED_DIRECTORY: shared,
         RUNNER_TEMP: temp,
         RUNNER_TOOL_CACHE: join(root, name, "tools"),
@@ -161,7 +168,7 @@ test("only Electron jobs fetch its archive and peers reuse it before job cleanup
     writeFileSync(join(stale, "0"), "partial");
     await prefetch(first);
     assert.equal(downloads, 8);
-    const key = "comma-cache/Darwin-arm64/electron/45.0.0.tar";
+    const key = "comma-cache/v2/Darwin-arm64/electron/45.0.0.tar";
     assert.ok(
       objects.has(key),
       "publish before job cleanup or any later tests run",

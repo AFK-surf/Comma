@@ -580,3 +580,41 @@ test "desktop shell: launch_at_login live-syncs from OS on Settings open and mai
   updates.close()
   tester.dispose()
 }
+
+test "desktop shell: Settings › Voice's Preview is offered where this computer plays the samples: macOS and Windows, not Linux" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_w, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let (player, _player_ctx) : (ui::Worker[SampleCmd, SampleEv], ui::WorkerCtx[SampleCmd, SampleEv]) = ui::Worker::pair()
+  let (stopper, _stopper_ctx) : (ui::Worker[SampleStopCmd, SampleEv], ui::WorkerCtx[SampleStopCmd, SampleEv]) = ui::Worker::pair()
+  let offered : Array[(String, Bool, Bool)] = []
+  let tester = ui::Tester::tree(fn(_root : view::View) {
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let sh = install_shell(bridge, channel, "", updates, mini)
+    let desk = DeskHost::new(bridge, desk_w, "", comma_host::WindowBook::new(comma_host::WindowPorts::{
+      open: fn(_what : String, _t : String, _w : Double, _h : Double, _mw : Double, _mh : Double) -> Int { 1 },
+      front: fn(_wid : Int) -> Bool { false },
+      close: fn(_wid : Int) { () },
+      title: fn(_wid : Int, _t : String) { () },
+    }))
+    for os in [DesktopOs::MacOS, DesktopOs::Windows, DesktopOs::Linux] {
+      let vs = voice_sample_host_for(os, bridge, player, stopper, "/home/lin/.comma")
+      match vs {
+        Some(v) => sh.attach(desk~, voice_sample=v, is_macos=os == DesktopOs::MacOS)
+        None => sh.attach(desk~, is_macos=os == DesktopOs::MacOS)
+      }
+      let native = match vs { Some(v) => v.media is Some(_); None => false }
+      offered.push((os.name(), signals::untracked(fn() { bridge.model.can(comma_app_state::voice_preview_audio) }), native))
+    }
+  })
+  tester.frame(ms=16.0)
+  debug_assert(offered.length() == 3, "each system attached")
+  debug_assert(offered[0].1 && !offered[0].2, "macOS: offered, played by afplay: \{offered[0].0}")
+  debug_assert(offered[1].1 && offered[1].2, "Windows: offered, played by the system's player: \{offered[1].0}")
+  debug_assert(!offered[2].1, "Linux: not offered: \{offered[2].0}")
+  tester.dispose()
+}

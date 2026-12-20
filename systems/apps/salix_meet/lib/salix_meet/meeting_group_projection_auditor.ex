@@ -90,21 +90,9 @@ defmodule SalixMeet.MeetingGroupProjectionAuditor do
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
-  defp observe(:ok) do
-    SystemsRuntime.Telemetry.execute(
-      [:salix_meet, :meeting_group_projection, :audit],
-      %{drift_count: 0},
-      %{outcome: :ok}
-    )
-  end
+  defp observe(:ok), do: :ok
 
   defp observe({:error, reason}) do
     Logger.error("meeting group projection audit detected drift: #{inspect(reason)}")
-
-    SystemsRuntime.Telemetry.execute(
-      [:salix_meet, :meeting_group_projection, :audit],
-      %{drift_count: 1},
-      %{outcome: :error, reason: reason}
-    )
   end
 end

@@ -1843,6 +1843,100 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     assert length(fallback_jobs()) == 1
   end
 
+  test "formats inline Markdown links cleanly for plain-text providers (iMessage/LINE) and omits boundary-crossing links whole",
+       c do
+    md =
+      "[PR #871](https://github.com/AFK-surf/zan/pull/871) fixed the crash reported in [#farview](https://afk-ai.slack.com/archives/C123/p456)."
+
+    assert ProactiveUnreadFallback.format_for_provider(md, "telegram") == md
+    assert ProactiveUnreadFallback.format_for_provider(md, "wechat") == md
+
+    for plain <- ~w(imessage line) do
+      formatted = ProactiveUnreadFallback.format_for_provider(md, plain)
+
+      assert formatted ==
+               "PR #871 (https://github.com/AFK-surf/zan/pull/871) fixed the crash reported in #farview (https://afk-ai.slack.com/archives/C123/p456)."
+    end
+
+    # Escaped brackets & symmetric parenthesized URLs emitted by Proactive.link/2 convert cleanly.
+    escaped_md = CommaWeb.Proactive.link("[P2] Billing", "https://example.com/a(b)c")
+    assert escaped_md == "[\\[P2\\] Billing](https://example.com/a%28b%29c)"
+
+    for plain <- ~w(imessage line) do
+      assert ProactiveUnreadFallback.format_and_bound(escaped_md, plain) ==
+               "[P2] Billing (https://example.com/a%28b%29c)"
+    end
+
+    # Bare URL with paired parentheses crossing the 4,000-char limit is omitted whole on both rich and plain channels.
+    bare_paren_prefix = String.duplicate("甲", 3_980)
+    bare_paren_input = "#{bare_paren_prefix} https://e.test/a(b)c"
+    assert String.length(bare_paren_input) == 4_001
+
+    for provider <- ~w(telegram imessage line) do
+      bounded = ProactiveUnreadFallback.format_and_bound(bare_paren_input, provider)
+      assert bounded == bare_paren_prefix <> "…"
+      refute bounded =~ "https://"
+      refute bounded =~ "(b"
+    end
+
+    # Plain-text provider (iMessage/LINE): 3700 CJK chars + space + 400-char URL omits the whole link.
+    long_cjk = String.duplicate("甲", 3_700)
+    long_path_url = "https://e.test/" <> String.duplicate("a", 400)
+
+    plain_bounded =
+      ProactiveUnreadFallback.format_and_bound("#{long_cjk} [原文](#{long_path_url})", "imessage")
+
+    assert plain_bounded == long_cjk <> "…"
+    refute plain_bounded =~ "https://"
+    refute plain_bounded =~ "原文"
+
+    # Rich-text provider (Telegram): 3978 CJK chars + Markdown link omits the whole `[PR #871](...)` link.
+    rich_prefix = String.duplicate("甲", 3_978)
+    rich_md = "#{rich_prefix}[PR #871](https://github.com/AFK-surf/zan/pull/871)"
+    rich_bounded = ProactiveUnreadFallback.format_and_bound(rich_md, "telegram")
+    assert rich_bounded == rich_prefix <> "…"
+    refute rich_bounded =~ "[PR"
+    refute rich_bounded =~ "https://"
+
+    # Exact 4000-char boundary preserves the complete link with no ellipsis.
+    exact_link = "[PR #871](https://github.com/AFK-surf/zan/pull/871)"
+    exact_text = String.duplicate("甲", 4_000 - String.length(exact_link)) <> exact_link
+    assert String.length(exact_text) == 4_000
+    assert ProactiveUnreadFallback.format_and_bound(exact_text, "telegram") == exact_text
+
+    exact_plain_rendered = "PR #871 (https://github.com/AFK-surf/zan/pull/871)"
+
+    exact_plain_input =
+      String.duplicate("甲", 4_000 - String.length(exact_plain_rendered)) <> exact_link
+
+    assert ProactiveUnreadFallback.format_and_bound(exact_plain_input, "imessage") ==
+             String.duplicate("甲", 4_000 - String.length(exact_plain_rendered)) <>
+               exact_plain_rendered
+
+    # End-to-end deliver/2 stub dispatch sends the link-safe bounded text over the wire.
+    {_key, _notify_req, _} = present_and_notify!(c, "format-bound-wire-1")
+    [job] = fallback_jobs()
+    _reminder = append_router_reply!(c, rich_md)
+    parent = SystemsRuntime.Proc.self()
+
+    assert :ok =
+             ProactiveUnreadFallback.deliver(job.args,
+               dispatch: fn _router, provider, _api, args ->
+                 SystemsRuntime.Proc.send(
+                   parent,
+                   {:dispatched_wire, provider, args["params"]["text"]}
+                 )
+
+                 {:ok, %{"ok" => true}}
+               end
+             )
+
+    assert_received {:dispatched_wire, "telegram", dispatched_text}
+    assert dispatched_text == rich_prefix <> "…"
+    refute dispatched_text =~ "[PR"
+    refute dispatched_text =~ "https://"
+  end
+
   defp present_and_notify!(c, thread_id, opts \\ []) do
     group = c.workspace["default_group_id"]
     router = c.workspace["router_agent_id"]

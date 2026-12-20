@@ -681,7 +681,12 @@ pub fn AppModel::recent_tasks(self : AppModel) -> Array[TaskItem] {
 
 // (the route now noted: a task opened goes first in the recent tasks)
 fn AppModel::note_route(self : AppModel) -> Unit {
+  // (the Inbox's thread held while it is the one open: let go as the route leaves it; a thread's link held for Home's
+  // chat, as the route leaves Home)
+  self.rt_hold()
+  self.rt_route_moved()
   let id = match signals::untracked(fn() { self.route.get() }) {
+    Route::InboxOpen(i) if inbox_thread_of(i) is Some(_) => return
     Route::Tasks(_, _, Some(i)) | Route::InboxOpen(i) => i
     _ => return
   }

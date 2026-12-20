@@ -322,7 +322,9 @@ defmodule SalixWeb.StationToolCallsTest do
     })
     |> BridgeForTeams.Repo.insert!()
 
-    swarm = %{agent_id: Ids.new_agent_id(swarm_group)}
+    swarm =
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{agent_id: Ids.new_agent_id(swarm_group)})
+
     assert {:ok, "from the sandbox", false} = SalixAgent.FileBackend.read(swarm, path)
 
     binding

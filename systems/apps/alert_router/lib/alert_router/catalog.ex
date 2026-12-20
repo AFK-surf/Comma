@@ -843,6 +843,48 @@ defmodule AlertRouter.Catalog do
     ["grafana", "comma_grafana:prod_proactive_tr_accept_rate"] => %{
       @proactive_acceptance
       | environments: ~w(production)
+    },
+    ["grafana", "comma_grafana:stg_telemetry_scrape_liveness"] => %{
+      source: "grafana",
+      source_accounts: ["https://afksurf.grafana.net"],
+      environments: ~w(staging),
+      priority: "P2",
+      team: "comma",
+      service: "telemetry",
+      family: "availability",
+      summary: "应用指标抓取失活或无数据",
+      impact: "业务与运行时监控指标可能已失明，依赖惰性失败计数器的告警无法反映真实故障。",
+      firing_latest: "应用指标抓取目标返回 up == 0 或连续无样本返回（DatasourceNoData）。",
+      evidence_values: %{
+        "threshold" => "up == 0 或无数据",
+        "duration" => "15 分钟"
+      },
+      first_checks: [
+        "在 Telemetry Pipeline 面板 201 与 202 检查应用目标与 Collector 抓取状态",
+        "确认应用 Pod 是否可达以及 Managed Prometheus 数据源是否正常返回样本"
+      ],
+      runbook: @grafana_runbook
+    },
+    ["grafana", "comma_grafana:stg_event_archive_lost"] => %{
+      source: "grafana",
+      source_accounts: ["https://afksurf.grafana.net"],
+      environments: ~w(staging),
+      priority: "P2",
+      team: "comma",
+      service: "event_archive",
+      family: "availability",
+      summary: "事件归档持续丢弃事件",
+      impact: "部分分析事件未能写入归档存储，后续回放或审计将缺少这些事件。",
+      firing_latest: "30 分钟窗口内事件归档丢失计数持续非零。",
+      evidence_values: %{
+        "threshold" => "> 0 次归档事件丢弃",
+        "duration" => "15 分钟"
+      },
+      first_checks: [
+        "在 Telemetry Pipeline 面板 231 查看事件归档丢弃速率",
+        "检查应用日志中的 event_archive 写入错误与接收方密钥告警"
+      ],
+      runbook: @grafana_runbook
     }
   }
 

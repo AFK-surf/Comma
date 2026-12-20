@@ -24,7 +24,8 @@ defmodule BridgeForTeamsWeb.CLIController do
     ProjectIMConnects,
     Projects,
     Repo,
-    RunChecks
+    RunChecks,
+    SwarmGovernance
   }
 
   alias BridgeForTeams.Schema.{
@@ -353,7 +354,8 @@ defmodule BridgeForTeamsWeb.CLIController do
 
   def upsert_feishu_app(conn, %{"attrs" => attrs} = params) when is_map(attrs) do
     with {:ok, org} <- require_org(params),
-         :ok <- authorize_org(conn, org, "admin") do
+         :ok <- authorize_org(conn, org, "admin"),
+         :ok <- authorize_feishu_sso_owner(conn, org, attrs) do
       case FeishuAppBindings.upsert_binding(org.id, attrs, request_audit_opts(conn)) do
         {:ok, %FeishuAppBinding{} = binding} ->
           send_ok(conn, %{
@@ -1183,7 +1185,22 @@ defmodule BridgeForTeamsWeb.CLIController do
         {:ok, project}
       end
     else
+      optional_org_wide_triage(conn, org)
+    end
+  end
+
+  # Triage without a named Swarm covers the whole organization. Under strict
+  # Swarm governance an org admin holds no role on a Swarm from the org role
+  # alone, so only an owner keeps the org-wide view; anyone else names one.
+  defp optional_org_wide_triage(conn, %Organization{} = org) do
+    if authorize_org(conn, org, "owner") == :ok do
       {:ok, nil}
+    else
+      if SwarmGovernance.strict?(org) do
+        {:error, 400, "missing_project", "Pass --project <project-id-or-slug>.", %{}}
+      else
+        {:ok, nil}
+      end
     end
   end
 
@@ -1314,6 +1331,67 @@ defmodule BridgeForTeamsWeb.CLIController do
 
   defp authorize_org(conn, %Organization{} = org, min_role) do
     ProjectScope.authorize_org_for_conn(conn, org, min_role)
+  end
+
+  # Organization SSO configuration is owners-only, the dashboard's rule
+  # (DashboardSettings.authorize_feishu_sso_change/6): an org admin may manage
+  # bot bindings, but a change that enables, keeps or disables SSO on a binding
+  # needs the owner.
+  defp authorize_feishu_sso_owner(conn, %Organization{} = org, attrs) do
+    if feishu_sso_touched?(org, attrs) do
+      authorize_org(conn, org, "owner")
+    else
+      :ok
+    end
+  end
+
+  defp feishu_sso_touched?(%Organization{} = org, attrs) do
+    existing = existing_feishu_binding(org, attrs)
+    truthy?(attrs["sso_enabled"]) or match?(%{sso_enabled: true}, existing)
+  end
+
+  defp existing_feishu_binding(%Organization{} = org, attrs) do
+    # FeishuAppBindings.binding_for_upsert/2 names the binding the upsert will
+    # touch from trim(attrs["id"] || attrs["binding_id"]): an id that is
+    # present but empty means the binding the app_id names. The owner check
+    # must resolve the very same binding, or a request with an empty id
+    # slips past it while the upsert still edits the SSO-enabled binding.
+    id =
+      case Map.get(attrs, "id") || Map.get(attrs, "binding_id") do
+        value when is_binary(value) -> String.trim(value)
+        _ -> nil
+      end
+
+    cond do
+      id in [nil, ""] ->
+        case trim_attribute(attrs, "app_id") do
+          nil -> nil
+          app_id -> FeishuAppBindings.get_binding_for_app(org.id, app_id)
+        end
+
+      true ->
+        # A malformed id is no binding, not a 500: Ecto would raise on it.
+        with {:ok, uuid} <- Ecto.UUID.cast(id),
+             {:ok, binding} <- FeishuAppBindings.get_binding(org.id, uuid) do
+          binding
+        else
+          _ -> nil
+        end
+    end
+  end
+
+  # A JSON number or array in an id field is absent, not a String.trim crash.
+  defp trim_attribute(attrs, key) do
+    case Map.get(attrs, key) do
+      value when is_binary(value) ->
+        case String.trim(value) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+
+      _ ->
+        nil
+    end
   end
 
   defp authorize_project(conn, %Project{} = project, action) do

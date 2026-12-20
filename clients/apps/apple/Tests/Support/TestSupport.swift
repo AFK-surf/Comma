@@ -52,11 +52,14 @@ struct StoreHarness {
     let core = FakeCore()
     let store: CommaStore
 
-    init() throws {
+    /// `routerThreads` turns the Router chat threads Debug flag on, as Settings › Advanced › Debug does.
+    init(routerThreads: Bool = false) throws {
         let custody = try SessionCustody(record: MemoryRecord(), apiOrigin: testOrigin)
+        let preferences = UserDefaults(suiteName: UUID().uuidString)!
+        if routerThreads { preferences.set(true, forKey: DebugFeatureFlags.routerThreadsKey) }
         store = CommaStore(configuration: AppConfiguration(baseURL: URL(string: testOrigin)!, credentialService: "CommaTests"),
                            core: core, custody: custody, apple: AppleSignInSheet(),
-                           workspacePreferences: UserDefaults(suiteName: UUID().uuidString)!)
+                           workspacePreferences: preferences)
         let drafts = Drafts()
         let activeWorkspace = ActiveWorkspace()
         core.on("chat.resolveWorkspaceChat") { _ in

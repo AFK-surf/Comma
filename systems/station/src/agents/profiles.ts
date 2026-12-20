@@ -126,6 +126,27 @@ export function profileEnv(p: Profile, runtime: Runtime): Record<string, string>
 export const expandRoute = (env: Record<string, string>, route: string): Record<string, string> =>
   Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replaceAll("{route}", route)]));
 
+/// An environment variable that steers how a process loads or runs code, or
+/// where it takes its credentials and configuration from: loader inserts
+/// (DYLD_*, LD_*), interpreter configuration (NODE_*, PYTHON*, RUBYOPT,
+/// PERL5OPT, BASH_ENV, ENV, SHELLOPTS, IFS, PROMPT_COMMAND), Git's command
+/// hooks (GIT_SSH_COMMAND, GIT_EXEC_PATH), a home or config directory (HOME,
+/// ZDOTDIR, CLAUDE_CONFIG_DIR, CODEX_HOME), an executable search path (PATH),
+/// or an outbound proxy or a CA the caller picks (HTTP(S)_PROXY, ALL_PROXY,
+/// NO_PROXY, SSL_CERT_FILE). A profile's env is a workspace manager's
+/// provider configuration, and it is shared verbatim to other stations:
+/// none of these is the manager's to set.
+export const dangerousEnvName = (name: string): boolean =>
+  /^(DYLD_|LD_|NODE_OPTIONS$|NODE_PATH$|NODE_EXTRA_CA_CERTS$|BASH_ENV$|ENV$|ENVIRONMENT$|SHELLOPTS$|IFS$|PROMPT_COMMAND$|PATH$|PYTHONSTARTUP$|PYTHONPATH$|RUBYOPT$|PERL5OPT$|GIT_SSH_COMMAND$|GIT_EXEC_PATH$|ZDOTDIR$|HOME$|CLAUDE_CONFIG_DIR$|CODEX_HOME$|SSL_CERT_FILE$)/.test(name) ||
+  /^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)$/.test(name.toUpperCase());
+
+/// The env names that say where a stored provider key is spent: on a profile
+/// that keeps its key in the store, they are the access's to carry, never
+/// the env's (the env's copy would send the masked key wherever a caller
+/// names).
+export const endpointEnvName = (name: string): boolean =>
+  name === "ANTHROPIC_BASE_URL" || name === "OPENAI_BASE_URL" || name === "OPENAI_API_BASE";
+
 /// Both names of a variable the station sets for what it starts (former.rs `both`): the new one, and the old one for
 /// scripts written against it.
 export const bothNames = (name: string): [string, string] => [`COMMA_STATION_${name}`, `EMBER_${name}`];

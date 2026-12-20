@@ -123,7 +123,7 @@ fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, Stri
     Some(s) if s != "" => comma_protocol::ascii_lower(s.trim().to_string())
     _ => return None
   }
-  if !raw.starts_with("https://") {
+  if raw.contains("@") || !raw.starts_with("https://") {
     return None
   }
   let rest = raw.slice(8, raw.length()).to_string()
@@ -136,7 +136,7 @@ fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, Stri
     }
   }
   let authority = rest.slice(0, auth_end).to_string()
-  if authority == "" || authority.contains("@") {
+  if authority == "" {
     return None
   }
   let colon = authority.index_of(":")
@@ -161,8 +161,25 @@ fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, Stri
   Some((host, path))
 }
 
+///|
+/// The browser document hosts allowed on any path.
+pub fn pure_doc_hosts() -> Array[String] {
+  ["notion.so", "docs.google.com", "drive.google.com"]
+}
+
+///|
+/// The suite hosts (Feishu, Lark) allowed only on a document path (`suite_doc_path_prefixes`).
+pub fn suite_hosts() -> Array[String] {
+  ["feishu.cn", "larksuite.com"]
+}
+
+///|
+pub fn suite_doc_path_prefixes() -> Array[String] {
+  ["/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/minutes/", "/mindnotes/"]
+}
+
 fn is_pure_doc_host(host : String) -> Bool {
-  for allowed in ["notion.so", "docs.google.com", "drive.google.com"] {
+  for allowed in pure_doc_hosts() {
     if host == allowed || host.ends_with("." + allowed) {
       return true
     }
@@ -171,7 +188,7 @@ fn is_pure_doc_host(host : String) -> Bool {
 }
 
 fn is_suite_doc_host(host : String) -> Bool {
-  for allowed in ["feishu.cn", "larksuite.com"] {
+  for allowed in suite_hosts() {
     if host == allowed || host.ends_with("." + allowed) {
       return true
     }
@@ -187,7 +204,7 @@ fn is_allowed_suite_doc_url(anchor_url : Option[String]) -> Bool {
   if !is_suite_doc_host(host) {
     return false
   }
-  for prefix in ["/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/minutes/", "/mindnotes/"] {
+  for prefix in suite_doc_path_prefixes() {
     if path.starts_with(prefix) {
       return true
     }
@@ -257,11 +274,16 @@ pub fn is_allowed_composer_bundle_id(bundle_id : String) -> Bool {
 }
 
 ///|
+/// The writing apps allowed in full screen besides the composers.
+pub fn fullscreen_writing_bundle_ids() -> Array[String] {
+  ["notion.id", "md.obsidian"]
+}
+
+///|
 pub fn allows_fullscreen_bundle_id(bundle_id : String) -> Bool {
   is_allowed_composer_bundle_id(bundle_id) ||
     web_area_composer_bundle_ids().contains(bundle_id) ||
-    bundle_id == "notion.id" ||
-    bundle_id == "md.obsidian"
+    fullscreen_writing_bundle_ids().contains(bundle_id)
 }
 
 ///|

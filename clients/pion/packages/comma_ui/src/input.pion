@@ -39,6 +39,7 @@ pub fn input_node(
   submitted? : (String) -> Unit,
   secret~ : Bool = false,
   flat~ : Bool = false,
+  divider~ : Bool = true,
   quiet~ : Bool = false,
 ) -> view::View {
   let in_dialog = match dialog_enters.try_untracked(parent) { Some(d) => d; None => None }
@@ -87,7 +88,7 @@ pub fn input_node(
     let _ = f.ring(view::Live::By(fn() {
       if writing() && !flat { (focus_ring_width(), 0.0, if invalid() { focus_ink_error() } else { focus_ink_brand() }) } else { (0.0, 0.0, 0L) }
     }))
-    if flat {
+    if flat && divider {
       let _ = f.box(fn(rule : view::View) -> Unit {
         let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { colors().border_primary }))
       })

@@ -189,8 +189,9 @@ function isHumanStopComputerUseError(raw: Record<string, unknown>): string | nul
 }
 
 // Executed inside an isolated Node 24 child process (`--permission --disallow-code-generation-from-strings
-// --max-old-space-size=64` with empty env). Neuters outbound network APIs before creating a pristine VM context
-// where all user-facing helpers and JSON parsing live inside the VM realm itself.
+// --max-old-space-size=64` with empty env). Node 24 `--permission` does not restrict network access,
+// so the outer-realm `blockNet` hooks below provide defense-in-depth outside `vm.createContext`
+// (not a kernel network sandbox) before creating a pristine VM context where user code runs.
 const CHILD_BOOTSTRAP = String.raw`
 "use strict";
 const vm = require("node:vm");
@@ -237,6 +238,10 @@ net.Socket.prototype.connect = blockNet;
 net.connect = blockNet;
 net.createConnection = blockNet;
 dgram.createSocket = blockNet;
+if (dgram.Socket && dgram.Socket.prototype) {
+  dgram.Socket.prototype.send = blockNet;
+  dgram.Socket.prototype.bind = blockNet;
+}
 dns.lookup = blockNet;
 dns.resolve = blockNet;
 if (dns.promises) {
@@ -248,6 +253,7 @@ http.get = blockNet;
 https.request = blockNet;
 https.get = blockNet;
 if (typeof globalThis.fetch === "function") globalThis.fetch = blockNet;
+if (typeof globalThis.WebSocket === "function") globalThis.WebSocket = blockNet;
 
 let nextRpcId = 1;
 const pendingRpcs = new Map();

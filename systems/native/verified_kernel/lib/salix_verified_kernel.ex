@@ -1,36 +1,8 @@
-defmodule SalixVerifiedKernel.Native do
-  @moduledoc false
-  @on_load :load_nif
-
-  def load_nif do
-    path = :filename.join(:code.priv_dir(:salix_verified_kernel), ~c"verified_kernel")
-    :erlang.load_nif(path, 0)
-  end
-
-  def invoke_etf(_bytes), do: :erlang.nif_error(:not_loaded)
-
-  @doc """
-  Runs one Session request against the resident state referenced by the first
-  argument (`nil` when there is none). Returns `{resident | nil, response}`.
-  The resident state never crosses the boundary as data.
-  """
-  def session(_resident, _bytes), do: :erlang.nif_error(:not_loaded)
-  def session_release(_resident), do: :erlang.nif_error(:not_loaded)
-
-  # `SalixVerifiedKernel.Terminal`: a resident terminal emulator state.
-  def terminal_new(_cols, _rows), do: :erlang.nif_error(:not_loaded)
-  def terminal_feed(_terminal, _bytes), do: :erlang.nif_error(:not_loaded)
-  def terminal_resize(_terminal, _cols, _rows), do: :erlang.nif_error(:not_loaded)
-  def terminal_snapshot(_terminal), do: :erlang.nif_error(:not_loaded)
-  def terminal_app_cursor(_terminal), do: :erlang.nif_error(:not_loaded)
-  def memory_stats, do: :erlang.nif_error(:not_loaded)
-end
-
 defmodule SalixVerifiedKernel do
   @moduledoc """
-  ETF transport for the verified kernel. The versioned envelope selects a domain
-  and operation. C copies bytes; Lean owns domain transitions. Session states
-  stay resident in the Lean heap and cross the boundary by reference.
+  Pure-Elixir verified kernel entry points. The versioned API dispatches
+  Session, AgentLoop, and codec operations directly in Elixir terms; Session
+  states cross the boundary inside opaque 4-tuple handles.
   """
 
   # Lean may emit these atoms without receiving them in the input envelope.
@@ -533,205 +505,505 @@ defmodule SalixVerifiedKernel do
     :wait_id,
     :waiting,
     :wire,
-    :proactive,
-    :unseen,
-    :open,
-    :handled,
-    :left,
-    :noop,
-    :present,
-    :close,
-    :ordinary,
-    :reserve,
-    :code,
-    :high,
-    :normal,
-    :quiet,
-    :escalate_to_llm,
     # Historical Session ETF snapshots retain this atom, without an execution path.
     :workflow_context
   ]
 
-  # Every identifier-shaped string literal of the Lean runtime. The runtime
-  # writes atoms from these literals, directly (`a "x"`) or through helpers
-  # that take a string (`fail "x"`, `notify "x"`). Responses decode with
-  # `:safe`, which rejects an atom the VM does not know, so a host that loads
-  # only this application must know them all. The set is static and bounded.
-  # An atom the runtime builds from an input key is written only when the
-  # input already carried that atom.
-  @lean_sources Path.wildcard(Path.join(__DIR__, "../runtime/VerifiedKernel/**/*.lean"))
-  for source <- @lean_sources, do: @external_resource(source)
-
-  if @lean_sources == [] do
-    raise "the Lean runtime sources are missing; they name the atoms the kernel writes"
-  end
-
-  @lean_atoms for source <- @lean_sources,
-                  [_, name] <- Regex.scan(~r/"([A-Za-z_][A-Za-z0-9_?!.]*)"/, File.read!(source)),
-                  uniq: true,
-                  do: String.to_atom(name)
+  # Additional atoms referenced by Session reducers, storage deltas, and
+  # historical Lean snapshots. Keeping them in this facade guarantees `:safe`
+  # ETF decoding succeeds even in interactive code-loading VMs before any
+  # `SalixVerifiedKernel.Session.*` module has been loaded.
+  @session_atoms [
+    :__absent__,
+    :__exception__,
+    :_guidance_error,
+    :acc,
+    :acknowledged,
+    :acting_source_message_id,
+    :activate_fast,
+    :activation_error,
+    :activation_facts,
+    :activation_materialization,
+    :activation_next,
+    :activation_plan,
+    :activation_read,
+    :admit,
+    :afresh,
+    :after_compaction,
+    :agent_group_id,
+    :annotate_message,
+    :annotate_messages,
+    :apply_recovery,
+    :archive_refs,
+    :archived_record,
+    :as,
+    :async_result,
+    :at_ms,
+    :attachment_source,
+    :await,
+    :await_fence,
+    :back,
+    :baseline,
+    :below_threshold,
+    :binary,
+    :blocked,
+    :call,
+    :call_envelope,
+    :call_failed,
+    :call_id?,
+    :call_model,
+    :candidate,
+    :cap,
+    :capability_deadline_ms,
+    :capability_error_since_ms,
+    :capability_observation,
+    :capability_request_id,
+    :capability_retry_at_ms,
+    :capability_sync_failed,
+    :capability_unknown,
+    :cas_result,
+    :cas_revision,
+    :case,
+    :catalog,
+    :ceiling,
+    :clear,
+    :clock,
+    :cold_cache,
+    :commit_delta,
+    :compact,
+    :compact_round,
+    :compacted,
+    :compaction,
+    :compaction_facts,
+    :compaction_prepare,
+    :compare,
+    :completion_mode,
+    :completion_tokens,
+    :configured,
+    :consecutive_llm_failures,
+    :consecutive_repeated_tool_results,
+    :consecutive_unsettled_rounds,
+    :cont,
+    :context_cap,
+    :context_key,
+    :context_overflow_failure,
+    :context_overflow_pending?,
+    :context_provider_runtime_message_must_be_no_wake,
+    :context_provider_state_event_removed,
+    :control,
+    :conversation_id,
+    :conversation_input,
+    :cost,
+    :create,
+    :created,
+    :crypto,
+    :current,
+    :declined,
+    :dedupe_added,
+    :delivery_must_come_from_queue,
+    :delta,
+    :deterministic,
+    :direct_poll,
+    :dispose,
+    :disposition,
+    :drain,
+    :durable_fence,
+    :effect_result,
+    :emit,
+    :enabled,
+    :encode,
+    :entries,
+    :environment_id,
+    :erlang,
+    :event_phase,
+    :evictable_tokens,
+    :exclude_onboarding,
+    :executed,
+    :exists,
+    :export,
+    :extend,
+    :external_callback,
+    :failure,
+    :fallback_activate,
+    :fallback_key,
+    :fast,
+    :fast_activation,
+    :fast_end,
+    :fast_fallback,
+    :fence,
+    :fence_clean,
+    :fence_reject,
+    :fence_start,
+    :fence_view,
+    :file_ref,
+    :finish_output,
+    :fresh,
+    :generation,
+    :get,
+    :guard,
+    :guard_disposition_pending,
+    :guard_disposition_pending?,
+    :guard_failure_cleanup_events,
+    :guard_failure_local_settlement,
+    :guard_failure_prepare,
+    :guard_notice,
+    :guard_recovery,
+    :guidance_error,
+    :guidance_tool,
+    :halt,
+    :handoff,
+    :handover_cost_micros,
+    :held,
+    :hit,
+    :identity_result,
+    :improper,
+    :init,
+    :inline_attachments,
+    :inline_results,
+    :input_hits,
+    :input_round_budget_exhausted?,
+    :input_round_cap,
+    :invalid_capability_request_sync,
+    :invalid_compaction_prepare,
+    :invalid_delivery_events,
+    :invalid_event,
+    :invalid_events,
+    :invalid_held,
+    :invalid_instruction,
+    :invalid_internal_session_activity_status,
+    :invalid_internal_session_status,
+    :invalid_loop_outcome,
+    :invalid_loop_step,
+    :invalid_plan_outcome,
+    :invalid_provider_card_obligation,
+    :invalid_provider_reply_obligation_resolution,
+    :invalid_queue_consume,
+    :invalid_queue_kind,
+    :invalid_repair,
+    :invalid_restart_plan,
+    :invalid_restart_request,
+    :invalid_round_request,
+    :invalid_runtime_failure_reply,
+    :invalid_segment,
+    :invalid_tool_result_bytes,
+    :invalid_tool_result_chars,
+    :invalid_tool_result_error_flag,
+    :invalid_tool_result_json,
+    :invalid_tool_result_ref,
+    :invalid_tool_result_sha256,
+    :invalid_tool_result_status,
+    :invalid_tool_result_timestamp,
+    :invalid_tool_result_tool_call_id,
+    :invalid_tool_result_tool_name,
+    :invalid_transcript_seed_entry,
+    :invalid_transcript_seed_role,
+    :invalid_visible_reply_activation_event,
+    :invalid_visible_reply_activation_identity,
+    :invalid_visible_reply_activation_scope,
+    :invalid_visible_reply_lifecycle_event,
+    :invalid_visible_reply_repair_status,
+    :is_pending,
+    :keep_cost_micros,
+    :landed,
+    :last,
+    :line,
+    :llm_failure_ack?,
+    :llm_failures_exhausted?,
+    :llm_retry_metadata,
+    :load,
+    :loaded,
+    :loop,
+    :loop_end,
+    :loop_ended_without_outcome,
+    :lost,
+    :lower,
+    :manual,
+    :maps,
+    :marginal_min_tokens,
+    :mark_result,
+    :materialize_pending_input_events,
+    :maybe_compact,
+    :message,
+    :metadata,
+    :miniskills,
+    :minor_version,
+    :miss,
+    :missing,
+    :mode,
+    :model_failure,
+    :model_lost,
+    :model_messages,
+    :model_response,
+    :neutral,
+    :neutral_provider_request,
+    :new,
+    :next,
+    :no_reply,
+    :no_tool_closed_boundary,
+    :nomatch,
+    :nonce,
+    :normal,
+    :normalize,
+    :not_rebuildable,
+    :not_recoverable,
+    :now_ms,
+    :ok_for,
+    :onboarding_authority_required?,
+    :onboarding_settlement,
+    :open,
+    :operations,
+    :optional_on_send,
+    :output_committed,
+    :output_preparation,
+    :overflow,
+    :override,
+    :padding,
+    :params,
+    :participant_id,
+    :path,
+    :payload,
+    :permanent,
+    :persist,
+    :pg_committed,
+    :pg_input,
+    :pg_prepare,
+    :phase,
+    :plan,
+    :planned,
+    :platform_reminder,
+    :pre_deliveries,
+    :prepare_activation,
+    :prepare_response,
+    :prepared,
+    :prepared_round,
+    :prepend,
+    :process_fast,
+    :profile,
+    :profile_id,
+    :prompt_tokens,
+    :proper,
+    :provider,
+    :provider_reply_obligations,
+    :read,
+    :read_result,
+    :rebase_archive_commit,
+    :rebuild,
+    :reconcile,
+    :reconcile_capability,
+    :record,
+    :recover_overflow,
+    :recovery_failure,
+    :recovery_policy,
+    :redact_session_event_removed,
+    :refresh,
+    :rejected,
+    :remaining,
+    :repair,
+    :repair_commit,
+    :repair_read,
+    :repeated_tool_result_tool,
+    :repeated_tool_results_exhausted?,
+    :reply,
+    :reply_intent,
+    :reprocess,
+    :reset,
+    :resource_bound,
+    :response_stale?,
+    :responses_items,
+    :restart,
+    :restart_encode,
+    :restart_plan,
+    :restart_plan_fuel,
+    :result,
+    :results_stored,
+    :resume_restart,
+    :revision,
+    :round,
+    :round_abandon,
+    :round_config,
+    :round_facts,
+    :round_failed,
+    :round_failure,
+    :round_outcome,
+    :round_prepare,
+    :round_request,
+    :round_run,
+    :rounds_since_fresh_input,
+    :run_round,
+    :runaway_unsettled_rounds_exhausted?,
+    :runtime_message_identity_required,
+    :runtime_message_must_come_from_queue,
+    :runtime_message_type,
+    :safe,
+    :sanitize,
+    :sanitize_calls,
+    :schema_error,
+    :seen,
+    :sequential,
+    :session_archive,
+    :session_archive_cursor,
+    :session_batch,
+    :session_batch_next,
+    :session_batch_observe,
+    :session_command_driver,
+    :session_command_driver_batch,
+    :session_command_driver_confirmed,
+    :session_command_driver_effect,
+    :session_command_driver_fence,
+    :session_command_driver_fencing,
+    :session_command_driver_pg,
+    :session_command_driver_pg_batch,
+    :session_command_driver_query,
+    :session_command_driver_rejected,
+    :session_command_driver_write,
+    :session_command_driver_write_time,
+    :session_commit,
+    :session_committed_revision,
+    :session_delta_batch,
+    :session_delta_observe,
+    :session_fence,
+    :session_fence_batch,
+    :session_fence_cas,
+    :session_fence_prepared,
+    :session_fence_preparing,
+    :session_fence_stamped,
+    :session_fresh_revision,
+    :session_pending,
+    :session_pending_revision,
+    :session_read,
+    :session_read_loading,
+    :session_read_pending,
+    :session_revision,
+    :session_revision_plan,
+    :session_revision_plan_batch,
+    :session_step_fuel,
+    :settle,
+    :settle_tool_batch,
+    :settlement_indeterminate,
+    :sha256,
+    :silent,
+    :speculate,
+    :speculative,
+    :stage_conversation,
+    :staged,
+    :staged_result,
+    :stamp,
+    :stamped,
+    :standalone_context_provider_event_removed,
+    :start,
+    :started,
+    :storage_commit_pending,
+    :summary_message_must_be_no_wake,
+    :switch,
+    :syntax,
+    :tag,
+    :terminal_guidance,
+    :threshold,
+    :to,
+    :tokens,
+    :tool_batch_checkpoint,
+    :tool_continuation,
+    :tool_ids,
+    :tool_result_ref_conflict,
+    :tool_result_stored,
+    :tool_use_id,
+    :tools_done,
+    :touch_ms,
+    :transcript_seed_content_required,
+    :transcript_seed_entries_required,
+    :transcript_seed_invalid_tool_calls,
+    :transcript_seed_stable_identity_required,
+    :transcript_seed_tool_call_id_required,
+    :transcript_seed_tool_calls_only_supported_on_assistant,
+    :ttl_ms,
+    :unexpected_event,
+    :unstarted,
+    :unsupported_loop_effect,
+    :used,
+    :user_message_identity_required,
+    :user_message_role_invalid,
+    :user_reportable,
+    :validate_write,
+    :view,
+    :wait_for_extension_ceiling_seconds,
+    :wait_timeout,
+    :wait_timeout_event,
+    :wake,
+    :window,
+    :working,
+    :write_hits,
+    :write_result
+  ]
 
   # An exported literal keeps these atoms in the loaded BEAM module even when
   # compiler optimization removes unused expressions.
   @doc false
-  def protocol_atoms, do: @protocol_atoms
+  def protocol_atoms, do: @protocol_atoms ++ @session_atoms
 
   @doc false
-  def lean_atoms, do: @lean_atoms
+  def ensure_atoms_loaded do
+    unless :persistent_term.get({__MODULE__, :atoms_loaded}, false) do
+      case Application.spec(:salix_verified_kernel, :modules) do
+        modules when is_list(modules) and modules != [] ->
+          :code.ensure_modules_loaded(modules)
+          :persistent_term.put({__MODULE__, :atoms_loaded}, true)
 
-  @doc """
-  Live native objects and C heap bytes of this node.
-
-  `:erlang.memory/0` counts a resident state or terminal at its handle size,
-  not the Lean heap behind it. `residents` and `terminals` count the live
-  states; a handle released with `Session.release/1` leaves `residents` at
-  once, and a dropped handle when the VM runs its destructor, which can be
-  after the collection that dropped it. `lineages` counts the lineages that
-  hold at least one resident state. `released_lineages` counts lineages
-  whose states were all released but whose handles the VM has not
-  collected yet; they hold no Lean objects. `lineage_residents_p50`,
-  `lineage_residents_p99` and `lineage_residents_max` give the residents
-  per lineage counted in `lineages`; a lineage needs only its current
-  revision, so more mean older revisions are still held.
-  `lean_resident_bytes` is the Lean heap: the pages of the embedded
-  mimalloc's arenas that are in physical memory, which hold the resident
-  states behind the handles plus freed pages mimalloc has not returned to
-  the OS yet. Memory mimalloc maps from the OS outside its arenas, such as
-  one request larger than the arena reservation, is not counted.
-  `lean_reserved_bytes` is the address space those arenas reserve. The
-  `malloc_*` keys are the process-wide glibc heap of other native code,
-  present only on glibc builds; the Lean heap is not in them.
-  """
-  @spec memory_stats() :: %{atom() => non_neg_integer()}
-  def memory_stats, do: SalixVerifiedKernel.Native.memory_stats()
-
-  def invoke(domain, operation, payload) when is_atom(domain) and is_atom(operation) do
-    bytes = :erlang.term_to_binary({1, domain, 1, operation, payload}, minor_version: 2)
-    response = SalixVerifiedKernel.Native.invoke_etf(bytes)
-    decode_response(response)
-  end
-
-  @doc false
-  def invoke_session(resident, operation, payload) when is_atom(operation) do
-    bytes = :erlang.term_to_binary({1, :session, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
+        _ ->
+          :ok
+      end
     end
+
+    :ok
   end
+
+  def invoke(:agent_loop, operation, payload) when is_atom(operation),
+    do: SalixVerifiedKernel.AgentLoop.invoke(operation, payload)
+
+  def invoke(:codec, :roundtrip, payload), do: {:ok, payload}
+
+  def invoke(domain, operation, _payload) when is_atom(domain) and is_atom(operation),
+    do: {:error, :wire, "unsupported_request"}
 
   @doc false
-  def invoke_provider_stream(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :provider, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-    {next, decode_response(response)}
-  end
+  def invoke_session(resident, operation, payload) when is_atom(operation),
+    do: call_session(resident, :session, operation, payload)
 
   @doc false
-  def invoke_session_archive(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :session_archive, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_archive(resident, operation, payload),
+    do: call_session(resident, :session_archive, operation, payload)
 
   @doc false
-  def invoke_session_commit(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :session_commit, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_commit(resident, operation, payload),
+    do: call_session(resident, :session_commit, operation, payload)
 
   @doc false
-  def invoke_session_batch(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :session_batch, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_batch(resident, operation, payload),
+    do: call_session(resident, :session_batch, operation, payload)
 
   @doc false
-  def invoke_session_pending(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :session_pending, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_pending(resident, operation, payload),
+    do: call_session(resident, :session_pending, operation, payload)
 
   @doc false
-  def invoke_session_fence(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :session_fence, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_fence(resident, operation, payload),
+    do: call_session(resident, :session_fence, operation, payload)
 
   @doc false
-  def invoke_session_revision(resident, operation, payload) do
-    bytes =
-      :erlang.term_to_binary({1, :session_revision, 1, operation, payload}, minor_version: 2)
-
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_revision(resident, operation, payload),
+    do: call_session(resident, :session_revision, operation, payload)
 
   @doc false
-  def invoke_session_read(resident, operation, payload) do
-    bytes = :erlang.term_to_binary({1, :session_read, 1, operation, payload}, minor_version: 2)
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
+  def invoke_session_read(resident, operation, payload),
+    do: call_session(resident, :session_read, operation, payload)
 
   @doc false
-  def invoke_session_command_driver(resident, operation, payload) do
-    bytes =
-      :erlang.term_to_binary({1, :session_command_driver, 1, operation, payload},
-        minor_version: 2
-      )
+  def invoke_session_command_driver(resident, operation, payload),
+    do: call_session(resident, :session_command_driver, operation, payload)
 
-    {next, response} = SalixVerifiedKernel.Native.session(resident, bytes)
-
-    case decode_response(response) do
-      {:ok, result} -> {:ok, next, result}
-      error -> error
-    end
-  end
-
-  defp decode_response(response) do
-    {term, used} = :erlang.binary_to_term(response, [:safe, :used])
-
-    if used != byte_size(response), do: raise(ArgumentError, "kernel returned trailing bytes")
-
-    case term do
-      {1, :ok, result} -> {:ok, result}
-      {1, :error, owner, code} -> {:error, owner, code}
-      _ -> raise "invalid kernel response"
+  defp call_session(resident, domain, operation, payload) do
+    case SalixVerifiedKernel.Session.Dispatch.call(resident, domain, operation, payload) do
+      {next, {:ok, result}} -> {:ok, next, result}
+      {_next, {:error, owner, code}} -> {:error, owner, code}
     end
   end
 end
@@ -751,14 +1023,14 @@ defmodule SalixVerifiedKernel.Session do
   state as data; that form opens and exports around a single transition.
   """
 
-  @typedoc "A reference to a Session state resident in the kernel."
-  @type handle :: {:verified_kernel, 1, :session_state, reference()}
+  @typedoc "A handle wrapping an immutable pure-Elixir Session state."
+  @type handle :: {:verified_kernel, 1, :session_state, term()}
 
-  @typedoc "A reference to a revision cursor resident in the kernel."
-  @type revision :: {:verified_kernel, 1, :session_revision, reference()}
+  @typedoc "A handle wrapping an immutable pure-Elixir revision cursor."
+  @type revision :: {:verified_kernel, 1, :session_revision, term()}
 
-  @typedoc "A pending observation over a resident state."
-  @type token :: {:verified_kernel, 1, :session, reference(), term(), :resident | :state}
+  @typedoc "A pending observation over a Session state."
+  @type token :: {:verified_kernel, 1, :session, term(), term(), :resident | :state}
 
   @type outcome(next) ::
           {:done, next}
@@ -777,16 +1049,13 @@ defmodule SalixVerifiedKernel.Session do
   end
 
   @doc """
-  Drops the state behind a handle now instead of when the VM collects the
-  handle. A process that reads a state and then idles would otherwise keep
-  the state resident until its next collection. After the release every
-  call with the handle raises `ArgumentError`, so release only a handle this
-  process created and did not share. A second release is a no-op.
+  No-op kept for handle lifecycle compatibility now that Session states are
+  immutable Erlang terms managed directly by BEAM GC.
   """
   @spec release(handle() | revision()) :: :ok
-  def release({:verified_kernel, 1, kind, resident})
+  def release({:verified_kernel, 1, kind, _resident})
       when kind in [:session_state, :session_revision],
-      do: SalixVerifiedKernel.Native.session_release(resident)
+      do: :ok
 
   @doc "Returns the resident Session state as data. For tests and one-off tools."
   @spec export(handle()) :: map()
@@ -845,18 +1114,68 @@ defmodule SalixVerifiedKernel.Session do
 
   @doc "Runs a query over the resident state and returns its value."
   @spec query(handle(), atom(), term()) :: term()
-  def query({:verified_kernel, 1, :session_state, resident}, name, args \\ nil)
+  def query(handle, name, args \\ nil)
+
+  def query({:verified_kernel, 1, :session_state, _resident} = handle, :loop_step, args),
+    do: SalixVerifiedKernel.Session.Loop.step(handle, args)
+
+  def query({:verified_kernel, 1, :session_state, _resident} = handle, :session_step, args),
+    do: SalixVerifiedKernel.Session.Drive.step(handle, args, nil)
+
+  def query({:verified_kernel, 1, :session_state, _resident} = handle, :session_repair, args),
+    do: SalixVerifiedKernel.Session.Drive.repair(handle, args, nil)
+
+  def query({:verified_kernel, 1, :session_state, resident}, name, args)
       when is_atom(name) do
     {:value, value} =
       settle(resident |> drive(:query, {name, args, prelude()}) |> outcome(:resident))
 
-    value
+    finish_provider_request(name, value)
   end
 
   @doc "Runs a resident query with a request-local external data reader."
+  def query({:verified_kernel, 1, :session_state, _resident} = handle, :loop_step, args, read)
+      when is_function(read, 1),
+      do: SalixVerifiedKernel.Session.Loop.step(handle, args, read)
+
+  def query({:verified_kernel, 1, :session_state, _resident} = handle, :session_step, args, read)
+      when is_function(read, 1),
+      do: SalixVerifiedKernel.Session.Drive.step(handle, args, read)
+
+  def query(
+        {:verified_kernel, 1, :session_state, _resident} = handle,
+        :session_repair,
+        args,
+        read
+      )
+      when is_function(read, 1),
+      do: SalixVerifiedKernel.Session.Drive.repair(handle, args, read)
+
   def query({:verified_kernel, 1, :session_state, resident}, name, args, read)
       when is_atom(name) and is_function(read, 1) do
-    query_result(drive(resident, :query, {name, args, prelude()}), read)
+    finish_provider_request(
+      name,
+      query_result(drive(resident, :query, {name, args, prelude()}), read)
+    )
+  end
+
+  defp finish_provider_request(
+         :provider_dispatch,
+         {:neutral_provider_request, protocol, cfg, messages, tools, mode}
+       ),
+       do: encode_provider_request(protocol, cfg, messages, tools, mode)
+
+  defp finish_provider_request(
+         :round_request,
+         {:ok, {:neutral_provider_request, protocol, cfg, messages, tools, mode}, facts}
+       ),
+       do: {:ok, encode_provider_request(protocol, cfg, messages, tools, mode), facts}
+
+  defp finish_provider_request(_name, value), do: value
+
+  defp encode_provider_request(protocol, cfg, messages, tools, mode) do
+    mode = if is_binary(mode), do: mode, else: ""
+    SalixVerifiedKernel.Provider.call(:encoded_body, {protocol, cfg, messages, tools, mode})
   end
 
   @doc false
@@ -1428,28 +1747,32 @@ defmodule SalixVerifiedKernel.Session do
     end
   end
 
-  defp raise_kernel({:schema, [message]}),
+  @doc false
+  def raise_kernel({:schema, [message]}),
     do: raise(ArgumentError, "invalid Session data: " <> message)
 
-  defp raise_kernel({:argument, [message]}), do: raise(ArgumentError, message)
-  defp raise_kernel({:badmap, [value]}), do: raise(BadMapError, term: value)
-  defp raise_kernel({:badkey, [key, value]}), do: raise(KeyError, key: key, term: value)
-  defp raise_kernel({:badarith, []}), do: :erlang.error(:badarith)
-  defp raise_kernel({:badarg, _}), do: :erlang.error(:badarg)
-  defp raise_kernel({:function_clause, _}), do: raise(FunctionClauseError)
-  defp raise_kernel({:case_clause, [value]}), do: raise(CaseClauseError, term: value)
+  def raise_kernel({:argument, [message]}), do: raise(ArgumentError, message)
+  def raise_kernel({:badmap, [value]}), do: raise(BadMapError, term: value)
+  def raise_kernel({:badkey, [key, value]}), do: raise(KeyError, key: key, term: value)
+  def raise_kernel({:badarith, []}), do: :erlang.error(:badarith)
+  def raise_kernel({:badarg, _}), do: :erlang.error(:badarg)
+  def raise_kernel({:function_clause, _}), do: raise(FunctionClauseError)
+  def raise_kernel({:case_clause, [value]}), do: raise(CaseClauseError, term: value)
 
-  defp raise_kernel({:enum_map_tail, []}),
+  def raise_kernel({:enum_map_tail, []}),
     do: raise(FunctionClauseError, module: Enum, function: :"-map/2-lists^map/1-1-", arity: 2)
 
-  defp raise_kernel({:enum_reduce_tail, []}),
+  def raise_kernel({:enum_reduce_tail, []}),
     do:
       raise(FunctionClauseError, module: Enum, function: :"-reduce/3-lists^foldl/2-0-", arity: 3)
 
-  defp raise_kernel({:enum_filter_tail, []}),
+  def raise_kernel({:enum_filter_tail, []}),
     do: raise(FunctionClauseError, module: Enum, function: :filter_list, arity: 2)
 
-  defp raise_kernel(reason), do: raise("verified kernel: #{inspect(reason)}")
+  def raise_kernel(reason), do: raise("verified kernel: #{inspect(reason)}")
+
+  @doc false
+  def now_ms, do: now()
 
   # The host clock module; the umbrella configures SystemsClock so time facts
   # follow a test's virtual clock.

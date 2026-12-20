@@ -98,6 +98,14 @@ test "Settings (P-84): Debug › Quick Control Computer is on macOS and Windows,
     let name = msg("settings_debug_quick_control_computer")
     debug_assert(pk_words(t).contains(msg("settings_debug_quick_control_computer_title")), "mac=\{mac}: its section on macOS and Windows")
     debug_assert(!m.pref_on(comma_app_state::quick_cua_pref, false), "off by default")
+    // (Debug's sections above it (Router threads among them) put its switch under the fold: scrolled to it first)
+    match t.query(view::Role::Switch, label=name) {
+      Some(n) => {
+        t.wheel(n.rect.0 + n.rect.2 * 0.5, 450.0, n.rect.1 - 300.0)
+        t.run_for(400.0)
+      }
+      None => ()
+    }
     t.click(view::Role::Switch, label=name)
     t.run_for(300.0)
     debug_assert(m.pref_on(comma_app_state::quick_cua_pref, false), "turned on and kept")

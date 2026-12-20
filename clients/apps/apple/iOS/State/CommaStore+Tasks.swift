@@ -233,9 +233,58 @@ extension CommaStore {
         Self.unread(try await core.object("notifications.routerUnread", ["group": group]))
     }
 
-    /// Marks the Router chat read up to `messageID`, the reply shown: its unread replies after.
-    func readRouter(group: String, messageID: String) async throws -> RouterNotificationSnapshot {
-        Self.unread(try await core.object("notifications.readRouter", ["group": group, "messageId": messageID]))
+    /// Marks the Router chat read up to `messageID`, the reply shown: its unread replies after. With thread replies
+    /// folded, only the main timeline is read (`main`); threads are read as they are opened. `scope` is the chat's
+    /// own unless given.
+    func readRouter(group: String, messageID: String, scope: ChatThreadScope? = nil) async throws -> RouterNotificationSnapshot {
+        Self.unread(try await core.object("notifications.readRouter",
+                                          ["group": group, "messageId": messageID, "scope": (scope ?? router.threadScope).rawValue]))
+    }
+
+    /**
+     * The thread Router chat message `messageID` is a reply in, or nil when it is a root (or cannot be found): the
+     * payload's `hint` when it names one, the message's own thread when the chat shows it, else the thread whose newest
+     * reply it is, from the core's thread list.
+     */
+    func routerThreadRoot(of messageID: String, hint: String?) async -> String? {
+        if let hint, hint != messageID { return hint }
+        guard let pane = router.pane else { return nil }
+        if let message = pane.messages.first(where: { $0.id == messageID }) {
+            return message.threadRootMessageID.flatMap { $0 == messageID ? nil : $0 }
+        }
+        if pane.messages.contains(where: { $0.threadSummary?.lastReplyMessageID == messageID }) {
+            return pane.messages.first { $0.threadSummary?.lastReplyMessageID == messageID }?.id
+        }
+        let (workspace, group, conversation) = (pane.workspace.id, pane.workspace.groupID, pane.conversationID)
+        let core = core
+        // The list answers in one read; a tap never waits on it for more than a moment.
+        return await withTaskGroup(of: String?.self) { tasks in
+            tasks.addTask {
+                let topic: [String: Any] = ["topic": "routerThreads", "workspace": workspace, "group": group,
+                                            "conversation": conversation, "unreadOnly": "", "platform": "", "includeMuted": ""]
+                let found: String?? = await core.first(topic) { value -> String?? in
+                    let list = RouterThreadsList.read(value)
+                    guard list.status != .loading else { return nil }
+                    return .some(list.items.first { $0.lastReplyMessageID == messageID }?.rootMessageID)
+                }
+                return found ?? nil
+            }
+            tasks.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return nil
+            }
+            let first = await tasks.next() ?? nil
+            tasks.cancelAll()
+            return first
+        }
+    }
+
+    /// A thread's Show in Chat from outside the Router chat (the Inbox): the chat opens at the thread's root message.
+    /// A thread of a Workspace no longer shown goes nowhere.
+    func showThreadInChat(_ route: RouterThreadRoute, navigation: AppNavigation) {
+        guard let pane = router.pane, pane.workspace.id == route.workspaceID, pane.conversationID == route.conversationID else { return }
+        navigation.openRouter()
+        router.showInChat(route.rootID)
     }
 
     private static func unread(_ answer: NSDictionary) -> RouterNotificationSnapshot {

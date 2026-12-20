@@ -7,7 +7,16 @@
 // checksum. A hello is that header with every other byte 0xFF; the device answers with its id and stamp. A command
 // carries JSON {"id","method","params"} and a NUL, encrypted with AES-128-CBC (key MD5(token), iv MD5(key ‖ token),
 // PKCS#7), and the checksum MD5(header[0..16] ‖ token ‖ ciphertext). Replies are checked and decrypted the same way.
-var PORT = args.port || 54321;
+var portCheck = function (port) {
+  if (port === undefined) return undefined;
+  if (typeof port !== "number" && typeof port !== "string") fail("bad_args", "port must be an integer from 1 to 65535");
+  var text = String(port).trim();
+  if (!/^[0-9]+$/.test(text)) fail("bad_args", "port must be an integer from 1 to 65535");
+  var n = Number(text);
+  if (n < 1 || n > 65535) fail("bad_args", "port must be an integer from 1 to 65535");
+  return n;
+};
+var PORT = portCheck(args.port) || 54321;
 var host = args.host;
 
 function fail(code, message) { throw new Error(code + ": " + message); }

@@ -3463,7 +3463,7 @@
     "table (rows and columns of facts that no other kind shows: a leaderboard with several numbers, orders, hosts and their readings, more than three subjects compared, a cohort grid): {columns: [text] (2 to 8; a heading per column; \"\" leaves one without), rows: [[cell]] (1 to 24; the first cell names the row)}; rows[] has as many entries as columns; layouts: grid"
   ],
   "levels": {
-    "level": 3,
+    "level": 4,
     "base": 1,
     "kinds": {
       "forecast": 1,
@@ -3491,7 +3491,8 @@
     },
     "features": {
       "chartSeries": 2,
-      "placeMap": 3
+      "placeMap": 3,
+      "viewTree": 4
     }
   }
 }

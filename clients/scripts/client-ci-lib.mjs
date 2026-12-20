@@ -51,6 +51,7 @@ export function isClientCiPath(path) {
     path.startsWith("systems/station/computer-use/") ||
     path.startsWith(".github/actions/cache-i18n-catalogs/") ||
     // How every macOS client job installs its dependencies and caches.
+    path.startsWith(".github/actions/setup-pinned-node/") ||
     path.startsWith(".github/actions/setup-macos-cache/")
   );
 }
@@ -99,9 +100,12 @@ export function computerUseCiChanged(paths) {
   return paths.some(
     (path) =>
       isComputerUseCiPath(path) ||
+      path.startsWith("systems/station/vendor/serve-sim/") ||
+      path.startsWith(".github/actions/host-snapshot/") ||
       path.startsWith(macAppsHostRoot) ||
       sharedClientInputs.has(path) ||
       path === "clients/apps/electron/src/main/open-wait.ts" ||
+      path.startsWith(".github/actions/setup-pinned-node/") ||
       path.startsWith(".github/actions/setup-macos-cache/")
   );
 }

@@ -111,9 +111,177 @@ test "quick cua clicking a failure copies the complete error" {
   let t = qcu_tester(comma_app_state::QuickCuaOverlay::{
     ..comma_app_state::quick_cua_closed,
     phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    skydive: true,
     steps: [comma_app_state::QuickCuaStep::{ text: words, said: "", state: comma_app_state::QuickCuaStepState::CuaFailed, task_id: "", workspace_id: "" }],
   }, copy_text=fn(s) { copied.push(s) })
   t.click(view::Role::Button, label=words)
   debug_assert(copied == [words], "copy the unabridged error once")
+  t.run_for(100.0)
+  debug_assert(t.rect_of(msg("skydive_copied")).is_some(), "show copy feedback")
+  t.run_for(1200.0)
+  debug_assert(t.rect_of(words).is_some() && t.rect_of(msg("skydive_copied")) is None, "restore the error")
+  t.dispose()
+}
+
+test "quick cua measures wrapped content and shrinks back to its capsule" {
+  let base = comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, phase: comma_app_state::QuickCuaPhase::CuaRunning,
+  }
+  let step = comma_app_state::QuickCuaStep::{ text: "Open mail", said: "", state: .CuaPast, task_id: "", workspace_id: "" }
+  let o = signals::signal(base)
+  let measured = signals::ref_new(0.0)
+  let pill = quick_cua_height(0.0, 0.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+    quick_cua_node(root, fn() { o.get() }, comma_app_state::quick_cua_ui_noop(), fit=fn(h) { measured.v = h })
+  }, w=quick_cua_size().0, h=pill, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  debug_assert(measured.v == pill && pill < 100.0, "only capsule: \{measured.v}")
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, steps: [step] })
+  t.run_for(300.0)
+  let bubble = measured.v
+  debug_assert(bubble > pill && bubble < 200.0, "one bubble: \{bubble}")
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, steps: [step], speech: "One\nTwo" })
+  t.run_for(300.0)
+  let speech = measured.v
+  debug_assert(speech > bubble, "speech: \{speech}")
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, steps: [step], speech: "One\nTwo",
+    confirm: Some(comma_app_state::QuickCuaConfirm::{ id: "c", action: "Send draft", remaining_ms: 4000, total_ms: 5000 }),
+  })
+  t.run_for(300.0)
+  debug_assert(measured.v > speech && measured.v <= quick_cua_size().1, "confirm: \{measured.v}")
+  o.set(base)
+  t.run_for(300.0)
+  debug_assert(measured.v == pill, "return to capsule: \{measured.v}")
+  t.dispose()
+}
+
+test "Skydive keeps three controls with annotations and adds Resume only when paused" {
+  let active = comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, skydive: true, mic_on: true,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning, annotations_count: 2,
+  }
+  let o = signals::signal(active)
+  let calls : Array[String] = []
+  let actions = comma_app_state::QuickCuaUi::{ ..comma_app_state::quick_cua_ui_noop(),
+    control: fn(action, value) { calls.push(action + value) } }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+    quick_cua_node(root, fn() { o.get() }, actions)
+  }, w=quick_cua_size().0, h=quick_cua_size().1, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(800.0)
+  debug_assert(t.all(view::Role::Button).length() == 3, "mic, follow-up and stop")
+  debug_assert(t.query(view::Role::Button, label=msg("skydive_type")) is Some(_), "follow-up")
+  t.click(view::Role::Button, label=msg("skydive_mute"))
+  o.set(comma_app_state::QuickCuaOverlay::{ ..active, paused: true })
+  t.run_for(800.0)
+  debug_assert(t.all(view::Role::Button).length() == 4, "paused adds one action")
+  t.click(view::Role::Button, label=msg("skydive_resume"))
+  debug_assert(calls == ["set_mic0", "resume"], "mic and resume commands")
+  t.dispose()
+}
+
+test "Skydive closes the follow-up and removes hit regions when idle" {
+  let base = comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, skydive: true, phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    words: "quick_control_computer_listening_computer",
+  }
+  let o = signals::signal(base)
+  let hits = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+    quick_cua_node(root, fn() { o.get() }, comma_app_state::quick_cua_ui_noop(),
+      composer_open=true, hit_rects=fn(rects) { hits.v = rects.length() })
+  }, w=quick_cua_size().0, h=quick_cua_size().1, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(800.0)
+  check_cua_hits(hits.v, 2)
+  t.type_text("unsent draft")
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, phase: .CuaIdle })
+  t.run_for(400.0)
+  o.set(base)
+  t.run_for(800.0)
+  check_cua_hits(hits.v, 1)
+  t.click(view::Role::Button, label=msg("skydive_type"))
+  t.run_for(100.0)
+  debug_assert(t.rect_of("unsent draft") is None, "draft cleared on close")
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, speech: "Reply",
+    confirm: Some(comma_app_state::QuickCuaConfirm::{ id: "id", action: "Continue?", remaining_ms: 1000, total_ms: 1000 }),
+  })
+  t.run_for(400.0)
+  check_cua_hits(hits.v, 4)
+  o.set(base)
+  t.run_for(400.0)
+  check_cua_hits(hits.v, 2)
+  t.dispose()
+}
+
+fn check_cua_hits(hits : Int, count : Int) -> Unit {
+  debug_assert(hits == count, "expected \{count} interactive surfaces, saw \{hits}")
+}
+
+test "Skydive restores a draft once and preserves new typing" {
+  let base = comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, skydive: true, phase: .CuaRunning, session_gen: 1,
+  }
+  let o = signals::signal(comma_app_state::QuickCuaOverlay::{ ..base, session_gen: -1 })
+  let sent : Array[String] = []
+  let actions = comma_app_state::QuickCuaUi::{ ..comma_app_state::quick_cua_ui_noop(), control: fn(_, text) { sent.push(text) } }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+    quick_cua_node(root, fn() { o.get() }, actions)
+  }, w=quick_cua_size().0, h=quick_cua_size().1, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(400.0)
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, session_gen: -1, draft: "retry", draft_nonce: 1 })
+  t.run_for(400.0)
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, draft: "retry", draft_nonce: 1 })
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("quick_chat_send"))
+  debug_assert(sent.length() == 1 && sent[0] == "retry", "failed text restored")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("skydive_type"))
+  t.run_for(100.0)
+  t.compose("ni")
+  t.run_for(50.0)
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, drafts: ["A", "B"], draft: "B", draft_nonce: 3 })
+  t.run_for(400.0)
+  debug_assert(sent.length() == 1, "do not send or replace marked text")
+  t.type_text("你")
+  t.run_for(100.0)
+  t.click(view::Role::Button, label=msg("quick_chat_send"))
+  debug_assert(sent.length() == 2 && sent[1] == "你", "new input preserved")
+  t.run_for(200.0)
+  debug_assert(sent.length() == 2, "never resend")
+  for expected in ["A", "B"] {
+    t.click(view::Role::Button, label=msg("quick_chat_send"))
+    t.run_for(200.0)
+    debug_assert(sent[sent.length()-1] == expected, "recover once in order")
+  }
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, drafts: ["again", "pending"], draft_nonce: 5 })
+  t.run_for(400.0)
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, session_gen: 2 })
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("skydive_type"))
+  t.run_for(100.0)
+  t.type_text("next")
+  t.click(view::Role::Button, label=msg("quick_chat_send"))
+  debug_assert(sent.length() == 5 && sent[4] == "next", "new session")
+  o.set(comma_app_state::QuickCuaOverlay::{ ..base, session_gen: 2, drafts: ["first"], draft_nonce: 1 })
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("quick_chat_send"))
+  debug_assert(sent.length() == 6 && sent[5] == "first", "new generation restarts draft numbering")
+  t.dispose()
+}
+
+test "Skydive failed steps copy the corresponding follow-up" {
+  let step = comma_app_state::QuickCuaStep::{ text: "Failed", said: "", state: .CuaFailed, task_id: "", workspace_id: "" }
+  let copied : Array[String] = []
+  let t = qcu_tester(comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed, phase: .CuaRunning, skydive: true,
+    steps: [step, comma_app_state::QuickCuaStep::{ ..step, text: "Unconfirmed" }],
+    step_copies: ["A", "B"],
+  }, copy_text=fn(s) { copied.push(s) })
+  t.click(view::Role::Button, label="Unconfirmed")
+  t.click(view::Role::Button, label="Failed")
+  debug_assert(copied == ["B", "A"], "copy by step")
   t.dispose()
 }

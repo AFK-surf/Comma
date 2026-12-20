@@ -111,6 +111,14 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     end
   end
 
+  defmodule StopLog do
+    @moduledoc false
+    def log(%{meta: %{event: "worker_task_model_stop"} = meta}, %{config: %{owner: owner}}),
+      do: SystemsRuntime.Proc.send(owner, {:model_stop_log, meta})
+
+    def log(_event, _config), do: :ok
+  end
+
   defmodule TestVisibleReply do
     @moduledoc false
     @behaviour SalixAgent.VisibleReply
@@ -456,6 +464,68 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
     assert [%{"type" => "text", "text" => text}] = params["content"]
     assert text =~ "the model service could not continue this request. Nothing more"
+  end
+
+  # Prod 2026-12-15: three Workers stopped with "LLM provider returned HTTP
+  # 200". Their sessions were deleted with their Tasks and the report holds
+  # only that message, so nothing said which provider answered or what it sent.
+  test "a Worker stopped by a model failure leaves a log line that names the provider and its answer",
+       %{agent: agent} do
+    :ok =
+      :logger.add_handler(:worker_model_stop_test, StopLog, %{
+        config: %{owner: SystemsRuntime.Proc.self()}
+      })
+
+    on_exit(fn -> :logger.remove_handler(:worker_model_stop_test) end)
+
+    {:error, meta} = SalixAgent.LLM.Error.http("openrouter", 200, String.duplicate("x", 400))
+
+    text = report_for(agent, Map.put(meta, "funding", %{"source" => "platform"}))
+
+    assert text =~ "the model service could not continue this request"
+    assert_received {:model_stop_log, log}
+    assert log.session_id == @session_id
+    assert log.conversation_id == @task
+    assert log.group_id == @group_id
+    assert log.provider == "openrouter"
+    assert log.http_status == 200
+    assert log.funding_source == "platform"
+    assert log.report == :sent
+    assert log.body_bytes == 400
+    assert log.body_preview == String.duplicate("x", 300)
+  end
+
+  test "a Worker's model stop log names the provider's error type and keeps no credential",
+       %{agent: agent} do
+    count_interruptions()
+
+    :ok =
+      :logger.add_handler(:worker_model_stop_test, StopLog, %{
+        config: %{owner: SystemsRuntime.Proc.self()}
+      })
+
+    on_exit(fn -> :logger.remove_handler(:worker_model_stop_test) end)
+
+    body =
+      Jason.encode!(%{
+        "type" => "error",
+        "error" => %{
+          "type" => "invalid_request_error",
+          "message" => "Rejected for Authorization: Bearer sk-live-secret-1"
+        }
+      })
+
+    {:error, meta} = SalixAgent.LLM.Error.http("anthropic", 400, body)
+
+    report_for(agent, Map.put(meta, "error_class", "invalid_request"))
+
+    assert_received {:model_stop_log, log}
+    assert log.model_error_class == "invalid_request"
+    refute Map.has_key?(log, :error_class)
+    assert log.provider_error_type == "invalid_request_error"
+    assert log.provider_error_message =~ "Rejected for"
+    refute inspect(log) =~ "sk-live-secret-1"
+    assert_received {:interrupted, %{kind: :worker}}
   end
 
   # Prod 2026-11-18 (HyperShell): the report said only "LLM provider returned

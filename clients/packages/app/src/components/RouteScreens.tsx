@@ -25,6 +25,8 @@ import { useCall, useTopic, type Collaboration } from "@comma/core-client";
 import { useNavigate } from "@tanstack/react-router";
 import { openTaskTarget } from "./tasks/openTaskTarget";
 import { HomeFirstPrinciples } from "./home/HomeFirstPrinciples";
+import { HomeRouterThreadProvider } from "./router-threads/routerThreadHost";
+import { HomeThreadDeepLink } from "./router-threads/HomeThreadDeepLink";
 import { useUpcomingMeetings } from "./meetings/useUpcomingMeetings";
 import {
   buildHomeReviewItems,
@@ -181,7 +183,8 @@ export const HomeRoute = memo(function HomeRoute({
         const lease = attempt.retain(
           resolution.workspaceId,
           resolution.groupId,
-          resolution.conversation.id
+          resolution.conversation.id,
+          { routerChat: true }
         );
         const pendingIds = new Set(
           lease.channel.getSnapshot().pending.map((pending) => pending.clientRequestId)
@@ -428,7 +431,9 @@ function HomeConversation({
   const conversationId = conversationTarget?.conversationId;
   const groupId = conversationTarget?.groupId;
   const workspaceId = conversationTarget?.workspaceId;
-  const conversation = useConversation(workspaceId, groupId, conversationId);
+  const conversation = useConversation(workspaceId, groupId, conversationId, {
+    routerChat: true,
+  });
   useSyncRouterCreatedTasks({
     conversationId,
     messages: conversation.state.messages,
@@ -751,37 +756,40 @@ function HomeConversation({
 
   if (!guest) {
     return (
-      <HomeDeskRouterChatContext.Provider
-        value={
-          <ConversationView
-            actions={actions}
-            composerPresentation={composerPresentation}
-            draftSource={draftSource}
-            groupId={groupId}
-            live
-            onOpenConversationRef={handleOpenConversationRef}
+      <HomeRouterThreadProvider target={conversationTarget}>
+        <HomeThreadDeepLink active={surfaceActive} />
+        <HomeDeskRouterChatContext.Provider
+          value={
+            <ConversationView
+              actions={actions}
+              composerPresentation={composerPresentation}
+              draftSource={draftSource}
+              groupId={groupId}
+              live
+              onOpenConversationRef={handleOpenConversationRef}
+              onOpenInCommaBrowser={handleOpenInCommaBrowser}
+              skills={isBound ? skills : noSkills}
+              state={state}
+              surfaceActive={surfaceActive}
+              variant="home"
+              workspaceId={workspaceId}
+            />
+          }
+        >
+          <HomeFirstPrinciplesHost
+            greetingName={greetingName}
+            onPreviewTask={handlePreviewTask}
+            onConnectApps={onConnectApps}
             onOpenInCommaBrowser={handleOpenInCommaBrowser}
-            skills={isBound ? skills : noSkills}
-            state={state}
+            onSendPrompt={handleSendPrompt}
+            onStagePrompt={handleUseRecommendationPrompt}
+            personalRecommendations={personalRecommendations}
+            stagedPromptTexts={stagedPromptTexts}
             surfaceActive={surfaceActive}
-            variant="home"
             workspaceId={workspaceId}
           />
-        }
-      >
-        <HomeFirstPrinciplesHost
-          greetingName={greetingName}
-          onPreviewTask={handlePreviewTask}
-          onConnectApps={onConnectApps}
-          onOpenInCommaBrowser={handleOpenInCommaBrowser}
-          onSendPrompt={handleSendPrompt}
-          onStagePrompt={handleUseRecommendationPrompt}
-          personalRecommendations={personalRecommendations}
-          stagedPromptTexts={stagedPromptTexts}
-          surfaceActive={surfaceActive}
-          workspaceId={workspaceId}
-        />
-      </HomeDeskRouterChatContext.Provider>
+        </HomeDeskRouterChatContext.Provider>
+      </HomeRouterThreadProvider>
     );
   }
 

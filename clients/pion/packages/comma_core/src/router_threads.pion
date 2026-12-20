@@ -1,6 +1,7 @@
 // Shared Router Chat Thread engine (`routerThreads` & `routerThreadMessages`), 1:1 with
 // `clients/packages/core/src/router-threads.ts` (#8135, #8175, #8187, #8207).
-// Bounds: max 16 cached threads (never evicting live), 64 drafts, 512 watermarks, 2 prefetches,
+// Bounds: max 16 cached threads (never evicting live, sending or read-ahead ones), 64 drafts, 512 watermarks, 2 prefetches and
+// 2 reads ahead under way,
 // ref-counted SSE feed keepalive (`scope=main`), strict `(workspace, group, conversation)` isolation.
 
 import "comma_protocol"
@@ -24,6 +25,9 @@ pub enum RouterThreadsCmd {
   Prefetch(String, String, String, ImmArray[String]); SetDraft(RouterThreadTarget, String); Send(RouterThreadTarget, Option[String], Option[String])
   MarkRead(RouterThreadTarget, Option[Int64], Bool); SetMuted(RouterThreadTarget, Bool); MarkAllRead(String, String, String, Option[Int64])
   SetChatScope(String, Option[comma_protocol::ThreadScope]); ReadRouterNotifications(String, String, Option[comma_protocol::ThreadScope])
+  // The chat's threads with a card waiting, each with its latest reply: read ahead for their questions, two at a time,
+  // each until it is read for that reply. Said anew with the whole set; a hover's Prefetch never cancels one.
+  ReadAhead(String, String, String, ImmArray[(String, String)])
 }
 
 pub struct RouterThreadsView {
@@ -42,11 +46,11 @@ pub struct RouterThreadMessagesView {
 
 enum RtReq {
   List(Int, String, Int, Bool, Bool, Int)
-  Thread(Int, String, Int, Bool, Bool, Int, Bool)
+  Thread(Int, String, Int, Bool, Bool, Int, Bool, Bool)
   CatchUp(Int, String, Int, Int)
   Older(Int, String, Int64)
-  Send(Int, String, String, Option[comma_protocol::ThreadSummary], Option[comma_protocol::ThreadSummary])
-  MarkRead(Int, RouterThreadTarget, Option[Int64], Bool)
+  Send(Int, RouterThreadTarget, String, Option[comma_protocol::ThreadSummary], Option[comma_protocol::ThreadSummary])
+  MarkRead(Int, RouterThreadTarget, Option[Int64], Bool, Int)
   SetMuted(Int, RouterThreadTarget)
   MarkAllRead(Int, String, String, String)
   ReadNotifications(Int, String)
@@ -73,6 +77,20 @@ struct RouterThreadsState {
   unread_count_by_conv : Map[String, Int]; unread_by_root : Map[String, Bool]; mut unread_root_lru : Array[String]
   conv_epoch : Map[String, Int]; feed_refs : Map[String, RtFeedRef]; active_drafts : Map[String, (String, comma_protocol::AssistantDraft)]
   prefetch_reqs : Map[String, Map[String, Int]]; mut generation : Int; mut last_error : Option[String]; mut ver : Int
+  // How many consumers follow each live thread (Home's sidebar, Point to Ask): let go when the last one does.
+  live_counts : Map[String, Int]
+  // Each thread's read and unread writes, one at a time: the count of writes asked, the one under way, the one waiting
+  // (read seq or unread), and the read positions that failed (`take_router_thread_read_failures`).
+  read_gen : Map[String, Int]; read_busy : Map[String, Bool]; read_next : Map[String, (Option[Int64], Bool)]
+  mut read_failed : Array[(RouterThreadTarget, Option[Int64])]
+  // Sends refused, each by its thread and request id (`take_router_thread_send_failures`).
+  mut send_failed : Array[(RouterThreadTarget, String)]
+  // Sends the server took, each by its thread and request id (`take_router_thread_sends_done`).
+  mut send_done : Array[(RouterThreadTarget, String)]
+  // Reads ahead (`ReadAhead`): each chat's threads wanted (its target and the latest reply it is read for), those under
+  // way and the reply each was read for, those read and the reply they were read for, and the tries for each reply.
+  ahead_want : Map[String, Array[(RouterThreadTarget, String)]]; ahead_busy : Map[String, String]; ahead_done : Map[String, String]
+  ahead_tries : Map[String, (String, Int)]
 }
 
 fn new_router_threads() -> RouterThreadsState {
@@ -82,6 +100,8 @@ fn new_router_threads() -> RouterThreadsState {
     unread_count_by_conv: Map::new(), unread_by_root: Map::new(), unread_root_lru: [],
     conv_epoch: Map::new(), feed_refs: Map::new(), active_drafts: Map::new(), prefetch_reqs: Map::new(),
     generation: 0, last_error: None, ver: 0,
+    live_counts: Map::new(), read_gen: Map::new(), read_busy: Map::new(), read_next: Map::new(), read_failed: [], send_failed: [], send_done: [],
+    ahead_want: Map::new(), ahead_busy: Map::new(), ahead_done: Map::new(), ahead_tries: Map::new(),
   }
 }
 
@@ -185,7 +205,10 @@ fn Core::rt_evict_threads(self : Core) -> Unit {
   let mut i = 0
   while i < self.rt.thread_lru.length() && self.rt.threads.length() > RT_MAX_CACHED_THREADS {
     let k = self.rt.thread_lru[i]
-    if self.rt.live_threads.contains(k) { i = i + 1 } else { let _ = self.rt.thread_lru.remove(i); self.rt.threads.remove(k) }
+    // (a live thread, one with a reply still on its way (its send settles into it, sent or refused), or one read ahead for
+    // the card it waits on (the dock's), is kept)
+    let sending = match self.rt.threads.get(k) { Some(e) => e.pending.length() > 0; None => false }
+    if self.rt.live_threads.contains(k) || sending || self.rt.ahead_done.contains(k) || self.rt.ahead_busy.contains(k) { i = i + 1 } else { let _ = self.rt.thread_lru.remove(i); self.rt.threads.remove(k) }
   }
 }
 
@@ -224,12 +247,12 @@ fn Core::rt_load_list(self : Core, f : RouterThreadFilter, append : Bool, backgr
   let _ = self.rt_request("GET", path, None, RtReq::List(self.rt.generation, rt_list_key(f), entry.load_seq, append, background, self.rt.conv_epoch.get(entry.conv_key).unwrap_or(0)))
 }
 
-fn Core::rt_load_thread(self : Core, t : RouterThreadTarget, replace : Bool, background : Bool, is_prefetch : Bool) -> Option[Int] {
+fn Core::rt_load_thread(self : Core, t : RouterThreadTarget, replace : Bool, background : Bool, is_prefetch : Bool, ahead~ : Bool = false) -> Option[Int] {
   let entry = self.rt_ensure_thread(t)
   if self.rt_is_agent_task(t.conversation) { entry.status = "not-found"; self.bump_rt(); return None }
   entry.load_seq = entry.load_seq + 1
   let path = comma_protocol::thread_messages_path(t.group, t.conversation, t.root_message_id, limit=Some(RT_DEFAULT_THREAD_MESSAGES_LIMIT))
-  self.rt_request("GET", path, None, RtReq::Thread(self.rt.generation, rt_thread_key(t), entry.load_seq, replace, background, self.rt.conv_epoch.get(entry.conv_key).unwrap_or(0), is_prefetch))
+  self.rt_request("GET", path, None, RtReq::Thread(self.rt.generation, rt_thread_key(t), entry.load_seq, replace, background, self.rt.conv_epoch.get(entry.conv_key).unwrap_or(0), is_prefetch, ahead))
 }
 
 fn Core::rt_catch_up_thread(self : Core, t : RouterThreadTarget) -> Unit {
@@ -261,7 +284,7 @@ fn Core::rt_cancel_prefetches(self : Core, c_key : String, keep : Map[String, Bo
     active.remove(root_id)
     let t_key = c_key + "\u{1f}" + root_id
     match self.rt.threads.get(t_key) {
-      Some(s) if s.status == "loading" && s.root is None && s.messages.length() == 0 && s.pending.length() == 0 && !self.rt.live_threads.contains(t_key) => { self.rt.threads.remove(t_key); lru_remove(self.rt.thread_lru, t_key) }
+      Some(s) if s.status == "loading" && s.root is None && s.messages.length() == 0 && s.pending.length() == 0 && !self.rt.live_threads.contains(t_key) && !self.rt.ahead_busy.contains(t_key) && self.rt_ahead_wanted(t_key) is None => { self.rt.threads.remove(t_key); lru_remove(self.rt.thread_lru, t_key) }
       _ => ()
     }
   }
@@ -274,6 +297,69 @@ fn Core::rt_finish_prefetch(self : Core, e : RtDetailEntry, pref : Bool) -> Unit
     Some(m) => { m.remove(e.target.root_message_id); if m.length() == 0 { self.rt.prefetch_reqs.remove(e.conv_key) } }
     None => ()
   }
+}
+
+// (reads ahead started while fewer than two are under way: each wanted thread not read for its latest reply yet, nor
+// tried for it twice; one the cache holds read and followed now is read already)
+fn Core::rt_ahead_pump(self : Core) -> Unit {
+  for c_key in self.rt.ahead_want.keys() {
+    let want = match self.rt.ahead_want.get(c_key) { Some(w) => w; None => continue }
+    let ep = self.rt.conv_epoch.get(c_key).unwrap_or(0)
+    for w in want {
+      if self.rt.ahead_busy.length() >= RT_MAX_PREFETCH { return }
+      let (t, reply) = w
+      let t_key = rt_thread_key(t)
+      if self.rt.ahead_busy.contains(t_key) || self.rt.ahead_done.get(t_key) == Some(reply) { continue }
+      match self.rt.ahead_tries.get(t_key) { Some((r, n)) if r == reply && n >= 2 => continue; _ => () }
+      match self.rt.threads.get(t_key) {
+        Some(c) if c.status == "ready" && c.synced_epoch == ep && c.synced_while_live => { self.rt.ahead_done.set(t_key, reply); continue }
+        _ => ()
+      }
+      let tries = match self.rt.ahead_tries.get(t_key) { Some((r, n)) if r == reply => n + 1; _ => 1 }
+      self.rt.ahead_tries.set(t_key, (reply, tries))
+      // (taken out of the hover's prefetches: a hover elsewhere never cancels it)
+      match self.rt.prefetch_reqs.get(c_key) { Some(m) => { let _ = m.remove(t.root_message_id); if m.length() == 0 { self.rt.prefetch_reqs.remove(c_key) } }; None => () }
+      self.rt.ahead_busy.set(t_key, reply)
+      if self.rt_load_thread(t, false, true, false, ahead=true) is None { self.rt.ahead_busy.remove(t_key) }
+    }
+  }
+}
+
+// (a read ahead answered: read, it is done for the reply it was read for; refused or unreadable, tried again (twice at
+// most for a reply); the next started)
+fn Core::rt_ahead_settled(self : Core, t_key : String, ok : Bool) -> Unit {
+  match self.rt.ahead_busy.get(t_key) {
+    Some(reply) => {
+      self.rt.ahead_busy.remove(t_key)
+      // (done for its reply only while that reply is still the one wanted)
+      if ok && self.rt_ahead_wanted(t_key) == Some(reply) { self.rt.ahead_done.set(t_key, reply) }
+    }
+    None => ()
+  }
+  self.rt_ahead_pump()
+}
+
+// (the latest reply a thread is wanted read ahead for, None not wanted)
+fn Core::rt_ahead_wanted(self : Core, t_key : String) -> Option[String] {
+  for c_key in self.rt.ahead_want.keys() {
+    match self.rt.ahead_want.get(c_key) {
+      Some(want) => { for w in want { if rt_thread_key(w.0) == t_key { return Some(w.1) } } }
+      None => ()
+    }
+  }
+  None
+}
+
+///|
+/// The threads of a chat read ahead for the latest reply each was wanted for (`ReadAhead`): their roots.
+pub fn Core::router_threads_read_ahead(self : Core, ws : String, g : String, conv : String) -> Array[String] {
+  let c_key = rt_conv_key(ws, g, conv)
+  let out : Array[String] = []
+  match self.rt.ahead_want.get(c_key) {
+    Some(want) => { for w in want { if self.rt.ahead_done.get(rt_thread_key(w.0)) == Some(w.1) { out.push(w.0.root_message_id) } } }
+    None => ()
+  }
+  out
 }
 
 fn Core::rt_is_known_unread(self : Core, c_key : String, root_id : String, detail : Option[RtDetailEntry]) -> Option[Bool] {
@@ -424,6 +510,8 @@ fn Core::rt_reset_for_account_change(self : Core) -> Unit {
   self.rt.lists.clear(); self.rt.threads.clear(); self.rt.thread_lru = []
   self.rt.drafts.clear(); self.rt.draft_lru = []; self.rt.last_read_seq_sent.clear(); self.rt.read_seq_lru = []
   self.rt.unread_count_by_conv.clear(); self.rt.unread_by_root.clear(); self.rt.unread_root_lru = []; self.rt.conv_epoch.clear(); self.rt.active_drafts.clear(); self.rt.last_error = None
+  self.rt.live_counts.clear(); self.rt.read_gen.clear(); self.rt.read_busy.clear(); self.rt.read_next.clear(); self.rt.read_failed = []; self.rt.send_failed = []; self.rt.send_done = []
+  self.rt.ahead_want.clear(); self.rt.ahead_busy.clear(); self.rt.ahead_done.clear(); self.rt.ahead_tries.clear()
   self.bump_rt()
 }
 
@@ -450,6 +538,7 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
     RouterThreadsCmd::LoadMoreList(f) => if self.rt_is_agent_task(f.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat.") } else { self.rt_load_list(f, true, false) }
     RouterThreadsCmd::OpenThread(t) => {
       let key = rt_thread_key(t)
+      self.rt.live_counts.set(key, self.rt.live_counts.get(key).unwrap_or(0) + 1)
       if !self.rt.live_threads.contains(key) {
         self.rt.live_threads.set(key, t)
         self.rt_acquire_feed(t.workspace, t.group, t.conversation)
@@ -463,6 +552,10 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
     }
     RouterThreadsCmd::CloseThread(t) => {
       let key = rt_thread_key(t)
+      // (one consumer let go: the thread stays followed while another holds it)
+      let left = self.rt.live_counts.get(key).unwrap_or(1) - 1
+      if left > 0 { self.rt.live_counts.set(key, left); return }
+      self.rt.live_counts.remove(key)
       if self.rt.live_threads.contains(key) { self.rt.live_threads.remove(key); self.rt_release_feed(t.workspace, t.group, t.conversation) }
       self.rt_evict_threads()
     }
@@ -477,7 +570,8 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
         let t = RouterThreadTarget::{ workspace: ws, group: g, conversation: conv, root_message_id: root_id }; let t_key = rt_thread_key(t)
         match self.rt.threads.get(t_key) { Some(c) if c.status == "ready" && c.synced_epoch == ep && c.synced_while_live => { lru_touch(self.rt.thread_lru, t_key); continue }; _ => () }
         let active = match self.rt.prefetch_reqs.get(c_key) { Some(m) => m; None => { let m : Map[String, Int] = Map::new(); self.rt.prefetch_reqs.set(c_key, m); m } }
-        if active.contains(root_id) { continue }
+        // (one being read ahead is that read's: a hover asks it nothing more)
+        if active.contains(root_id) || self.rt.ahead_busy.contains(t_key) { continue }
         match self.rt_load_thread(t, false, true, true) { Some(id) => active.set(root_id, id); None => () }
       }
     }
@@ -510,7 +604,8 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
       }
       self.bump_rt()
       let body = comma_protocol::send_text_body(text, crid, Some(reply_to), self.info.timezone)
-      if self.rt_request("POST", comma_protocol::send_message_path(t.group, t.conversation), Some(body), RtReq::Send(self.rt.generation, t_key, crid, prev_s, opt_s)) is None {
+      if self.rt_request("POST", comma_protocol::send_message_path(t.group, t.conversation), Some(body), RtReq::Send(self.rt.generation, t, crid, prev_s, opt_s)) is None {
+        self.rt.send_failed.push((t, crid))
         self.rt_drop_failed_send(t_key, crid, prev_s, opt_s)
       }
     }
@@ -520,10 +615,13 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
         Ok(b) => b
         Err(msg) => { self.rt.last_error = Some(msg); return }
       }
+      let _ = body
       let c_key = rt_conv_key(t.workspace, t.group, t.conversation); let t_key = rt_thread_key(t)
       let known_u = self.rt_is_known_unread(c_key, t.root_message_id, self.rt.threads.get(t_key))
       if !unread { match (read_seq, self.rt.last_read_seq_sent.get(t_key)) { (Some(rs), Some(ls)) if rs <= ls && known_u == Some(false) => return; _ => () } }
-      let _ = self.rt_request("POST", comma_protocol::thread_read_path(t.group, t.conversation, t.root_message_id), Some(body), RtReq::MarkRead(self.rt.generation, t, read_seq, unread))
+      // (one write a thread at a time, the newest asked waiting behind it: an older read never lands over a newer unread)
+      if self.rt.read_busy.get(t_key).unwrap_or(false) { self.rt.read_next.set(t_key, (read_seq, unread)); return }
+      self.rt_send_read(t, read_seq, unread)
     }
     RouterThreadsCmd::SetMuted(t, muted) => {
       if self.rt_is_agent_task(t.conversation) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
@@ -533,12 +631,112 @@ fn Core::on_router_threads_cmd(self : Core, cmd : RouterThreadsCmd) -> Unit {
       if self.rt_is_agent_task(conv) { self.rt.last_error = Some("Threads are only available on Router Chat."); return }
       let _ = self.rt_request("POST", comma_protocol::threads_read_all_path(g, conv), Some(comma_protocol::threads_read_all_body(up_to_seq~)), RtReq::MarkAllRead(self.rt.generation, ws, g, conv))
     }
+    RouterThreadsCmd::ReadAhead(ws, g, conv, wanted) => {
+      if self.rt_is_agent_task(conv) { return }
+      let c_key = rt_conv_key(ws, g, conv)
+      let want : Array[(RouterThreadTarget, String)] = []
+      let named : Map[String, String] = Map::new()
+      for w in wanted.to_array() {
+        let (root, reply) = w
+        if root == "" || named.contains(root) { continue }
+        named.set(root, reply)
+        want.push((RouterThreadTarget::{ workspace: ws, group: g, conversation: conv, root_message_id: root }, reply))
+      }
+      // (roots no longer waiting forgotten: what they read stays in the cache, nothing under way is cancelled)
+      for k in self.rt.ahead_done.keys() { if k.starts_with(c_key + "\u{1f}") && !named.contains(k.slice(c_key.length() + 1, k.length()).to_string()) { self.rt.ahead_done.remove(k) } }
+      for k in self.rt.ahead_tries.keys() { if k.starts_with(c_key + "\u{1f}") && !named.contains(k.slice(c_key.length() + 1, k.length()).to_string()) { self.rt.ahead_tries.remove(k) } }
+      if want.length() == 0 { self.rt.ahead_want.remove(c_key) } else { self.rt.ahead_want.set(c_key, want) }
+      // (what they kept from eviction let go: the cache back within its bound)
+      self.rt_evict_threads()
+      self.rt_ahead_pump()
+    }
     RouterThreadsCmd::SetChatScope(conv, thread_scope) => self.set_chat_scope(conv, thread_scope)
     RouterThreadsCmd::ReadRouterNotifications(group, message_id, thread_scope) => {
       let sc = match thread_scope { Some(s) => Some(s.as_str()); None => None }
       let _ = self.rt_request("POST", comma_protocol::router_read_path(group), Some(comma_protocol::router_read_body(message_id, thread_scope=sc)), RtReq::ReadNotifications(self.rt.generation, group))
     }
   }
+}
+
+fn Core::rt_send_read(self : Core, t : RouterThreadTarget, read_seq : Option[Int64], unread : Bool) -> Unit {
+  let body = match comma_protocol::thread_read_body(read_seq~, unread~) { Ok(b) => b; Err(msg) => { self.rt.last_error = Some(msg); self.rt_read_failed(t, read_seq, unread); return } }
+  let t_key = rt_thread_key(t)
+  let g = self.rt.read_gen.get(t_key).unwrap_or(0) + 1
+  self.rt.read_gen.set(t_key, g)
+  self.rt.read_busy.set(t_key, true)
+  if self.rt_request("POST", comma_protocol::thread_read_path(t.group, t.conversation, t.root_message_id), Some(body), RtReq::MarkRead(self.rt.generation, t, read_seq, unread, g)) is None {
+    self.rt_read_failed(t, read_seq, unread)
+  }
+}
+
+// (a read or unread write that did not land, whatever stopped it (refused, unread answer, never sent): said failed, so
+// the reader's next look writes it again, and the one waiting behind it goes)
+fn Core::rt_read_failed(self : Core, t : RouterThreadTarget, read_seq : Option[Int64], unread : Bool) -> Unit {
+  self.rt.read_failed.push((t, if unread { None } else { read_seq }))
+  self.rt_read_done(t)
+  self.bump_rt()
+}
+
+// (a thread's write done: the one waiting behind it goes)
+fn Core::rt_read_done(self : Core, t : RouterThreadTarget) -> Unit {
+  let t_key = rt_thread_key(t)
+  self.rt.read_busy.remove(t_key)
+  match self.rt.read_next.get(t_key) {
+    Some((rs, u)) => { self.rt.read_next.remove(t_key); self.rt_send_read(t, rs, u) }
+    None => ()
+  }
+}
+
+///|
+/// The read positions whose write failed since this was last asked (each thread and the seq it read up to; None an
+/// unread), so the reader's next look reads it again.
+pub fn Core::take_router_thread_read_failures(self : Core) -> Array[(RouterThreadTarget, Option[Int64])] {
+  let out = self.rt.read_failed
+  self.rt.read_failed = []
+  out
+}
+
+///|
+/// The thread replies refused since this was last asked: each thread and the request id its send went under.
+pub fn Core::take_router_thread_send_failures(self : Core) -> Array[(RouterThreadTarget, String)] {
+  let out = self.rt.send_failed
+  self.rt.send_failed = []
+  out
+}
+
+///|
+/// The thread replies the server took since this was last asked: each thread and the request id its send went under.
+pub fn Core::take_router_thread_sends_done(self : Core) -> Array[(RouterThreadTarget, String)] {
+  let out = self.rt.send_done
+  self.rt.send_done = []
+  out
+}
+
+///|
+/// The Router thread a message of a chat is in, as what the core holds says it: a root of the chat with replies, the
+/// latest reply a root's summary names, a reply a cached thread holds, or its own `thread_root_message_id` there; None
+/// where nothing says (never guessed).
+pub fn Core::router_thread_root_of(self : Core, conv : String, message_id : String) -> Option[String] {
+  if message_id == "" { return None }
+  match self.chats.get(conv) {
+    Some(c) => {
+      match c.thread_summaries.get(message_id) { Some(s) if s.reply_count > 0 => return Some(message_id); _ => () }
+      for k in c.thread_summaries.keys() {
+        match c.thread_summaries.get(k) { Some(s) if s.last_reply_message_id == message_id => return Some(s.root_message_id); _ => () }
+      }
+    }
+    None => ()
+  }
+  for k in self.rt.thread_lru {
+    match self.rt.threads.get(k) {
+      Some(e) if e.target.conversation == conv => {
+        match e.root { Some(r) if r.message_id == message_id => return Some(e.target.root_message_id); _ => () }
+        for m in e.messages { if m.message_id == message_id { return Some(e.target.root_message_id) } }
+      }
+      _ => ()
+    }
+  }
+  None
 }
 
 fn Core::rt_drop_failed_send(self : Core, t_key : String, crid : String, prev_s : Option[comma_protocol::ThreadSummary], opt_s : Option[comma_protocol::ThreadSummary]) -> Unit {
@@ -587,15 +785,24 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
       self.rt.unread_count_by_conv.set(e.conv_key, page.unread_thread_count); e.threads_read_all_seq = page.threads_read_all_seq; e.threads_indexed = page.threads_indexed
       e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.filter.conversation); e.status = "ready"; e.error = None; self.bump_rt()
     }
-    RtReq::Thread(g, t_key, seq, replace, bg, ep, pref) => {
+    RtReq::Thread(g, t_key, seq, replace, bg, ep, pref, ahead) => {
       if g != self.rt.generation { return }
-      let e = match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => e; _ => return }
+      // (a read ahead is done only once the thread holds what it read: a page another read overtook counts as read only
+      // where the thread is read already)
+      let e = match self.rt.threads.get(t_key) {
+        Some(e) if e.load_seq == seq => e
+        other => {
+          if ahead { self.rt_ahead_settled(t_key, match other { Some(x) => x.status == "ready" && x.root is Some(_); None => false }) }
+          return
+        }
+      }
       self.rt_finish_prefetch(e, pref)
-      let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.status = if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.to_string()); self.bump_rt(); return } }
+      let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.status = if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.to_string()); self.bump_rt(); if ahead { self.rt_ahead_settled(t_key, false) }; return } }
       e.root = Some(page.root); e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, replace)
       match page.thread_summary { Some(s) => { e.summary = Some(s); set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, s.unread, RT_MAX_WATERMARK_ENTRIES) }; None => () }
       e.has_older = page.has_older; e.oldest_seq = match page.covered { Some(r) => Some(r.first); None => if e.messages.length() > 0 { e.messages[0].seq } else { page.root.seq } }
       self.rt_reconcile_pending(e); e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.target.conversation); e.status = "ready"; e.error = None; self.bump_rt()
+      if ahead { self.rt_ahead_settled(t_key, true) }
     }
     RtReq::CatchUp(g, t_key, seq, ep) => {
       if g != self.rt.generation { return }
@@ -616,11 +823,18 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
       match next_old { Some(n) if n < before => e.oldest_seq = Some(n); _ => e.has_older = false }
       e.error = None; self.bump_rt()
     }
-    RtReq::Send(g, t_key, _, _, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) if !self.rt_chat_is_live(e.target.conversation) => self.rt_catch_up_thread(e.target); _ => () } }
-    RtReq::MarkRead(g, t, read_seq, unread) => {
+    RtReq::Send(g, t, crid, _, _) => if g == self.rt.generation { self.rt.send_done.push((t, crid)); self.bump_rt(); match self.rt.threads.get(rt_thread_key(t)) { Some(e) if !self.rt_chat_is_live(e.target.conversation) => self.rt_catch_up_thread(e.target); _ => () } }
+    RtReq::MarkRead(g, t, read_seq, unread, rg) => {
       if g != self.rt.generation { return }
-      let m = match comma_protocol::decode_thread_state_mutation(v, "$") { Ok(m) => m; Err(_) => return }
       let t_key = rt_thread_key(t)
+      let latest = self.rt.read_gen.get(t_key).unwrap_or(0) == rg
+      self.rt_read_done(t)
+      // (a write answered after a newer one for the thread was asked is not what the thread is now)
+      if !latest || self.rt.read_busy.get(t_key).unwrap_or(false) { return }
+      let m = match comma_protocol::decode_thread_state_mutation(v, "$") {
+        Ok(m) => m
+        Err(err) => { self.rt.last_error = Some(err.to_string()); self.rt.read_failed.push((t, if unread { None } else { read_seq })); self.bump_rt(); return }
+      }
       if unread { self.rt.last_read_seq_sent.remove(t_key); lru_remove(self.rt.read_seq_lru, t_key) } else {
         match read_seq { Some(rs) => { let prev = self.rt.last_read_seq_sent.get(t_key).unwrap_or(0L); let mut next = if prev > m.read_seq { prev } else { m.read_seq }; if rs > next { next = rs }; set_bounded_i64(self.rt.last_read_seq_sent, self.rt.read_seq_lru, t_key, next, RT_MAX_WATERMARK_ENTRIES) }; None => () }
       }
@@ -653,13 +867,23 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
 fn Core::on_rt_err(self : Core, req : RtReq, err : comma_protocol::ApiError) -> Unit {
   match req {
     RtReq::List(g, l_key, seq, _, bg, _) => if g == self.rt.generation { match self.rt.lists.get(l_key) { Some(e) if e.load_seq == seq => { e.loading_more = false; e.status = if bg || e.items.length() > 0 { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () } }
-    RtReq::Thread(g, t_key, seq, _, bg, _, pref) => if g == self.rt.generation {
+    RtReq::Thread(g, t_key, seq, _, bg, _, pref, ahead) => if g == self.rt.generation {
+      if ahead { self.rt_ahead_settled(t_key, false) }
       match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { self.rt_finish_prefetch(e, pref); e.status = if err.status == Some(404) { "not-found" } else if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () }
     }
     RtReq::CatchUp(g, t_key, seq, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { if err.status == Some(404) { e.status = "not-found" }; e.error = Some(err.message); self.bump_rt() }; _ => () } }
     RtReq::Older(g, t_key, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) => { e.loading_older = false; e.error = Some(err.message); self.bump_rt() }; None => () } }
-    RtReq::Send(g, t_key, crid, prev_s, opt_s) => if g == self.rt.generation { self.rt.last_error = Some(err.message); self.rt_drop_failed_send(t_key, crid, prev_s, opt_s) }
-    RtReq::MarkRead(_, _, _, _) | RtReq::SetMuted(_, _) | RtReq::MarkAllRead(_, _, _, _) => { self.rt.last_error = Some(err.message); self.bump_rt() }
+    RtReq::Send(g, t, crid, prev_s, opt_s) => if g == self.rt.generation {
+      self.rt.last_error = Some(err.message)
+      // (its thread carried with the request: said refused whatever the cache holds by now)
+      self.rt.send_failed.push((t, crid))
+      self.rt_drop_failed_send(rt_thread_key(t), crid, prev_s, opt_s)
+    }
+    RtReq::MarkRead(g, t, read_seq, unread, _) => {
+      self.rt.last_error = Some(err.message)
+      if g == self.rt.generation { self.rt_read_failed(t, read_seq, unread) } else { self.bump_rt() }
+    }
+    RtReq::SetMuted(_, _) | RtReq::MarkAllRead(_, _, _, _) => { self.rt.last_error = Some(err.message); self.bump_rt() }
     RtReq::ReadNotifications(g, group) => if g == self.rt.generation { self.on_router_unread_error(group, err, true) }
   }
 }
@@ -688,4 +912,75 @@ pub fn Core::router_thread_messages(self : Core, t : RouterThreadTarget) -> Rout
     None => RouterThreadMessagesView::{ status: "loading", root: None, summary: None, messages: [], pending: [], assistant_draft, has_older: false, loading_older: false, draft, error: None }
     Some(e) => RouterThreadMessagesView::{ status: e.status, root: e.root, summary: e.summary, messages: e.messages, pending: e.pending, assistant_draft, has_older: e.has_older, loading_older: e.loading_older, draft, error: e.error }
   }
+}
+
+// --- Cards of folded threads -----------------------------------------------------------------------------------------
+
+// (every message the threads held of a conversation hold: their roots and replies)
+fn Core::rt_messages_of(self : Core, conv : String) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  for k in self.rt.thread_lru {
+    match self.rt.threads.get(k) {
+      Some(e) if e.target.conversation == conv => {
+        match e.root { Some(r) => out.push(r); None => () }
+        for m in e.messages { out.push(m) }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn Core::rt_question_in(self : Core, conv : String, question : String) -> Option[comma_protocol::QuestionCard] {
+  for m in self.rt_messages_of(conv) {
+    if m.message_id == question {
+      for b in raw_blocks(m) {
+        match comma_protocol::decode_question(b, m.message_id) { Some(q) => return Some(q); None => () }
+      }
+    }
+  }
+  None
+}
+
+fn Core::rt_answered(self : Core, conv : String, question : String) -> Option[comma_protocol::QuestionAnswer] {
+  if self.rt.threads.length() == 0 { return None }
+  for m in self.rt_messages_of(conv) {
+    if !m.is_user() { continue }
+    for b in raw_blocks(m) {
+      match comma_protocol::decode_question_answer(b) { Some(a) => if a.question_message_id == question { return Some(a) }; None => () }
+    }
+  }
+  None
+}
+
+///|
+/// The question cards of one Router thread (its root and replies) with what became of each, as a chat's are
+/// (`chat_cards`): the chat folds the messages that hold them out of its own.
+pub fn Core::router_thread_questions(self : Core, t : RouterThreadTarget) -> Array[QuestionCardView] {
+  let out : Array[QuestionCardView] = []
+  let e = match self.rt.threads.get(rt_thread_key(t)) { Some(e) => e; None => return out }
+  let c = match self.chats.get(t.conversation) { Some(c) => c; None => return out }
+  let msgs : Array[comma_protocol::SalixMessage] = []
+  match e.root { Some(r) => msgs.push(r); None => () }
+  for m in e.messages { msgs.push(m) }
+  // (a question nothing was done to on its card: what the thread after it says became of it, as the chat's are read:
+  // replied to in words, or replaced by a later question)
+  let settled = settled_questions_in(msgs, e.pending.length() > 0)
+  let seen : Map[String, Bool] = Map::new()
+  for m in msgs {
+    for b in raw_blocks(m) {
+      match comma_protocol::decode_question(b, m.message_id) {
+        Some(q) if !seen.contains(q.message_id) => {
+          seen.set(q.message_id, true)
+          let state = match (self.card_state(c, q.message_id), settled.get(q.message_id)) {
+            (CardState::Open, Some(s)) => s
+            (s, _) => s
+          }
+          out.push(QuestionCardView::{ card: q, state })
+        }
+        _ => ()
+      }
+    }
+  }
+  out
 }

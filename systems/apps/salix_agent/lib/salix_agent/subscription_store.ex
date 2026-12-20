@@ -729,6 +729,7 @@ defmodule SalixAgent.SubscriptionStore do
   end
 
   @serving_profile_limit 100
+  @serving_subscription_limit 200
 
   @doc """
   Up to 100 Profiles that can serve Agent requests now: enabled API keys and
@@ -748,6 +749,34 @@ defmodule SalixAgent.SubscriptionStore do
   end
 
   @doc """
+  Up to 200 enabled, signed-in subscription Profiles for `source` (excluding
+  API keys and scoped per source so large key lists or one source's pool never
+  crowd out another source's healthy subscription fallback).
+  """
+  def serving_subscriptions(tenant, source) when is_binary(tenant) and is_binary(source) do
+    with {:ok, %{rows: rows}} <-
+           query(
+             """
+             SELECT value,version FROM subscription_accounts
+             WHERE tenant_id=$1 AND value->>'source'=$2
+               AND value->>'disabled'='false'
+               AND value->>'credential'='subscription' AND value->>'status'='ok'
+             ORDER BY id LIMIT $3
+             """,
+             [tenant, source, @serving_subscription_limit + 1]
+           ) do
+      {:ok,
+       %{
+         profiles:
+           rows
+           |> Enum.take(@serving_subscription_limit)
+           |> Enum.map(fn [value, version] -> Map.put(value, "version", version) end),
+         truncated: length(rows) > @serving_subscription_limit
+       }}
+    end
+  end
+
+  @doc """
   Up to 100 enabled Profiles, whatever a subscription's sign-in state.
   `truncated` is true when more exist.
   """
@@ -762,15 +791,15 @@ defmodule SalixAgent.SubscriptionStore do
     )
   end
 
-  defp profile_page(tenant, sql) do
-    with {:ok, %{rows: rows}} <- query(sql, [tenant, @serving_profile_limit + 1]) do
+  defp profile_page(tenant, sql, limit \\ @serving_profile_limit) do
+    with {:ok, %{rows: rows}} <- query(sql, [tenant, limit + 1]) do
       {:ok,
        %{
          profiles:
            rows
-           |> Enum.take(@serving_profile_limit)
+           |> Enum.take(limit)
            |> Enum.map(fn [value, version] -> Map.put(value, "version", version) end),
-         truncated: length(rows) > @serving_profile_limit
+         truncated: length(rows) > limit
        }}
     end
   end

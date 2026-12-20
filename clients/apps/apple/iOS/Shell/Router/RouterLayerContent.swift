@@ -14,7 +14,15 @@ struct RouterLayerContent: View {
             let layout = ShellColumnLayout(size: geometry.size, folded: folded, division: geometry.shellFoldDivision)
             // The whole stack, its navigation bar included, keeps to the trailing column: the Routines column
             // covers the leading one, and a bar laid out across both would put its close button and mark under it.
-            NavigationStack { RouterChatRoot(store: store) }
+            // Threads push over the chat on its own stack; a new Workspace empties it.
+            NavigationStack(path: Bindable(store.router).threadPath) {
+                RouterChatRoot(store: store)
+                    .navigationDestination(for: RouterThreadRoute.self) { route in
+                        RouterThreadView(store: store, route: route) { store.router.showInChat(route.rootID) }
+                            // Another thread at the same depth is a new page, with its own model and watch.
+                            .id(route)
+                    }
+            }
                 .padding(.leading, layout.contentLeadingInset)
         }
         .background(CommaTheme.bgPrimary)

@@ -53,11 +53,35 @@ typedef void (*fn_close_t)(void *);
 typedef void (*fn_free_str_t)(char *);
 typedef void (*fn_free_bytes_t)(uint8_t *, size_t);
 
+#if defined(__APPLE__) || defined(_WIN32)
+typedef int32_t (*feedback_fn)(void *,int32_t *,uint32_t *);
+typedef int32_t (*h264_fn)(void *,const uint8_t *,size_t);
+typedef void (*processed_fn)(void *,int32_t);
+extern int32_t sd_os_voice_processed(void);
+static processed_fn processed;
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
+static feedback_fn feedback;
+static h264_fn h264;
+extern int32_t sd_os_materialize_bgra(uint8_t *,int,int,int);
+extern int32_t sd_os_submit_h264(void *,const uint8_t *,int32_t,h264_fn);
+int32_t sd_rtc_take_feedback(void *h,int32_t *force,uint32_t *rate) {
+  return h264 && feedback ? feedback(h,force,rate) : -1;
+}
+#endif
+static fn_set_answer_t g_ice_servers;
+static fn_is_conn_t g_ice_state;
 static sd_lib_t g_lib = NULL;
 static fn_new_t g_new = NULL;
 static fn_create_offer_t g_create_offer = NULL;
 static fn_set_answer_t g_set_answer = NULL;
 static fn_mock_answer_t g_mock_answer = NULL;
+typedef uint64_t (*video_stats_fn)(void *);
+static video_stats_fn g_video_stats;
+int64_t sd_rtc_written_video_stats(void *h) {
+  // Older libraries can still stream but cannot establish freshness.
+  return h && g_video_stats ? (int64_t)g_video_stats(h) : 0;
+}
 static fn_push_video_t g_push_video = NULL;
 static fn_push_audio_t g_push_audio = NULL;
 static fn_pull_audio_t g_pull_audio = NULL;
@@ -67,16 +91,28 @@ static fn_is_conn_t g_is_conn = NULL;
 static fn_is_failed_t g_is_failed = NULL; /* optional: older libraries lack it */
 static fn_diag_t g_diag = NULL;           /* optional: older libraries lack it */
 static fn_close_t g_clear_rx_audio = NULL; /* optional on older libraries */
+static void (*g_played)(void *, const int16_t *, size_t);
+static fn_close_t g_reset_echo = NULL; /* optional on older libraries */
 static fn_close_t g_close = NULL;
 static fn_free_str_t g_free_str = NULL;
 static fn_free_bytes_t g_free_bytes = NULL;
 
 static int resolve_all(sd_lib_t h) {
   if (!h) return 0;
+#if defined(__APPLE__) || defined(_WIN32)
+  processed = (processed_fn)sd_dlsym(h,"skydive_rtc_voice_processed");
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
+  feedback = (feedback_fn)sd_dlsym(h,"skydive_rtc_take_feedback");
+  h264 = (h264_fn)sd_dlsym(h,"skydive_rtc_push_video_h264");
+#endif
+  g_ice_servers = (fn_set_answer_t)sd_dlsym(h, "skydive_rtc_set_ice_servers");
+  g_ice_state = (fn_is_conn_t)sd_dlsym(h, "skydive_rtc_ice_state");
   g_new = (fn_new_t)sd_dlsym(h, "skydive_rtc_new");
   g_create_offer = (fn_create_offer_t)sd_dlsym(h, "skydive_rtc_create_offer");
   g_set_answer = (fn_set_answer_t)sd_dlsym(h, "skydive_rtc_set_answer");
   g_mock_answer = (fn_mock_answer_t)sd_dlsym(h, "skydive_rtc_mock_answer");
+  g_video_stats = (video_stats_fn)sd_dlsym(h, "skydive_rtc_written_video_stats");
   g_push_video = (fn_push_video_t)sd_dlsym(h, "skydive_rtc_push_video_bgra");
   g_push_audio = (fn_push_audio_t)sd_dlsym(h, "skydive_rtc_push_audio_pcm");
   g_pull_audio = (fn_pull_audio_t)sd_dlsym(h, "skydive_rtc_pull_audio_pcm");
@@ -84,6 +120,8 @@ static int resolve_all(sd_lib_t h) {
   g_dc_poll = (fn_dc_poll_t)sd_dlsym(h, "skydive_rtc_dc_poll");
   g_is_conn = (fn_is_conn_t)sd_dlsym(h, "skydive_rtc_is_connected");
   g_clear_rx_audio = (fn_close_t)sd_dlsym(h, "skydive_rtc_clear_rx_audio");
+  g_played = (void (*)(void *, const int16_t *, size_t))sd_dlsym(h, "skydive_rtc_played");
+  g_reset_echo = (fn_close_t)sd_dlsym(h, "skydive_rtc_reset_echo");
   g_close = (fn_close_t)sd_dlsym(h, "skydive_rtc_close");
   g_free_str = (fn_free_str_t)sd_dlsym(h, "skydive_rtc_free_str");
   g_free_bytes = (fn_free_bytes_t)sd_dlsym(h, "skydive_rtc_free_bytes");
@@ -160,14 +198,44 @@ char *sd_rtc_mock_answer(void *h, const char *offer_sdp) {
   return (g_mock_answer && h && offer_sdp) ? g_mock_answer(h, offer_sdp) : NULL;
 }
 
-int32_t sd_rtc_push_video_bgra(void *h, const uint8_t *bgra, int32_t len, int32_t w, int32_t h_px, const uint8_t *sei, int32_t sei_len) {
+int32_t sd_rtc_push_video_bgra(void *h, uint8_t *bgra, int32_t len, int32_t w, int32_t h_px, const uint8_t *sei, int32_t sei_len) {
   if (!g_push_video || !h || !bgra || len <= 0) return -1;
+#if defined(__APPLE__) || defined(_WIN32)
+  if (h264) {
+    int rc = sd_os_submit_h264(h,sei,sei_len,h264);
+    // A busy slot still owns a reference picture. BGRA would replace it.
+    if (rc == 0 || rc == -3) return rc;
+  }
+  if (!sd_os_materialize_bgra(bgra,w,h_px,len)) return -1;
+#endif
   return g_push_video(h, bgra, (size_t)len, (uint32_t)w, (uint32_t)h_px, sei, sei_len > 0 ? (size_t)sei_len : 0);
 }
 
 int32_t sd_rtc_push_audio_pcm(void *h, const int16_t *pcm, int32_t samples) {
   if (!g_push_audio || !h) return -1;
+#if defined(__APPLE__) || defined(_WIN32)
+  if (processed) processed(h,sd_os_voice_processed());
+#endif
   return g_push_audio(h, pcm, samples > 0 ? (size_t)samples : 0);
+}
+
+void sd_rtc_played(void *h, const int16_t *pcm, int32_t n) {
+  /* Legacy libraries already account for the frame on pull. */
+  if (g_played && h && pcm && n > 0) g_played(h, pcm, (size_t)n);
+}
+
+static int32_t stub_echo_resets;
+int32_t sd_rtc_stub_echo_resets(void) { return stub_echo_resets; }
+
+void sd_rtc_reset_echo(void *h) {
+  if (!h) {
+#if !defined(__APPLE__) && !defined(_WIN32)
+    ++stub_echo_resets;
+#endif
+    return;
+  }
+  if (g_reset_echo) g_reset_echo(h);
+  else if (g_clear_rx_audio) g_clear_rx_audio(h);
 }
 
 void sd_rtc_clear_rx_audio(void *h) {
@@ -219,4 +287,11 @@ void sd_rtc_free_str(char *p) {
 
 void sd_rtc_free_bytes(uint8_t *p, int64_t len) {
   if (g_free_bytes && p && len > 0) g_free_bytes(p, (size_t)len);
+}
+
+int32_t sd_rtc_set_ice_servers(void *h, const char *json) {
+  return g_ice_servers ? g_ice_servers(h, json) : -1;
+}
+int32_t sd_rtc_ice_state(void *h) {
+  return g_ice_state ? g_ice_state(h) : 0;
 }

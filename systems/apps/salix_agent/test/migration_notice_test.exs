@@ -189,7 +189,12 @@ defmodule SalixAgent.MigrationNoticeTest do
   end
 
   test "a registry tool whose schema changed is shown, the unchanged ones are not" do
-    base = SalixAgent.ToolDisclosure.materialize_static("router", :internal, %{})
+    base =
+      SalixAgent.ToolDisclosure.materialize_static(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.ordinary_defaults()
+      )
 
     recomputed =
       base

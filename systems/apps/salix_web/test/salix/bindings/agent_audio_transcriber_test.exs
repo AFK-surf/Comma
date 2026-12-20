@@ -125,7 +125,12 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
              )
 
     assert_received {:transcribed, 5, 5, "audio.ogg", prompt}
-    assert prompt =~ "Spell these names as written here: JINFEI YANG, Zijian Zuo, CFT."
+
+    for term <- ["JINFEI YANG", "Zijian Zuo", "CFT"] do
+      assert length(Regex.scan(~r/#{Regex.escape(term)}/, prompt)) == 1
+    end
+
+    refute prompt =~ ~r/,\s*,/
     # Every customer's meetings go through it, so it names no product itself.
     refute prompt =~ "still.fail"
   end
@@ -174,9 +179,20 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
       prompt
     end
 
-    assert prompt_for.("zh-TW") =~ "traditional Chinese"
-    assert prompt_for.("zh_CN") =~ "simplified Chinese"
-    refute prompt_for.("en-US") =~ ~r/(simplified|traditional) Chinese/
+    zh_tw = prompt_for.("zh-TW")
+    zh_hant = prompt_for.("zh-Hant")
+    zh_cn = prompt_for.("zh_CN")
+    zh_hans = prompt_for.("zh-Hans")
+    en_us = prompt_for.("en-US")
+
+    assert zh_tw == zh_hant
+    assert zh_cn == zh_hans
+    assert zh_tw != zh_cn
+    assert zh_tw != en_us
+    assert zh_cn != en_us
+    assert zh_tw =~ ~r/traditional/i
+    assert zh_cn =~ ~r/simplified/i
+    refute en_us =~ ~r/(simplified|traditional)/i
   end
 
   test "a desktop recording whose glossary cannot be read is still transcribed" do
@@ -192,7 +208,19 @@ defmodule Salix.Bindings.AgentAudioTranscriberTest do
              )
 
     assert_received {:transcribed, 5, 5, "audio.ogg", prompt}
-    refute prompt =~ "Names:"
+
+    assert {:ok, _} =
+             AgentAudioTranscriber.transcribe("agent-1", "/meetings/test/audio.ogg",
+               config_fun: fn -> {:ok, %{}} end,
+               stream_fun: stream_fun,
+               transcriber: RecordingTranscriber,
+               glossary_of: {"group-1", "tenant-1"},
+               glossary_fun: fn _group, _tenant -> {["still.fail", "Jimmfly"], []} end
+             )
+
+    assert_received {:transcribed, 5, 5, "audio.ogg", glossary_prompt}
+    assert prompt != glossary_prompt
+    refute prompt =~ "still.fail"
   end
 
   test "rejects paths outside the normal agent-visible workspace" do

@@ -16,6 +16,10 @@ export interface InboxActionsMenuProps {
   onDeleteAll: () => void;
   onDeleteRead: () => void;
   onMarkAllRead: () => void;
+  /** Without it the menu only marks read: Router threads are not deleted from the Inbox. */
+  deletable?: boolean;
+  /** The trigger's look where the rail draws its own (the Inbox's quiet icon button). */
+  triggerClassName?: string | undefined;
 }
 
 /**
@@ -29,6 +33,8 @@ export function InboxActionsMenu({
   onDeleteAll,
   onDeleteRead,
   onMarkAllRead,
+  deletable = true,
+  triggerClassName,
 }: InboxActionsMenuProps) {
   const messages = useCommaMessages();
   const disabledKeys = [
@@ -41,7 +47,7 @@ export function InboxActionsMenu({
     <MenuTrigger>
       <AriaButton
         aria-label={messages.inbox_actions()}
-        className={taskToolbarIconButtonClassName}
+        className={triggerClassName ?? taskToolbarIconButtonClassName}
         data-testid="inbox-actions-trigger"
       >
         <MoreHorizontalIcon />
@@ -65,22 +71,26 @@ export function InboxActionsMenu({
           >
             {messages.inbox_mark_all_read()}
           </MenuItem>
-          <MenuItem
-            contentClassName="h-8"
-            gutter="none"
-            icon={<InboxDeleteIcon />}
-            id="delete-all"
-          >
-            {messages.inbox_delete_all()}
-          </MenuItem>
-          <MenuItem
-            contentClassName="h-8"
-            gutter="none"
-            icon={<InboxDeleteIcon />}
-            id="delete-read"
-          >
-            {messages.inbox_delete_all_read()}
-          </MenuItem>
+          {deletable ? (
+            <>
+              <MenuItem
+                contentClassName="h-8"
+                gutter="none"
+                icon={<InboxDeleteIcon />}
+                id="delete-all"
+              >
+                {messages.inbox_delete_all()}
+              </MenuItem>
+              <MenuItem
+                contentClassName="h-8"
+                gutter="none"
+                icon={<InboxDeleteIcon />}
+                id="delete-read"
+              >
+                {messages.inbox_delete_all_read()}
+              </MenuItem>
+            </>
+          ) : null}
         </Menu>
       </MenuPopover>
     </MenuTrigger>

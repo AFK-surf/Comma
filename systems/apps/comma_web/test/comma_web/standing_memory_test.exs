@@ -9,6 +9,17 @@ defmodule CommaWeb.StandingMemoryTest do
   alias CommaWeb.{Router, StandingMemoryAdapter}
   alias SalixStore.{CondensedWorkspaces, Ids}
 
+  defmodule AllowAllCftBridge do
+    def member_im_policy(_org_id) do
+      {:ok,
+       %{
+         require_directory_email_match: false,
+         personal_im_attribution_suffix: false,
+         standing_memory_enabled: true
+       }}
+    end
+  end
+
   setup do
     unless SystemsRuntime.Proc.whereis(BillingCore.Repo) do
       start_supervised!(BillingCore.Repo)
@@ -119,7 +130,8 @@ defmodule CommaWeb.StandingMemoryTest do
                 sole_owner_user_id: uid,
                 privacy_group?: false,
                 enabled?: true,
-                org_disabled?: false
+                org_disabled?: false,
+                workspace_kind: "standard"
               }} = StandingMemoryAdapter.eligibility(ws.salix_tenant_id, ws.salix_group_id)
 
       assert uid == owner["id"]
@@ -135,6 +147,152 @@ defmodule CommaWeb.StandingMemoryTest do
 
       assert {:ok, %{eligible?: false, enabled?: false}} =
                StandingMemoryAdapter.eligibility(susp_ws.salix_tenant_id, susp_ws.salix_group_id)
+    end
+
+    test "returns workspace_kind team and gates personal_provider_user_owner? to linked sole owners in personal workspaces" do
+      prev_bridge = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, AllowAllCftBridge)
+
+      on_exit(fn ->
+        if prev_bridge,
+          do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_bridge),
+          else: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+      end)
+
+      {owner, _sess, _tok} = create_user_and_token!("dm_owner")
+      ws = insert_active_workspace!(owner)
+      team_ws = insert_active_workspace!(owner, kind: "team")
+      priv_ws = insert_active_workspace!(owner, project_kind: "privacy")
+
+      assert {:ok, %{eligible?: true, workspace_kind: "team"}} =
+               StandingMemoryAdapter.eligibility(team_ws.salix_tenant_id, team_ws.salix_group_id)
+
+      wx_cid = unique("imc1_wx_sm")
+      tg_cid = unique("imc1_tg_sm")
+      sl_cid = unique("imc1_sl_sm")
+      fs_cid = unique("imc1_fs_sm")
+      lk_cid = unique("imc1_lk_sm")
+      team_tg_cid = unique("imc1_team_tg_sm")
+      priv_tg_cid = unique("imc1_priv_tg_sm")
+
+      {:ok, _} =
+        SalixStore.CasRecord.create(
+          SalixStore.Keys.ctl_im_connect(ws.salix_group_id, wx_cid),
+          %{
+            "tenant_id" => ws.salix_tenant_id,
+            "group_id" => ws.salix_group_id,
+            "connect_id" => wx_cid,
+            "provider" => "wechat",
+            "managed_by" => "comma_product",
+            "owner_user_id" => owner["id"],
+            "wechat_id" => "wx_owner",
+            "status" => "connected"
+          }
+        )
+
+      {:ok, _} =
+        ws
+        |> Ecto.Changeset.change(wechat_connect_id: wx_cid)
+        |> Repo.update()
+
+      for {target_ws, cid, provider, extra} <- [
+            {ws, tg_cid, "telegram", %{}},
+            {ws, sl_cid, "slack", %{"owner_user_id" => "U_OWNER"}},
+            {ws, fs_cid, "feishu", %{"owner_only" => true, "owner_open_id" => "ou_fs_owner"}},
+            {ws, lk_cid, "lark", %{"owner_only" => true, "owner_open_id" => "ou_lk_owner"}},
+            {team_ws, team_tg_cid, "telegram", %{}},
+            {priv_ws, priv_tg_cid, "telegram", %{}}
+          ] do
+        {:ok, _} =
+          SalixStore.CasRecord.create(
+            SalixStore.Keys.ctl_im_connect(target_ws.salix_group_id, cid),
+            Map.merge(
+              %{
+                "tenant_id" => target_ws.salix_tenant_id,
+                "group_id" => target_ws.salix_group_id,
+                "connect_id" => cid,
+                "provider" => provider,
+                "status" => "connected"
+              },
+              extra
+            )
+          )
+      end
+
+      for cid <- [tg_cid, team_tg_cid, priv_tg_cid] do
+        Repo.insert!(%Comma.Data.ProviderUserLink{
+          id: unique("pul"),
+          provider: "telegram",
+          connect_id: cid,
+          subject_id: "tg_owner",
+          user_id: owner["id"],
+          status: "active"
+        })
+      end
+
+      assert StandingMemoryAdapter.personal_provider_user_owner?(
+               ws.salix_group_id,
+               wx_cid,
+               "wx_owner",
+               owner["id"]
+             )
+
+      assert StandingMemoryAdapter.personal_provider_user_owner?(
+               ws.salix_group_id,
+               tg_cid,
+               "tg_owner",
+               owner["id"]
+             )
+
+      assert StandingMemoryAdapter.personal_provider_user_owner?(
+               ws.salix_group_id,
+               sl_cid,
+               "U_OWNER",
+               owner["id"]
+             )
+
+      assert StandingMemoryAdapter.personal_provider_user_owner?(
+               ws.salix_group_id,
+               fs_cid,
+               "ou_fs_owner",
+               owner["id"]
+             )
+
+      assert StandingMemoryAdapter.personal_provider_user_owner?(
+               ws.salix_group_id,
+               lk_cid,
+               "ou_lk_owner",
+               owner["id"]
+             )
+
+      for {cid, stranger} <- [
+            {wx_cid, "wx_stranger"},
+            {tg_cid, "tg_stranger"},
+            {sl_cid, "U_STRANGER"},
+            {fs_cid, "ou_fs_stranger"},
+            {lk_cid, "ou_lk_stranger"}
+          ] do
+        refute StandingMemoryAdapter.personal_provider_user_owner?(
+                 ws.salix_group_id,
+                 cid,
+                 stranger,
+                 owner["id"]
+               )
+      end
+
+      refute StandingMemoryAdapter.personal_provider_user_owner?(
+               team_ws.salix_group_id,
+               team_tg_cid,
+               "tg_owner",
+               owner["id"]
+             )
+
+      refute StandingMemoryAdapter.personal_provider_user_owner?(
+               priv_ws.salix_group_id,
+               priv_tg_cid,
+               "tg_owner",
+               owner["id"]
+             )
     end
   end
 
@@ -309,8 +467,17 @@ defmodule CommaWeb.StandingMemoryTest do
     end
 
     test "P1-5: updating PersonalIM settings does NOT overwrite standing_memory_enabled" do
+      prev_bridge = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
+      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, AllowAllCftBridge)
+
+      on_exit(fn ->
+        if prev_bridge,
+          do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_bridge),
+          else: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
+      end)
+
       {owner, owner_sess, owner_token} = create_user_and_token!("pim_isolated")
-      ws = insert_active_workspace!(owner)
+      ws = insert_active_workspace!(owner, kind: "team")
 
       toggle_conn =
         authed_conn(
@@ -366,7 +533,8 @@ defmodule CommaWeb.StandingMemoryTest do
       # Single-read eligibility_with_memory returns both eligibility and memory partition.
       active_ws = insert_active_workspace!(owner)
 
-      assert {:ok, %{eligible?: true, enabled?: true}, %{group_id: gid, workspace_enabled?: true}} =
+      assert {:ok, %{eligible?: true, enabled?: true, workspace_kind: "standard"},
+              %{group_id: gid, workspace_enabled?: true}} =
                StandingMemoryAdapter.eligibility_with_memory(
                  active_ws.salix_tenant_id,
                  active_ws.salix_group_id,

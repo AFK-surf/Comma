@@ -6,7 +6,7 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
   """
   use BridgeForTeamsWeb.DashboardCase, async: false
 
-  alias BridgeForTeams.{Agents, Memberships}
+  alias BridgeForTeams.{Agents, Memberships, SwarmGovernance}
   alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.CLI.Login, as: CLILogin
 
@@ -372,6 +372,47 @@ defmodule BridgeForTeamsWeb.CLIAPITriageTest do
       |> get("/v1/cli/triage/status", %{"org" => org.slug, "project" => support.slug})
 
     assert conn.status == 403
+  end
+
+  test "under strict governance an org admin without a grant names a Swarm", %{
+    org: org,
+    support: support,
+    owner: owner,
+    token: token
+  } do
+    admin =
+      user_fixture(
+        email: "cli-triage-admin-#{SystemsRuntime.Proc.unique_integer([:positive])}@example.com"
+      )
+
+    {:ok, _} = Memberships.put_org_member(org.id, admin.id, "admin")
+    {:ok, %{token: admin_token, session: admin_session}} = Sessions.create(admin, device: "bft-cli")
+    {:ok, _grants} = CLILogin.grant_cli_session_orgs(admin_session, [org.id], admin.id)
+    {:ok, _} = SwarmGovernance.set(org, true, actor_user_id: owner.id)
+
+    # The org role alone is no Swarm role under the switch: no org-wide view.
+    conn =
+      build_conn()
+      |> put_req_header("authorization", "Bearer #{admin_token}")
+      |> get("/v1/cli/triage/status", %{"org" => org.slug})
+
+    assert conn.status == 400
+    assert %{"error" => %{"code" => "missing_project"}} = json_response(conn, 400)
+
+    # An owner keeps the org-wide view; a Swarm the admin holds still answers.
+    owner_conn =
+      build_conn()
+      |> put_req_header("authorization", "Bearer #{token}")
+      |> get("/v1/cli/triage/status", %{"org" => org.slug})
+
+    assert owner_conn.status == 200
+
+    named_conn =
+      build_conn()
+      |> put_req_header("authorization", "Bearer #{admin_token}")
+      |> get("/v1/cli/triage/status", %{"org" => org.slug, "project" => support.slug})
+
+    assert named_conn.status == 404
   end
 
   test "aggregates Slack and group-chat triage status without redacting place ids", %{

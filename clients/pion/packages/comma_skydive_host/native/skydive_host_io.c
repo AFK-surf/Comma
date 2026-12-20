@@ -52,7 +52,8 @@ int64_t sd_mono_us(void) {
   LARGE_INTEGER freq, cnt;
   QueryPerformanceFrequency(&freq);
   QueryPerformanceCounter(&cnt);
-  return (int64_t)((cnt.QuadPart * 1000000LL) / (freq.QuadPart ? freq.QuadPart : 1));
+  int64_t hz = freq.QuadPart ? freq.QuadPart : 1;
+  return (cnt.QuadPart / hz) * 1000000LL + (cnt.QuadPart % hz) * 1000000LL / hz;
 #else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -415,7 +416,7 @@ int32_t sd_loopback_read(int32_t fd, uint8_t *buf, int32_t cap, int32_t timeout_
   tv.tv_sec = timeout_ms / 1000;
   tv.tv_usec = (timeout_ms % 1000) * 1000;
   int r = select(0, &rfds, NULL, NULL, timeout_ms >= 0 ? &tv : NULL);
-  if (r <= 0) return -1;
+  if (r <= 0) return r == 0 ? -2 : -1;
   return recv((SOCKET)fd, (char *)buf, cap, 0);
 #else
   struct pollfd pfd;
@@ -423,7 +424,7 @@ int32_t sd_loopback_read(int32_t fd, uint8_t *buf, int32_t cap, int32_t timeout_
   pfd.events = POLLIN;
   pfd.revents = 0;
   int r = poll(&pfd, 1, timeout_ms);
-  if (r <= 0) return -1;
+  if (r <= 0) return r == 0 ? -2 : -1;
   return (int32_t)read(fd, buf, (size_t)cap);
 #endif
 }
@@ -546,4 +547,17 @@ int32_t sd_system_proxy(uint8_t *out_buf, int32_t out_cap) {
   (void)out_cap;
   return 0;
 }
+#endif
+
+#include "skydive_native.h"
+// Keep the scalar ABI for native callers and use one aligned result for Pion.
+void sd_os_screen_geometry(int32_t *p) {
+  int64_t id = 0;
+  sd_os_screen_geometry_ex(p, p+1, p+2, p+3, p+4, &id);
+  memcpy(p+6, &id, sizeof id);
+}
+#if defined(__APPLE__) || defined(_WIN32)
+int32_t sd_os_test_pane(const char *expected) { (void)expected; return -1; }
+void sd_os_test_focus(int display) { (void)display; }
+int32_t sd_os_test_display(int connected, int scale) { return -1; }
 #endif

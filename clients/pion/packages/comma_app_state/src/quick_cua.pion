@@ -68,6 +68,15 @@ pub struct QuickCuaOverlay {
   pub speech : String
   pub steps : Array[QuickCuaStep]
   // Skydive: an action waiting for Continue or Cancel.
+  pub session_gen : Int
+  pub drafts : Array[String]
+  pub step_copies : Array[String]
+  pub draft : String
+  pub draft_nonce : Int
+  pub skydive : Bool
+  pub paused : Bool
+  pub mic_on : Bool
+  pub annotations_count : Int
   pub confirm : Option[QuickCuaConfirm]
 }
 
@@ -78,6 +87,8 @@ pub let quick_cua_closed : QuickCuaOverlay = QuickCuaOverlay::{
   title: "",
   speech: "",
   steps: [],
+  session_gen: -1, drafts: [], step_copies: [], draft: "", draft_nonce: 0,
+  skydive: false, paused: false, mic_on: false, annotations_count: 0,
   confirm: None,
 }
 
@@ -88,12 +99,14 @@ pub struct QuickCuaUi {
   pub escape : () -> Unit
   pub open_task : (String, String) -> Unit
   pub confirm_reply : (String, Bool) -> Unit
+  pub control : (String, String) -> Unit
   pub copy_text : (String) -> Unit
 }
 
 pub fn quick_cua_ui_noop() -> QuickCuaUi {
   QuickCuaUi::{
     stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () },
+    control: fn(_, _) { () },
     confirm_reply: fn(_id, _ok) { () }, copy_text: fn(_text) { () },
   }
 }

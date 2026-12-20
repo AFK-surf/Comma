@@ -1,0 +1,668 @@
+/* Router chat threads: the bar under a root whose replies are folded away, the
+   thread pane (Home's sidebar and the Inbox's detail), the drawer it becomes
+   over a narrow Home, and the Inbox's section tabs. Neutral ink throughout:
+   the brand colour appears only as the unread dot. */
+
+/* ---------- Thread bar under a root ---------- */
+
+.comma-thread-reply-bar-row {
+  display: flex;
+  /* Sits 4px under its message's flat bottom, inside the turn's row rhythm. */
+  margin-block-start: calc(
+    var(--spacing-xs) - var(--comma-chat-turn-row-gap, var(--spacing-md))
+  );
+}
+
+/* The bubble's tail hangs down between 8px and 18px in from the bubble's
+   edge. The bar stands in from it by 18px on the tail's side, so its hover
+   and active fill never meets the tail and its content starts 24px in. */
+.comma-thread-reply-bar-row[data-align="end"] {
+  justify-content: flex-end;
+  margin-inline-end: calc(var(--spacing-xl) + var(--spacing-xxs));
+}
+
+.comma-thread-reply-bar-row[data-align="start"] {
+  justify-content: flex-start;
+  margin-inline-start: calc(var(--spacing-xl) + var(--spacing-xxs));
+}
+
+.comma-thread-reply-bar {
+  display: inline-flex;
+  max-width: min(480px, 100%);
+  min-width: 0;
+  align-items: center;
+  margin: 0;
+  /* Its text is the bar's whole height: it sits as close under the bubble as
+     the avatars it no longer shows did. */
+  padding: var(--spacing-xxs) var(--spacing-sm);
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  text-align: start;
+  transition: background-color var(--motion-duration-feedback-out) ease;
+}
+
+.comma-thread-reply-bar:hover,
+.comma-thread-reply-bar[data-active="true"] {
+  --comma-thread-avatar-ring: var(--color-bg-tertiary);
+  background: var(--color-bg-tertiary);
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+.comma-thread-reply-bar:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-thread-reply-bar-line {
+  display: inline-flex;
+  min-width: 0;
+  overflow: hidden;
+  align-items: center;
+  gap: var(--spacing-sm);
+  white-space: nowrap;
+}
+
+.comma-thread-reply-bar-count {
+  color: var(--color-text-secondary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-thread-reply-bar[data-unread="true"] .comma-thread-reply-bar-count {
+  color: var(--color-text-primary);
+}
+
+.comma-thread-reply-bar-time {
+  color: var(--color-text-quaternary);
+  font-variant-numeric: tabular-nums;
+}
+
+.comma-thread-reply-bar-status {
+  color: var(--color-text-tertiary);
+}
+
+/* Unread, in words with its dot, in the attention orange: a thread's own mark,
+   apart from the Inbox's blue unread dots. */
+.comma-thread-reply-bar {
+  --comma-thread-unread: var(--color-orange-600);
+}
+
+:where(.dark, [data-theme="Dark mode"]) .comma-thread-reply-bar {
+  --comma-thread-unread: var(--color-orange-400);
+}
+
+.comma-thread-reply-bar-unread-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xs);
+  color: var(--comma-thread-unread);
+}
+
+.comma-thread-reply-bar-unread {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 9999px;
+  background: var(--comma-thread-unread);
+}
+
+/* ---------- Participants ---------- */
+
+.comma-thread-participants {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.comma-thread-participant {
+  position: relative;
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 9999px;
+  /* A ring in the colour under the faces separates each from the one under it. */
+  box-shadow: 0 0 0 1.5px var(--comma-thread-avatar-ring, var(--color-main-panel-bg));
+  background: var(--color-utility-gray-300);
+  color: var(--color-text-secondary);
+}
+
+.comma-thread-participant[data-kind="agent"] {
+  background: var(--color-fg-primary);
+  color: var(--color-main-panel-bg);
+}
+
+.comma-thread-participant + .comma-thread-participant {
+  margin-inline-start: -5px;
+}
+
+.comma-thread-participant-initial {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.comma-thread-participant[data-kind="agent"] > svg {
+  width: 12px;
+  height: 12px;
+}
+
+.comma-thread-participants-compact .comma-thread-participant {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-thread-participants-compact .comma-thread-participant-initial {
+  font-size: 9px;
+}
+
+.comma-thread-participants-compact .comma-thread-participant[data-kind="agent"] > svg {
+  width: 10px;
+  height: 10px;
+}
+
+.comma-thread-participants-compact
+  .comma-thread-participant
+  + .comma-thread-participant {
+  margin-inline-start: -4px;
+}
+
+/* ---------- Thread pane ---------- */
+
+.comma-router-thread-pane {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  outline: none;
+}
+
+.comma-router-thread-header {
+  display: flex;
+  height: 44px;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  /* The same 16px edges as the replies and the composer under it. */
+  padding-inline: var(--spacing-xl);
+  box-shadow: inset 0 -0.5px 0 0 var(--color-border-primary);
+}
+
+.comma-router-thread-title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comma-router-thread-header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-router-thread-position {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  padding-inline: var(--spacing-xxs);
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-router-thread-home-button {
+  display: inline-flex;
+  height: 24px;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding-inline: var(--spacing-sm) var(--spacing-md);
+  border: 0.5px solid var(--color-border-primary);
+  border-radius: 9999px;
+  background: var(--color-fg-button);
+  box-shadow: var(--shadow-xs);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: var(--text-xs--line-height);
+  transition: background-color var(--motion-duration-feedback-out) ease;
+}
+
+.comma-router-thread-home-button[data-hovered] {
+  background: var(--color-bg-tertiary);
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+.comma-router-thread-home-button[data-focus-visible] {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-router-thread-home-button svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* One centered column, as the chat's own thread and composer: the same edge as
+   the header's title in the sidebar, and the input's width in a wide pane. */
+.comma-router-thread-content {
+  display: flex;
+  min-height: 100%;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--spacing-xl) var(--spacing-xl) var(--spacing-lg);
+}
+
+.comma-router-thread-column {
+  /* Bubble tails hang 7px below their bubble: the gap keeps a tail clear of
+     the next message. */
+  --comma-chat-message-gap: var(--spacing-lg);
+  /* No avatar gutter: the pane's rows show no identity chrome. */
+  --comma-chat-avatar-gutter: var(--spacing-none);
+
+  width: 100%;
+}
+
+/* The Inbox lets its chat columns run the pane's width (InboxRoute), so the
+   header's title, the replies and the composer share one 16px edge. */
+.comma-inbox-thread-detail .comma-router-thread-column,
+.comma-inbox-thread-detail .comma-router-thread-composer .comma-chat-composer {
+  max-width: none;
+}
+
+.comma-router-thread-divider {
+  display: flex;
+  /* Clear of the root's tail above it. */
+  margin-block-start: var(--spacing-xs);
+  align-items: center;
+  gap: var(--spacing-md);
+  color: var(--color-text-quaternary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--text-xs--line-height);
+}
+
+.comma-router-thread-divider::after {
+  height: 0.5px;
+  flex: 1;
+  background: var(--color-border-primary);
+  content: "";
+}
+
+.comma-router-thread-row[data-highlighted="true"] {
+  border-radius: var(--radius-xl);
+  background: var(--color-bg-tertiary);
+  box-shadow: 0 0 0 var(--spacing-xs) var(--color-bg-tertiary);
+}
+
+.comma-router-thread-state {
+  width: 100%;
+  margin: 0;
+  padding: var(--spacing-4xl) var(--spacing-xl);
+  color: var(--color-text-tertiary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+/* Its bottom edge lines up with the chat's composer beside it (16px above the
+   route's edge, chat-task-activity.css `.comma-chat-composer-zone`). */
+.comma-router-thread-composer {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  padding: var(--spacing-md) var(--spacing-xl) var(--spacing-xl);
+}
+
+.comma-router-thread-composer > * {
+  width: 100%;
+}
+
+/* ---------- Home: the rail and the drawer ---------- */
+
+/* The thread is a full-height column of the route: its header runs level with
+   the Chat Sidebar's (44px from the top), and the route's own rounded clip
+   draws its outer corners. */
+#comma-home-thread-panel > .comma-home-rail-surface {
+  padding-block: var(--spacing-none);
+  /* The thread slides in and out whole with its track, from the route's
+     trailing edge: a Home rail's fold fade and shrink would leave it empty
+     for most of the motion. */
+  opacity: 1;
+  transform: none;
+}
+
+/* The thread lies over the chat: a light shadow falls left from its seam. The
+   rail clips its own content, so the shadow is the rail's, not the dock's. */
+.comma-fp-desk {
+  --comma-thread-dock-shadow: -2px 0 8px -2px rgb(16 24 40 / 0.05);
+  --comma-thread-drawer-shadow: -4px 0 12px -4px rgb(16 24 40 / 0.08);
+}
+
+:where(.dark, [data-theme="Dark mode"]) .comma-fp-desk {
+  --comma-thread-dock-shadow: -2px 0 10px -2px rgb(0 0 0 / 0.24);
+  --comma-thread-drawer-shadow: -4px 0 14px -4px rgb(0 0 0 / 0.34);
+}
+
+/* Over the chat for the whole slide, in and out; the shadow comes and goes
+   with it. */
+#comma-home-thread-panel {
+  transition: box-shadow 220ms var(--motion-easing-drawer);
+}
+
+#comma-home-thread-panel:is([data-folded="false"], [data-fold-moving]) {
+  z-index: 2;
+}
+
+#comma-home-thread-panel[data-folded="false"] {
+  box-shadow: var(--comma-thread-dock-shadow);
+}
+
+/* Its column reaches the route's trailing edge: the layout's trailing inset
+   shows only as the rail folds away, so the chat does not jump. */
+.comma-fp-desk > .comma-home-layout {
+  padding-right: calc(
+    (var(--spacing-xl) + var(--comma-home-tasks-shell-clearance)) *
+      var(--comma-home-tasks-fold)
+  );
+}
+
+/* Narrow Home keeps shell-layout's no-inset rule: the selector above outranks
+   it, so it is said again here. */
+@container comma-home (width < 560px) {
+  .comma-fp-desk > .comma-home-layout {
+    padding-right: var(--spacing-none);
+  }
+}
+
+.comma-home-thread-dock {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--color-main-panel-bg);
+  /* A hairline, as the header's: a border under 1px rounds up to a whole pixel. */
+  box-shadow: inset 0.5px 0 0 0 var(--color-border-primary);
+}
+
+.comma-home-thread-dock:empty {
+  box-shadow: none;
+}
+
+.comma-fp-desk {
+  position: relative;
+}
+
+/* The width the reader gave the thread, written by Home and previewed by a drag on the drawer itself. Not
+   inherited: a drag frame restyles the drawer, not the thread inside it. */
+@property --comma-home-thread-drawer-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 380px;
+}
+
+.comma-home-thread-drawer {
+  position: absolute;
+  z-index: 4;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  width: min(
+    var(--comma-home-thread-drawer-width, 380px),
+    calc(100% - var(--spacing-4xl))
+  );
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--color-main-panel-bg);
+  box-shadow: none;
+  pointer-events: none;
+  transform: translateX(100%);
+  visibility: hidden;
+  /* Leaving: whole, faster than it came, and it stops taking clicks at once.
+     It hides once it is off the route's edge. */
+  transition:
+    transform var(--motion-duration-dialog-exit) var(--motion-easing-sharp-in),
+    box-shadow var(--motion-duration-dialog-exit) var(--motion-easing-sharp-in),
+    visibility 0s linear var(--motion-duration-dialog-exit);
+}
+
+.comma-home-thread-drawer[data-open="true"] {
+  box-shadow:
+    inset 0.5px 0 0 0 var(--color-border-primary),
+    var(--comma-thread-drawer-shadow);
+  pointer-events: auto;
+  transform: none;
+  visibility: visible;
+  transition:
+    transform var(--motion-duration-dialog-enter) var(--motion-easing-drawer),
+    box-shadow var(--motion-duration-dialog-enter) var(--motion-easing-drawer),
+    visibility 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #comma-home-thread-panel,
+  .comma-home-thread-drawer,
+  .comma-home-thread-drawer[data-open="true"] {
+    transition: none;
+  }
+}
+
+/* The thread's resize edge: invisible at rest, a hairline on the thread's own edge on hover, focus and while
+   dragging. At the docked seam it is a child of the layout centred on the rail's leading edge (16px into the
+   track, after the rail's gutter); in the drawer it lies along the drawer's inner edge. */
+.comma-home-thread-resize-handle {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  width: var(--spacing-xl);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  outline: none;
+  touch-action: none;
+  -webkit-app-region: no-drag;
+}
+
+.comma-home-thread-resize-handle[data-edge="seam"] {
+  grid-column: 3 / 4;
+  left: calc(var(--spacing-xl) - var(--spacing-md));
+}
+
+.comma-home-thread-resize-handle[data-edge="inside"] {
+  z-index: 2;
+  left: 0;
+  width: var(--spacing-lg);
+}
+
+.comma-home-thread-resize-handle::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  border-radius: var(--radius-full);
+  background: linear-gradient(
+    to bottom,
+    transparent 10%,
+    var(--color-fg-quinary-hover) 50%,
+    transparent 90%
+  );
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%);
+  transition: opacity var(--motion-duration-feedback-out) ease;
+}
+
+.comma-home-thread-resize-handle[data-edge="inside"]::after {
+  left: 0;
+  transform: none;
+}
+
+.comma-home-thread-resize-handle:hover::after,
+.comma-home-thread-resize-handle:focus-visible::after,
+.comma-home-thread-resize-handle[data-resizing="true"]::after {
+  opacity: 1;
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+/* Its tooltip sits left of the pointer, so it grows from its right side. */
+.comma-home-thread-resize-tooltip .comma-sidebar-edge-tooltip-bubble {
+  transform-origin: right center;
+}
+
+/* ---------- Inbox ---------- */
+
+/* The Inbox rail's header runs on into its section bar and the list: no rule
+   between them, the list's own top fade meets the bar. */
+.comma-inbox-rail-header {
+  box-shadow: none;
+}
+
+.comma-inbox-section-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+  padding: 0 var(--spacing-xl) 10px;
+}
+
+.comma-inbox-section-tabs {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--spacing-sm);
+}
+
+.comma-inbox-section-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-xxs);
+}
+
+/* A pill: outlined at rest, filled once chosen. Its border is always there
+   (transparent once filled), so choosing one moves nothing. */
+.comma-inbox-section-tab {
+  display: inline-flex;
+  height: 28px;
+  flex: none;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding-inline: 11px;
+  border: 1px solid var(--color-border-primary);
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-inbox-section-tab:hover {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+.comma-inbox-section-tab[data-selected="true"] {
+  border-color: transparent;
+  background: var(--color-bg-tertiary);
+  color: var(--color-text-primary);
+}
+
+.comma-inbox-section-tab:focus-visible {
+  outline: none;
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-inbox-section-tab-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 9999px;
+  background: var(--color-bg-brand-solid);
+}
+
+/* The rail's quiet icon buttons: no ring, a fill on hover, and a fill that
+   stays while the control is on (Unread only, a filter set). */
+.comma-inbox-icon-button {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out),
+    color var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
+}
+
+.comma-inbox-icon-button svg {
+  width: 16px;
+  height: 16px;
+}
+
+.comma-inbox-icon-button:hover,
+.comma-inbox-icon-button[data-pressed="true"],
+.comma-inbox-icon-button[aria-expanded="true"] {
+  background: var(--color-bg-secondary-hover);
+  color: var(--color-text-primary);
+  transition-duration: var(--motion-duration-feedback-in);
+}
+
+.comma-inbox-icon-button[aria-pressed="true"],
+.comma-inbox-icon-button[data-filtered="true"] {
+  background: var(--color-bg-tertiary);
+  color: var(--color-text-primary);
+}
+
+.comma-inbox-icon-button[data-focus-visible],
+.comma-inbox-icon-button:focus-visible {
+  box-shadow: var(--shadow-focus-gray);
+}
+
+.comma-inbox-thread-detail {
+  display: flex;
+  min-height: 0;
+  min-width: 0;
+  flex: 1;
+}

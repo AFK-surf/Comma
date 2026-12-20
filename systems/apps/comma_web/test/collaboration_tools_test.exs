@@ -456,12 +456,20 @@ defmodule CommaWeb.CollaborationToolsTest do
 
   test "collaboration tools are disclosed only to internal Routers, never Workers" do
     router_tools =
-      ToolDisclosure.materialize("router", :internal, %{})
+      ToolDisclosure.materialize(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.ordinary_defaults()
+      )
       |> Map.fetch!("tools")
       |> MapSet.new(& &1["name"])
 
     worker_tools =
-      ToolDisclosure.materialize("worker", :internal, %{})
+      ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.ordinary_defaults()
+      )
       |> Map.fetch!("tools")
       |> MapSet.new(& &1["name"])
 

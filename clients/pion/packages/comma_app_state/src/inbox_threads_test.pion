@@ -1,0 +1,311 @@
+// The Inbox's Router threads in the model (bc46b027b2 inbox/threads/inboxSection.ts, InboxThreads.tsx `useInboxThreadItems`,
+// `useInboxThreadRows`, `useInboxThreadsRail`, InboxRoute.tsx; inbox/inboxRowContext.ts and its tests).
+
+fn itt_model() -> AppModel {
+  let m = AppModel::new(route=Route::Place(Nav::Inbox))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "true"))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m
+}
+
+fn itt(root : String, min : Int, unread~ : Bool = false, platform~ : String = "", seq~ : Int64 = 5L, muted~ : Bool = false) -> InboxThread {
+  InboxThread::{
+    bar: ThreadBar::{ root, replies: 2, last_reply_at_ms: fixture_now_ms - min.to_int64() * 60000L, last_reply: root + "-r", last_reply_seq: seq, read_seq: if unread { 0L } else { seq }, unread, muted, pending_card: false, faces: [] },
+    root_preview: "Root of " + root,
+    last_reply_preview: "Reply in " + root,
+    platform,
+    task_title: "",
+  }
+}
+
+fn itt_list(items : Array[InboxThread]) -> InboxThreadList {
+  InboxThreadList::{ status: "ready", items, has_more: false, loading_more: false }
+}
+
+fn itt_roots(xs : Array[InboxThread]) -> String {
+  let out : Array[String] = []
+  for x in xs {
+    out.push(x.bar.root)
+  }
+  out.join(",")
+}
+
+fn itt_fx(m : AppModel, a : RtAct) -> Array[RtFx] {
+  let out : Array[RtFx] = []
+  for e in m.dispatch(AppAction::RouterThreads(a)) {
+    match e {
+      Effect::RouterThreads(f) => out.push(f)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "inbox sections: All by default; Tasks lists no thread, Threads only threads; off, no section and no thread" {
+  let m = itt_model()
+  let all = [itt("r-a", 1), itt("r-b", 5, platform="slack")]
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list(all), itt_list(all), true)))
+  debug_assert(m.rt_section() == InboxSection::InboxAll && itt_roots(m.rt_inbox_rows()) == "r-a,r-b", "All lists the threads")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxTasks)))
+  debug_assert(m.rt_inbox_rows().length() == 0, "Tasks: none")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  debug_assert(itt_roots(m.rt_inbox_rows()) == "r-a,r-b", "Threads: the threads")
+  debug_assert(m.rt_inbox_unread(), "a thread is unread: the tab's dot")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "false"))))
+  debug_assert(m.rt_section() == InboxSection::InboxAll && m.rt_inbox_rows().length() == 0, "off: All, no thread")
+}
+
+test "inbox sections: Task-only filters leave the threads out of All; the platform filter narrows them by their root's app" {
+  let m = itt_model()
+  let all = [itt("r-a", 1), itt("r-b", 5, platform="Slack"), itt("r-c", 9, platform="carrier-pigeon")]
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list(all), itt_list(all), false)))
+  let _ = m.dispatch(AppAction::SetInboxFilters(inbox_unfiltered().put(inbox_by_platform, Some(["slack", inbox_no_platform]))))
+  debug_assert(itt_roots(m.rt_inbox_rows()) == "r-b,r-c", "Slack by its name in any case, an unknown app as no platform")
+  debug_assert(m.rt_inbox_hidden() == 1, "the Comma thread hidden, counted")
+  debug_assert(m.rt_inbox_platform_counts().contains(("comma", 1)) && m.rt_inbox_platform_counts().contains(("slack", 1)), "counted by platform beside the Tasks")
+  let _ = m.dispatch(AppAction::SetInboxFilters(inbox_unfiltered().put(inbox_by_status, Some(["done"]))))
+  debug_assert(m.rt_inbox_rows().length() == 0 && m.rt_inbox_narrowed(), "a status filter: no thread under All")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  debug_assert(m.rt_inbox_rows().length() == 3, "Threads keeps its own filter only")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxPlatform("slack")))
+  debug_assert(m.rt_inbox_filter() == (false, "slack"), "the core reads the Threads list by its platform")
+}
+
+test "inbox thread: opened beside the list it is the open thread; a thread under Tasks shows Threads; closing goes back to the list" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxTasks)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  debug_assert(m.route.get() == Route::InboxOpen(inbox_thread_id("r-a")), "the route holds the thread")
+  debug_assert(m.rt_open_root() == "r-a" && m.rt_followed() == "r-a" && m.rt.open.get() == None, "the Inbox's thread, Home's untouched")
+  debug_assert(m.rt_section() == InboxSection::InboxThreads, "under Threads")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Close))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox) && m.rt_open_root() == "", "back to the list alone")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxTasks)))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "Tasks chosen: the thread beside it lets go")
+}
+
+test "inbox thread: M and K step through the rows the list shows, in its order; R its composer; Escape closes; each key taken" {
+  let m = itt_model()
+  let all = [itt("r-a", 1), itt("r-b", 5, platform="slack"), itt("r-c", 9)]
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list(all), itt_list(all), false)))
+  let _ = m.dispatch(AppAction::SetInboxFilters(inbox_unfiltered().put(inbox_by_platform, Some(["comma"]))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  debug_assert(m.rt_position() == (0, 2), "the first of the two it shows")
+  let k0 = m.rt.keyed.get()
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
+  debug_assert(m.rt_open_root() == "r-c", "M: the next shown, past the hidden Slack one")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
+  debug_assert(m.rt_open_root() == "r-c", "M past the end: stays")
+  let _ = m.dispatch(AppAction::Key(key("KeyK"), 0.0, false))
+  debug_assert(m.rt_open_root() == "r-a", "K: the one before")
+  let c0 = m.rt.compose.get()
+  let _ = m.dispatch(AppAction::Key(key("KeyR"), 0.0, false))
+  debug_assert(m.rt.compose.get() == c0 + 1, "R: its composer")
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 0.0, false))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "Escape: the list alone")
+  debug_assert(m.rt.keyed.get() == k0 + 5, "every key taken, none passed on")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
+  debug_assert(m.rt.keyed.get() == k0 + 5, "nothing open: M is not the thread's")
+}
+
+test "inbox held thread: under Unread only the open thread keeps its place once read; let go as it closes, the filter or the workspace changes" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let unread = [itt("r-a", 1, unread=true), itt("r-b", 5, unread=true), itt("r-c", 9, unread=true)]
+  let all = [itt("r-a", 1, unread=true), itt("r-b", 5, unread=true), itt("r-c", 9, unread=true), itt("r-d", 12)]
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list(unread), itt_list(all), true)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-b")))
+  debug_assert(m.rt.held.get() is Some(_), "held as it opens")
+  // (read: the core's Unread only list no longer holds it)
+  let read_b = itt("r-b", 5)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(ThreadPane::{ root_id: "r-b", status: "ready", root: None, replies: [], sending: [], streaming: None, has_older: false, loading_older: false, draft: "", bar: Some(read_b.bar) }))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true), itt("r-c", 9, unread=true)]), itt_list(all), true)))
+  let rows = m.rt_inbox_rows()
+  debug_assert(itt_roots(rows) == "r-a,r-b,r-c", "kept in its place: " + itt_roots(rows))
+  debug_assert(!rows[1].bar.unread, "shown as it is now: read")
+  debug_assert(m.rt_position() == (1, 3), "M and K keep their place")
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
+  debug_assert(m.rt_open_root() == "r-c" && itt_roots(m.rt_inbox_rows()) == "r-a,r-c", "another opened: the read one leaves the list")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true), itt("r-c", 9, unread=true)]), itt_list(all), true)))
+  debug_assert(m.rt.held.get() is Some(h) && h.thread.bar.root == "r-c", "now the open one is held")
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(false))
+  debug_assert(m.rt.held.get() == None, "Unread only off: let go")
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true), itt("r-c", 9, unread=true)]), itt_list(all), true)))
+  debug_assert(m.rt.held.get() is Some(_), "held again")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "another workspace: the thread closed")
+  debug_assert(m.rt.held.get() == None, "another workspace: nothing held")
+  debug_assert(m.rt_inbox_rows().length() == 0, "another workspace: nothing of the last one's list kept: " + itt_roots(m.rt_inbox_rows()))
+}
+
+test "inbox held thread: under another platform than it was held in, or another Router chat, it is not shown" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true)]), itt_list([itt("r-a", 1, unread=true)]), true)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxPlatform("slack")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([]), itt_list([itt("r-a", 1)]), false)))
+  debug_assert(m.rt_inbox_rows().length() == 0, "held under All platforms, not Slack's")
+}
+
+test "inbox threads: signing out lets go of the section, the filter, the lists and the held thread" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxPlatform("slack")))
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true)]), itt_list([itt("r-a", 1, unread=true)]), true)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  m.user_id.set("u-lin")
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.rt.inbox_section.get() == InboxSection::InboxAll && m.rt.inbox_platform.get() == "", "the section and the filter back to the first visit's")
+  debug_assert(m.rt.inbox_list.get() == inbox_threads_none && m.rt.inbox_all.get() == inbox_threads_none && !m.rt.inbox_unread.get() && m.rt.held.get() == None, "nothing of the account's threads")
+  debug_assert(m.rt_open_root() == "", "no thread open")
+}
+
+test "inbox threads: Mark all as read, the next page and a row's menu ask the core; a thread kept unread while open" {
+  let m = itt_model()
+  let more = InboxThreadList::{ status: "ready", items: [itt("r-a", 1, unread=true)], has_more: true, loading_more: false }
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(more, more, true)))
+  debug_assert(itt_fx(m, RtAct::InboxMarkAllRead) == [RtFx::RtMarkAllRead], "all read")
+  debug_assert(itt_fx(m, RtAct::InboxMore) == [RtFx::RtLoadMoreList(false, "")], "the next page by its filter")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(InboxThreadList::{ ..more, loading_more: true }, more, true)))
+  debug_assert(itt_fx(m, RtAct::InboxMore).length() == 0, "not twice")
+  debug_assert(itt_fx(m, RtAct::RowMuted("r-a", true)) == [RtFx::RtSetMuted("r-a", true)], "muted")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  debug_assert(itt_fx(m, RtAct::RowUnread("r-a", 5L)) == [RtFx::RtMarkUnread("r-a")], "unread")
+  debug_assert(m.rt.kept_unread.get() == Some(("r-a", 5L)), "the open one kept unread while it shows")
+  debug_assert(itt_fx(m, RtAct::RowRead("r-a", 5L)) == [RtFx::RtMarkRead("r-a", 5L)] && m.rt.kept_unread.get() == None, "read: kept no more")
+}
+
+test "inbox row context: squish, a Task together's layout and a thread's (inboxRowContext.test.ts)" {
+  debug_assert(squish("  a\n\n b\t c  ") == "a b c" && squish("") == "" && squish(" \n ") == "", "one line")
+  debug_assert(task_row_layout(None) == TaskRowLayout::TaskRowPlain, "nobody spoke: plain")
+  debug_assert(task_row_layout(Some(InboxTaskSaid::{ id: "t", text: "  \n ", user_id: "u", user_name: "Lin" })) == TaskRowLayout::TaskRowPlain, "blank words: plain")
+  let collab = task_row_layout(Some(InboxTaskSaid::{ id: "t", text: "Ship it\ntoday", user_id: " u-1 ", user_name: "" }))
+  debug_assert(collab == TaskRowLayout::TaskRowCollab("Ship it today", "u-1", ""), "who over what they said")
+  debug_assert(task_row_shape(collab) == InboxRowShape::{ eyebrow: true, subtitle: false, footer: true } && task_row_shape(TaskRowLayout::TaskRowPlain) == InboxRowShape::{ eyebrow: false, subtitle: true, footer: false }, "three lines, or two")
+  let t = itt("r-a", 1)
+  debug_assert(thread_row_layout(t) == ThreadRowLayout::{ pending: false, message: "Reply in r-a", thread: "Root of r-a" }, "its latest reply over its first words")
+  debug_assert(thread_row_layout(InboxThread::{ ..t, last_reply_preview: "" }) == ThreadRowLayout::{ pending: false, message: "Root of r-a", thread: "" }, "no reply: its first words, the footer names where it came from")
+  let pending = InboxThread::{ ..t, bar: ThreadBar::{ ..t.bar, pending_card: true }, last_reply_preview: "" }
+  debug_assert(thread_row_layout(pending) == ThreadRowLayout::{ pending: true, message: "Root of r-a", thread: "Root of r-a" }, "a card waits: its first words name the thread")
+  debug_assert(thread_row_shape() == InboxRowShape::{ eyebrow: false, subtitle: true, footer: false }, "two lines")
+}
+
+test "inbox thread links: `/inbox/thread/<root>` ids, and a thread's id is no Task's" {
+  debug_assert(inbox_thread_of(inbox_thread_id("m-1")) == Some("m-1"), "round trip")
+  debug_assert(inbox_thread_of("router-thread:") == None && inbox_thread_of("t-1") == None && inbox_request_of(inbox_thread_id("m-1")) == None, "none else")
+}
+
+test "inbox threads R2: another account straight from this one: no thread of the last in the route, its history, its lists, filters or who spoke" {
+  let m = itt_model()
+  m.user_id.set("u-lin")
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::SetInboxFilters(inbox_unfiltered().put(inbox_by_platform, Some(["slack"]))))
+  let _ = m.dispatch(AppAction::InboxTaskSaid([InboxTaskSaid::{ id: "t-1", text: "Hi", user_id: "u-sam", user_name: "Sam" }]))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true)]), itt_list([itt("r-a", 1, unread=true)]), true)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  let _ = m.dispatch(AppAction::AccountSwitched("u-kai"))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "the thread closed")
+  for r in m.back_stack {
+    debug_assert(r != Route::InboxOpen(inbox_thread_id("r-a")), "none in the history")
+  }
+  let _ = m.dispatch(AppAction::Back)
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.rt_open_root() == "", "Back brings none again")
+  debug_assert(!m.inbox_unread_only.get() && !m.inbox_filters.get().filtered(), "the filters the next account's")
+  debug_assert(m.inbox_task_said.get().length() == 0 && m.rt.inbox_list.get() == inbox_threads_none && m.rt.held.get() == None && !m.rt_inbox_unread(), "nothing of the last account's")
+}
+
+test "inbox threads R2: a real workspace switch starts the Inbox's section, Threads filter, Unread only and held thread afresh" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxPlatform("slack")))
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true, platform="slack")]), itt_list([itt("r-a", 1, unread=true, platform="slack")]), true)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-a")))
+  // (the workspace told before its Home chat is: the chat of the last let go at once)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("", "ws-2")))
+  debug_assert(m.route.get() == Route::Place(Nav::Inbox), "the thread let go")
+  debug_assert(m.rt.inbox_section.get() == InboxSection::InboxAll && m.rt.inbox_platform.get() == "" && !m.inbox_unread_only.get(), "section and filters afresh")
+  debug_assert(m.rt.held.get() == None && m.rt_inbox_rows().length() == 0, "nothing held, nothing listed")
+}
+
+test "inbox threads R2: threads turned off: the open thread closes, Back never brings it again, and its keys are no longer taken" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-b")))
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "false"))))
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.route.get() != Route::InboxOpen(inbox_thread_id("r-b")) && m.rt_open_root() == "", "Back: no thread")
+  let _ = m.dispatch(AppAction::Forward)
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.rt_open_root() == "", "neither way")
+  // (a thread's route reached another way while threads are off: its keys left to the page)
+  m.route.set(Route::InboxOpen(inbox_thread_id("r-b")))
+  let k0 = m.rt.keyed.get()
+  let _ = m.dispatch(AppAction::Key(key("KeyM"), 0.0, false))
+  let _ = m.dispatch(AppAction::Key(key("Escape"), 0.0, false))
+  debug_assert(m.rt.keyed.get() == k0, "M and Escape not taken")
+}
+
+test "inbox threads R2: a thread open in the Inbox, then in Home, keeps the pane already read" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-a", ThreadIntent::ThreadBrowse, "")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-b")))
+  let pane = ThreadPane::{ root_id: "r-b", status: "ready", root: Some(Message::{ id: "r-b", from: "", at_ms: fixture_now_ms, parts: [Part::Said("Root")] }), replies: [], sending: [], streaming: None, has_older: false, loading_older: false, draft: "", bar: Some(itt("r-b", 1).bar) }
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(pane))))
+  let _ = m.dispatch(AppAction::PrefsReady)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Link(ThreadLink::{ root: "r-b", workspace: "ws-1", message: "", reply: false })))
+  debug_assert(m.route.get() == Route::Home && m.rt_open_root() == "r-b", "Home, the thread open")
+  debug_assert(m.rt.pane.get() == Some(pane) && m.rt_can_send("Thanks"), "its pane kept: it shows and sends")
+}
+
+test "inbox threads R2: the held thread shows as its detail reads it; another of All's filters lets it go; leaving the thread lets it go" {
+  let m = itt_model()
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true), itt("r-b", 5, unread=true)]), itt_list([]), true)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxOpen("r-b")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxDetail(Some(InboxThread::{ ..itt("r-b", 5), last_reply_preview: "Read now" }))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true)]), itt_list([]), true)))
+  let rows = m.rt_inbox_rows()
+  debug_assert(itt_roots(rows) == "r-a,r-b" && rows[1].last_reply_preview == "Read now" && !rows[1].bar.unread, "as its detail reads it")
+  let _ = m.dispatch(AppAction::SetInboxFilters(inbox_unfiltered().put(inbox_by_platform, Some(["comma"]))))
+  debug_assert(m.rt.held.get() == None, "All's filter changed: let go")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(itt_list([itt("r-a", 1, unread=true), itt("r-b", 5, unread=true)]), itt_list([]), true)))
+  debug_assert(m.rt.held.get() is Some(_), "held again")
+  let _ = m.dispatch(AppAction::Navigate(Route::Home))
+  debug_assert(m.rt.held.get() == None, "left: let go")
+}
+
+test "inbox threads R2: squish takes every white space, the ideographic one too; the rail's Inbox dot counts an unread thread while threads are on" {
+  debug_assert(squish("\u{3000}a\u{3000}\u{3000}b\u{2028}c\u{FEFF}") == "a b c", "one line: [\{squish("\u{3000}a\u{3000}\u{3000}b\u{2028}c\u{FEFF}")}]")
+  let m = itt_model()
+  // (no Task unread, no request waiting: only the thread's to say)
+  let _ = m.dispatch(AppAction::InboxLoaded(InboxFeed::{ rows: [], unread: [], has_more: false, loading_more: false, more_error: "", source: "live-sync", synced_at: fixture_now_ms }))
+  debug_assert(!m.inbox_tab_unread(), "nothing unread: no dot")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxLists(inbox_threads_none, inbox_threads_none, true)))
+  debug_assert(m.inbox_tab_unread(), "an unread thread: the dot")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "false"))))
+  debug_assert(!m.inbox_tab_unread(), "threads off: none of theirs")
+}
+
+test "inbox threads R3: ws1 -> none -> ws2 is a switch: section, Threads filter, All's filters and Unread only start afresh; the first workspace known is none" {
+  let m = AppModel::new(route=Route::Place(Nav::Inbox))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "true"))))
+  let _ = m.dispatch(AppAction::SetInboxUnreadOnly(true))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  debug_assert(m.inbox_unread_only.get(), "the first workspace known: nothing reset")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxSection(InboxSection::InboxThreads)))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::InboxPlatform("slack")))
+  let _ = m.dispatch(AppAction::SetInboxFilters(inbox_unfiltered().put(inbox_by_platform, Some(["slack"]))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("", "")))
+  debug_assert(m.rt.inbox_section.get() == InboxSection::InboxThreads, "none known for a moment: kept")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(m.rt.inbox_section.get() == InboxSection::InboxAll && m.rt.inbox_platform.get() == "" && !m.inbox_unread_only.get() && !m.inbox_filters.get().filtered(), "another workspace: afresh")
+}

@@ -24,6 +24,11 @@ config :salix_im, group_coverage_dashboard_names_since: ~U[1970-01-01 00:00:00Z]
 # (SystemsRuntime.NetworkGuard, docs/testing.md#no-real-network).
 config :systems_runtime, network_guard: true
 
+# Provider endpoints in tests are loopback mock listeners, so the
+# public-host egress gate is off unless a test binds it on
+# (SalixLlm.Http.assert_public_egress!, http_public_egress_test.exs).
+config :salix_llm, llm_public_egress_only: false
+
 # Repos do not log each query. At :debug, every SQL statement of every test
 # went through the formatter and the job log, about 85 000 lines per BEAM job.
 repo_log = false
@@ -446,12 +451,14 @@ config :bridge_for_teams_core, BridgeForTeams.EnvironmentProvisioning.Reconciler
 # Daily brief retention tests call DailyBrief.prune_expired/1 directly.
 config :bridge_for_teams_core, BridgeForTeams.DailyBrief.Retention, enabled: false
 
+# Triage context sweeper tests drive TriageContextMaintenance / TriageContextSweeper.run_once/1 directly.
+config :salix_store, SalixStore.TriageContextSweeper, enabled: false
+
 # Context lifecycle tests drive ContextLifecycle.Worker.run_once/1 directly.
 config :bridge_for_teams_core, BridgeForTeams.ContextLifecycle.Worker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.DailyBrief.DeliveryWorker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.OwnerNotifications.Worker, enabled: false
 config :bridge_for_teams_core, BridgeForTeams.DreamingDistillation.Worker, enabled: false
-config :bridge_for_teams_core, BridgeForTeams.ChannelContextBackfill, enabled: false
 
 # Ephemeral HTTP port for the web suite.
 config :bridge_for_teams_web,
@@ -568,6 +575,11 @@ config :salix_signal, service_host: "signal-service.localhost"
 # that does not stand in for them sees a name that does not exist.
 config :salix_mcp, resolver: SystemsRuntime.Test.NoDNS
 config :salix_agent, resolver: SystemsRuntime.Test.NoDNS
+# Endpoints a test serves from this machine (a model-discovery listener, a
+# BYOK endpoint) pass the egress check; the real policy's refusals are tested
+# against it directly (SalixAgent.Egress.Destination's own tests, and the
+# blocked-destination regression tests that put the production module back).
+config :salix_agent, egress_destination: SystemsRuntime.Test.OpenDestination
 # Email domains' MX records (Comma.Auth.EmailRestriction) are not looked up either.
 config :comma_core, mx_resolver: SystemsRuntime.Test.NoDNS
 

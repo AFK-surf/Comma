@@ -49,7 +49,7 @@ export const ALLOWED_BROWSER_DOC_HOSTS: readonly string[] = [
   "larksuite.com",
 ];
 
-const SUITE_DOC_PATH_PREFIXES: readonly string[] = [
+export const SUITE_DOC_PATH_PREFIXES: readonly string[] = [
   "/docx/",
   "/docs/",
   "/wiki/",
@@ -140,7 +140,7 @@ export const WEB_AREA_COMPOSER_BUNDLE_IDS: ReadonlySet<string> = new Set([
   ...MAIL_BUNDLE_IDS,
   "com.apple.Notes",
 ]);
-const FULLSCREEN_WRITING_BUNDLE_IDS: ReadonlySet<string> = new Set([
+export const FULLSCREEN_WRITING_BUNDLE_IDS: ReadonlySet<string> = new Set([
   "notion.id",
   "md.obsidian",
 ]);
@@ -155,9 +155,13 @@ export const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]
 const EDITABLE_ROLES = new Set(["AXTextArea", "AXTextField"]);
 const WEB_AREA_ROLE = "AXWebArea";
 
-const MIN_COMPOSER_WIDTH_PT = 140;
-const MIN_COMPOSER_HEIGHT_PT = 22;
-const TOP_CHROME_STRIP_PT = 72;
+export const MIN_COMPOSER_WIDTH_PT = 140;
+export const MIN_COMPOSER_HEIGHT_PT = 22;
+export const TOP_CHROME_STRIP_PT = 72;
+// A text area at least this tall is a multiline editor, not window chrome.
+export const TALL_TEXT_AREA_PT = 100;
+// A non-composer text area at least this tall takes the file card inside it.
+export const INSIDE_TEXT_AREA_PT = 240;
 
 const PRIVATE_WINDOW_MARKERS = [
   "private browsing",
@@ -255,7 +259,7 @@ export function hardVeto(
       (element.role === "AXTextArea" ||
         (element.role === WEB_AREA_ROLE &&
           WEB_AREA_COMPOSER_BUNDLE_IDS.has(app.bundleId))) &&
-      frame.height >= 100
+      frame.height >= TALL_TEXT_AREA_PT
     )
   )
     return "chrome_or_tiny_field";

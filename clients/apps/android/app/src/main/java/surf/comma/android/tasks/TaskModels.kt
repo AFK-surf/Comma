@@ -147,6 +147,14 @@ data class TaskSummary(
     val requestedByName: String? = null,
     /** Where that sender's avatar is read (a `files.read` source, as JSON), when known. */
     val requestedByAvatar: String? = null,
+    /** The words of the Router Chat thread the Task was started from, when it was started from one. */
+    val originThreadPreview: String? = null,
+    /** That thread's root message, when known. */
+    val originThreadRootMessageId: String? = null,
+    /** In a Collaborative Task, the newest message a member wrote, when known. */
+    val latestCollabMessage: CollabLatestMessage? = null,
+    /** What the Task's Worker said last, when known. */
+    val latestAgentText: String? = null,
 ) {
     val isArchived: Boolean get() = bucket == TaskStatusBucket.ARCHIVED || archivedAt > 0
 
@@ -163,6 +171,9 @@ data class TaskSummary(
             updatedAt > 0 && !scheduled
 
 }
+
+/** A member's newest message in a Collaborative Task: who wrote it, when known, and its words. */
+data class CollabLatestMessage(val userId: String? = null, val userName: String? = null, val text: String)
 
 /** Everything the full task list needs from one read. */
 data class TaskSnapshot(

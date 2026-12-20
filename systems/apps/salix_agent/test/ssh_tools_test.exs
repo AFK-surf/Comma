@@ -657,7 +657,10 @@ defmodule SalixAgent.SSHToolsTest do
 
     # The namespace is discovered through help, and the dispatcher records
     # the diagnostic as a user-reportable tool failure.
-    tool_ctx = Map.merge(ctx, %{role: "worker", runtime_kind: :internal})
+    tool_ctx =
+      ctx
+      |> Map.merge(%{role: "worker", runtime_kind: :internal})
+      |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
 
     tool_ctx =
       Map.put(

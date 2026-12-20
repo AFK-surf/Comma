@@ -76,6 +76,7 @@ import { teamCategoryIds } from "../team-settings/teamSettingsPrimitives";
 import { reconcileSidebarNavOrder, type SidebarNavItemId } from "./sidebarNavOrder";
 import { useSidebarNavReorder } from "./useSidebarNavReorder";
 import { useHomeTabUnread } from "./CommaCenterStatusContext";
+import { useInboxThreadsUnread } from "../inbox/threads/inboxRouterTarget";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
 import { useOptionalRouterChatFloatingActions } from "../router-floating/RouterChatFloatingContext";
 import { SidebarCallItem } from "../voice/DesktopCall";
@@ -185,9 +186,15 @@ export function SidebarChrome() {
               >
                 {item.id === "home" ? (
                   <HomeSidebarNavLink item={item} tooltipDisabled={dragging} />
+                ) : item.id === "inbox" ? (
+                  <InboxSidebarNavLink
+                    item={item}
+                    tasksUnread={inboxUnread}
+                    tooltipDisabled={dragging}
+                  />
                 ) : (
                   <SidebarNavLink
-                    badge={item.id === "inbox" && inboxUnread}
+                    badge={false}
                     item={item}
                     tooltipDisabled={dragging}
                   />
@@ -640,6 +647,15 @@ function HomeSidebarNavLink({
       tooltipDisabled={tooltipDisabled}
     />
   );
+}
+
+/** The Inbox's link: its dot shows an unread Task or request, or a thread with an unread reply. */
+function InboxSidebarNavLink({
+  tasksUnread,
+  ...props
+}: Omit<Parameters<typeof SidebarNavLink>[0], "badge"> & { tasksUnread: boolean }) {
+  const threadsUnread = useInboxThreadsUnread();
+  return <SidebarNavLink {...props} badge={tasksUnread || threadsUnread} />;
 }
 
 function SidebarNavLink({

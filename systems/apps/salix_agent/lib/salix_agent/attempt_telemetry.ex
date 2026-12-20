@@ -57,7 +57,7 @@ defmodule SalixAgent.AttemptTelemetry do
 
   @max_words 6
 
-  # Failure classes the provider seam assigns (`VerifiedKernel.Provider.Error`).
+  # Failure classes the provider seam assigns (`SalixVerifiedKernel.Provider.Error`).
   @categories ~w(transport_error retryable_provider_error permanent_provider_error context_overflow)
   @kernel_reasons ~w(output_token_limit invalid_tool_arguments)
   @provider_statuses ~w(incomplete failed cancelled expired)

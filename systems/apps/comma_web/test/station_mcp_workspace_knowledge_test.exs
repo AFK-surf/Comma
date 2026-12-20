@@ -123,7 +123,7 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     unauth_token = sign_token!(ctx, unauth_origin, "src_wk_1")
     writer_token = sign_token!(ctx, writer_origin, "src_wk_2")
 
-    # 1. tools/list exposes knowledge__search and knowledge__record
+    # 1. tools/list exposes knowledge__search, knowledge__record, and knowledge__resolve
     list_resp =
       mcp_req(ctx.station, writer_token, %{
         "jsonrpc" => "2.0",
@@ -136,6 +136,7 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     tool_names = Jason.decode!(list_resp.resp_body)["result"]["tools"] |> Enum.map(& &1["name"])
     assert "knowledge__search" in tool_names
     assert "knowledge__record" in tool_names
+    assert "knowledge__resolve" in tool_names
 
     recent_us = (SystemsClock.system_time(:millisecond) - 60_000) * 1_000
 
@@ -195,7 +196,40 @@ defmodule CommaWeb.StationMcpWorkspaceKnowledgeTest do
     [%{"type" => "text", "text" => search_json}] = search_result["content"]
     decoded = Jason.decode!(search_json)
     assert decoded["untrusted_data"] == true
-    assert Enum.any?(decoded["entries"], &(&1["value"] == "Use #inc-ops"))
+    assert entry = Enum.find(decoded["entries"], &(&1["value"] == "Use #inc-ops"))
+    assert {:ok, %DateTime{}, 0} = DateTime.from_iso8601(entry["updated_at"])
+
+    # 5. Unauthorized origin refused on knowledge__resolve; authorized writer resolves cleanly
+    resolve_args = %{
+      "entry_id" => entry["entry_id"],
+      "reason" => "obsolete",
+      "note" => "Moved to #ops-alerts"
+    }
+
+    denied_res =
+      mcp_req(ctx.station, unauth_token, %{
+        "jsonrpc" => "2.0",
+        "id" => 5,
+        "method" => "tools/call",
+        "params" => %{"name" => "knowledge__resolve", "arguments" => resolve_args}
+      })
+
+    assert denied_res.status == 200
+    assert Jason.decode!(denied_res.resp_body)["result"]["isError"] == true
+
+    ok_res =
+      mcp_req(ctx.station, writer_token, %{
+        "jsonrpc" => "2.0",
+        "id" => 6,
+        "method" => "tools/call",
+        "params" => %{"name" => "knowledge__resolve", "arguments" => resolve_args}
+      })
+
+    assert ok_res.status == 200
+    ok_res_body = Jason.decode!(ok_res.resp_body)["result"]
+    assert ok_res_body["isError"] == false
+    [%{"type" => "text", "text" => resolved_json}] = ok_res_body["content"]
+    assert %{"disposition" => "resolved", "state" => "resolved"} = Jason.decode!(resolved_json)
   end
 
   defp sign_token!(ctx, origin, source_id) do

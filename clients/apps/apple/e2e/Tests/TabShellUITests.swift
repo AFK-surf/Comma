@@ -274,8 +274,8 @@ import UIKit
         XCUIDevice.shared.orientation = .portrait
     }
 
-    /// An applied filter shows its count beside the Inbox's filter glyph and the button keeps its place, also in Duo's
-    /// vertical bar, where the count once let the system stretch the button's Glass over the page.
+    /// An applied filter shows its count beside the Inbox's filter glyph and the button keeps its place in the bar
+    /// under the title, in either orientation.
     func testInboxFilterButtonStaysInPlaceWithAFilterApplied() throws {
         for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
             XCUIDevice.shared.orientation = orientation
@@ -289,15 +289,18 @@ import UIKit
             let plain = filters.frame
             screenScreenshot("Inbox no filter " + orientationName(orientation))
             filters.tap()
-            let unread = app.buttons["inboxUnreadOnly"]
-            XCTAssertTrue(unread.waitForExistence(timeout: 5), app.debugDescription); unread.tap()
-            // The sheet closes when pulled down from its top row.
-            unread.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-                .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1)))
-            XCTAssertTrue(unread.waitUntilGone(), app.debugDescription)
+            app.element("filterField-schedule").tap()
+            let others = app.element("filterOption-comma:not-scheduled")
+            XCTAssertTrue(others.waitUntilHittable(), app.debugDescription); others.tap()
+            // Pulls the options page, then the filter sheet, down by their tops.
+            for _ in 0..<2 {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+                    .press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 1.0)))
+            }
+            XCTAssertTrue(app.element("filterField-schedule").waitUntilGone(), app.debugDescription)
             XCTAssertTrue(filters.waitUntilHittable())
             Thread.sleep(forTimeInterval: 0.5)
-            screenScreenshot("Inbox unread only " + orientationName(orientation))
+            screenScreenshot("Inbox filtered " + orientationName(orientation))
             XCTAssertEqual(filters.value as? String, "1 applied")
             // The count widens the button by a digit and leaves it in its bar.
             let applied = filters.frame

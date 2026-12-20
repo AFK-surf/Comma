@@ -1,0 +1,273 @@
+// The Inbox's Router threads end to end over the demo core (bc46b027b2 InboxThreads.tsx `useInboxThreadsRail`,
+// useRouterThreads.ts `loadMore`, `markAllRead`): the Inbox shown with Router threads on reads the Router chat's thread
+// list (and by its filter: Unread only, the Threads platform), tells the model each thread as its row reads it, and
+// carries out its next page and Mark all as read as the server expects them; signed out, nothing of them is kept.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn itb_sum(root : String, first : String, reply : String, at : Int, unread~ : Bool = false, platform~ : String = "", pending~ : Bool = false) -> String {
+  let p = if platform == "" { "" } else { ",\"root_platform_source\":\"" + platform + "\"" }
+  "{\"root_message_id\":\"" + root + "\",\"root_seq\":1,\"root_preview\":\"" + first + "\",\"reply_count\":2,\"last_reply_seq\":4,\"last_reply_message_id\":\"" + root + "-r\",\"last_reply_at\":" + at.to_string() + ",\"last_reply_preview\":\"" + reply + "\",\"participants\":[{\"actor_type\":\"agent\"}],\"has_pending_card\":" + (if pending { "true" } else { "false" }) + ",\"unread\":" + (if unread { "true" } else { "false" }) + ",\"muted\":false,\"read_seq\":0,\"task_title\":\"Launch note\"" + p + "}"
+}
+
+fn itb_page(items : Array[String], unread : Int, more~ : Bool = false) -> String {
+  "{\"data\":[" + items.join(",") + "],\"has_more\":" + (if more { "true,\"next_cursor\":\"c-2\"" } else { "false" }) + ",\"unread_thread_count\":" + unread.to_string() + ",\"threads_read_all_seq\":0}"
+}
+
+// (the thread list reads asked so far whose query `has` (and not `not`), each answered with `body`)
+fn itb_answer(r : Run, has : String, body : String, not~ : String = "\u{0}") -> Int {
+  let paths : Array[String] = []
+  for s in r.app.host.sent {
+    let p = s.req.path
+    if s.req.method == "GET" && p.starts_with(RTB_THREADS + "?") && p.contains(has) && !p.contains(not) && !paths.contains(p) {
+      paths.push(p)
+    }
+  }
+  let mut n = 0
+  for p in paths {
+    while r.app.host.respond("GET", p, 200, body) {
+      n += 1
+    }
+  }
+  r.app.settle()
+  n
+}
+
+fn itb_asked(r : Run, method : String, has : String) -> Int {
+  let mut n = 0
+  for s in r.app.host.sent {
+    if s.req.method == method && s.req.path.starts_with(RTB_THREADS) && s.req.path.contains(has) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "inbox threads e2e: off, the Inbox reads no thread; on, it reads the Router chat's threads and lists each as its row reads it" {
+  let off = signed_in()
+  off.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  off.app.settle()
+  debug_assert(asked(off, "GET", RTB_THREADS) == 0, "off: nothing of threads asked")
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  debug_assert(itb_asked(r, "GET", "?") > 0, "the list asked")
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Pull the Q4 numbers", "Q4 came in at 4.82M", 1720000200, unread=true, platform="slack"), itb_sum("u-2", "Draft the note", "", 1720000100, pending=true)], 1))
+  let rows = m.rt_inbox_rows()
+  debug_assert(rows.length() == 2, "two threads listed: \{rows.length()}")
+  debug_assert(rows[0].bar.root == "u-1" && rows[0].root_preview == "Pull the Q4 numbers" && rows[0].last_reply_preview == "Q4 came in at 4.82M" && rows[0].platform == "slack" && rows[0].task_title == "Launch note", "as its row reads it")
+  debug_assert(rows[1].bar.pending_card && m.rt_inbox_unread(), "a card waits; one unread: the tab's dot")
+  // (Unread only: the list read again by it)
+  r.b.act(comma_app_state::AppAction::SetInboxUnreadOnly(true))
+  r.app.settle()
+  debug_assert(itb_asked(r, "GET", "unread_only=true") > 0, "read by Unread only")
+  let _ = itb_answer(r, "unread_only=true", itb_page([itb_sum("u-1", "Pull the Q4 numbers", "Q4 came in at 4.82M", 1720000200, unread=true, platform="slack")], 1))
+  debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_inbox_rows()[0].bar.root == "u-1", "the unread one")
+  // (the Threads platform)
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(comma_app_state::InboxSection::InboxThreads)))
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxPlatform("slack")))
+  r.app.settle()
+  debug_assert(itb_asked(r, "GET", "platform=slack") > 0, "read by its platform")
+}
+
+test "inbox threads e2e: Mark all as read and the next page go to the server as it expects them" {
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Pull the Q4 numbers", "Done", 1720000200, unread=true)], 1, more=true))
+  debug_assert(m.rt.inbox_list.get().has_more, "more to read")
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxMore))
+  r.app.settle()
+  debug_assert(itb_asked(r, "GET", "cursor=c-2") == 1, "its next page by the cursor")
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxMarkAllRead))
+  r.app.settle()
+  let mut body = ""
+  for s in r.app.host.sent {
+    if s.req.method == "POST" && s.req.path.ends_with("/threads/read-all") {
+      body = s.req.body.unwrap_or("")
+    }
+  }
+  debug_assert(body == "{}", "read-all asked for, up to the latest: \{body}")
+  // (a row's menu: one thread read up to its latest reply)
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::RowRead("u-1", 4L)))
+  r.app.settle()
+  debug_assert(itb_asked(r, "POST", "/u-1/read") + itb_asked(r, "PUT", "/u-1/read") + itb_asked(r, "PATCH", "/u-1") > 0, "the thread's read position written")
+}
+
+test "inbox threads e2e: signed out, nothing of the threads is kept; signed in again, they are read afresh" {
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Pull the Q4 numbers", "Done", 1720000200, unread=true)], 1))
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("u-1")))
+  r.app.settle()
+  debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_open_root() == "u-1", "listed and open")
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.app.settle()
+  debug_assert(m.rt.inbox_list.get() == comma_app_state::inbox_threads_none && m.rt.held.get() == None && !m.rt_inbox_unread(), "nothing of them kept")
+  debug_assert(m.rt_open_root() == "" && m.rt.inbox_section.get() == comma_app_state::InboxSection::InboxAll, "none open, All again")
+}
+
+test "inbox threads e2e: the window's keys on the Inbox's thread: M and K step through the list, R its composer, Escape left to its composer, then back to the list; each taken" {
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let m = r.b.model
+  let mut root_ref : Option[view::View] = None
+  let t = ui::Tester::tree(fn(root : view::View) {
+    root_ref = Some(root)
+    render_app(root, r.b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Plan", "Sure", 1720000300, unread=true), itb_sum("u-3", "Budget", "Done", 1720000200)], 1))
+  t.run_shown(300.0)
+  let root = match root_ref { Some(v) => v; None => panic() }
+  t.click(view::Role::Button, label="Sure, " + comma_app::msg("inbox_row_thread_in") + " Plan, " + comma_app::msg("router_thread_unread"))
+  r.app.settle()
+  t.run_shown(400.0)
+  debug_assert(m.rt_open_root() == "u-1", "opened beside the list")
+  debug_assert(!ui::focused_editor_in_node(root), "browsing: no field holds the keys")
+  debug_assert(handle_window_key(root, r.b, 1000 + 109, 0), "M taken")
+  t.run_shown(100.0)
+  debug_assert(m.rt_open_root() == "u-3", "M: the next row")
+  debug_assert(handle_window_key(root, r.b, 1000 + 107, 0), "K taken")
+  t.run_shown(100.0)
+  debug_assert(m.rt_open_root() == "u-1", "K: back")
+  debug_assert(handle_window_key(root, r.b, 1000 + 114, 0), "R taken")
+  t.run_shown(200.0)
+  debug_assert(ui::focused_editor_in_node(root), "R: the thread's composer holds the keys")
+  debug_assert(!handle_window_key(root, r.b, ui::key_escape, 0), "Escape in its composer: the composer's")
+  t.key(ui::key_escape)
+  t.run_shown(100.0)
+  debug_assert(m.rt_open_root() == "u-1" && !ui::focused_editor_in_node(root), "out of the composer, the thread open")
+  debug_assert(handle_window_key(root, r.b, ui::key_escape, 0), "the next Escape taken")
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "back to the list alone")
+  t.dispose()
+}
+
+test "inbox threads e2e R2: signed in, out and back in to the same account, the Inbox reads the threads afresh, nothing of before asked or shown" {
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Pull the Q4 numbers", "Done", 1720000200, unread=true)], 1))
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("u-1")))
+  r.app.settle()
+  r.b.act(comma_app_state::AppAction::SignOut)
+  r.app.settle()
+  let lists_before = itb_asked(r, "GET", "?")
+  let reads_before = itb_asked(r, "GET", "/u-1/messages")
+  r.b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  r.b.act(comma_app_state::AppAction::SubmitEmail)
+  r.b.act(comma_app_state::AppAction::TypeCode("424242"))
+  r.app.settle()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  debug_assert(m.rt_open_root() == "" && m.rt_inbox_rows().length() == 0, "nothing of before shown")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + rtb_msg("u-1", 1, "user", "Hi") + "]}\n\n")
+  r.app.settle()
+  debug_assert(itb_asked(r, "GET", "?") > lists_before, "the list read afresh")
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-9", "Fresh", "New", 1720000300)], 0))
+  debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_inbox_rows()[0].bar.root == "u-9", "the account's threads as read now")
+  r.app.settle()
+  debug_assert(itb_asked(r, "GET", "/u-1/messages") == reads_before, "the thread of before never read again, its list and chat now here")
+}
+
+test "inbox threads e2e R2: straight to another account (signed in beside the first): nothing of the first's threads shown, held or asked again" {
+  let hold = Hold::{ on: false }
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")], seed=11L, hold~)
+  let m = r.b.model
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Pull the Q4 numbers", "Done", 1720000200, unread=true)], 1))
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("u-1")))
+  r.app.settle()
+  let first = m.user_id.get()
+  let ws = m.rt.workspace.get()
+  // (the first's thread's reads so far: none more from here on, through the switch and after)
+  let reads_before = itb_asked(r, "GET", "/u-1/messages")
+  // (another account signed in beside it, from the session: SignedIn(A) -> SignedIn(B), never signed out between; the
+  // server's answers the test's, Kai's)
+  hold.on = true
+  r.app.host.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::AddAccount))
+  r.app.host.cmd(comma_core::CoreCmd::RequestEmailCode("kai@example.com"))
+  let _ = r.app.host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_kai\"}")
+  r.app.host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let _ = r.app.host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_kai\",\"token\":\"bearer-kai\",\"user\":{\"id\":\"u_kai\",\"email\":\"kai@example.com\",\"name\":\"Kai\"}}")
+  r.app.settle()
+  let _ = r.app.host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_kai\",\"email\":\"kai@example.com\",\"name\":\"Kai\",\"locale\":\"en\"}")
+  let _ = r.app.host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"" + ws + "\",\"name\":\"Kai's workspace\",\"status\":\"ready\"}]}")
+  let _ = r.app.host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_demo\",\"id\":\"" + ws + "\",\"name\":\"Kai's workspace\"}}")
+  r.app.settle()
+  hold.on = false
+  r.app.settle()
+  debug_assert(m.user_id.get() != "" && m.user_id.get() != first, "another account: \{first} -> \{m.user_id.get()}")
+  debug_assert(m.rt_open_root() == "" && m.rt.held.get() == None, "the first's thread let go")
+  r.b.act(comma_app_state::AppAction::Back)
+  r.app.settle()
+  debug_assert(m.rt_open_root() == "", "Back brings it not")
+  // (the new account's Home chat and list come: its threads, and the first's root never asked)
+  r.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterOpen(true)))
+  r.app.settle()
+  let _ = r.app.host.stream_accept(HOME_EVENTS, 200, "")
+  let _ = r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + rtb_msg("u-8", 1, "user", "Hello") + "],\"applied_scope\":\"main\"}\n\n")
+  r.app.settle()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-8", "Kai's", "New", 1720000400)], 0))
+  r.app.settle()
+  debug_assert(m.rt.target.get() != "", "the new account's Router chat known: \{r.app.host.core.home_chat().conversation_id.unwrap_or("-")} ws \{m.rt.workspace.get()} enabled \{m.rt_enabled()}")
+  debug_assert(m.rt_inbox_rows().length() == 1 && m.rt_inbox_rows()[0].bar.root == "u-8", "its threads as read now")
+  debug_assert(itb_asked(r, "GET", "/u-1/messages") == reads_before, "the first's thread never asked again")
+}
+
+test "inbox threads e2e R2: Home's thread A, the Inbox's thread B, then View in Home B: the pane shows B at once, with nothing new from the server, and sends" {
+  let a = rtb_msg("u-1", 1, "user", "Plan", summary=rtb_sum("u-1", 1, "a-2", 2))
+  let c = rtb_msg("u-3", 3, "user", "Budget", summary=rtb_sum("u-3", 1, "a-4", 4))
+  let r = rtb_home([a, c])
+  let m = r.b.model
+  rtb_open(r, "u-1", a, [rtb_msg("a-2", 2, "agent", "Sure", root="u-1")], rtb_sum("u-1", 1, "a-2", 2))
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  r.app.settle()
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-3", "Budget", "Done", 1720000200)], 0))
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("u-3")))
+  r.app.settle()
+  let page = "{\"root\":" + c + ",\"thread_summary\":" + rtb_sum("u-3", 1, "a-4", 4) + ",\"data\":[" + rtb_msg("a-4", 4, "agent", "Done", root="u-3") + "],\"has_older\":false,\"has_newer\":false}"
+  while r.app.host.respond("GET", RTB_THREADS + "/u-3/messages", 200, page) {
+    ()
+  }
+  r.app.settle()
+  debug_assert(m.rt.pane.get() is Some(p) && p.root_id == "u-3" && p.status == "ready", "the Inbox's pane read")
+  let sent_before = r.app.host.sent.length()
+  r.b.act(comma_app_state::AppAction::PrefsReady)
+  r.b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Link(comma_app_state::ThreadLink::{ root: "u-3", workspace: m.rt.workspace.get(), message: "", reply: false })))
+  r.app.settle()
+  debug_assert(m.route.get() == comma_app_state::Route::Home && m.rt.open.get() is Some(o) && o.root == "u-3", "Home, B open")
+  let mut reads = 0
+  for i in sent_before..<r.app.host.sent.length() {
+    if r.app.host.sent[i].req.path.contains("/u-3/messages") {
+      reads += 1
+    }
+  }
+  debug_assert(reads == 0, "nothing new read")
+  debug_assert(m.rt.pane.get() is Some(p) && p.root_id == "u-3" && p.status == "ready" && m.rt_can_send("Thanks"), "B shown, ready, and its composer sends")
+}
+
+test "inbox threads e2e R2: the rail's Inbox dot: an unread thread counted while threads are on, the Inbox shown or not; off, nothing of threads read" {
+  let off = signed_in()
+  off.app.settle()
+  debug_assert(asked(off, "GET", RTB_THREADS) == 0 && !off.b.model.rt_inbox_unread(), "off: nothing of threads read or counted")
+  let r = rtb_home([rtb_msg("u-1", 1, "user", "Hi")])
+  let m = r.b.model
+  debug_assert(m.route.get() != comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "not on the Inbox")
+  debug_assert(itb_asked(r, "GET", "?") > 0, "the chat's threads read")
+  let _ = itb_answer(r, "", itb_page([itb_sum("u-1", "Plan", "Ready", 1720000200, unread=true)], 1))
+  debug_assert(m.inbox_tab_unread(), "the Inbox's dot")
+}

@@ -149,7 +149,7 @@ internal class PageHost(context: Context, private val onEmpty: () -> Unit) : Fra
     }
 
     /** Keeps the back gesture with the settings stack for as long as it has pages. */
-    val backCallback = object : OnBackPressedCallback(true) {
+    val backCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackStarted(backEvent: BackEventCompat) {
             val entry = entries.lastOrNull() ?: return
             entry.spring.cancel()
@@ -272,10 +272,16 @@ internal class PageHost(context: Context, private val onEmpty: () -> Unit) : Fra
             release(it.page)
         }
         entries.clear()
+        // Emptied at once: a stack that was closing takes pages again.
+        closing = false
+        scrimAnimator?.cancel()
+        scrim.alpha = 0f
+        updateBack()
     }
 
     private fun updateBack() {
-        backCallback.isEnabled = active && (!keepsRoot || entries.size > 1)
+        // Back belongs to the stack only while it has a page to take off: over the root, or any page without one.
+        backCallback.isEnabled = active && (if (keepsRoot) entries.size > 1 else entries.isNotEmpty())
     }
 
     private fun remove(entry: Entry) {
@@ -286,6 +292,8 @@ internal class PageHost(context: Context, private val onEmpty: () -> Unit) : Fra
         release(entry.page)
         val top = entries.lastOrNull()
         if (top == null) {
+            // The last page is off: the stack takes pages again.
+            closing = false
             onEmpty()
             return
         }

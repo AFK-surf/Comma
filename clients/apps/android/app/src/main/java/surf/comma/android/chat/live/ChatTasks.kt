@@ -42,6 +42,11 @@ internal class ChatTasks(
     private val cardRefs: String = "chat#cards",
     private val sessions: StateFlow<Any?> = AuthGraph.get(activity).conversationScope,
     private val repository: ServerTaskRepository = TaskGraph.get(activity, AuthGraph.get(activity)),
+    /**
+     * Whether the messages shown are the conversation's own transcript, which the data layer reads the Tasks it
+     * created from. False for a part of it shown apart (a Router Chat thread): only its cards are kept current.
+     */
+    private val publishTranscript: Boolean = true,
 ) {
     private val refs = TaskRefDirectory(sessions, repository.state) { ids -> repository.setConversationTaskIds(cardRefs, ids) }
     /** What the directory knows of the transcript's tasks; tasks in its running text take their titles from it. */
@@ -94,16 +99,24 @@ internal class ChatTasks(
         // Streaming updates leave the canonical messages alone; those do not reach the data layer.
         if (transcript.value == next) return
         transcript.value = next
-        created.update(next)
+        if (publishTranscript) created.update(next)
         refs.track(referencedTaskIds(messages))
     }
+
+    /** What [bind] runs, until [release]: a page shorter-lived than its owner (a thread's) must not leave it running. */
+    private var bindJob: kotlinx.coroutines.Job? = null
+
+    /** Whether the bound work runs; for tests. */
+    internal val bound: Boolean get() = bindJob?.isActive == true
 
     fun bind() {
         val account = SettingsGraph.account(activity)
         val auth = AuthGraph.get(activity)
         refs.avatarCore = AuthGraph.core(activity)
         val onRefsChanged: () -> Unit = { ensurePeopleModel() }
-        owner.lifecycleScope.launch {
+        // Bound again, the earlier binding ends; [release] ends the last one, before the owner's lifetime does.
+        bindJob?.cancel()
+        bindJob = owner.lifecycleScope.launch {
             owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 refs.addListener(onRefsChanged)
                 try {
@@ -161,12 +174,14 @@ internal class ChatTasks(
 
     /** The chat page is gone: its references no longer need their tasks kept current. */
     fun release() {
+        bindJob?.cancel()
+        bindJob = null
         closePeopleModel()
         val conversationId = transcript.value?.first
         val repository = repository
         ProcessLifecycleOwner.get().lifecycleScope.launch {
             repository.setConversationTaskIds(cardRefs, emptyList())
-            conversationId?.let { repository.setConversationTaskIds(it, emptyList()) }
+            if (publishTranscript) conversationId?.let { repository.setConversationTaskIds(it, emptyList()) }
         }
     }
 }

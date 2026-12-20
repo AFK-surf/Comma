@@ -145,6 +145,7 @@ import {
   useWorkspaces,
 } from "./activeWorkspace";
 import { useUsageBillingCategory } from "./billing/useUsageBillingCategory";
+import { useRouterThreadsEnabled } from "./router-threads/routerThreadHost";
 import {
   isTeamSettingsCategory,
   unavailableWorkspaceSetting,
@@ -342,6 +343,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
   const aboutCategory = useAboutSettingsCategory();
   const auth = useCommaAuth();
   const guest = auth.isGuest === true;
+  const routerThreadsEnabled = useRouterThreadsEnabled();
   // Every category reader below keys off this id, so a guest never loads the
   // account-wide categories it cannot open.
   // A Team Workspace has none of the personal-billing, personal-model, voice, or public-share pages: a link to one
@@ -692,20 +694,42 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
       },
     ];
     if (quickControlEngine !== "skydive") return items;
-    items.push(skydiveAccountItem(), {
-      id: "debug.quick-control-computer.dry-run",
-      title: m.settings_debug_skydive_dry_run(),
-      description: m.settings_debug_skydive_dry_run_description(),
-      control: {
-        type: "toggle",
-        checked: clientSettings.settings.quickControlComputerDryRun,
-        disabled: clientSettingsPending,
-        onChange: (event) =>
-          void clientSettings.update({
-            quickControlComputerDryRun: event.target.checked,
-          }),
+    items.push(
+      skydiveAccountItem(),
+      {
+        id: "debug.quick-control-computer.reasoning",
+        title: m.skydive_reasoning(),
+        control: {
+          type: "dropdown",
+          value: clientSettings.settings.quickControlComputerReasoning,
+          placeholder: m.skydive_reasoning(),
+          disabled: clientSettingsPending,
+          items: [
+            { id: "low", label: m.skydive_low() },
+            { id: "medium", label: m.skydive_medium() },
+            { id: "high", label: m.skydive_high() },
+          ],
+          onChange: (id) => {
+            if (id === "low" || id === "medium" || id === "high")
+              void clientSettings.update({ quickControlComputerReasoning: id });
+          },
+        },
       },
-    });
+      {
+        id: "debug.quick-control-computer.dry-run",
+        title: m.settings_debug_skydive_dry_run(),
+        description: m.settings_debug_skydive_dry_run_description(),
+        control: {
+          type: "toggle",
+          checked: clientSettings.settings.quickControlComputerDryRun,
+          disabled: clientSettingsPending,
+          onChange: (event) =>
+            void clientSettings.update({
+              quickControlComputerDryRun: event.target.checked,
+            }),
+        },
+      }
+    );
     return items;
   }
   // As Model & API's ChatGPT sign-in: connect (or bring a Codex auth.json), wait for the browser, or disconnect.
@@ -1698,6 +1722,35 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                       },
                     },
                   },
+                  // Only where the Router chat has threads (a Debug setting).
+                  ...(routerThreadsEnabled
+                    ? [
+                        {
+                          id: "app.thread-replies-in-chat",
+                          title: m.settings_show_thread_replies(),
+                          description: m.settings_show_thread_replies_description(),
+                          keywords: [
+                            "thread",
+                            "replies",
+                            "router",
+                            "chat",
+                            "话题",
+                            "回复",
+                            "主聊天",
+                          ],
+                          control: {
+                            type: "toggle" as const,
+                            checked: clientSettings.settings.showThreadRepliesInMain,
+                            disabled: clientSettingsPending,
+                            onChange: (event: { target: { checked: boolean } }) => {
+                              void clientSettings.update({
+                                showThreadRepliesInMain: event.target.checked,
+                              });
+                            },
+                          },
+                        },
+                      ]
+                    : []),
                   {
                     id: "app.language",
                     title: m.settings_language(),
@@ -3196,6 +3249,26 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                       onChange: (event) =>
                         void clientSettings.update({
                           condensedWorkspaceSettingsVisible: event.target.checked,
+                        }),
+                    },
+                  },
+                ],
+              },
+              {
+                id: "debug.router-threads",
+                title: m.settings_debug_router_threads_title(),
+                items: [
+                  {
+                    id: "debug.router-threads.enabled",
+                    title: m.settings_debug_router_threads(),
+                    description: m.settings_debug_router_threads_description(),
+                    control: {
+                      type: "toggle",
+                      checked: clientSettings.settings.routerThreadsEnabled,
+                      disabled: clientSettingsPending,
+                      onChange: (event) =>
+                        void clientSettings.update({
+                          routerThreadsEnabled: event.target.checked,
                         }),
                     },
                   },

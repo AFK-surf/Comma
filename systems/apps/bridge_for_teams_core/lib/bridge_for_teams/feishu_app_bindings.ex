@@ -724,9 +724,14 @@ defmodule BridgeForTeams.FeishuAppBindings do
   defp unwrap_or_rollback({:ok, value}), do: value
   defp unwrap_or_rollback({:error, reason}), do: Repo.rollback(reason)
 
-  defp truthy?(true), do: true
-  defp truthy?("true"), do: true
-  defp truthy?(_), do: false
+  # The same truth the :boolean changeset casts ("1" and 1 are true), so the
+  # SSO fan-out and capability flags always agree with what is stored.
+  defp truthy?(value) do
+    case Ecto.Type.cast(:boolean, value) do
+      {:ok, true} -> true
+      _ -> false
+    end
+  end
 
   # A secret present in attrs -> configured true; blank -> keep prior value
   # (create defaults to false). When enabling bot from a same-app SSO binding,

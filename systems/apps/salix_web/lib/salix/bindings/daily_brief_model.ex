@@ -21,7 +21,7 @@ defmodule Salix.Bindings.DailyBriefModel do
   @provider_timeout_ms 240_000
   @attempts 2
 
-  @shared_personal_keys ~w(me now items my_talk closed issues my_prs team_brief previous_brief)
+  @shared_personal_keys ~w(me now items my_talk closed issues my_prs team_brief previous_brief team_knowledge)
   @step_personal_keys ~w(followups mine draft missing)
 
   @personal_system_prompt """
@@ -35,7 +35,9 @@ defmodule Salix.Bindings.DailyBriefModel do
    "issues": [{"ref", "state"}],
    "my_prs": [{"ref", "title", "state", "others"}],
    "team_brief": the team's note of the same day, or null,
-   "previous_brief": my last note, or null}
+   "previous_brief": my last note, or null,
+   "team_knowledge"?: [{"kind", "subject", "value", "updated_at"?}]}
+  team_knowledge (when present) holds active team decisions and project facts captured across chats and meetings (with updated_at) as background context for ownership, conventions, and prior decisions; never report old knowledge as today's news, and let today's latest messages win if they change or supersede an older decision.
   The second user message gives the step's instruction and its step-specific JSON object.
   """
 
@@ -50,8 +52,9 @@ defmodule Salix.Bindings.DailyBriefModel do
    "issues": [{"ref", "state"}],
    "my_prs": [{"ref", "title", "state", "others"}],
    "team_brief": the team's note of the same day, or null,
-   "previous_brief": my last note, or null}
-  items are the messages since my last note that concern me ("in" the conversation, "by" the author, "at" the local time, "t" the thread, "re" the reactions and who gave them: a confirming reaction such as "+1" or "white_check_mark" is an answer, whereas "eyes" or "thinking_face" only means the person saw it and is still looking into it). followups are the things my last note listed as mine and not done. closed are the things my recent notes found done or dropped, with the day ("on").
+   "previous_brief": my last note, or null,
+   "team_knowledge"?: [{"kind", "subject", "value", "updated_at"?}]}
+  items are the messages since my last note that concern me ("in" the conversation, "by" the author, "at" the local time, "t" the thread, "re" the reactions and who gave them: a confirming reaction such as "+1" or "white_check_mark" is an answer, whereas "eyes" or "thinking_face" only means the person saw it and is still looking into it). followups are the things my last note listed as mine and not done. closed are the things my recent notes found done or dropped, with the day ("on"). team_knowledge (when present) holds active team decisions and project facts captured across chats and meetings (with updated_at): use it as background for ownership and prior decisions, never list old knowledge as today's new work, and let today's latest messages override any older decision they change.
   me may include my optional profile ("role", "duties", "projects", "exclusions"). Use it to judge ownership boundaries when a message does not mention anyone by name: if an unaddressed blocker, expiring credential/certificate, or concrete action request calls on the owner of a domain that clearly matches my role, duties, or projects (and nobody else has claimed or been assigned it), list it as mine ("assigned" or "decide", owner "me"). Conversely, if an item matches my exclusions or clearly belongs to a different domain/role outside my role, duties, and projects (and does not mention or name me), leave it out of mine.
   An item "in" "回复简报" is my own answer to my last note: it often quotes a part of the note, then says what to do with it. It is the latest word on that thing: "修了", "已合", "做完了" make it done; "不做了", "不用管", "skip" drop it (status "done", then "不做了"); anything else updates it.
   issues give the state, read just now, of pull requests and issues the input names ("#4973"). They are facts and beat any message: "merged" or "closed" makes a thing about it done; a "draft" or one with conflicts cannot be merged yet, so never say it only waits for a merge.
@@ -84,8 +87,10 @@ defmodule Salix.Bindings.DailyBriefModel do
    "my_prs": [{"ref", "title", "state", "others"}],
    "my_talk": [{"where", "in", "refs"}],
    "team_brief": the team's note of the same day, or null,
-   "previous_brief": my last note, or null}
+   "previous_brief": my last note, or null,
+   "team_knowledge"?: [{"kind", "subject", "value", "updated_at"?}]}
   items are the messages since my last note that concern me: direct messages, mentions of me or my names, threads I am in, my own messages, messages that name my projects although I was not in them, and what people said in my main channels (the channels I follow). Much of the main channels' talk is not about me: respect my optional role, duties, projects, and exclusions in me — tell what matters for my work, put excluded or other-domain team problems under the noise, and never list them under "### 需要你处理". "in" is the conversation, "by" the author, "at" the local time, and "t" names the thread (messages with the same "t" are one thread). "re" lists the reactions on a message and who gave them: a confirming reaction ("+1" agrees, "white_check_mark" done, "ok_hand" ok) is a reply, whereas "eyes" or "thinking_face" only means the person saw it and is still looking into it, not that they have answered. An item with "earlier": true is older context from a thread that continued: use it to explain the story, not as news. An item "by" "你" is mine: what I said or did. An item with "to_me": true waits on my answer: someone asked me directly or answered me, and I have not replied.
+  team_knowledge (when present) holds active team decisions and project facts captured across chats and meetings (with updated_at): use it as background for ownership, conventions, and prior decisions, never report old knowledge as today's news, and if today's messages change or overturn an older decision, treat today's latest messages as current.
   mine is what is mine, already worked out from the items and the earlier notes: promises, assignments, questions waiting on me, decisions, work of mine that moved, and what I wait on, each with its owner, status, and the refs that show it. Trust it: write as mine only what mine gives to "me", and never call another owner's thing mine.
   closed are the things my recent notes found done or dropped. Never write one as open or waiting on me; say it is done only in "### 上次说的事", and only when it closed today. An item "in" "回复简报" is my own answer to my last note: it is not news to tell back to me.
   issues give the state, read just now, of pull requests and issues the input names. They beat any message: never write a merged or closed one as open, and never say a draft or one with conflicts only waits for a merge.
@@ -150,8 +155,9 @@ defmodule Salix.Bindings.DailyBriefModel do
   {"now": local time, "names": "important" | "none",
    "items": [{"ref", "in", "by", "at", "t", "re", "text", "earlier"}],
    "issues": [{"ref", "state"}],
-   "previous_brief": the team's brief before this one, or null}
-  items are the human messages since the previous brief in the team's public channels, and the last replies of the threads they are in, a bot's too: "in" is the channel, "by" the author, "at" the local time, and "t" names the thread (messages with the same "t" are one thread). "re" lists the reactions on a message and who gave them: a confirming reaction ("+1" agrees, "white_check_mark" done, "ok_hand" ok) is a reply, whereas "eyes" or "thinking_face" only means the person saw it and is still looking into it. An item with "earlier": true is older context from a thread that continued: use it to understand, never report it as news. issues give the state, read just now, of pull requests and issues the input names ("#4973"). They are facts and beat any message: never write a merged or closed one as open or unresolved, and never say a draft or one with conflicts only waits for a merge. In a thread ("t"), the latest replies decide where it stands: a thing fixed, answered, or given a plan there is no longer open (never write it as "还没答案"), and when earlier messages weigh options (such as plan A vs plan B) and a later reply picks one, write the final decision and cite that reply, never an earlier proposal that was superseded. Use previous_brief only to tell what changed: do not repeat a topic it told unless there is news, and when something it said was blocked or waiting is still so, you may say that in a few words.
+   "previous_brief": the team's brief before this one, or null,
+   "team_knowledge"?: [{"kind", "subject", "value", "updated_at"?}]}
+  items are the human messages since the previous brief in the team's public channels, and the last replies of the threads they are in, a bot's too: "in" is the channel, "by" the author, "at" the local time, and "t" names the thread (messages with the same "t" are one thread). "re" lists the reactions on a message and who gave them: a confirming reaction ("+1" agrees, "white_check_mark" done, "ok_hand" ok) is a reply, whereas "eyes" or "thinking_face" only means the person saw it and is still looking into it. An item with "earlier": true is older context from a thread that continued: use it to understand, never report it as news. issues give the state, read just now, of pull requests and issues the input names ("#4973"). They are facts and beat any message: never write a merged or closed one as open or unresolved, and never say a draft or one with conflicts only waits for a merge. In a thread ("t"), the latest replies decide where it stands: a thing fixed, answered, or given a plan there is no longer open (never write it as "还没答案"), and when earlier messages weigh options (such as plan A vs plan B) and a later reply picks one, write the final decision and cite that reply, never an earlier proposal that was superseded. Use previous_brief only to tell what changed: do not repeat a topic it told unless there is news, and when something it said was blocked or waiting is still so, you may say that in a few words. team_knowledge (when present) holds active team decisions and project facts captured across chats and meetings (with updated_at) as background for ownership, conventions, and prior decisions: never report old knowledge as today's news, and when today's messages change or supersede an older decision, go by today's latest messages.
 
   Write it the way a team lead would tell the team, at the start of the day, the story of the last day: one clear backbone, told in plain, easy prose, with the rest in its place.
 

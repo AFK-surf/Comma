@@ -6,7 +6,7 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
 
   alias SalixStore.{
     CasRecord,
-    CutoverMarkers,
+    Crypto,
     Ids,
     Keys,
     Repo,
@@ -40,14 +40,6 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
     END $$;
     """)
 
-    :ok =
-      CutoverMarkers.record("channel_context_table_v1", %{
-        "phase" => "complete",
-        "failed" => 0,
-        "backfill_complete" => true,
-        "families_completed" => ["lark_suite", "slack"]
-      })
-
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     :ok = SalixStore.S3.Fake.reset()
 
@@ -78,11 +70,6 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
           :error -> SystemsRuntime.delete_env(app, key)
         end
       end
-
-      Repo.query!(
-        "DELETE FROM salix_cutover_markers WHERE name IN ('channel_context_protocol_v1', 'channel_context_table_v1')",
-        []
-      )
 
       Repo.query!("DELETE FROM triage_channel_context_entries WHERE project_id = $1", [project_id])
 
@@ -134,6 +121,51 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
     }
   end
 
+  defp insert_legacy_channel_entry!(project_id, snap, subject, value, source_ref, ts_ms) do
+    entry_id = "legacy-im-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    payload = %{
+      "knowledge_scope" => "channel",
+      "channel_key" => snap.channel_key,
+      "connect_id" => snap.connect_id,
+      "authority_generation" => snap.authority_generation,
+      "subject" => subject,
+      "value" => value,
+      "source_refs" => [source_ref],
+      "source_attribution" => [
+        %{
+          "source_ref" => source_ref,
+          "actor_id" => "slack:U1",
+          "message_ts" => ts_ms,
+          "ts_verified" => true
+        }
+      ]
+    }
+
+    Repo.query!(
+      """
+      INSERT INTO triage_channel_context_entries
+        (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider,
+         connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload)
+      VALUES ($1,$2,$3,'agent-1','slack',NULL,'slack',$4,$5,$6,'decision',$7,$8,$9,'active',$10)
+      """,
+      [
+        entry_id,
+        snap.tenant_id,
+        project_id,
+        snap.connect_id,
+        snap.chat_id,
+        snap.authority_generation,
+        Crypto.hex(["im-subj", entry_id, subject]),
+        Crypto.hex(["im-val", entry_id, value]),
+        Crypto.hex(["im-ev", entry_id, source_ref]),
+        payload
+      ]
+    )
+
+    entry_id
+  end
+
   test "PG outage during connect disable/enable stays fail-closed until retry unlocks", ctx do
     conn_id = "con_s3_cas_1"
     put_slack_connect(ctx, conn_id)
@@ -179,14 +211,15 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
       authority_generation: 1
     }
 
-    assert {:ok, %{"entries" => [%{"entry_id" => old_entry_id, "disposition" => "created"}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               ctx.project_id,
-               "agent-1",
-               "b-pre-disable",
-               [candidate("接口协议", "旧协议v1", "slack://T/C_CAS/1", t0_ms + 1_000)],
-               channel: snap1
-             )
+    old_entry_id =
+      insert_legacy_channel_entry!(
+        ctx.project_id,
+        snap1,
+        "接口协议",
+        "旧协议v1",
+        "slack://T/C_CAS/1",
+        t0_ms + 1_000
+      )
 
     # 1. S3 disable with injected PG outage -> S3 has disabled_at != nil & knowledge_resync_pending=true, epoch=1
     assert {:error, :pg_outage} =
@@ -258,14 +291,15 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
     # Replaying an older or same epoch does not revoke a newer fact.
     snap2 = %{snap1 | authority_generation: 2}
 
-    assert {:ok, %{"entries" => [%{"entry_id" => new_entry_id}]}} =
-             TriageProductRuntime.record_group_triage_context(
-               ctx.project_id,
-               "agent-1",
-               "b-post-unlock",
-               [candidate("接口协议", "新协议v2", "slack://T/C_CAS/2", t1_ms + 5_000)],
-               channel: snap2
-             )
+    new_entry_id =
+      insert_legacy_channel_entry!(
+        ctx.project_id,
+        snap2,
+        "接口协议",
+        "新协议v2",
+        "slack://T/C_CAS/2",
+        t1_ms + 5_000
+      )
 
     t3 = ~U[2026-02-01 03:00:00.000000Z]
 
@@ -478,9 +512,8 @@ defmodule SalixIM.ChannelIsolationRevocationIMTest do
       intake_gate: fn _, _ -> :pass end
     ]
 
-    # 1. Even with channel_context_table_v1 marker paused, process_batch -> persist_context
-    # writes unified project knowledge into triage_context_entries (0 rows in channel table).
-    assert {:ok, :paused} = SalixStore.ChannelContextBackfill.pause_writes()
+    # 1. process_batch -> persist_context writes unified project knowledge into
+    # triage_context_entries (0 rows in legacy channel table).
     outcome_s1 = GroupTriage.process_batch(batch_a, base_opts)
     assert outcome_s1.state == "applied"
     assert outcome_s1[:context_write][:connect_resync_epoch] == 0

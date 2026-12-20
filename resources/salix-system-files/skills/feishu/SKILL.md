@@ -63,13 +63,20 @@ cloud space, meetings, and personal IM reads (`list_chats`, `search_chats`,
 `search_user_messages` via OpenAPI) — use these native `im_api.feishu.*`
 operations instead of hand-writing `curl` calls for personal chat reads. Bot local-mirror search (`search_messages`), directory lookups, and IM send/write
 operations stay outside `feishu-member`. To send or reply to a Feishu message as
-the signed-in sole Workspace owner in an interactive Comma conversation, use the
-Router-only `personal_im.send_message` tool (`provider: "feishu"`): by default it
-shows a pre-send confirmation card bound to the content SHA-256 digest (targets
-in the owner's trusted allowlist send directly; Workers, schedules, loops,
-colleague task requests, and `privacy` Groups are refused; every attempt is
-recorded in immutable send audits, with optional personal or org-enforced
-attribution suffix). If `im_speak` (`im:message` + `im:message.send_as_user`) is
+the signed-in sole Workspace owner, use `personal_im.send_message`
+(`provider: "feishu"`). In a personal sole-owner Workspace (`standard`/`guest`),
+it sends directly without confirmation cards, allowlists, or attribution
+suffixes — including from Comma App, WeChat, Telegram, schedules/loops, and
+allowed owner Workers — while still refusing foreign users, passive proactive
+handoffs, triage/meeting/collaboration/task-request turns, and `privacy` Groups.
+In a Team Workspace, it is Router-only: by default it shows a pre-send
+confirmation card in the owner's Comma home chat bound to the content SHA-256
+digest (targets in the owner's trusted allowlist send directly, including in
+unattended owner schedules/loops; Workers, creator-less schedules/loops,
+colleague task requests, external-user turns and external/collaboration/triage
+task reports, passive proactive handoffs, and `privacy` Groups are refused;
+every attempt is recorded in immutable send audits, with optional personal or
+org-enforced attribution suffix). If `im_speak` (`im:message` + `im:message.send_as_user`) is
 missing, call `oauth.request_authorization(provider: "feishu", capabilities:
 ["im_speak"])` first. If the member's sign-in expired or lacks a scope, ask them
 to reconnect the Feishu plugin in Comma (or call `oauth.request_authorization`
@@ -152,11 +159,11 @@ Connect the person's account once and let Comma keep it:
    `im:message:send` or `im:message:send_as_bot`). The app must offer
    each one as a user scope, have the redirect URL the card shows, and have
    "Refresh user_access_token" on.
-3. When a `feishu-member` credential holds IM send scopes (`im:message` or
-   `im:message.send_as_user`), `comma exec` / `compute.exec` never injects the
-   raw `u-...` token into the sandbox. Instead, Comma automatically mints a
-   short-lived controlled egress proxy token (`cpx1....`) and injects
-   `FEISHU_API_BASE_URL`.
+3. In a Team Workspace, when a `feishu-member` credential holds IM send scopes
+   (`im:message` or `im:message.send_as_user`), `comma exec` / `compute.exec`
+   never injects the raw `u-...` token into the sandbox. Instead, Comma
+   automatically mints a short-lived controlled egress proxy token (`cpx1....`)
+   and injects `FEISHU_API_BASE_URL`.
    - For Base, spreadsheet, document, wiki, calendar, or Drive API calls from
      scripts (`curl`, Python, Node), send `Authorization: Bearer "$TOKEN"` to
      `"$FEISHU_API_BASE_URL/open-apis/..."` (never hardcode
@@ -165,8 +172,9 @@ Connect the person's account once and let Comma keep it:
      starts with `cpx1.`, call `$FEISHU_API_BASE_URL/open-apis/...` directly
      from HTTP scripts. The proxy blocks IM write endpoints — use
      `personal_im.send_message` to send IM messages as the user.
-   - For read-only `feishu-member` grants (without IM send scopes) or personal
-     custom aliases, you may also run `lark-cli` with a fresh token:
+   - In an active sole-owner personal Workspace, for read-only `feishu-member`
+     grants (without IM send scopes), or for personal custom aliases, Comma
+     injects the user's token directly and you may also run `lark-cli`:
 
    ```sh
    comma exec \

@@ -28,9 +28,6 @@
 # iroh: its endpoint key comes from native code's own entropy.
 # native-bridge index: zod's lazy `shape` getter becomes a value once an
 #   earlier test reads it.
-# golden: its only test is a placeholder that runs nothing (no golden runs
-#   are kept).
-# stories: some stories' tests make no observation.
 clients/apps/electron/src/main/test/airdrop-vfs-source.test.ts
 clients/apps/electron/src/main/test/audio-capture.test.ts
 clients/apps/electron/src/main/test/compute-node-recovery.test.ts

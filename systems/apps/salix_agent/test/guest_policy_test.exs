@@ -36,14 +36,19 @@ defmodule SalixAgent.GuestPolicyTest do
       refute GuestPolicy.allowed_tool?(guest, denied), denied
     end
 
-    assert GuestPolicy.allowed_tool?(%{}, "agent.create_worker")
+    refute GuestPolicy.allowed_tool?(%{}, "agent.create_worker")
+    assert GuestPolicy.allowed_tool?(%{guest_policy: :ordinary}, "agent.create_worker")
     refute GuestPolicy.allowed_tool?(%{guest_policy: :bogus}, "web.search")
 
     disclosed = %{tool_disclosure: %{"guest_policy" => "restricted"}}
     refute GuestPolicy.allowed_tool?(disclosed, "agent.create_worker")
 
     names =
-      ToolDisclosure.materialize_static("router", :internal, guest)
+      ToolDisclosure.materialize_static(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(guest)
+      )
       |> Map.fetch!("tools")
       |> Enum.map(& &1["name"])
 
@@ -51,7 +56,11 @@ defmodule SalixAgent.GuestPolicyTest do
     assert Enum.all?(names, &GuestPolicy.allowed_tool?(guest, &1))
 
     ordinary =
-      ToolDisclosure.materialize_static("router", :internal, %{})
+      ToolDisclosure.materialize_static(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.ordinary_defaults()
+      )
       |> Map.fetch!("tools")
       |> Enum.map(& &1["name"])
 

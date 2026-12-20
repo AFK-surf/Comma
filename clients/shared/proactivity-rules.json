@@ -1,0 +1,527 @@
+{
+  "//": "Proactivity rules and cross-client vectors. Electron (apps/electron/src/main/proactivity), Pion (pion/packages/comma_desktop) and the server (systems) replay this file in their conformance tests. Change a rule here and in every client in the same change. Vector data is made up.",
+  "version": 1,
+  "bundle_ids": {
+    "own_prefix": "surf.comma.",
+    "built_in_blocked": [
+      "com.1password.1password",
+      "com.agilebits.onepassword7",
+      "com.bitwarden.desktop",
+      "org.keepassxc.keepassxc",
+      "com.apple.keychainaccess",
+      "com.apple.Passwords",
+      "com.apple.systempreferences",
+      "com.apple.Settings"
+    ],
+    "browsers": [
+      "com.apple.Safari",
+      "com.apple.SafariTechnologyPreview",
+      "com.google.Chrome",
+      "com.google.Chrome.canary",
+      "company.thebrowser.Browser",
+      "com.microsoft.edgemac",
+      "com.brave.Browser",
+      "org.mozilla.firefox",
+      "com.vivaldi.Vivaldi",
+      "com.operasoftware.Opera"
+    ],
+    "chat_composers": [
+      "com.apple.MobileSMS",
+      "com.tinyspeck.slackmacgap",
+      "com.hnc.Discord",
+      "ru.keepcoder.Telegram",
+      "org.telegram.desktop",
+      "net.whatsapp.WhatsApp",
+      "com.electron.lark",
+      "com.larksuite.larkApp",
+      "com.bytedance.macos.feishu",
+      "com.larksuite.macos.lark",
+      "com.tencent.xinWeChat",
+      "com.microsoft.teams2",
+      "org.whispersystems.signal-desktop",
+      "com.tencent.qq",
+      "com.alibaba.DingTalkMac"
+    ],
+    "mail_composers": [
+      "com.apple.mail",
+      "com.readdle.SparkDesktop",
+      "com.microsoft.Outlook"
+    ],
+    "allowed_composers": [
+      "com.apple.MobileSMS",
+      "com.tinyspeck.slackmacgap",
+      "com.hnc.Discord",
+      "ru.keepcoder.Telegram",
+      "org.telegram.desktop",
+      "net.whatsapp.WhatsApp",
+      "com.electron.lark",
+      "com.larksuite.larkApp",
+      "com.bytedance.macos.feishu",
+      "com.larksuite.macos.lark",
+      "com.tencent.xinWeChat",
+      "com.microsoft.teams2",
+      "org.whispersystems.signal-desktop",
+      "com.tencent.qq",
+      "com.alibaba.DingTalkMac",
+      "com.apple.mail",
+      "com.readdle.SparkDesktop",
+      "com.microsoft.Outlook",
+      "com.linear"
+    ],
+    "web_area_composers": [
+      "com.apple.mail",
+      "com.readdle.SparkDesktop",
+      "com.microsoft.Outlook",
+      "com.apple.Notes"
+    ],
+    "fullscreen_writing": ["notion.id", "md.obsidian"]
+  },
+  "browser_doc_hosts": {
+    "allowed_hosts": [
+      "notion.so",
+      "docs.google.com",
+      "drive.google.com",
+      "feishu.cn",
+      "larksuite.com"
+    ],
+    "pure_doc_hosts": ["notion.so", "docs.google.com", "drive.google.com"],
+    "suite_hosts": ["feishu.cn", "larksuite.com"],
+    "suite_doc_path_prefixes": [
+      "/docx/",
+      "/docs/",
+      "/wiki/",
+      "/sheets/",
+      "/base/",
+      "/minutes/",
+      "/mindnotes/"
+    ]
+  },
+  "ui_and_veto": {
+    "non_draft_subroles": ["AXSearchField", "AXSecureTextField"],
+    "private_window_markers": [
+      "private browsing",
+      "incognito",
+      "inprivate",
+      "private window",
+      "无痕",
+      "隐私浏览",
+      "隱私瀏覽",
+      "シークレット"
+    ],
+    "min_composer_width_pt": 140,
+    "min_composer_height_pt": 22,
+    "top_chrome_strip_pt": 72,
+    "tall_text_area_pt": 100,
+    "inside_text_area_pt": 240
+  },
+  "timings_ms": {
+    "stable_text_ms": 250,
+    "stable_text_cjk_ms": 350,
+    "idle_pause_ms": 15000,
+    "selection_pause_ms": 1500
+  },
+  "text_bounds": {
+    "min_text_chars": 2,
+    "max_text_chars": 500,
+    "bulk_paste_chars": 200
+  },
+  "wire_enums": {
+    "anchor_types": [
+      "slack",
+      "feishu",
+      "lark",
+      "github",
+      "github_run",
+      "linear",
+      "notion",
+      "drive",
+      "gmail",
+      "outlook",
+      "desktop_note"
+    ],
+    "breakpoint_kinds": [
+      "window_switch",
+      "tab_switch",
+      "copy_then_switch",
+      "idle_pause",
+      "selection_pause"
+    ],
+    "local_writing_intents": [
+      "prd",
+      "comparison",
+      "summary",
+      "reply_draft",
+      "prototype"
+    ],
+    "deliverable_formats": ["prd", "comparison", "summary", "reply_draft"]
+  },
+  "vectors": {
+    "browser_doc_origins": [
+      {
+        "page_origin": "https://www.notion.so",
+        "anchor_url": null,
+        "expected": true
+      },
+      {
+        "page_origin": "https://docs.google.com",
+        "anchor_url": null,
+        "expected": true
+      },
+      {
+        "page_origin": "https://drive.google.com",
+        "anchor_url": null,
+        "expected": true
+      },
+      {
+        "page_origin": "https://DOCS.Google.com",
+        "anchor_url": null,
+        "expected": true
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": "https://example.feishu.cn/docx/AbCdEfGh123",
+        "expected": true
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": "https://example.feishu.cn/wiki/WikiPage123",
+        "expected": true
+      },
+      {
+        "page_origin": "https://example.larksuite.com",
+        "anchor_url": "https://example.larksuite.com/sheets/Sheet123",
+        "expected": true
+      },
+      {
+        "page_origin": "https://example.larksuite.com",
+        "anchor_url": "https://example.larksuite.com/docx/AbCdEfGh123",
+        "expected": true
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": "https://example.feishu.cn/messenger/",
+        "expected": false
+      },
+      {
+        "page_origin": "https://example.larksuite.com",
+        "anchor_url": "https://example.larksuite.com/mail/",
+        "expected": false
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": "http://example.feishu.cn/docx/AbCdEfGh123",
+        "expected": false
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": "https://lin@example.feishu.cn/docx/AbCdEfGh123",
+        "expected": false
+      },
+      {
+        "page_origin": "https://example.feishu.cn",
+        "anchor_url": "https://docs.google.com/docx/AbCdEfGh123",
+        "expected": false
+      },
+      {
+        "page_origin": "http://docs.google.com",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": "https://lin@docs.google.com",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": "https://example.com",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": "https://docs.google.com.example.com",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": "https://notnotion.so",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": "",
+        "anchor_url": null,
+        "expected": false
+      },
+      {
+        "page_origin": null,
+        "anchor_url": null,
+        "expected": false
+      }
+    ],
+    "strong_anchors": [
+      {
+        "raw": "https://example.slack.com/archives/C0123ABCD/p1700000000123456",
+        "ok": true,
+        "type": "slack",
+        "key": "slack:example/C0123ABCD/1700000000.123456",
+        "document_edge": false
+      },
+      {
+        "raw": "https://example.slack.com/archives/C0123ABCD/p1700000000123456?thread_ts=1700000000.000100",
+        "ok": true,
+        "type": "slack",
+        "key": "slack:example/C0123ABCD/1700000000.000100",
+        "document_edge": false
+      },
+      {
+        "raw": "https://example.slack.com/archives/D0123ABCD/p1700000000123456",
+        "ok": false,
+        "rejection": "dm_or_private_group_out_of_scope"
+      },
+      {
+        "raw": "https://example.slack.com/archives/G0123ABCD/p1700000000123456",
+        "ok": false,
+        "rejection": "dm_or_private_group_out_of_scope"
+      },
+      {
+        "raw": "https://example.feishu.cn/messenger/chat/oc_exampleChat01",
+        "ok": true,
+        "type": "feishu",
+        "key": "feishu:oc_exampleChat01",
+        "document_edge": false
+      },
+      {
+        "raw": "https://example.larksuite.com/messenger/thread/omt_exampleThread01",
+        "ok": true,
+        "type": "lark",
+        "key": "lark:omt_exampleThread01",
+        "document_edge": false
+      },
+      {
+        "raw": "https://applink.feishu.cn/client/chat/open?openChatId=oc_exampleChat01",
+        "ok": true,
+        "type": "feishu",
+        "key": "feishu:oc_exampleChat01",
+        "document_edge": false
+      },
+      {
+        "raw": "https://applink.larksuite.com/client/message/open?id=om_exampleMessage01",
+        "ok": true,
+        "type": "lark",
+        "key": "lark:om_exampleMessage01",
+        "document_edge": false
+      },
+      {
+        "raw": "https://example.feishu.cn/docx/AbCdEfGh123",
+        "ok": false,
+        "rejection": "bad_path"
+      },
+      {
+        "raw": "https://example.larksuite.com/wiki/WikiPage123",
+        "ok": false,
+        "rejection": "bad_path"
+      },
+      {
+        "raw": "https://example.feishu.cn/messenger/p2p/ou_examplePerson01",
+        "ok": false,
+        "rejection": "bad_path"
+      },
+      {
+        "raw": "https://example.larksuite.com/messenger/chat/ou_examplePerson01",
+        "ok": false,
+        "rejection": "bad_path"
+      },
+      {
+        "raw": "https://github.com/Example-Org/Demo-Repo/pull/42",
+        "ok": true,
+        "type": "github",
+        "key": "github:example-org/demo-repo/pull/42",
+        "document_edge": false
+      },
+      {
+        "raw": "https://github.com/example-org/demo-repo/issues/7",
+        "ok": true,
+        "type": "github",
+        "key": "github:example-org/demo-repo/issues/7",
+        "document_edge": false
+      },
+      {
+        "raw": "https://github.com/example-org/demo-repo/actions/runs/123456",
+        "ok": true,
+        "type": "github_run",
+        "key": "github_run:example-org/demo-repo/123456",
+        "document_edge": false
+      },
+      {
+        "raw": "https://github.com/example-org/demo-repo/tree/main",
+        "ok": false,
+        "rejection": "bad_path"
+      },
+      {
+        "raw": "https://linear.app/example/issue/ENG-123/fix-the-thing",
+        "ok": true,
+        "type": "linear",
+        "key": "linear:example/ENG-123",
+        "document_edge": false
+      },
+      {
+        "raw": "https://www.notion.so/example/Project-Plan-0123456789abcdef0123456789abcdef",
+        "ok": true,
+        "type": "notion",
+        "key": "notion:0123456789abcdef0123456789abcdef",
+        "document_edge": true
+      },
+      {
+        "raw": "https://docs.google.com/document/d/1ExampleDocId_abcdefghij/edit",
+        "ok": true,
+        "type": "drive",
+        "key": "drive:1ExampleDocId_abcdefghij",
+        "document_edge": true
+      },
+      {
+        "raw": "https://drive.google.com/file/d/1ExampleFileId_abcdefghij/view",
+        "ok": true,
+        "type": "drive",
+        "key": "drive:1ExampleFileId_abcdefghij",
+        "document_edge": true
+      },
+      {
+        "raw": "https://mail.google.com/mail/u/0/#inbox/FMfcgzExampleThread01",
+        "ok": true,
+        "type": "gmail",
+        "key": "gmail:FMfcgzExampleThread01",
+        "document_edge": false
+      },
+      {
+        "raw": "https://outlook.office.com/mail/inbox/id/AAQkAGExampleMessage01",
+        "ok": true,
+        "type": "outlook",
+        "key": "outlook:AAQkAGExampleMessage01",
+        "document_edge": false
+      },
+      {
+        "raw": "http://github.com/example-org/demo-repo/pull/42",
+        "ok": false,
+        "rejection": "not_https"
+      },
+      {
+        "raw": "https://github.com:8443/example-org/demo-repo/pull/42",
+        "ok": false,
+        "rejection": "port"
+      },
+      {
+        "raw": "https://lin:fake-password@github.com/example-org/demo-repo/pull/42",
+        "ok": false,
+        "rejection": "userinfo"
+      },
+      {
+        "raw": "https://example.com/example-org/demo-repo/pull/42",
+        "ok": false,
+        "rejection": "unknown_host"
+      },
+      {
+        "raw": "not a url",
+        "ok": false,
+        "rejection": "not_url"
+      }
+    ],
+    "pii_redaction": [
+      {
+        "input": "ping lin@example.com about the plan",
+        "expected_ok": true,
+        "expected_text": "ping [email] about the plan",
+        "min_redactions": 1,
+        "expected_residual_secret": false
+      },
+      {
+        "input": "call me at +1 555 010 0199 today",
+        "expected_ok": true,
+        "expected_text": "call me at [phone] today",
+        "min_redactions": 1,
+        "expected_residual_secret": false
+      },
+      {
+        "input": "key -----BEGIN PRIVATE KEY-----\nMIIEfakeFAKEfakeFAKE\n-----END PRIVATE KEY----- end",
+        "expected_ok": true,
+        "expected_text": "key [secret] end",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "open https://example.com/cb?token=fake-token-123&view=1 now",
+        "expected_ok": true,
+        "expected_text": "open https://example.com/cb?token=[secret]&view=1 now",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "Authorization: Bearer fakeBearerToken123",
+        "expected_ok": true,
+        "expected_text": "Authorization: [token]",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "aws AKIAFAKEEXAMPLE00000 here",
+        "expected_ok": true,
+        "expected_text": "aws [secret] here",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "gitlab glpat-FAKEexampleTOKEN00 here",
+        "expected_ok": true,
+        "expected_text": "gitlab [secret] here",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "hf hf_FAKEexampleTOKEN0000 here",
+        "expected_ok": true,
+        "expected_text": "hf [secret] here",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "google ya29.FAKEexampleTOKEN0000 here",
+        "expected_ok": true,
+        "expected_text": "google [secret] here",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "hook whsec_FAKEexampleSECRET0000 here",
+        "expected_ok": true,
+        "expected_text": "hook [secret] here",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "card 4242 4242 4242 4242 thanks",
+        "expected_ok": true,
+        "expected_text": "card [card] thanks",
+        "min_redactions": 1,
+        "expected_residual_secret": true
+      },
+      {
+        "input": "order 1234-5678-9012-3456 ok",
+        "expected_ok": true,
+        "expected_text": "order [phone] ok",
+        "min_redactions": 1,
+        "expected_residual_secret": false
+      },
+      {
+        "input": "see you at the standup tomorrow",
+        "expected_ok": true,
+        "expected_text": "see you at the standup tomorrow",
+        "min_redactions": 0,
+        "expected_residual_secret": false
+      }
+    ]
+  }
+}

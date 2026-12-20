@@ -62,9 +62,12 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   replyRootId,
   replyTouched,
   requests,
+  revealMessageHandle,
   revealTurnHandle,
   surfaceActive = true,
   taskLinkAdapter,
+  threadsEnabled = false,
+  threadsFolded = false,
   workspaceId,
 }: {
   closeReplyThread: () => void;
@@ -84,12 +87,21 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   /** The reader has acted in the open reply thread since it opened. */
   replyTouched: boolean;
   requests?: readonly AgentRequest[] | undefined;
+  /** Shows a message of this chat in place, scrolled into view and highlighted. */
+  revealMessageHandle?: RefObject<((messageId: string) => void) | null> | undefined;
   revealTurnHandle: RefObject<
     ((turnKey: string, highlightMessageId?: string) => void) | null
   >;
   surfaceActive?: boolean | undefined;
   /** How this surface opens a Task; shared with the transcript's Task chips. */
   taskLinkAdapter: InlineTaskLinkAdapter;
+  /**
+   * Router threads open beside the chat (Home). A card the chat shows itself is then answered where it is; only
+   * a card inside a folded thread opens that thread.
+   */
+  threadsEnabled?: boolean | undefined;
+  /** Whether Router thread replies are folded out of `messages`. */
+  threadsFolded?: boolean | undefined;
   workspaceId: string;
 }) {
   const copy = useCommaMessages();
@@ -104,6 +116,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
     labelCatalog,
     messages,
     requests,
+    threadsFolded,
   });
   const archive = useTaskArchive();
   const dismissPanelTask = usePanelTaskDismissal();
@@ -165,30 +178,41 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   // Answering a card enters its message's reply thread: the card and its
   // context gather above the composer, the transcript blurred behind them.
   // With more cards pending, answering one hands over to the next until none
-  // is left; leaving the thread ends the run.
+  // is left; leaving the thread ends the run. Beside Router threads, only
+  // cards inside folded threads open one; the rest are shown in the chat.
   const [run, setRun] = useState<CardRun>();
   const cardsRef = useRef(attentionCards);
   useEffect(() => {
     cardsRef.current = attentionCards;
   }, [attentionCards]);
+  const opensThread = useCallback(
+    (card: ChatAttentionCard) =>
+      card.messageId !== undefined && (!threadsEnabled || card.inFoldedThread === true),
+    [threadsEnabled]
+  );
   const handleRevealCard = useCallback(
     (card: ChatAttentionCard) => {
-      if (card.messageId === undefined) {
+      if (!opensThread(card)) {
         setRun(undefined);
-        if (card.turnKey !== undefined) revealTurnHandle.current?.(card.turnKey);
+        const revealMessage = revealMessageHandle?.current;
+        if (threadsEnabled && card.messageId !== undefined && revealMessage) {
+          revealMessage(card.messageId);
+        } else if (card.turnKey !== undefined) {
+          if (card.messageId === undefined) revealTurnHandle.current?.(card.turnKey);
+          else revealTurnHandle.current?.(card.turnKey, card.messageId);
+        }
         return;
       }
-      const total = cardsRef.current.filter(
-        (item) => item.messageId !== undefined
-      ).length;
+      const messageId = card.messageId!;
+      const total = cardsRef.current.filter(opensThread).length;
       const progress = total > 1 ? { index: 1, total } : undefined;
-      const rootId = openReplyThread(card.messageId, { progress });
+      const rootId = openReplyThread(messageId, { progress });
       if (rootId === undefined) {
         // No thread to answer in (the chat is read-only, or the message is
         // still sending): show the card where it is in the transcript.
         setRun(undefined);
         if (card.turnKey !== undefined) {
-          revealTurnHandle.current?.(card.turnKey, card.messageId);
+          revealTurnHandle.current?.(card.turnKey, messageId);
         }
         return;
       }
@@ -198,7 +222,13 @@ export const ChatTaskDock = memo(function ChatTaskDock({
           : undefined
       );
     },
-    [openReplyThread, revealTurnHandle]
+    [
+      openReplyThread,
+      opensThread,
+      revealMessageHandle,
+      revealTurnHandle,
+      threadsEnabled,
+    ]
   );
   const runCardAnswered =
     run !== undefined && !attentionCards.some((card) => card.id === run.cardId);
@@ -218,7 +248,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
     // Presentation timing: the answered card shows its sent state before the
     // next one slides in.
     return uiClock.after(CARD_RUN_HANDOFF_MS, () => {
-      const remaining = cardsRef.current.filter((card) => card.messageId !== undefined);
+      const remaining = cardsRef.current.filter(opensThread);
       const next = remaining[0];
       const rootId =
         next?.messageId !== undefined
@@ -243,6 +273,7 @@ export const ChatTaskDock = memo(function ChatTaskDock({
   }, [
     closeReplyThread,
     openReplyThread,
+    opensThread,
     replyRootId,
     replyTouched,
     run,

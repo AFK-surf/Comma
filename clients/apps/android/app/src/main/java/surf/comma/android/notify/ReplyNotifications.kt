@@ -71,6 +71,10 @@ class ReplyNotifications internal constructor(
     private val scope: CoroutineScope,
     private val clock: () -> Long = System::currentTimeMillis,
     windowMillis: Long = ReplyWatch.WINDOW_MILLIS,
+    /** Whether a reply is on its way into a Router Chat thread page on screen ([OpenThreadPages]). */
+    private val threadComing: () -> Boolean = OpenThreadPages::replyComing,
+    /** The Router Chat's threads are on (their Debug flag); off, a thread reply's tap opens the chat itself. */
+    private val routerThreads: () -> Boolean = { true },
 ) {
     /** The conversation layer as seen from here. */
     internal interface ChatStream {
@@ -117,7 +121,7 @@ class ReplyNotifications internal constructor(
     /** The chat is leaving the screen. Call before the chat's own stream is paused. */
     fun chatHidden() {
         val allowed = mutableEnabled.value && (poster.canPost() || (!poster.permissionGranted() && !prefs.asked))
-        if (!watch.chatHidden(chat.state.value, clock(), allowed)) return
+        if (!watch.chatHidden(chat.state.value, clock(), allowed, threadComing())) return
         if (!poster.permissionGranted()) prefs.leftWhileWaiting = true
         applyHold()
         scheduleExpiry()
@@ -175,6 +179,16 @@ class ReplyNotifications internal constructor(
         return link.targetFor(current)?.also { poster.cancel(link.accountTag, link.conversationId) }
     }
 
+    /**
+     * The Router Chat thread a notification tap should open, with the session scope it was checked against, once the
+     * session is known; null for a main-chat reply or another account's link, and while the threads are off.
+     */
+    internal suspend fun threadTarget(link: ReplyLink): Pair<ConversationScope, String>? {
+        if (link.threadRootMessageId == null || !routerThreads()) return null
+        val current = withTimeoutOrNull(SESSION_WAIT_MILLIS) { scopes.filterNotNull().first() } ?: return null
+        return link.threadFor(current)?.let { current to it }
+    }
+
     private fun onState(state: ConversationState) {
         watch.update(state, clock())
         if (watch.holding) scheduleExpiry() else applyHold()
@@ -186,10 +200,11 @@ class ReplyNotifications internal constructor(
         val current = scopes.value ?: return
         if (!mutableEnabled.value || watch.chatVisible) return
         if (notice.groupId != current.groupId || notice.conversationId != current.conversationId) return
-        val row = chat.state.value.takeIf { it.scope === current }?.timeline
-            ?.firstOrNull { it is TimelineEntry.Message && it.message.messageId == notice.messageId }
+        val timeline = chat.state.value.takeIf { it.scope === current }?.timeline
+        val row = timeline?.firstOrNull { it is TimelineEntry.Message && it.message.messageId == notice.messageId }
         poster.post(ReplyNotice(current.accountId, current.conversationId, notice.title, notice.body,
-            row?.key ?: "m:${notice.messageId}"))
+            row?.key ?: "m:${notice.messageId}", notice.threadRootMessageId ?: threadRootOf(timeline.orEmpty(), notice.messageId),
+            current.workspaceId))
     }
 
     private fun onScope(next: ConversationScope?) {
@@ -267,9 +282,41 @@ class ReplyNotifications internal constructor(
                 prefs = SharedReplyPrefs(app),
                 startService = { ReplyReceiverService.start(app) },
                 scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+                routerThreads = { surf.comma.android.settings.SettingsGraph.local(app).state.value.routerThreads },
             )
         }
     }
+}
+
+/**
+ * The Router Chat thread pages on screen, over the chat or over the Inbox, each with whether a reply is on its way into
+ * it: leaving the app then keeps the chat receiving, as a reply on its way in the chat does. Main thread only.
+ */
+internal object OpenThreadPages {
+    private val pages = LinkedHashMap<Any, () -> Boolean>()
+
+    fun shown(page: Any, replyComing: () -> Boolean) { pages[page] = replyComing }
+
+    fun hidden(page: Any) { pages.remove(page) }
+
+    fun replyComing(): Boolean = pages.values.any { it() }
+}
+
+/**
+ * The Router Chat thread [messageId] replies in, as the chat shown knows it: the message's own thread root when the
+ * chat shows the reply, else the root whose thread summary names it as the last reply (thread replies folded out of the
+ * main chat). Null for a message of the main chat.
+ */
+internal fun threadRootOf(timeline: List<TimelineEntry>, messageId: String): String? {
+    for (entry in timeline) {
+        val message = (entry as? TimelineEntry.Message)?.message ?: continue
+        if (message.messageId == messageId) return message.threadRootMessageId?.takeIf { it.isNotEmpty() && it != messageId }
+    }
+    for (entry in timeline) {
+        val summary = (entry as? TimelineEntry.Message)?.message?.threadSummary ?: continue
+        if (summary.lastReplyMessageId == messageId) return summary.rootMessageId
+    }
+    return null
 }
 
 /**
@@ -293,7 +340,8 @@ internal fun appendedNotices(core: CoreApi): Flow<AppendedNotice> = flow {
             for (at in 0 until notices.length()) {
                 val notice = notices.optJSONObject(at) ?: continue
                 emit(AppendedNotice(target.optString("groupId"), target.optString("conversationId"),
-                    notice.optString("messageId"), notice.optString("title"), notice.optString("body")))
+                    notice.optString("messageId"), notice.optString("title"), notice.optString("body"),
+                    notice.optString("threadRootMessageId").takeIf { it.isNotEmpty() && it != notice.optString("messageId") }))
             }
         }
     }

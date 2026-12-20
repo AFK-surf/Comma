@@ -245,10 +245,7 @@ defmodule Comma.Release do
   # so every server projects live writes. The release opens the bounded
   # historical backfill (`SalixIM.TaskFeedBackfill`); failure does not block
   # the release.
-  defp open_task_feed,
-    do: with(:ok <- ensure_channel_context_backfill(), do: open_task_feed_projection())
-
-  defp open_task_feed_projection do
+  defp open_task_feed do
     feed = Module.concat([SalixIM, TaskFeed])
     authority = "comma-release:" <> (System.get_env("COMMA_REVISION") || "unknown")
 
@@ -267,34 +264,6 @@ defmodule Comma.Release do
     else
       {:ok, %{processed: 0, next_cursor: %{"stage" => "cloud_vm_cutover"}}}
     end
-  end
-
-  defp ensure_channel_context_backfill do
-    mod = Module.concat([SalixStore, ChannelContextBackfill])
-
-    if enabled?(:salix, enabled_subsystems()) and Code.ensure_loaded?(mod) do
-      if enabled?(:bridge_for_teams, deployed_subsystems()) do
-        with {:error, r} <- apply(mod, :open_after_rollout, []),
-             do: IO.puts(:stderr, "Channel context backfill not opened: #{inspect(r)}")
-
-        :ok
-      else
-        with {:ok, _} <- apply(mod, :mark_skipped_not_deployed, []), do: :ok
-      end
-    else
-      :ok
-    end
-  end
-
-  def open_channel_context_backfill do
-    mod = Module.concat([SalixStore, ChannelContextBackfill])
-
-    repo =
-      SystemsRuntime.get_env(:comma, :salix_store_repo_process, Module.concat([SalixStore, Repo]))
-
-    if Code.ensure_loaded?(mod) and SystemsRuntime.Proc.whereis(repo) != nil,
-      do: apply(mod, :open_after_rollout, []),
-      else: {:error, :salix_store_unavailable}
   end
 
   # The Cloud VM cutover (`SalixWeb.Migrations.CloudVMCutover`): where the
@@ -1400,28 +1369,6 @@ defmodule Comma.Release do
 
       {:ok, summary} ->
         raise "member identity backfill failed: #{apply(Jason, :encode!, [summary])}"
-    end
-  end
-
-  @doc """
-  One-time serving-node repair for Tasks corrupted to `status = "archive"`.
-  Defaults to `dry_run: true` and `target_status: "completed"`:
-
-      bin/comma rpc 'Comma.Release.repair_archive_typo_tasks(dry_run: true)'
-      bin/comma rpc 'Comma.Release.repair_archive_typo_tasks(dry_run: false)'
-  """
-  @spec repair_archive_typo_tasks(keyword()) :: {:ok, map()}
-  def repair_archive_typo_tasks(opts \\ []) do
-    case apply(Module.concat([SalixIM, Migrations, RepairArchiveTypoTasks]), :run, [opts]) do
-      {:ok, %{"failed" => []} = summary} ->
-        IO.puts("repair archive typo tasks: #{apply(Jason, :encode!, [summary])}")
-        {:ok, summary}
-
-      {:ok, summary} ->
-        raise "repair archive typo tasks failed: #{apply(Jason, :encode!, [summary])}"
-
-      {:error, reason} ->
-        raise "repair archive typo tasks failed: #{inspect(reason)}"
     end
   end
 

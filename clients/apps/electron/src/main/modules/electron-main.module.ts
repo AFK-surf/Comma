@@ -6,7 +6,11 @@ import { ComputeNodeInstallAuthorization } from "./compute-node/install-authoriz
 import { LocalHostMaintenance } from "./compute-node/host-maintenance";
 import { PointToAskController, type PointToAskDeps } from "../point-to-ask";
 import { pointToAskChangedEvent } from "@comma/native-bridge";
-import type { ChatViewValue, VoiceCallValue } from "@comma/core/contract";
+import type {
+  ChatViewValue,
+  RouterThreadMessagesValue,
+  VoiceCallValue,
+} from "@comma/core/contract";
 import type { ChatTarget, ChatWorkspaceResolution } from "@comma/chat-contract";
 import { homedir, hostname, tmpdir } from "node:os";
 import { AccountComputeNodeService } from "./compute-node/account-service";
@@ -914,9 +918,20 @@ export async function createElectronMainContext(
       quickChat?.setCuaEnabled(
         preferences.clientSettings?.quickControlComputerEnabled === true
       );
+      skydiveHost?.setReasoning(
+        preferences.clientSettings?.quickControlComputerReasoning ?? "medium"
+      );
       skydiveHost?.setDryRun(
         preferences.clientSettings?.quickControlComputerDryRun === true
       );
+      if (
+        process.platform === "darwin" &&
+        skydiveClient?.active &&
+        preferences.clientSettings?.quickControlComputerEngine !== "skydive"
+      ) {
+        skydiveClient.shutDown();
+        quickChat?.closeCua();
+      }
       if (!windowsSkydiveCuaAvailable() && skydiveOverlay?.visible) {
         skydiveOverlay.hide();
         skydiveClient?.shutDown();
@@ -1097,6 +1112,8 @@ export async function createElectronMainContext(
             systemNotifications: state.systemNotifications,
           };
         },
+        routerThreadsEnabled: () =>
+          appPreferencesService.state().clientSettings?.routerThreadsEnabled === true,
         // A banner click may recreate a closed main window before the renderer
         // subscribes to IPC events, so Main selects the target workspace directly.
         selectWorkspace: async (workspaceId) => {
@@ -1108,8 +1125,10 @@ export async function createElectronMainContext(
         },
         // A banner reply is a Main-owned command: no renderer call admits it,
         // so it takes the current-session fence itself.
-        sendReply: async (target, text) => {
-          await sessionAdmissionGuard.runOwned(() => chat.sendDetached(target, text));
+        sendReply: async (target, text, replyToMessageId) => {
+          await sessionAdmissionGuard.runOwned(() =>
+            chat.sendDetached(target, text, replyToMessageId)
+          );
         },
       })
     : undefined;
@@ -1715,6 +1734,31 @@ export async function createElectronMainContext(
           failed
         );
       },
+      routerThreadsEnabled: () =>
+        appPreferencesService.state().clientSettings?.routerThreadsEnabled === true,
+      subscribeThread: async (workspace, rootMessageId, update, failed) => {
+        const home = (await sessionAdmissionGuard.runOwned(() =>
+          core.call("chat.resolveWorkspaceChat", { workspaceId: workspace })
+        )) as ChatWorkspaceResolution;
+        if (home.status !== "ready" || home.workspaceId !== workspace) {
+          failed();
+          return () => {};
+        }
+        return core.subscribe(
+          {
+            topic: "routerThreadMessages",
+            workspace,
+            group: home.groupId,
+            conversation: home.conversationId,
+            rootMessageId,
+          },
+          (value) => {
+            const thread = value as RouterThreadMessagesValue | null;
+            if (thread) update(thread);
+          },
+          failed
+        );
+      },
       sendMessage: async (req) =>
         (await sessionAdmissionGuard.runOwned(() =>
           core.call("quickChat.sendMessage", req)
@@ -1865,6 +1909,10 @@ export async function createElectronMainContext(
         onAuthChanged: (state) =>
           nativeEventBus.emit(skydiveAuthStateChangedEvent, state),
       });
+      skydiveHost.setReasoning(
+        appPreferencesService.state().clientSettings?.quickControlComputerReasoning ??
+          "medium"
+      );
       skydiveHost.setDryRun(
         appPreferencesService.state().clientSettings?.quickControlComputerDryRun ===
           true
@@ -1873,6 +1921,7 @@ export async function createElectronMainContext(
         skydiveOverlay = deps.skydive.createOverlay({
           onCancel: () => skydiveClient?.cancel(),
           onDismiss: () => skydiveClient?.dismiss(),
+          onControl: (action, value) => skydiveClient?.control(action, value),
           onConfirmReply: (commandId, proceed) =>
             skydiveClient?.confirmReply(commandId, proceed),
         });
@@ -2777,6 +2826,16 @@ export async function createElectronMainContext(
           working: messages.quick_control_computer_working({}, locale),
           stop: messages.quick_control_computer_stop({}, locale),
           stopped: messages.quick_control_computer_stopped({}, locale),
+          controls: {
+            resume: messages.skydive_resume({}, locale),
+            paused: messages.skydive_paused({}, locale),
+            mute: messages.skydive_mute({}, locale),
+            unmute: messages.skydive_unmute({}, locale),
+            clear: messages.skydive_clear({}, locale),
+            type: messages.skydive_type({}, locale),
+            send: messages.quick_chat_send({}, locale),
+            copied: messages.skydive_copied({}, locale),
+          },
           confirmTitle: messages.quick_control_computer_confirm_title({}, locale),
           confirmContinue: messages.quick_control_computer_confirm_continue({}, locale),
           confirmCancel: messages.quick_control_computer_confirm_cancel({}, locale),

@@ -96,7 +96,8 @@ final class ChatTranscriptModelTests: XCTestCase {
         let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
         XCTAssertEqual(byID["a2"]?.reply, ChatReply(sourceAnchorID: "a2", targetID: "q2", presentation: .line))
         // a2's connector occupies the interval above a1, so a1 quotes its target instead of crossing it.
-        XCTAssertEqual(byID["a1"]?.reply, ChatReply(sourceAnchorID: "a1", targetID: "q1", presentation: .preview, targetText: "q1"))
+        XCTAssertEqual(byID["a1"]?.reply, ChatReply(sourceAnchorID: "a1", targetID: "q1", presentation: .preview, targetText: "q1",
+                                                       threadRootID: "q1"))
         XCTAssertEqual(rows.map(\.bubbleTail), [false, true, false, true])
     }
 
@@ -137,7 +138,7 @@ final class ChatTranscriptModelTests: XCTestCase {
         let home = ChatTranscriptModel.rows(timeline: timeline(messages), isTask: false)
         let homeByID = Dictionary(uniqueKeysWithValues: home.map { ($0.id, $0) })
         XCTAssertEqual(homeByID["a2"]?.reply, ChatReply(sourceAnchorID: "a2", targetID: "a1", presentation: .preview,
-                                                        targetText: "First update"))
+                                                        targetText: "First update", threadRootID: "a1"))
 
         // In a Task, connectors run in the avatar gutter clear of bubbles, so the line stays intact.
         let task = ChatTranscriptModel.rows(timeline: timeline(messages), isTask: true)
@@ -156,7 +157,7 @@ final class ChatTranscriptModelTests: XCTestCase {
         let userObstructedByID = Dictionary(uniqueKeysWithValues: userObstructed.map { ($0.id, $0) })
         XCTAssertEqual(
             userObstructedByID["a_u1"]?.reply,
-            ChatReply(sourceAnchorID: "a_u1", targetID: "u1", presentation: .preview, targetText: "Original ask")
+            ChatReply(sourceAnchorID: "a_u1", targetID: "u1", presentation: .preview, targetText: "Original ask", threadRootID: "u1")
         )
 
         // Only right-side user bubbles in between leave the left column clear, so the line stays intact.

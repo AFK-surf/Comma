@@ -83,7 +83,19 @@ defmodule SalixIM.GroupTriage.Adapter do
   @callback coordination(batch(), connect(), keyword()) ::
               {:silence, String.t()} | {:ok, map() | nil}
 
-  @optional_callbacks coordination: 3
+  @doc """
+  Whether a Router hand-off of the batch carries its thread's recent history
+  (`router_thread_pre_delivery/4`): a thread reply in a thread the Router does
+  not already take part in.
+  """
+  @callback wants_router_thread_context?(batch(), connect()) :: boolean()
+
+  @doc "The batch's `recent_context` as one untrusted Router pre-delivery, or `nil` when empty."
+  @callback router_thread_pre_delivery(batch(), connect(), [map()], String.t()) :: map() | nil
+
+  @optional_callbacks coordination: 3,
+                      wants_router_thread_context?: 2,
+                      router_thread_pre_delivery: 4
 
   @doc "Whether the Router may still answer in the batch's chat (a Telegram connect's allowed chats)."
   @callback router_allowed?(batch(), connect()) :: boolean()

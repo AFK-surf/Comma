@@ -28,7 +28,7 @@ import { dirname, join, relative, sep } from "node:path";
 import type { Clock } from "effect";
 import type { Env, MachineToken } from "../agents/machine-logins.ts";
 import { codexAuthFile } from "../agents/machine-logins.ts";
-import { accessKind, isMachine } from "../agents/profiles.ts";
+import { accessKind, dangerousEnvName, isMachine } from "../agents/profiles.ts";
 import type { Cloud } from "../cloud/state.ts";
 import type { ConfigFile } from "../ops/config.ts";
 import { Fibers } from "../ops/fibers.ts";
@@ -926,6 +926,10 @@ export class Sharing {
     if (!p) throw new Error(`unknown profile ${profileId}`);
     if (isObject(p.share) && p.share.borrowed === true) throw new Error("this profile is another station's");
     const had = isObject(p.share) && typeof p.share.id === "string" ? (p.share.id as string) : null;
+    // A profile set before the env denylist (accounts/index.ts putProfile)
+    // still carrying a dangerous variable is no other station's to run.
+    if (on && isObject(p.env) && Object.keys(p.env).some(dangerousEnvName))
+      throw new Error(`profile ${profileId} sets a variable that is not a profile's to share`);
     this.deps.config.update((raw) => {
       for (const x of raw.profiles ?? []) {
         if (x.id !== profileId) continue;

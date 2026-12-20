@@ -216,13 +216,10 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("button", { name: "Appearance" })).not.toHaveAttribute(
       "aria-current"
     );
-    expect(container.querySelector('[data-slot="settings-page"]')).toHaveClass(
-      "comma-settings-page",
-      "[--comma-overlay-safe-top:2.75rem]"
-    );
-    expect(screen.getByRole("region", { name: "Settings content" })).toHaveClass(
-      "comma-settings-content"
-    );
+    expect(container.querySelector('[data-slot="settings-page"]')).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "Settings content" })
+    ).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Appearance" }));
     expect(

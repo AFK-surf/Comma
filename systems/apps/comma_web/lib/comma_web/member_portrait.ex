@@ -101,6 +101,7 @@ defmodule CommaWeb.MemberPortrait do
   @max_alias_entries 2
   @max_interest_entries 10
   @max_watch_targets 4
+  @personal_signal_sensitive_re ~r/(\b(verification code|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/iu
   @personal_signal_noise_re ~r/(\[ALERT|\[RESOLVED|\[P[0-3]\]|Run failed:|PR run failed:|\b(verification code|passcode|otp|one[- ]time|login code|security code|sign[- ]in (code|link)|magic link|login link|steam guard|reset (your )?password|password reset|two[- ]factor|2fa|authentication code|auth code|bank statement|debit card|credit card|wire transfer|tax return|patient portal|lab results?)\b|\b(sign[- ]?in|log[- ]?in|authenticate|access your account)\b.{0,40}\b\d{4,8}\b|\b\d{4,8}\b.{0,40}\b(sign[- ]?in|log[- ]?in|access your account|continue)\b|登录验证码|验证码|动态码|登录码|安全码|校验码|重置密码|银行账单|借记卡|信用卡|体检报告)/iu
   @sent_mail_pii_re ~r/(\b(verification code|passcode|otp|one[- ]time|login code|security code|reset (your )?password|password reset|bank statement|wire transfer|tax return|patient portal|lab results?)\b|登录验证码|验证码|动态码|登录码|重置密码|银行账单|体检报告)/iu
   @portrait_bytes 6_144
@@ -1166,9 +1167,9 @@ defmodule CommaWeb.MemberPortrait do
             "These automatic notifications from one recurring source/channel were repeatedly left unanswered in Comma Home. Silence in Comma Home does not by itself mean the source is unwanted—users frequently handle real work directly in GitHub, Slack, or email. Classify as automated_noise ONLY when the samples themselves are unmistakably low-value automated/marketing/social churn safe to offer muting into preferences; otherwise classify as legitimate_or_protected.",
           "criteria" => %{
             "automated_noise" =>
-              "Recurring automated bot summaries, green deploy pings, marketing newsletters, retail promotions, bulk ticket-bot churn, or casual social/lunch channels",
+              "Recurring automated bot summaries, shared-group/distribution-list monitoring alerts (such as [ALERT]/[P0-P3]/Google Cloud Alerting/CI run-failed notices not owned by this member), green deploy pings, marketing newsletters, retail promotions, bulk ticket-bot churn, or casual social/lunch channels",
             "legitimate_or_protected" =>
-              "Direct human messages/DMs, colleague PR/work requests, security/login/fraud alerts, billing/domain/suspension warnings, production incidents, travel/medical/tax/school/real-estate obligations, or anything uncertain"
+              "Direct human messages/DMs, colleague PR/work requests, personal account security/login/fraud alerts, personal billing/domain/suspension warnings, travel/medical/tax/school/real-estate obligations, or anything uncertain"
           }
         }
       }
@@ -1202,7 +1203,8 @@ defmodule CommaWeb.MemberPortrait do
 
     case SalixAgent.Decide.system_call(feedback_noise_request(signal), ctx,
            entrypoint: "portrait_feedback_gate",
-           admission_deadline: deadline
+           admission_deadline: deadline,
+           settlement: "record"
          ) do
       {:ok, answer} ->
         noise_bp =
@@ -1222,7 +1224,7 @@ defmodule CommaWeb.MemberPortrait do
         raw_title = item.title || "",
         title = clean_text(raw_title, 120),
         title != "",
-        not Regex.match?(@personal_signal_noise_re, raw_title) do
+        not Regex.match?(@personal_signal_sensitive_re, raw_title) do
       app =
         if is_binary(item.app) and String.trim(item.app) != "",
           do: item.app,
@@ -1313,7 +1315,7 @@ defmodule CommaWeb.MemberPortrait do
   defp dismissed_card_signal_entry(entry) do
     subject = clean_text(entry["subject"], 120)
 
-    if subject != "" and not Regex.match?(@personal_signal_noise_re, subject) do
+    if subject != "" and not Regex.match?(@personal_signal_sensitive_re, subject) do
       [
         %{
           "signal" => "dismissed_card",
@@ -1341,7 +1343,7 @@ defmodule CommaWeb.MemberPortrait do
       with true <- feedback_eligible_interaction?(entry),
            signal when is_binary(signal) <- classify_negative_interaction(entry, now_ms),
            subject = clean_text(entry["subject"], 100),
-           true <- subject != "" and not Regex.match?(@personal_signal_noise_re, subject),
+           true <- subject != "" and not Regex.match?(@personal_signal_sensitive_re, subject),
            bucket when is_binary(bucket) and bucket != "" <- feedback_bucket(entry, pool_by_url) do
         [
           {signal, bucket, format_feedback_channel(entry["channel"]), subject,

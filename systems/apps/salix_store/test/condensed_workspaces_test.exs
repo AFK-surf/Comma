@@ -95,21 +95,20 @@ defmodule SalixStore.CondensedWorkspacesTest do
                CondensedWorkspaces.get_standing_memory(group_id, agent_id)
     end
 
-    test "G4 gate rejects credentials and opaque platform IDs while allowing human-readable hints",
+    test "G4 gate rejects credentials while allowing identifiers and human-readable hints",
          %{group_id: group_id, agent_id: agent_id} do
       rejected = [
-        "DM lin on Slack D01LINEXMPL",
-        "User Slack ID U01LINEXMPL",
-        "Channel C01LINEXMPL",
-        "Feishu open id ou_1234567890abcdef",
-        "Feishu chat oc_1234567890abcdef",
         "Slack bot token xoxb-123456-abcdef",
         "OpenAI key sk-proj-1234567890abcdef",
+        "OpenAI short key sk-abc123456789",
         "GitHub token ghp_1234567890abcdef",
         "Header Bearer abcdef1234567890",
         "-----BEGIN RSA PRIVATE KEY-----",
         "Use api_key=supersecret1234",
-        "Send to chat_id=987654321"
+        "Use access_token=abcd1234efgh5678",
+        "Header auth_token: zzzz9999yyyy",
+        "OAuth refresh_token=rrrr8888ssss",
+        "Bot bot_token=bbbb7777cccc"
       ]
 
       for bad <- rejected do
@@ -123,21 +122,25 @@ defmodule SalixStore.CondensedWorkspacesTest do
                "expected G4 to reject: #{bad}"
       end
 
+      allowed = [
+        "lin (lin@example.com): prefer Slack #feedback for updates",
+        "Channel C01LINEXMPL",
+        "Feishu open id ou_1234567890abcdef",
+        "Feishu chat oc_1234567890abcdef",
+        "Send to chat_id=987654321",
+        "Prefer Bearer authentication for internal APIs",
+        "Use token: false for local dev"
+      ]
+
       assert {:ok, sm, []} =
                CondensedWorkspaces.apply_standing_operations(
                  group_id,
                  agent_id,
-                 [
-                   %{
-                     "op" => "add",
-                     "kind" => "routing_hint",
-                     "text" => "lin (lin@example.com): prefer Slack #feedback for updates"
-                   }
-                 ],
+                 Enum.map(allowed, &%{"op" => "add", "kind" => "routing_hint", "text" => &1}),
                  @owner
                )
 
-      assert length(sm.statements) == 1
+      assert length(sm.statements) == length(allowed)
     end
 
     test "4 KiB hard limit + 512 B reserved correction budget prevents pinned preferences from starving corrections",

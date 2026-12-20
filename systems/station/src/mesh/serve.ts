@@ -322,6 +322,9 @@ async function socket(m: Members, stream: Stream, reader: Reader, head: any, pat
   const at = rest.indexOf("?");
   const target = previewTarget(at < 0 ? rest : rest.slice(0, at));
   if (target === null) return refuse(404, "only a preview's WebSocket is opened over the mesh");
+  // The same ports as the HTTP preview path: unprivileged ones only, the ones
+  // a workspace's services fork — not this machine's system services.
+  if (target[0] < 1024) return refuse(403, `previews serve unprivileged ports, not ${target[0]}`);
   if (!m.up()) return refuse(502, "station unreachable: not started");
   const headers = Object.entries(head.headers ?? {}).flatMap(([k, v]): [string, string][] => (typeof v === "string" ? [[k.toLowerCase(), v]] : []));
   const lang = langOfCore(Object.fromEntries(headers));

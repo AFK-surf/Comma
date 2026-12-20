@@ -2080,7 +2080,9 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   }
   let questions = col.memo_by(fn() {
     let _ = expiry_tick.get()
-    chat_attention_cards(messages(), fn(c) { m.card_state(c) }, signals::untracked(fn() { m.ask_now() }), home_proposals(), m.settings_feed.get().labels.unwrap_or([]))
+    // (with the requests a folded Router thread raised, which the chat does not hold: `allRequests`)
+    // (only these are `in_folded_thread`: the chat's own questions, requests and label proposals stay the chat's)
+    chat_attention_cards(messages(), fn(c) { m.card_state(c) }, signals::untracked(fn() { m.ask_now() }), home_proposals(), m.settings_feed.get().labels.unwrap_or([]), folded=m.rt.folded_cards.get())
   }, fn(x, y) { x == y })
   col.reacts(fn() { attention_next_expiry(questions(), signals::untracked(fn() { m.ask_now() })) }, fn(next : Option[Int64]) -> Unit {
     match next {
@@ -2128,11 +2130,28 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DismissPanelTasks(entries))))
       }
     }, reveal_card=fn(c : AttentionCard) {
-      // (Answer: the question's message brought `3xl` under the thread's top, as a reply preview's target is)
-      ts.place.bring("id:" + c.message, offset=-comma_tokens::space_3xl)
+      // (beside Router threads (ChatTaskDock.tsx `opensThread`): only a card inside a folded thread opens that thread
+      // beside the chat (`openMessageReplyThread`); a card the chat shows itself (a question, label proposals, a request
+      // outside a folded thread) is shown where it is, brought `3xl` under the thread's top and lit as a reply preview's
+      // target is (`revealMessageHandle`), even on a root whose thread holds a card of its own. Without threads, Answer
+      // brings the question's message `3xl` under the thread's top, as before them)
+      if signals::untracked(fn() { m.rt_enabled() }) {
+        if !(c.in_folded_thread && m.rt_reveal_card(c.message)) && c.message != "" {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::RevealStep("home", c.message)))
+        }
+      } else {
+        ts.place.bring("id:" + c.message, offset=-comma_tokens::space_3xl)
+      }
     })
     composer_drop_room(a, held)
   }, model=m, field=field)
+  // (a Router thread opened or stepped to: its root marked and brought into view in the chat, ConversationView.tsx
+  // `revealThreadRoot`)
+  col.reacts(fn() { match m.rt.open.get() { Some(o) => (o.seq, o.root); None => (0, "") } }, fn(k : (Int, String)) -> Unit {
+    if k.1 != "" {
+      ts.place.bring("id:" + k.1, offset=-comma_tokens::space_3xl)
+    }
+  }, at_start=false)
   // (the composer focused as the floating window opens or is re-triggered while open: `focusRequest`)
   col.reacts(focus_when, fn(on : Bool) -> Unit {
     if on {
@@ -2443,9 +2462,101 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
     let chat_col = desk.box(fn(chat_col : view::View) -> Unit {
       let _ = chat_col.fill().clips(view::Live::Is(true))
     })
+    // (Home's Router thread on the trailing rail beside the chat (HomeFirstPrinciples.tsx `THREAD_PANEL_ID`): the chat
+    // widens and narrows with its fold spring (`chatFollows`) as it slides in and out; where the route cannot hold it
+    // (`folds.tasks` with threads on), a drawer over the chat that takes no room from it; a closing thread leaves from
+    // where it showed (`useHomeThreadInDrawer`))
+    // (the thread's width, the rail's and the drawer's (HomeFirstPrinciples.tsx `threadWidth`): the reader's on this
+    // device, or the one a drag on its edge previews; the rail within the chat's floor and an open Greeting's column)
+    let thread_size = HomeThreadSize::new(m, route_w, fn() { if greet_open() { Some(greet_pref.get()) } else { None } }, fn(v : view::View) {
+      // (Greeting's track as `v` draws it, folding away or back: the chat's column ends where the thread begins)
+      if m.folds.get().greet { 0.0 } else { clamped_greet() * (1.0 - home_rail_fold_clamp(greet_fold.shown(v))) + comma_tokens::space_xl }
+    })
+    let thread_docked_target = fn() { m.rt_enabled() && m.rt.open.get() != None && !m.folds.get().tasks }
+    let thread_fold = motion::NodeWay::new(if signals::untracked(thread_docked_target) { 0.0 } else { 1.0 })
+    desk.reacts(thread_docked_target, fn(on : Bool) -> Unit {
+      let target = if on { 0.0 } else { 1.0 }
+      if ui::reduced_motion() {
+        thread_fold.put(target)
+      } else {
+        thread_fold.go(desk, target, home_rail_fold_spec(signals::untracked(fn() { thread_size.drawn(false, v=desk) }) + comma_tokens::space_xl), marks_turn=true)
+      }
+    }, at_start=false)
+    let thread_in = fn(v : view::View) -> Double { 1.0 - home_rail_fold_clamp(thread_fold.shown(v)) }
+    let _ = desk.box(fn(track : view::View) -> Unit {
+      let _ = track.shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).width(view::Live::By(fn() {
+        if !m.rt_enabled() || m.rt_shown() == None {
+          Some(0.0)
+        } else {
+          Some(thread_size.drawn(false, v=track) * thread_in(track))
+        }
+      }))
+    })
+    let drawer_kept = signals::ref_new(signals::untracked(fn() { m.folds.get().tasks }))
+    let thread_drawer = fn() -> Bool {
+      if m.rt.open.get() != None {
+        drawer_kept.v = m.folds.get().tasks
+      }
+      drawer_kept.v
+    }
+    // (the drawer on the same spring as the rail: in and out whole, a reversal keeping its speed)
+    let drawer_target = fn() { m.rt_enabled() && m.rt.open.get() != None && m.folds.get().tasks }
+    let drawer_way = motion::NodeWay::new(if signals::untracked(drawer_target) { 1.0 } else { 0.0 })
+    desk.reacts(drawer_target, fn(on : Bool) -> Unit {
+      let target = if on { 1.0 } else { 0.0 }
+      if ui::reduced_motion() {
+        drawer_way.put(target)
+      } else {
+        drawer_way.go(desk, target, home_rail_fold_spec(signals::untracked(fn() { thread_size.drawn(true, v=desk) })), marks_turn=true)
+      }
+    }, at_start=false)
+    let drawer_in = fn(v : view::View) -> Double { home_rail_fold_clamp(drawer_way.shown(v)) }
+    // (a closed thread stays till its way out is over: the leave let go only once neither rail nor drawer moves)
+    let left_after = fn(seq : Int) -> Unit {
+      let wait : signals::Ref[(Double) -> Unit] = signals::ref_new(fn(_ms : Double) { () })
+      wait.v = fn(ms : Double) {
+        let _ = ui::after(desk, ms, fn() {
+          if !ui::reduced_motion() && (drawer_way.goes(desk) || thread_fold.goes(desk)) {
+            (wait.v)(64.0)
+          } else {
+            m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Left(seq)))
+          }
+        })
+      }
+      (wait.v)(if ui::reduced_motion() { 0.0 } else { comma_app_state::router_thread_exit_ms })
+    }
+    desk.reacts(fn() { m.rt.leaving.get() }, fn(l : Option[comma_app_state::ThreadOpen]) -> Unit {
+      match l {
+        Some(o) => left_after(o.seq)
+        None => ()
+      }
+    })
+    // (the chat's words the drawer lies over are not drawn: the chat's column ends where the drawer begins, its words
+    // laid out as they were)
+    let drawer_over = fn(v : view::View) -> Double {
+      if !m.rt_enabled() || m.rt_shown() == None || !thread_drawer() {
+        0.0
+      } else {
+        let o = thread_size.drawn(true, v~) * drawer_in(v) - comma_tokens::space_xl
+        if o > 0.0 { o } else { 0.0 }
+      }
+    }
+    let _ = chat_col.margin(view::Live::By(fn() { (0.0, 0.0, drawer_over(chat_col), 0.0) }))
+    home_thread_rail(desk, f, thread_in, drawer_in, thread_drawer, thread_size, active)
     let chat_inner = chat_col.box(fn(inner : view::View) -> Unit {
       let _ = inner.fill()
     })
+    // (while the drawer lies over it the chat keeps the width it had, its column cut where the drawer begins)
+    let _ = chat_inner
+    .width(view::Live::By(fn() {
+      if drawer_over(chat_inner) > 0.0 {
+        let left = if m.folds.get().greet { 0.0 } else { clamped_greet() * (1.0 - home_rail_fold_clamp(greet_fold.shown(chat_inner))) + comma_tokens::space_xl }
+        Some(inner_w() - left)
+      } else {
+        None
+      }
+    }))
+    .shrink(view::Live::By(fn() { if drawer_over(chat_inner) > 0.0 { 0.0 } else { 1.0 } }))
     let last_cw = signals::ref_new(-1.0)
     let _ = chat_inner.lays_anew(view::Live::By(fn() {
       if !active() && last_cw.v >= 0.0 {
@@ -2456,7 +2567,8 @@ pub fn home_page(parent : view::View, f : Frame, chat : Array[comma_app_state::M
       } else {
         clamped_greet() * (1.0 - home_rail_fold_clamp(greet_fold.shown(chat_inner))) + comma_tokens::space_xl
       }
-      let cw = inner_w() - left
+      let thread = if m.rt_enabled() && m.rt_shown() != None && !m.folds.get().tasks { thread_size.drawn(false, v=chat_inner) * (1.0 - home_rail_fold_clamp(thread_fold.shown(chat_inner))) } else { 0.0 }
+      let cw = inner_w() - left - thread
       last_cw.v = cw
       cw
     }))

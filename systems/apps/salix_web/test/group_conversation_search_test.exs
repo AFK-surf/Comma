@@ -456,11 +456,12 @@ defmodule SalixWeb.GroupConversationSearchTest do
              })
 
     # Without search_group_ids, group.* tools are omitted from ToolDisclosure.
-    ctx = %{
-      tenant_id: tenant_id,
-      group_id: exec_group["group_id"],
-      agent_id: "agt_test"
-    }
+    ctx =
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+        tenant_id: tenant_id,
+        group_id: exec_group["group_id"],
+        agent_id: "agt_test"
+      })
 
     unconfigured = ToolDisclosure.materialize_static("router", :internal, ctx)
     refute Enum.any?(unconfigured["tools"], &String.starts_with?(&1["name"], "group."))

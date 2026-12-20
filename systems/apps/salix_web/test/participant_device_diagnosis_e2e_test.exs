@@ -392,19 +392,21 @@ defmodule SalixWeb.ParticipantDeviceDiagnosisE2ETest do
     assert {:ok, projection} =
              Plugins.runtime_projection(%{"tenant_id" => tenant_id, "group_id" => group_id})
 
-    ctx = %{
-      agent_id: agent_id,
-      session_id: Ids.new_session_id(),
-      tenant_id: tenant_id,
-      group_id: group_id,
-      role: "router",
-      runtime_kind: :internal,
-      plugin_projection: projection,
-      llm_tool_envelope: true,
-      # A round configuration context always carries the activation's admitted
-      # source ids as data; this synthetic call has none.
-      source_message_ids: []
-    }
+    ctx =
+      %{
+        agent_id: agent_id,
+        session_id: Ids.new_session_id(),
+        tenant_id: tenant_id,
+        group_id: group_id,
+        role: "router",
+        runtime_kind: :internal,
+        plugin_projection: projection,
+        llm_tool_envelope: true,
+        # A round configuration context always carries the activation's admitted
+        # source ids as data; this synthetic call has none.
+        source_message_ids: []
+      }
+      |> SalixAgent.PolicyDecoder.with_ordinary_defaults()
 
     Map.put(ctx, :tool_disclosure, ToolDisclosure.materialize("router", :internal, ctx))
   end

@@ -778,11 +778,15 @@ defmodule SalixWeb.PluginSystemE2ETest do
            ]
 
     disclosure =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: projection
+        })
+      )
 
     assert disclosed?(disclosure, "composio.execute")
 
@@ -796,11 +800,15 @@ defmodule SalixWeb.PluginSystemE2ETest do
     refute "composio.execute" in after_disable["allowed_tools"]
 
     disclosure_after_disable =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: after_disable
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: after_disable
+        })
+      )
 
     refute disclosed?(disclosure_after_disable, "composio.execute")
 
@@ -827,11 +835,15 @@ defmodule SalixWeb.PluginSystemE2ETest do
     {:ok, _} = ComposioSettings.put_default(%{"api_key" => "ck_deployment_default"})
 
     disclosure =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: projection
+        })
+      )
 
     assert disclosed?(disclosure, "composio.execute")
 
@@ -840,11 +852,15 @@ defmodule SalixWeb.PluginSystemE2ETest do
     assert :ok = ComposioSettings.delete_default()
 
     disclosure =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: projection
+        })
+      )
 
     refute disclosed?(disclosure, "composio.execute")
 
@@ -858,11 +874,15 @@ defmodule SalixWeb.PluginSystemE2ETest do
     assert "composio.execute" in after_disable["disabled_tools"]
 
     disclosure =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: after_disable
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: after_disable
+        })
+      )
 
     refute disclosed?(disclosure, "composio.execute")
     assert disclosed?(disclosure, "fs.read_file")
@@ -998,11 +1018,15 @@ defmodule SalixWeb.PluginSystemE2ETest do
     assert projection_ref(projection, plugin_id, "tool_refs") == [missing_tool]
 
     disclosure =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        tenant_id: tenant_id,
-        group_id: group_a["group_id"],
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant_id,
+          group_id: group_a["group_id"],
+          plugin_projection: projection
+        })
+      )
 
     refute disclosed?(disclosure, missing_tool)
   end
@@ -1041,33 +1065,45 @@ defmodule SalixWeb.PluginSystemE2ETest do
     assert "im_api.internal.task.add_session" in projection["allowed_tools"]
 
     router_disclosure =
-      SalixAgent.ToolDisclosure.materialize("router", :internal, %{
-        agent_id: router_id,
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          agent_id: router_id,
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: projection
+        })
+      )
 
     assert disclosed?(router_disclosure, "im_api.internal.task.add_session")
 
     worker_disclosure =
-      SalixAgent.ToolDisclosure.materialize("worker", :internal, %{
-        agent_id: worker_id,
-        tenant_id: tenant_id,
-        group_id: group_id,
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          agent_id: worker_id,
+          tenant_id: tenant_id,
+          group_id: group_id,
+          plugin_projection: projection
+        })
+      )
 
     refute disclosed?(worker_disclosure, "im_api.internal.task.add_session")
 
     guest_disclosure =
-      SalixAgent.ToolDisclosure.materialize("router", :internal, %{
-        agent_id: router_id,
-        tenant_id: tenant_id,
-        group_id: group_id,
-        guest_policy: :restricted,
-        plugin_projection: projection
-      })
+      SalixAgent.ToolDisclosure.materialize(
+        "router",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          agent_id: router_id,
+          tenant_id: tenant_id,
+          group_id: group_id,
+          guest_policy: :restricted,
+          plugin_projection: projection
+        })
+      )
 
     refute disclosed?(guest_disclosure, "im_api.internal.task.add_session")
   end

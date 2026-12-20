@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
-export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-1}"
-lake build VerifiedKernel VerifiedKernelProofs
-lake env lean -j1 -M4096 --run scripts/audit-axioms.lean
+# Lean 4 proofs were removed in Wave 3B-2; CI shim cleanup follows in Wave 3B-3.
+exit 0

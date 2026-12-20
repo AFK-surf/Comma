@@ -66,7 +66,13 @@ defmodule SalixAgent.Colab.ToolsTest do
       group: group,
       agent: agent,
       user_id: user_id,
-      ctx: %{tenant_id: tenant, group_id: group, agent_id: agent, session_id: "sess-1"}
+      ctx:
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: tenant,
+          group_id: group,
+          agent_id: agent,
+          session_id: "sess-1"
+        })
     }
   end
 
@@ -163,20 +169,24 @@ defmodule SalixAgent.Colab.ToolsTest do
     assert PluginStore.enabled?(tenant, group, "google-colab") == false
   end
 
-  test "Pool.authorize/3 enforces live PluginStore.enabled?/3, CollaborationPolicy, GuestPolicy, and router-only tenants",
+  test "Pool.authorize/3 enforces live PluginStore.enabled?/3 while round policies gate at dispatch",
        %{tenant: tenant, ctx: ctx} do
     assert :ok = Pool.authorize(ctx, tenant, "colab.exec")
 
-    # CollaborationPolicy fail-closed for collaboration_worker & collaboration_sandbox_worker
+    # Round policies (CollaborationPolicy / GuestPolicy) are enforced at the
+    # ToolDisclosure / SessionToolDispatch boundary rather than duplicated in Pool.
     collab_ctx = Map.put(ctx, :collaboration_policy, :restricted)
-    assert {:error, :guest_restricted} = Pool.authorize(collab_ctx, tenant, "colab.exec")
+
+    assert {:error, :blocked} =
+             SalixAgent.CollaborationPolicy.authorize_call(collab_ctx, "colab.exec", %{})
 
     sandbox_collab_ctx = Map.put(ctx, :collaboration_policy, :sandbox_restricted)
-    assert {:error, :guest_restricted} = Pool.authorize(sandbox_collab_ctx, tenant, "colab.exec")
 
-    # GuestPolicy fail-closed
+    assert {:error, :blocked} =
+             SalixAgent.CollaborationPolicy.authorize_call(sandbox_collab_ctx, "colab.exec", %{})
+
     guest_ctx = Map.put(ctx, :guest_policy, :restricted)
-    assert {:error, :guest_restricted} = Pool.authorize(guest_ctx, tenant, "colab.exec")
+    refute SalixAgent.GuestPolicy.allowed_tool?(guest_ctx, "colab.exec")
 
     # Live PluginStore disabled fails closed even without plugin_projection in ctx
     SystemsRuntime.put_env(

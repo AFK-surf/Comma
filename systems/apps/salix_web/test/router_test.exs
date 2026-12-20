@@ -2189,7 +2189,43 @@ defmodule SalixWeb.RouterTest do
     assert length(user_msgs) == 1
   end
 
+  test "path-addressed site serving answers nothing, whatever the sites domain" do
+    # (Garden finding #22): a configured wildcard domain is the only serving
+    # surface, and an empty one disables site serving (DEPLOYMENT.md
+    # web.sites_domain) — the /site/ path routes answer 404 unconditionally,
+    # in every sites_domain state.
+    prev_domain = SystemsRuntime.get_env(:salix_agent, :sites_domain)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_agent, :sites_domain, prev_domain)
+    end)
+
+    for domain <- [nil, "salix.localhost"] do
+      if domain, do: SystemsRuntime.put_env(:salix_agent, :sites_domain, domain)
+
+      assert SalixWeb.TestSupport.EndpointClient.request!(:get, "/site/an-agent/docs").status ==
+               404
+
+      assert SalixWeb.TestSupport.EndpointClient.request!(:get, "/site/an-agent/docs/index.html").status ==
+               404
+    end
+  end
+
   test "frontend control models: groups, agents, and sessions" do
+    # A configured wildcard domain is the only site-serving surface
+    # (DEPLOYMENT.md: web.sites_domain; empty disables serving, and the
+    # /site/ path routes answer nothing): the hosted-site URLs below are
+    # only live with a domain in place.
+    prev_domain = SystemsRuntime.get_env(:salix_agent, :sites_domain)
+    prev_port = SystemsRuntime.get_env(:salix_agent, :sites_port)
+    SystemsRuntime.put_env(:salix_agent, :sites_domain, "salix.localhost")
+    SystemsRuntime.put_env(:salix_agent, :sites_port, nil)
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_agent, :sites_domain, prev_domain)
+      SystemsRuntime.put_env(:salix_agent, :sites_port, prev_port)
+    end)
+
     group =
       treq(:post, "/v1/runtime/agent-groups", json: %{name: "Lab"})
 

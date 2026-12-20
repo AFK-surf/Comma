@@ -128,7 +128,20 @@ defmodule SalixIM.TaskExecution do
   preparations, inactive Tasks, and turns with mismatched session/source
   provenance all fail closed.
   """
-  def oauth_requester(ctx) when is_map(ctx) do
+  def oauth_requester(ctx) do
+    case oauth_requester_task(ctx) do
+      {:ok, requester, _source_refs} -> {:ok, requester}
+      {:error, _} = err -> err
+    end
+  end
+
+  @doc """
+  Same validation as `oauth_requester/1`, also returning the Task's sealed
+  `source_refs` map so callers can inspect `origin_chat` for 1:1 DM checks.
+  """
+  def oauth_requester_context(ctx), do: oauth_requester_task(ctx)
+
+  defp oauth_requester_task(ctx) when is_map(ctx) do
     origin = SalixStore.ActingPerson.origin(ctx) || %{}
     source_id = SalixStore.ActingPerson.source_message_id(ctx)
 
@@ -163,13 +176,14 @@ defmodule SalixIM.TaskExecution do
          requester when is_binary(requester) and requester != "" <-
            get_in(task, ["source_refs", "ifc_requester"]),
          true <- person_requester?(requester) do
-      {:ok, requester}
+      source_refs = if is_map(task["source_refs"]), do: task["source_refs"], else: %{}
+      {:ok, requester, source_refs}
     else
       _ -> {:error, :requester_required}
     end
   end
 
-  def oauth_requester(_ctx), do: {:error, :requester_required}
+  defp oauth_requester_task(_ctx), do: {:error, :requester_required}
 
   defp collaborative_task?(%{"metadata" => %{"collaboration" => %{} = collab}})
        when map_size(collab) > 0,

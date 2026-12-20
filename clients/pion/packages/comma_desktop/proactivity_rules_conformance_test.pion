@@ -1,0 +1,202 @@
+// The Pion desktop against the shared proactivity rules (clients/shared/proactivity-rules.json), which the Electron
+// app and the server also replay: proactivity_veto.pion's bundle ids, hosts, bounds, timings and wire enums, and its
+// browser document origins, strong anchors and redaction over the file's vectors.
+
+import "fs"
+import "json"
+
+// (the file from where `pionc test` runs: clients/pion, its package, or the repository)
+fn prc_rules(w : World) -> json::Json {
+  for path in [
+    "../shared/proactivity-rules.json",
+    "../../../shared/proactivity-rules.json",
+    "clients/shared/proactivity-rules.json",
+  ] {
+    match fs::read_to_string(w, path) {
+      Ok(text) =>
+        match json::parse(text) {
+          Ok(v) => return v
+          Err(_) => abort("proactivity-rules.json does not parse")
+        }
+      Err(_) => ()
+    }
+  }
+  abort("clients/shared/proactivity-rules.json not found from the test's directory")
+}
+
+fn prc_obj(v : json::Json, key : String) -> json::Json {
+  match v.get(key) {
+    Some(o) => o
+    None => abort("proactivity-rules.json has no " + key)
+  }
+}
+
+fn prc_strs(v : json::Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  for item in v.get_array(key).unwrap_or([]) {
+    out.push(item.as_str().unwrap_or("<not a string>"))
+  }
+  out
+}
+
+fn prc_opt_str(v : json::Json, key : String) -> Option[String] {
+  match v.get(key) {
+    Some(json::Json::Str(s)) => Some(s)
+    _ => None
+  }
+}
+
+fn prc_sorted(xs : Array[String]) -> Array[String] {
+  let out = xs.copy()
+  out.sort()
+  out
+}
+
+fn prc_same_set(what : String, ours : Array[String], theirs : Array[String]) -> Unit {
+  debug_assert(prc_sorted(ours) == prc_sorted(theirs), what + ": " + ours.join(",") + " vs " + theirs.join(","))
+}
+
+fn prc_same_list(what : String, ours : Array[String], theirs : Array[String]) -> Unit {
+  debug_assert(ours == theirs, what + ": " + ours.join(",") + " vs " + theirs.join(","))
+}
+
+test "proactivity rules: bundle ids, hosts, bounds and timings match the shared file" (w : World) {
+  let rules = prc_rules(w)
+  debug_assert(rules.get_i64("version") == Some(1L), "version 1")
+  let ids = prc_obj(rules, "bundle_ids")
+  debug_assert(ids.get_str("own_prefix") == Some(OWN_BUNDLE_ID_PREFIX), "own prefix")
+  prc_same_list("built_in_blocked", built_in_blocked_bundle_ids(), prc_strs(ids, "built_in_blocked"))
+  prc_same_list("browsers", browser_bundle_ids(), prc_strs(ids, "browsers"))
+  prc_same_set("chat_composers", chat_bundle_ids(), prc_strs(ids, "chat_composers"))
+  prc_same_set("mail_composers", mail_bundle_ids(), prc_strs(ids, "mail_composers"))
+  prc_same_set("allowed_composers", allowed_composer_bundle_ids(), prc_strs(ids, "allowed_composers"))
+  prc_same_set("web_area_composers", web_area_composer_bundle_ids(), prc_strs(ids, "web_area_composers"))
+  prc_same_set("fullscreen_writing", fullscreen_writing_bundle_ids(), prc_strs(ids, "fullscreen_writing"))
+
+  let hosts = prc_obj(rules, "browser_doc_hosts")
+  prc_same_list("allowed_hosts", allowed_browser_doc_hosts(), prc_strs(hosts, "allowed_hosts"))
+  prc_same_list("pure_doc_hosts", pure_doc_hosts(), prc_strs(hosts, "pure_doc_hosts"))
+  prc_same_list("suite_hosts", suite_hosts(), prc_strs(hosts, "suite_hosts"))
+  prc_same_list("suite_doc_path_prefixes", suite_doc_path_prefixes(), prc_strs(hosts, "suite_doc_path_prefixes"))
+
+  let ui = prc_obj(rules, "ui_and_veto")
+  prc_same_set("non_draft_subroles", non_draft_subroles(), prc_strs(ui, "non_draft_subroles"))
+  prc_same_list("private_window_markers", private_window_markers(), prc_strs(ui, "private_window_markers"))
+  debug_assert(ui.get_f64("min_composer_width_pt") == Some(MIN_COMPOSER_WIDTH_PT), "min_composer_width_pt")
+  debug_assert(ui.get_f64("min_composer_height_pt") == Some(MIN_COMPOSER_HEIGHT_PT), "min_composer_height_pt")
+  debug_assert(ui.get_f64("top_chrome_strip_pt") == Some(TOP_CHROME_STRIP_PT), "top_chrome_strip_pt")
+  debug_assert(ui.get_f64("tall_text_area_pt") == Some(TALL_TEXT_AREA_PT), "tall_text_area_pt")
+  debug_assert(ui.get_f64("inside_text_area_pt") == Some(INSIDE_TEXT_AREA_PT), "inside_text_area_pt")
+
+  let t = prc_obj(rules, "timings_ms")
+  debug_assert(t.get_i64("stable_text_ms") == Some(STABLE_TEXT_MS), "stable_text_ms")
+  debug_assert(t.get_i64("stable_text_cjk_ms") == Some(STABLE_TEXT_CJK_MS), "stable_text_cjk_ms")
+  debug_assert(t.get_i64("idle_pause_ms") == Some(IDLE_PAUSE_MS), "idle_pause_ms")
+  debug_assert(t.get_i64("selection_pause_ms") == Some(SELECTION_PAUSE_MS), "selection_pause_ms")
+
+  let b = prc_obj(rules, "text_bounds")
+  debug_assert(b.get_i64("min_text_chars") == Some(MIN_TEXT_CHARS.to_int64()), "min_text_chars")
+  debug_assert(b.get_i64("max_text_chars") == Some(MAX_TEXT_CHARS.to_int64()), "max_text_chars")
+  debug_assert(b.get_i64("bulk_paste_chars") == Some(BULK_PASTE_CHARS.to_int64()), "bulk_paste_chars")
+}
+
+test "proactivity rules: wire enums match the shared file" (w : World) {
+  let wire = prc_obj(prc_rules(w), "wire_enums")
+  let anchor_types = [
+    AnchorType::Slack, AnchorType::Feishu, AnchorType::Lark, AnchorType::Github, AnchorType::GithubRun,
+    AnchorType::Linear, AnchorType::Notion, AnchorType::Drive, AnchorType::Gmail, AnchorType::Outlook,
+    AnchorType::DesktopNote,
+  ]
+  let anchor_wire : Array[String] = []
+  for a in anchor_types {
+    anchor_wire.push(a.to_wire())
+  }
+  prc_same_list("anchor_types", anchor_wire, prc_strs(wire, "anchor_types"))
+  for i, name in anchor_wire {
+    debug_assert(AnchorType::from_wire(name) == Some(anchor_types[i]), "anchor type round trip: " + name)
+  }
+  debug_assert(AnchorType::from_wire("unknown") is None, "an unknown anchor type")
+  let breakpoints = [
+    BreakpointKind::WindowSwitch, BreakpointKind::TabSwitch, BreakpointKind::CopyThenSwitch,
+    BreakpointKind::IdlePause, BreakpointKind::SelectionPause,
+  ]
+  let breakpoint_wire : Array[String] = []
+  for k in breakpoints {
+    breakpoint_wire.push(k.to_wire())
+  }
+  prc_same_list("breakpoint_kinds", breakpoint_wire, prc_strs(wire, "breakpoint_kinds"))
+  let intents : Array[String] = []
+  for i in [
+    LocalWritingIntent::Prd, LocalWritingIntent::Comparison, LocalWritingIntent::Summary,
+    LocalWritingIntent::ReplyDraft, LocalWritingIntent::Prototype,
+  ] {
+    intents.push(i.to_wire())
+  }
+  prc_same_list("local_writing_intents", intents, prc_strs(wire, "local_writing_intents"))
+  for format in prc_strs(wire, "deliverable_formats") {
+    debug_assert(intents.contains(format), "a deliverable format is a local writing intent: " + format)
+  }
+}
+
+test "proactivity rules: browser document origins replay the shared vectors" (w : World) {
+  let vectors = prc_obj(prc_rules(w), "vectors").get_array("browser_doc_origins").unwrap_or([])
+  debug_assert(vectors.length() > 0, "browser_doc_origins vectors")
+  for v in vectors {
+    let origin = prc_opt_str(v, "page_origin")
+    let anchor_url = prc_opt_str(v, "anchor_url")
+    let expected = v.get_bool("expected").unwrap_or(false)
+    debug_assert(
+      is_allowed_browser_doc_origin(origin, anchor_url=anchor_url) == expected,
+      "browser document origin " + origin.unwrap_or("null") + " (" + anchor_url.unwrap_or("null") + ")",
+    )
+  }
+}
+
+test "proactivity rules: strong anchors replay the shared vectors" (w : World) {
+  let vectors = prc_obj(prc_rules(w), "vectors").get_array("strong_anchors").unwrap_or([])
+  debug_assert(vectors.length() > 0, "strong_anchors vectors")
+  for v in vectors {
+    let raw = v.get_str("raw").unwrap_or("")
+    match (v.get_bool("ok").unwrap_or(false), parse_strong_anchor(raw)) {
+      (true, AnchorParse::Accepted(a)) => {
+        debug_assert(Some(a.anchor_type.to_wire()) == v.get_str("type"), "anchor type: " + raw)
+        debug_assert(Some(a.key) == v.get_str("key"), "anchor key: " + raw + " -> " + a.key)
+        debug_assert(Some(a.document_edge) == v.get_bool("document_edge"), "document edge: " + raw)
+      }
+      (false, AnchorParse::Rejected(r)) =>
+        debug_assert(Some(r.to_wire()) == v.get_str("rejection"), "rejection: " + raw + " -> " + r.to_wire())
+      (true, AnchorParse::Rejected(r)) => debug_assert(false, "rejected " + raw + ": " + r.to_wire())
+      (false, AnchorParse::Accepted(a)) => debug_assert(false, "accepted " + raw + " as " + a.key)
+    }
+  }
+}
+
+test "proactivity rules: redaction replays the shared vectors" (w : World) {
+  let vectors = prc_obj(prc_rules(w), "vectors").get_array("pii_redaction").unwrap_or([])
+  debug_assert(vectors.length() > 0, "pii_redaction vectors")
+  for v in vectors {
+    let input = v.get_str("input").unwrap_or("")
+    let expected_ok = v.get_bool("expected_ok").unwrap_or(false)
+    match redact_sensitive_text_safe(input) {
+      RedactionOutcome::Redacted(text, count) => {
+        debug_assert(expected_ok, "redacted but expected blocked: " + input)
+        debug_assert(Some(text) == v.get_str("expected_text"), "redacted text: " + input + " -> " + text)
+        debug_assert(count.to_int64() >= v.get_i64("min_redactions").unwrap_or(0L), "redaction count: " + input)
+      }
+      RedactionOutcome::Blocked(reason) => debug_assert(!expected_ok, "blocked (" + reason + "): " + input)
+    }
+    debug_assert(
+      Some(has_residual_secret(input)) == v.get_bool("expected_residual_secret"),
+      "residual secret before redaction: " + input,
+    )
+  }
+}
+
+test "browser document origins: reject a literal @ anywhere in the Feishu URL" {
+  let origin = Some("https://example.feishu.cn")
+  let doc = Some("https://example.feishu.cn/docx/abc")
+  let tagged = Some("https://example.feishu.cn/docx/abc?label=@team")
+  debug_assert(is_allowed_browser_doc_origin(origin, anchor_url=doc), "ordinary document")
+  debug_assert(!is_allowed_browser_doc_origin(origin, anchor_url=tagged), "anchor query contains @")
+  debug_assert(!is_allowed_browser_doc_origin(tagged, anchor_url=doc), "page origin contains @")
+}

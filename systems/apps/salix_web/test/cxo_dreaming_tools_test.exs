@@ -128,11 +128,14 @@ defmodule SalixWeb.CxoDreamingToolsTest do
     for {kind, %{group_id: group_id, router: router}} <- groups do
       tools =
         "router"
-        |> ToolDisclosure.materialize_static(:internal, %{
-          tenant_id: tenant_id,
-          group_id: group_id,
-          agent_id: router["agent_id"]
-        })
+        |> ToolDisclosure.materialize_static(
+          :internal,
+          SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+            tenant_id: tenant_id,
+            group_id: group_id,
+            agent_id: router["agent_id"]
+          })
+        )
         |> Map.fetch!("tools")
         |> Enum.map(& &1["name"])
 

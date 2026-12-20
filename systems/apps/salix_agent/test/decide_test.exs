@@ -49,6 +49,8 @@ defmodule SalixAgent.DecideTest do
       billing_context: %{"billing_account_id" => "decision-account"}
     }
 
+    ctx = SalixAgent.PolicyDecoder.with_ordinary_defaults(ctx)
+
     ctx =
       Map.put(ctx, :tool_disclosure, ToolDisclosure.materialize_static("worker", :internal, ctx))
 
@@ -153,6 +155,52 @@ defmodule SalixAgent.DecideTest do
     settle_refute_receive({:decision_request, _, _, _})
   end
 
+  test "failures count by entrypoint and error code; successes do not", %{ctx: ctx} do
+    handler = "decide-failure-#{inspect(SystemsRuntime.Proc.self())}"
+    test_pid = SystemsRuntime.Proc.self()
+
+    :ok =
+      :telemetry.attach(handler, [:salix, :decide, :failure], &__MODULE__.forward/4, test_pid)
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, _} = Decide.system_call(DecideFixture.args(), ctx, entrypoint: "decide")
+    refute_received {:decide_failure, _}
+
+    assert error(Decide.call(Map.put(DecideFixture.args(), "endpoint", "x"), ctx)) ==
+             "invalid_request"
+
+    assert_received {:decide_failure, %{entrypoint: "decide", reason: "invalid_request"}}
+
+    DecideFixture.put_env(:decide_test_deny, %{reason: "insufficient_credits"})
+
+    assert {:error, {:billing_unavailable, "insufficient_credits"}} =
+             Decide.task_model_selection_call(DecideFixture.args(), ctx)
+
+    assert_received {:decide_failure,
+                     %{entrypoint: "task_model_selection", reason: "billing_unavailable"}}
+
+    assert error(Decide.call(DecideFixture.args(), ctx)) == "billing_unavailable"
+    assert_received {:decide_failure, %{entrypoint: "decide", reason: "billing_unavailable"}}
+    SystemsRuntime.put_env(:salix_agent, :decide, [])
+    assert error(Decide.call(DecideFixture.args(), ctx)) == "not_configured"
+    assert_received {:decide_failure, %{entrypoint: "decide", reason: "not_configured"}}
+
+    metric =
+      Enum.find(Salix.Telemetry.metrics(), &(&1.name == [:salix, :decide, :failures, :total]))
+
+    assert metric.tags == [:operation, :reason]
+
+    assert metric.tag_values.(%{entrypoint: "proactive_file", reason: "timeout"}) ==
+             %{operation: "proactive_file", reason: "timeout"}
+
+    assert metric.tag_values.(%{entrypoint: "user-42", reason: {:billing_unavailable, "x"}}) ==
+             %{operation: "other", reason: "other"}
+  end
+
+  def forward(_event, _measurements, metadata, pid),
+    do: SystemsRuntime.Proc.send(pid, {:decide_failure, metadata})
+
   test "tool disclosure refusal prevents provider dispatch", %{ctx: ctx} do
     ctx = put_in(ctx, [:tool_disclosure, "tools"], [])
 
@@ -205,6 +253,49 @@ defmodule SalixAgent.DecideTest do
     assert before.actor_type == "system"
     assert before.settlement == "record"
     assert before.billing_context["billing_account_id"] == "decision-account"
+  end
+
+  test "score answers accept two-decimal rounding drift and reject a larger mismatch" do
+    criteria = %{
+      "fit" => {["no", "yes"], %{"0" => 0.5, "1" => 0.5}},
+      "wear" => {["new", "light", "heavy"], %{"0" => 0.1, "1" => 0.3, "2" => 0.6}},
+      "rank" => {["a", "b", "c", "d"], %{"0" => 0.1, "1" => 0.2, "2" => 0.3, "3" => 0.4}}
+    }
+
+    questions =
+      Map.new(criteria, fn {k, {c, _}} -> {k, %{"type" => "score", "criteria" => c}} end)
+
+    decode = fn scores ->
+      answers =
+        Map.new(criteria, fn {k, {_, p}} ->
+          {k,
+           %{"type" => "score", "score" => scores[k], "confidence" => 0.5, "probabilities" => p}}
+        end)
+
+      Decide.decode(
+        %{
+          "model" => "jev-1.16.0",
+          "usage" => %{"input_tokens" => 10, "output_tokens" => 0},
+          "answers" => answers
+        },
+        questions
+      )
+    end
+
+    # Means 0.5, 1.5 and 2.0; bounds 0.01, 0.02 and 0.035.
+    assert {:ok, %{"answers" => answers}, _} =
+             decode.(%{"fit" => 0.51, "wear" => 1.52, "rank" => 2.035})
+
+    assert answers["wear"]["score_milli"] == 1520
+    assert {:ok, _, _} = decode.(%{"fit" => 0.49, "wear" => 1.48, "rank" => 1.965})
+
+    for over <- [
+          %{"fit" => 0.515, "wear" => 1.5, "rank" => 2.0},
+          %{"fit" => 0.5, "wear" => 1.53, "rank" => 2.0},
+          %{"fit" => 0.5, "wear" => 1.5, "rank" => 2.04}
+        ] do
+      assert {:error, :invalid_response} = decode.(over)
+    end
   end
 
   defp error(encoded), do: Jason.decode!(encoded)["error"]["code"]

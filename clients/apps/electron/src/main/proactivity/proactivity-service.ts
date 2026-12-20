@@ -77,6 +77,7 @@ import {
   hasSendOrFileCue,
   hardVeto,
   inputTextHash,
+  INSIDE_TEXT_AREA_PT,
   isAllowedBrowserDocOrigin,
   isBenignAppend,
   isBuiltInBlockedBundleId,
@@ -2377,7 +2378,7 @@ function cardPlacementFor(focus: SensorFocus): FileCardAnchoredPlacement | undef
   if (
     !ALLOWED_COMPOSER_BUNDLE_IDS.has(bundleId ?? "") &&
     element?.role === "AXTextArea" &&
-    (element.frame?.height ?? 0) >= 240
+    (element.frame?.height ?? 0) >= INSIDE_TEXT_AREA_PT
   )
     return { kind: "inside", avoidRect: element.textBounds ?? null };
   if (

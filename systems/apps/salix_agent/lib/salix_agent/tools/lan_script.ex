@@ -11,8 +11,11 @@ defmodule SalixAgent.Tools.LanScript do
   `/.runtime/skills/gree-ac/gree.js`) or inline. `secrets` names saved device
   secrets (`SalixAgent.DeviceSecrets`) whose values Salix puts into `args` at
   dispatch, so the model never handles them; their values are removed from
-  what the script returns. `files` puts workspace files into `args` as base64
-  the same way, for bytes too big to write into a call (a JPEG to print).
+  what the script returns. A secret reaches only a skill's script file, never
+  an inline or workspace script: the model must not compute on a secret's
+  value, which no redaction of the return value could see. `files` puts
+  workspace files into `args` as base64 the same way, for bytes too big to
+  write into a call (a JPEG to print).
   """
 
   alias SalixAgent.{DeviceSecrets, EnvDispatch, FileBackend}
@@ -41,7 +44,7 @@ defmodule SalixAgent.Tools.LanScript do
 
 The script is the body of function (args) and returns a JSON value. It reaches the network only through the gateway: lan.http(request) and lan.udp(request) take the params of device.lan_request's HTTP and udp modes and return their results; bytes.* and crypto.* (AES ECB/CBC/GCM, MD5, SHA-1, SHA-256, HMAC) work on base64 strings. The language is ES5 strict (Micro QuickJS).
 
-Give secrets to put saved device secrets into args by name: {\"token\": \"bedside-lamp\"} sets args.token to that secret's value, and args.host to its saved host when args has none. Never put a secret's value into args yourself. Give files to put workspace files into args as base64 the same way: {\"image\": \"/out/page.jpg\"} sets args.image; never copy file bytes into args yourself. The whole request must fit the gateway's lan_gateway.script.max_request_bytes. Every call counts as a write. Read the device state back after a change.",
+Give secrets to put saved device secrets into args by name: {\"token\": \"bedside-lamp\"} sets args.token to that secret's value, and args.host to its saved host when args has none. Never put a secret's value into args yourself. Secrets require the script to be a skill's script file: a secret's value never enters an inline or workspace script, so nothing can compute on it and leak a transformation. Give files to put workspace files into args as base64 the same way: {\"image\": \"/out/page.jpg\"} sets args.image; never copy file bytes into args yourself. The whole request must fit the gateway's lan_gateway.script.max_request_bytes. Every call counts as a write. Read the device state back after a change.",
        schema(), &__MODULE__.run/2, SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds(),
        [safety: "write"]}
     ]
@@ -68,7 +71,8 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
           "type" => "object",
           "maxProperties" => @max_secrets,
           "additionalProperties" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
-          "description" => "args key -> name of a saved device secret (device.secret_list)."
+          "description" =>
+            "args key -> name of a saved device secret (device.secret_list). Requires script to be a skill's script file."
         },
         "files" => %{
           "type" => "object",
@@ -89,6 +93,19 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
   @doc false
   def run(args, ctx) do
     device_id = required!(args, "device_id")
+
+    # A secret's value reaches only a script the model could not write. An
+    # inline or workspace script could compute on it — encode, reverse or
+    # split it — and hand the result back, which no redaction of the return
+    # value can see. So could a script of a skill the model created or can
+    # edit (skill.create), even though it lives in the runtime skill mount:
+    # only a skill that is not editable may receive a secret.
+    script_path = Map.get(args, "script")
+
+    if secrets?(args) and not secret_capable_script?(ctx, script_path) do
+      raise "secrets require a read-only skill's script file, not an inline, workspace or editable-skill script"
+    end
+
     source = source!(args, ctx)
     script_args = Map.get(args, "args") || %{}
     unless is_map(script_args), do: raise("args must be an object")
@@ -103,7 +120,7 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
          :ok <- fits(device_id, source, gateway),
          {:ok, script_args} <- put_files(script_args, Map.get(args, "files"), ctx),
          {:ok, script_args, used} <- put_secrets(script_args, Map.get(args, "secrets"), ctx),
-         params = %{"source" => source, "args" => script_args, "timeout_ms" => timeout_ms},
+         params = script_params(source, script_args, timeout_ms, used),
          :ok <- request_fits(device_id, params, gateway) do
       case EnvDispatch.request(ctx.agent_id, target, "lan_script", params) do
         {:ok, outcome} ->
@@ -134,6 +151,26 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
         raise "give script (a file path) or source, not both"
     end
   end
+
+  defp secrets?(args) do
+    case Map.get(args, "secrets") do
+      secrets when is_map(secrets) -> map_size(secrets) > 0
+      _ -> false
+    end
+  end
+
+  # A skill's own metadata says whether the model could have written its
+  # files (skill.create, then fs writes): an editable skill is the model's,
+  # a read-only one (a built-in, or one installed read-only) is not.
+  defp secret_capable_script?(ctx, script_path)
+       when is_binary(script_path) and script_path != "" do
+    case SalixAgent.SkillProjection.resolve_file(ctx, script_path) do
+      {:ok, skill, _rel_path, _entry} -> is_map(skill) and skill["editable"] == false
+      _ -> false
+    end
+  end
+
+  defp secret_capable_script?(_ctx, _script_path), do: false
 
   defp gateway(device_id, ctx) do
     case LanGateway.resolve_gateway(ctx.agent_id, device_id, ["lan_script"]) do
@@ -198,12 +235,26 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
       {key, name}, {:ok, acc, used} when is_binary(key) and key != "" and is_binary(name) ->
         case DeviceSecrets.resolve(group_id, name) do
           {:ok, value, secret} ->
+            host = secret["host"]
+
+            # A credential rides only where its secret names. A secret without
+            # a host names no destination at all: the gateway would enforce
+            # nothing, and any host arg would be the caller's pick.
+            unless is_binary(host) and host != "",
+              do: raise("the saved secret #{name} has no host to bind its use to")
+
             acc = Map.put(acc, key, value)
 
             acc =
-              if is_binary(secret["host"]) and not Map.has_key?(acc, "host"),
-                do: Map.put(acc, "host", secret["host"]),
-                else: acc
+              case acc do
+                %{"host" => given} when given != host ->
+                  # A caller's host arg never steers the credential elsewhere;
+                  # saying another host outright is refused, not overridden.
+                  raise "the script's host arg conflicts with the saved secret's host"
+
+                _ ->
+                  Map.put(acc, "host", host)
+              end
 
             {:cont, {:ok, acc, [{group_id, secret, value} | used]}}
 
@@ -224,7 +275,9 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
 
   defp redact(value, secrets) when is_binary(value) do
     Enum.reduce(secrets, value, fn secret, text ->
-      String.replace(text, ~r/#{Regex.escape(secret)}/i, @redacted)
+      Enum.reduce(encodings(secret), text, fn encoded, acc ->
+        String.replace(acc, ~r/#{Regex.escape(encoded)}/i, @redacted)
+      end)
     end)
   end
 
@@ -234,6 +287,39 @@ Give secrets to put saved device secrets into args by name: {\"token\": \"bedsid
     do: Map.new(value, fn {k, v} -> {redact(k, secrets), redact(v, secrets)} end)
 
   defp redact(value, _secrets), do: value
+
+  # The gateway call's params: the script, its args, and — when secrets ride
+  # the script — the hosts those secrets are bound to. The gateway enforces
+  # the bound hosts at the network layer (lan-gateway.ts), so no arg spelling
+  # (a port, a path, a differently-named host field) steers the credential
+  # anywhere else.
+  defp script_params(source, script_args, timeout_ms, used) do
+    params = %{"source" => source, "args" => script_args, "timeout_ms" => timeout_ms}
+
+    hosts =
+      used
+      |> Enum.map(fn {_group_id, secret, _value} -> secret["host"] end)
+      |> Enum.uniq()
+
+    if hosts != [], do: Map.put(params, "allowed_hosts", hosts), else: params
+  end
+
+  # The plain value and its common reversible encodings, padded or not: a
+  # body that carries the secret base64- or hex-encoded still gives nothing
+  # back.
+  defp encodings(secret) when byte_size(secret) > 0 do
+    [
+      secret,
+      Base.encode64(secret),
+      Base.url_encode64(secret),
+      Base.encode64(secret, padding: false),
+      Base.url_encode64(secret, padding: false),
+      Base.encode16(secret, case: :lower),
+      Base.encode16(secret, case: :upper)
+    ]
+  end
+
+  defp encodings(_secret), do: []
 
   defp present(device_id, %{"error" => error} = outcome) when is_binary(error) do
     LanGateway.failure(device_id, "script_failed", String.slice(error, 0, 2_000), logs(outcome))

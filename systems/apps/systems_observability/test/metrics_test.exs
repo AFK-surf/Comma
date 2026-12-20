@@ -54,4 +54,30 @@ defmodule SystemsObservability.MetricsTest do
                metric.tags == [:provider, :trigger, :outcome]
            end)
   end
+
+  test "event archive fault telemetry exports real Prometheus metrics" do
+    SystemsRuntime.Telemetry.execute(
+      [:salix_analytics, :event_archive, :lost],
+      %{count: 3},
+      %{reason: :table_layout_mismatch}
+    )
+
+    SystemsRuntime.Telemetry.execute(
+      [:salix_analytics, :event_archive, :write_error],
+      %{count: 2},
+      %{reason: :write_raised}
+    )
+
+    SystemsRuntime.Telemetry.execute(
+      [:salix_analytics, :event_archive, :recipient_rejected],
+      %{count: 1},
+      %{key_ids: ["bad-key"]}
+    )
+
+    scrape = SystemsObservability.scrape()
+    assert scrape =~ ~s(salix_analytics_event_archive_lost_total{reason="table_layout_mismatch"})
+    assert scrape =~ ~s(salix_analytics_event_archive_write_errors_total{reason="write_raised"})
+    assert scrape =~ "salix_analytics_event_archive_recipient_rejected_total"
+    refute scrape =~ "bad-key"
+  end
 end

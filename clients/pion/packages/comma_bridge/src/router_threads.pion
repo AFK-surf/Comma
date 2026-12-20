@@ -1,0 +1,678 @@
+// Router Chat threads between the model and the core (bc46b027b2 `ChatProvider.tsx` `setThreadScope`,
+// `useRouterThreads.ts`, `RouterThreadPane.tsx`, `useAgentRequests.tsx` `threadsFolded`; 0839504e96
+// `message-notifications.ts`): Home's Router chat read in the scope the model asks (`main` folds thread replies behind
+// their roots), its roots' thread bars and the reply being written, the open thread followed while its sidebar shows it
+// (its replies, the reply being written, its cards, its sends), the chat's threads in order for M and K, and what the
+// model asks of them carried out over `RouterThreadsCmd`.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+// What the bridge last told or asked of the threads, so each change crosses once.
+struct RtLink {
+  // Home's Router chat: its workspace, group and conversation, joined.
+  mut target_key : String
+  mut ws : String
+  mut group : String
+  mut conv : String
+  // The scope asked of the core for that chat ("" none).
+  mut scope_asked : String
+  mut scope_conv : String
+  // The thread followed (its root) and the list followed, while a thread shows.
+  mut open_root : String
+  mut list_on : Bool
+  // The core's thread and chat versions last read, and what was told from them.
+  mut ver_seen : (Int, Int, Int)
+  mut bars_seen : Array[comma_app_state::ThreadBar]
+  mut streaming_seen : String
+  mut order_seen : Array[comma_app_state::ThreadBar]
+  mut pane_seen : Option[comma_app_state::ThreadPane]
+  mut folded_seen : (Array[comma_app_state::Message], Array[(String, String)])
+  // The requests folded threads raised, as the last read of the chat's cards said them (their messages, each card's
+  // message's root).
+  mut folded_requests : (Array[comma_app_state::Message], Array[(String, String)])
+  // The roots with a card waiting, each with its latest reply, as last asked of the core to read ahead for their
+  // questions (`ReadAhead`): their questions are the dock's.
+  mut pending_read : Map[String, String]
+  mut ahead_said : Array[(String, String)]
+  // Sends under way, each followed till the core says it taken or refused: its thread, its words, its request id.
+  mut sends : Array[(comma_core::RouterThreadTarget, String, String)]
+  // The workspace shown as last told the model ("" none yet).
+  mut ws_told : String
+  // The Inbox's thread list followed while the Inbox shows (its filter: Unread only and the platform, None while it is
+  // the chat's whole list or not followed), and its lists as last told the model.
+  mut inbox_on : Bool
+  mut inbox_filter : Option[comma_core::RouterThreadFilter]
+  mut inbox_seen : (comma_app_state::InboxThreadList, comma_app_state::InboxThreadList, Bool)
+  mut detail_seen : Option[comma_app_state::InboxThread]
+}
+
+fn RtLink::new() -> RtLink {
+  RtLink::{
+    target_key: "",
+    ws: "",
+    group: "",
+    conv: "",
+    scope_asked: "",
+    scope_conv: "",
+    open_root: "",
+    list_on: false,
+    ver_seen: (-1, -1, -1),
+    bars_seen: [],
+    streaming_seen: "",
+    order_seen: [],
+    pane_seen: None,
+    folded_seen: ([], []),
+    folded_requests: ([], []),
+    pending_read: Map::new(),
+    ahead_said: [],
+    sends: [],
+    ws_told: "",
+    inbox_on: false,
+    inbox_filter: None,
+    inbox_seen: (comma_app_state::inbox_threads_none, comma_app_state::inbox_threads_none, false),
+    detail_seen: None,
+  }
+}
+
+// (a session ended (signed out, or another account): all told and asked let go of, the core's threads gone with it; the
+// next Home chat told the model afresh, even the same one)
+fn RtLink::reset(self : RtLink) -> Unit {
+  self.target_key = ""
+  self.ws = ""
+  self.group = ""
+  self.conv = ""
+  self.scope_asked = ""
+  self.scope_conv = ""
+  self.open_root = ""
+  self.list_on = false
+  self.ver_seen = (-1, -1, -1)
+  self.bars_seen = []
+  self.streaming_seen = ""
+  self.order_seen = []
+  self.pane_seen = None
+  self.folded_seen = ([], [])
+  self.folded_requests = ([], [])
+  self.pending_read.clear()
+  self.ahead_said = []
+  self.sends = []
+  self.ws_told = ""
+  self.inbox_on = false
+  self.inbox_filter = None
+  self.inbox_seen = (comma_app_state::inbox_threads_none, comma_app_state::inbox_threads_none, false)
+  self.detail_seen = None
+}
+
+fn RtLink::target(self : RtLink, root : String) -> comma_core::RouterThreadTarget {
+  comma_core::RouterThreadTarget::{ workspace: self.ws, group: self.group, conversation: self.conv, root_message_id: root }
+}
+
+fn RtLink::filter(self : RtLink) -> comma_core::RouterThreadFilter {
+  comma_core::RouterThreadFilter::{ workspace: self.ws, group: self.group, conversation: self.conv, unread_only: false, platform: "", include_muted: true }
+}
+
+// (the chat's threads read with the Inbox's filter: Unread only, the platform; None where that is the whole list)
+fn RtLink::inbox_filter_of(self : RtLink, unread_only : Bool, platform : String) -> Option[comma_core::RouterThreadFilter] {
+  if !unread_only && platform == "" {
+    None
+  } else {
+    Some(comma_core::RouterThreadFilter::{ ..self.filter(), unread_only, platform })
+  }
+}
+
+// A thread summary as the Inbox lists it: its bar, its first words and its latest reply's, where its root came from,
+// the Task it made.
+fn Bridge::rt_inbox_thread_of(self : Bridge, s : comma_protocol::ThreadSummary) -> comma_app_state::InboxThread {
+  comma_app_state::InboxThread::{
+    bar: self.rt_bar_of(s),
+    root_preview: s.root_preview.unwrap_or(""),
+    last_reply_preview: s.last_reply_preview.unwrap_or(""),
+    platform: s.root_platform_source.unwrap_or(""),
+    task_title: s.task_title.unwrap_or(""),
+  }
+}
+
+fn Bridge::rt_inbox_list_of(self : Bridge, v : comma_core::RouterThreadsView) -> comma_app_state::InboxThreadList {
+  let items : Array[comma_app_state::InboxThread] = []
+  for s in v.items {
+    items.push(self.rt_inbox_thread_of(s))
+  }
+  // (a read that failed, its first page or the next, is said as the list's error: the list's end asks no more by itself)
+  let status = if v.error is Some(_) && v.status != "loading" && !v.loading_more { "error" } else { v.status }
+  comma_app_state::InboxThreadList::{ status, items, has_more: v.has_more, loading_more: v.loading_more }
+}
+
+// (the Inbox's own list followed in the core while the Inbox shows, by its filter: one at a time, the last let go)
+fn Bridge::rt_follow_inbox(self : Bridge, on : Bool, unread_only : Bool, platform : String) -> Unit {
+  let l = self.rt
+  let want = if on { l.inbox_filter_of(unread_only, platform) } else { None }
+  if on == l.inbox_on && want == l.inbox_filter {
+    return
+  }
+  match l.inbox_filter {
+    Some(f) => (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::CloseList(f)))
+    None => ()
+  }
+  l.inbox_on = on
+  l.inbox_filter = want
+  l.ver_seen = (-1, -1, -1)
+  // (another list: told the model afresh, even where it reads as the last one did)
+  l.inbox_seen = (comma_app_state::inbox_threads_none, comma_app_state::inbox_threads_none, false)
+  match want {
+    Some(f) => (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::OpenList(f)))
+    None => ()
+  }
+}
+
+// (a person's first letter or digit, upper-cased, as their face where none is known: ThreadParticipants.tsx `initialOf`)
+fn rt_initial(name : String) -> String {
+  let t = name.trim(" \t\r\n").to_string()
+  let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let mut i = 0
+  while i < t.length() {
+    let c = t.code_unit_at(i)
+    if c >= 0x61 && c <= 0x7A {
+      return upper.slice(c - 0x61, c - 0x60).to_string()
+    }
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) {
+      return t.slice(i, i + 1).to_string()
+    }
+    if c >= 0xD800 && c <= 0xDBFF && i + 1 < t.length() {
+      return t.slice(i, i + 2).to_string()
+    }
+    if c >= 0x80 && !(c >= 0x2000 && c <= 0x206F) && !(c >= 0x3000 && c <= 0x303F) && !(c >= 0xFF00 && c <= 0xFF0F) {
+      return t.slice(i, i + 1).to_string()
+    }
+    i += 1
+  }
+  ""
+}
+
+// A thread summary as its bar shows it: its faces newest first, at most four, the Router by its mark, a person by
+// their initial (the reader's own by their name).
+fn Bridge::rt_bar_of(self : Bridge, s : comma_protocol::ThreadSummary) -> comma_app_state::ThreadBar {
+  let faces : Array[comma_app_state::ThreadFace] = []
+  let me = self.ports.core.user_id()
+  let my_name = match self.ports.core.profile() {
+    Some(p) => p.name.unwrap_or(p.email)
+    None => ""
+  }
+  for p in s.participants {
+    if faces.length() >= comma_app_state::thread_faces_max {
+      break
+    }
+    if p.actor_type == "user" {
+      let own = match p.user_id {
+        Some(u) => u == me || u == "current"
+        None => true
+      }
+      let name = if own && my_name != "" { my_name } else { p.author_name.unwrap_or("") }
+      faces.push(comma_app_state::ThreadFace::{ kind: "user", initial: rt_initial(name) })
+    } else {
+      faces.push(comma_app_state::ThreadFace::{ kind: "agent", initial: "" })
+    }
+  }
+  comma_app_state::ThreadBar::{
+    root: s.root_message_id,
+    replies: s.reply_count,
+    last_reply_at_ms: ms_of(Some(s.last_reply_at)),
+    last_reply: s.last_reply_message_id,
+    last_reply_seq: s.last_reply_seq,
+    read_seq: s.read_seq,
+    unread: s.unread,
+    muted: s.muted,
+    pending_card: s.has_pending_card,
+    faces,
+  }
+}
+
+// Home's Router chat, its scope, its bars and its open thread, as the model and the core say them now.
+fn Bridge::rt_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let l = self.rt
+  let _ = self.ports.signals.router_threads_version.get()
+  let _ = self.ports.signals.chats_version.get()
+  let v = core.home_chat()
+  let conv = v.conversation_id.unwrap_or("")
+  let group = match v.chat {
+    Some(c) => c.group_id
+    None => ""
+  }
+  let ws = core.current_workspace().unwrap_or("")
+  let key = if conv == "" || group == "" { "" } else { ws + "/" + group + "/" + conv }
+  if key != l.target_key {
+    // (another Router chat, or none (signed out): the last one's thread and list let go of, its reads ahead too, and
+    // all it told)
+    self.rt_follow_thread("")
+    self.rt_follow_list(false)
+    self.rt_follow_inbox(false, false, "")
+    l.inbox_seen = (comma_app_state::inbox_threads_none, comma_app_state::inbox_threads_none, false)
+    l.detail_seen = None
+    if l.ahead_said.length() > 0 && l.conv != "" {
+      let none : Array[(String, String)] = []
+      (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::ReadAhead(l.ws, l.group, l.conv, none.to_imm())))
+    }
+    l.bars_seen = []
+    l.streaming_seen = ""
+    l.order_seen = []
+    l.pane_seen = None
+    l.folded_seen = ([], [])
+    l.folded_requests = ([], [])
+    l.pending_read.clear()
+    l.target_key = key
+    l.ws = ws
+    l.group = group
+    l.conv = conv
+    l.ver_seen = (-1, -1, -1)
+    l.ahead_said = []
+    l.ws_told = ws
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target(key, ws)))
+  } else if ws != l.ws_told {
+    // (the workspace shown told as it is known, Home's chat there or not yet: a link to another goes there at once)
+    l.ws_told = ws
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target(key, ws)))
+  }
+  if conv == "" {
+    return
+  }
+  // (the scope Home's chat is read in: the reader's setting, kept as the core re-opens the chat)
+  let want_scope = self.model.rt_scope()
+  let now_scope = match core.chat_scope(conv) {
+    Some(s) => s.as_str()
+    None => ""
+  }
+  // (asked once for each state of the chats: a chat the core did not hold yet is asked again as it comes)
+  let asked = conv + "\n" + want_scope + "\n" + now_scope + "\n" + core.version_chats().to_string()
+  if want_scope != now_scope && asked != l.scope_asked {
+    l.scope_asked = asked
+    l.scope_conv = conv
+    let want = comma_protocol::decode_thread_scope(want_scope)
+    (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::SetChatScope(conv, want)))
+  }
+  let enabled = self.model.rt_enabled()
+  let folded = self.model.rt_folded()
+  // (the thread shown beside the chat, followed while it shows: the open one, or the one leaving)
+  let shown = if enabled { self.model.rt_followed() } else { "" }
+  // (the Inbox's threads while the Inbox shows: the chat's whole list (the tab's dot, the counts) and the list by its
+  // filter, `useInboxThreadsRail`)
+  let inbox_on = enabled && self.model.rt_on_inbox()
+  let (unread_only, platform) = self.model.rt_inbox_filter()
+  self.rt_follow_thread(shown)
+  // (the chat's whole list while threads are on, the Inbox shown or not: the rail's Inbox dot counts its unread threads,
+  // `useInboxThreadsUnread`)
+  self.rt_follow_list(enabled)
+  self.rt_follow_inbox(inbox_on, unread_only, platform)
+  self.rt_failures()
+  // (the pane is made again as the thread, the chat or the chat's cards move)
+  let _ = self.ports.signals.cards_version.get()
+  let ver = (core.version_router_threads() * 2 + (if folded { 1 } else { 0 }), core.version_chats(), core.version_cards())
+  if ver == l.ver_seen {
+    return
+  }
+  l.ver_seen = ver
+  // (the roots' bars and the reply being written, only while replies fold behind their roots)
+  let bars : Array[comma_app_state::ThreadBar] = []
+  if folded {
+    for s in core.chat_thread_summaries(conv) {
+      if s.reply_count > 0 {
+        bars.push(self.rt_bar_of(s))
+      }
+    }
+  }
+  if bars != l.bars_seen {
+    l.bars_seen = bars
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Bars(bars)))
+  }
+  // (the threads with a card waiting read ahead by the core, two at a time, each till read for its latest reply: their
+  // questions are the dock's; one whose card no longer waits is no longer the dock's)
+  let ahead : Array[(String, String)] = []
+  for b in bars {
+    if b.pending_card {
+      ahead.push((b.root, b.last_reply))
+    }
+  }
+  l.pending_read.clear()
+  for a in ahead {
+    l.pending_read.set(a.0, a.1)
+  }
+  if ahead != l.ahead_said {
+    l.ahead_said = ahead
+    (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::ReadAhead(l.ws, l.group, l.conv, ahead.to_imm())))
+  }
+  self.rt_folded_cards_said()
+  let streaming = if folded { core.chat_draft_thread_root(conv).unwrap_or("") } else { "" }
+  if streaming != l.streaming_seen {
+    l.streaming_seen = streaming
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Streaming(streaming)))
+  }
+  let order : Array[comma_app_state::ThreadBar] = []
+  if l.list_on {
+    for s in core.router_threads(l.filter()).items {
+      order.push(self.rt_bar_of(s))
+    }
+  }
+  if order != l.order_seen {
+    l.order_seen = order
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Order(order)))
+  }
+  let all = core.router_threads(l.filter())
+  let unread = l.list_on && all.unread_thread_count > 0
+  let inbox = if l.inbox_on {
+    let all_list = self.rt_inbox_list_of(all)
+    let list = match l.inbox_filter {
+      Some(f) => self.rt_inbox_list_of(core.router_threads(f))
+      None => all_list
+    }
+    (list, all_list, unread)
+  } else {
+    (comma_app_state::inbox_threads_none, comma_app_state::inbox_threads_none, unread)
+  }
+  if inbox != l.inbox_seen {
+    l.inbox_seen = inbox
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxLists(inbox.0, inbox.1, inbox.2)))
+  }
+  // (the Inbox's open thread as its detail reads it: the row it holds in the list shows as it is now)
+  let inbox_root = if enabled { self.model.rt_inbox_root() } else { "" }
+  let detail = if inbox_root != "" && inbox_root == l.open_root {
+    match core.router_thread_messages(l.target(inbox_root)).summary {
+      Some(s) => Some(self.rt_inbox_thread_of(s))
+      None => None
+    }
+  } else {
+    None
+  }
+  if detail != l.detail_seen {
+    l.detail_seen = detail
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxDetail(detail)))
+  }
+  let pane = if l.open_root != "" { Some(self.rt_pane_of(l.open_root)) } else { None }
+  if pane != l.pane_seen {
+    l.pane_seen = pane
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(pane)))
+  }
+}
+
+// (what the core says it refused or failed to write: a send's words back to its thread, a read position written again)
+fn Bridge::rt_failures(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let l = self.rt
+  for f in core.take_router_thread_send_failures() {
+    let (t, crid) = f
+    let kept : Array[(comma_core::RouterThreadTarget, String, String)] = []
+    for x in l.sends {
+      if x.0 == t && x.2 == crid {
+        // (its own thread's empty composer takes its words back, open or not; another reply begun there stays)
+        if t.workspace == l.ws && t.conversation == l.conv && t.root_message_id == l.open_root {
+          self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::SendFailed(t.root_message_id, x.1)))
+        } else {
+          self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Sent(t.root_message_id)))
+          if core.router_thread_messages(t).draft == "" {
+            (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::SetDraft(t, x.1)))
+          }
+        }
+      } else {
+        kept.push(x)
+      }
+    }
+    l.sends = kept
+  }
+  // (a send the server took: its composer free again)
+  for f in core.take_router_thread_sends_done() {
+    let (t, crid) = f
+    let kept : Array[(comma_core::RouterThreadTarget, String, String)] = []
+    for x in l.sends {
+      if x.0 == t && x.2 == crid {
+        self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Sent(t.root_message_id)))
+      } else {
+        kept.push(x)
+      }
+    }
+    l.sends = kept
+  }
+  for f in core.take_router_thread_read_failures() {
+    match f {
+      (t, Some(seq)) if t.workspace == l.ws && t.conversation == l.conv =>
+        self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::ReadFailed(t.root_message_id, seq)))
+      _ => ()
+    }
+  }
+}
+
+// (the dock's cards of folded threads: the requests they raised, and their open questions the core holds)
+fn Bridge::rt_folded_cards_said(self : Bridge) -> Unit {
+  let l = self.rt
+  let (req_msgs, req_roots) = l.folded_requests
+  let msgs = req_msgs.copy()
+  let roots = req_roots.copy()
+  if self.model.rt_folded() {
+    for root in l.pending_read.keys() {
+      let t = l.target(root)
+      for q in self.ports.core.router_thread_questions(t) {
+        let open = match q.state {
+          comma_core::CardState::Open | comma_core::CardState::AnswerFailed(_) => true
+          _ => false
+        }
+        // (the root's own question is the chat's, in its row there: only its replies' are the thread's)
+        if !open || q.card.message_id == root {
+          continue
+        }
+        let c = q.card
+        let choices : Array[comma_app_state::Choice] = []
+        for ch in c.choices {
+          choices.push(comma_app_state::Choice::{ id: ch.id, label: ch.label, detail: ch.description.unwrap_or(""), recommended: ch.recommended })
+        }
+        let meta = comma_app_state::QuestionMeta::{ multi: c.multi_select, allow_other: c.allow_other, dismiss: c.dismiss_on_skip }
+        self.home_refs.set(c.message_id, CardRef::QuestionRef(l.conv, c.message_id))
+        attach(msgs, c.message_id, comma_app_state::Part::Card(comma_app_state::Card::Question(c.message_id, c.prompt, choices, meta)))
+        roots.push((c.message_id, root))
+      }
+    }
+  }
+  // (`attach` names a message it made for a card by `card:<id>`: the dock brings the message itself into view)
+  let named : Array[comma_app_state::Message] = []
+  for m in msgs {
+    named.push(if m.id.starts_with("card:") { comma_app_state::Message::{ ..m, id: m.id.slice(5, m.id.length()).to_string() } } else { m })
+  }
+  let next = (named, roots)
+  if next != l.folded_seen {
+    l.folded_seen = next
+    self.model_do(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::FoldedCards(named, roots)))
+  }
+}
+
+// (the questions Home's folded threads hold as the core read them: the open thread's and those read ahead)
+fn Bridge::rt_thread_questions(self : Bridge) -> Array[comma_core::QuestionCardView] {
+  let l = self.rt
+  let out : Array[comma_core::QuestionCardView] = []
+  if l.conv == "" {
+    return out
+  }
+  let roots : Array[String] = []
+  if l.open_root != "" {
+    roots.push(l.open_root)
+  }
+  for r in l.pending_read.keys() {
+    if !roots.contains(r) {
+      roots.push(r)
+    }
+  }
+  for r in roots {
+    for q in self.ports.core.router_thread_questions(l.target(r)) {
+      out.push(q)
+    }
+  }
+  out
+}
+
+// (the thread followed in the core: one at a time, the last let go)
+fn Bridge::rt_follow_thread(self : Bridge, root : String) -> Unit {
+  let l = self.rt
+  if root == l.open_root {
+    return
+  }
+  if l.open_root != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::CloseThread(l.target(l.open_root))))
+  }
+  l.open_root = root
+  l.pane_seen = None
+  l.ver_seen = (-1, -1, -1)
+  if root != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::OpenThread(l.target(root))))
+  }
+}
+
+// (the chat's threads followed in the core while a thread shows: the order M and K step through)
+fn Bridge::rt_follow_list(self : Bridge, on : Bool) -> Unit {
+  let l = self.rt
+  if on == l.list_on {
+    return
+  }
+  l.list_on = on
+  l.ver_seen = (-1, -1, -1)
+  (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(if on { comma_core::RouterThreadsCmd::OpenList(l.filter()) } else { comma_core::RouterThreadsCmd::CloseList(l.filter()) }))
+}
+
+// One Router thread as its pane shows it: its root and replies as the chat's rows are made (`thread_of`), the replies
+// still sending after them, the reply being written, its question cards and the Agent's requests its turns raised
+// (`useAgentRequests` `ownTurnsOnly`), each answering to the core as a chat's do.
+fn Bridge::rt_pane_of(self : Bridge, root : String) -> comma_app_state::ThreadPane {
+  let core = self.ports.core
+  let l = self.rt
+  let t = l.target(root)
+  let v = core.router_thread_messages(t)
+  let root_msg = match v.root {
+    Some(r) => {
+      let made = preview_thread_of([r])
+      if made.length() > 0 { Some(made[0]) } else { None }
+    }
+    None => None
+  }
+  let rows : Array[comma_core::ChatRow] = []
+  for m in v.messages {
+    if m.message_id != root {
+      rows.push(comma_core::ChatRow::Message(m))
+    }
+  }
+  let replies = thread_rows_of(rows, conv_id=l.conv, group_id=l.group)
+  let sending : Array[String] = []
+  for p in v.pending {
+    sending.push(p.client_request_id)
+    replies.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: p.created_at, parts: [comma_app_state::Part::Said(p.text)] })
+  }
+  // (its cards: a question in the message holding it, a request in the reply that raised it or after the replies)
+  let all : Array[comma_app_state::Message] = []
+  match root_msg {
+    Some(r) => all.push(r)
+    None => ()
+  }
+  for x in replies {
+    all.push(x)
+  }
+  for q in core.router_thread_questions(t) {
+    let c = q.card
+    let choices : Array[comma_app_state::Choice] = []
+    for ch in c.choices {
+      choices.push(comma_app_state::Choice::{ id: ch.id, label: ch.label, detail: ch.description.unwrap_or(""), recommended: ch.recommended })
+    }
+    let meta = comma_app_state::QuestionMeta::{ multi: c.multi_select, allow_other: c.allow_other, dismiss: c.dismiss_on_skip }
+    self.home_refs.set(c.message_id, CardRef::QuestionRef(l.conv, c.message_id))
+    attach(all, c.message_id, comma_app_state::Part::Card(comma_app_state::Card::Question(c.message_id, c.prompt, choices, meta)))
+  }
+  let cards = core.chat_cards(l.conv)
+  let own : Array[comma_protocol::AgentRequest] = []
+  let ids : Map[String, Bool] = Map::new()
+  for m in all {
+    ids.set(m.id, true)
+  }
+  for r in cards.requests {
+    match r.source_message_id {
+      Some(s) if ids.contains(s) => own.push(r)
+      _ => ()
+    }
+  }
+  self.attach_requests(all, l.group, l.conv, comma_core::ChatCards::{ ..cards, requests: own }, self.home_refs, pane=true)
+  let streaming = match v.assistant_draft {
+    Some(d) => {
+      let clean = comma_protocol::strip_comma_protocol_markers(d.text)
+      if clean != "" { Some(comma_app_state::Message::{ id: "draft:" + d.draft_id, from: "Comma", at_ms: 0L, parts: [comma_app_state::Part::Markdown(clean)] }) } else { None }
+    }
+    None => None
+  }
+  let replies_out : Array[comma_app_state::Message] = []
+  let root_out = match root_msg {
+    Some(_) if all.length() > 0 => {
+      for i, x in all {
+        if i > 0 {
+          replies_out.push(x)
+        }
+      }
+      Some(all[0])
+    }
+    _ => {
+      for x in all {
+        replies_out.push(x)
+      }
+      None
+    }
+  }
+  comma_app_state::ThreadPane::{
+    root_id: root,
+    status: v.status,
+    root: root_out,
+    replies: replies_out,
+    sending,
+    streaming,
+    has_older: v.has_older,
+    loading_older: v.loading_older,
+    draft: v.draft,
+    bar: match v.summary {
+      Some(s) => Some(self.rt_bar_of(s))
+      None => None
+    },
+  }
+}
+
+// What the threads ask of the core, about Home's Router chat.
+fn Bridge::rt_effect(self : Bridge, fx : comma_app_state::RtFx) -> Unit {
+  let l = self.rt
+  if l.conv == "" {
+    return
+  }
+  let send = fn(c : comma_core::RouterThreadsCmd) { (self.ports.dispatch)(comma_core::CoreCmd::RouterThreads(c)) }
+  match fx {
+    comma_app_state::RtFx::RtSetDraft(root, words) => send(comma_core::RouterThreadsCmd::SetDraft(l.target(root), words))
+    comma_app_state::RtFx::RtSend(root, words) => {
+      // (a new send: a request id of its own, unique across runs, the core's)
+      let crid = self.ports.core.new_send_id()
+      let t = l.target(root)
+      l.sends.push((t, words, crid))
+      send(comma_core::RouterThreadsCmd::Send(t, Some(words), Some(crid)))
+    }
+    comma_app_state::RtFx::RtMarkRead(root, seq) => send(comma_core::RouterThreadsCmd::MarkRead(l.target(root), Some(seq), false))
+    comma_app_state::RtFx::RtMarkUnread(root) => send(comma_core::RouterThreadsCmd::MarkRead(l.target(root), None, true))
+    comma_app_state::RtFx::RtSetMuted(root, on) => send(comma_core::RouterThreadsCmd::SetMuted(l.target(root), on))
+    comma_app_state::RtFx::RtLoadOlder(root) => send(comma_core::RouterThreadsCmd::LoadOlderThread(l.target(root)))
+    comma_app_state::RtFx::RtPrefetch(roots) => send(comma_core::RouterThreadsCmd::Prefetch(l.ws, l.group, l.conv, roots.to_imm()))
+    comma_app_state::RtFx::RtMarkAllRead => send(comma_core::RouterThreadsCmd::MarkAllRead(l.ws, l.group, l.conv, None))
+    comma_app_state::RtFx::RtLoadMoreList(unread_only, platform) =>
+      send(comma_core::RouterThreadsCmd::LoadMoreList(match l.inbox_filter_of(unread_only, platform) { Some(f) => f; None => l.filter() }))
+  }
+}
+
+// (while Home's Router chat folds thread replies, an Agent's request raised in a thread (by its root or a reply the
+// chat does not hold) is the thread's, shown there, and in the dock (`allRequests`): its thread's root as the core holds
+// it, None the chat's own (no source, a message of the chat with no thread, or one nothing says is in a thread:
+// never guessed folded); useAgentRequests.tsx `threadsFolded`)
+fn Bridge::rt_request_root(self : Bridge, conv : String, r : comma_protocol::AgentRequest) -> Option[String] {
+  match r.source_message_id {
+    None => None
+    Some(src) => self.ports.core.router_thread_root_of(conv, src)
+  }
+}
+
+// (the folded requests as the dock's messages, each card's message's root)
+fn Bridge::rt_folded_requests(self : Bridge, msgs : Array[comma_app_state::Message], roots : Array[(String, String)]) -> Unit {
+  self.rt.folded_requests = (msgs, roots)
+}

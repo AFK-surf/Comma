@@ -55,7 +55,8 @@ defmodule SalixLlm.ProviderConfig do
           response_format: map() | nil,
           prompt_cache_key: String.t() | nil,
           thinking_replay_after: integer() | :all | nil,
-          default_headers: %{optional(String.t()) => String.t()}
+          default_headers: %{optional(String.t()) => String.t()},
+          public_egress_only: boolean() | nil
         }
 
   @spec resolve(map() | keyword() | nil) :: t()
@@ -71,6 +72,27 @@ defmodule SalixLlm.ProviderConfig do
 
     SalixVerifiedKernel.Provider.call(:config, {data, resolve_key(o), resolve_auth_token(o)})
     |> Map.put(:transport, if(is_function(o["transport"], 2), do: o["transport"]))
+    |> Map.put(:public_egress_only, public_egress_only(o))
+  end
+
+  # The egress gate's own trust rule (SalixLlm.Http): a member's route answers
+  # a public destination only; the platform's own routes may sit on the
+  # cluster's network — a platform record's route (`credential_scope`), or a
+  # platform-only source named as the provider.
+  defp public_egress_only(o) do
+    cond do
+      o["credential_scope"] == "platform" ->
+        false
+
+      is_binary(o["provider"]) ->
+        case SalixAgent.Models.source(o["provider"]) do
+          {:ok, %{"platform_only" => true}} -> false
+          _ -> true
+        end
+
+      true ->
+        true
+    end
   end
 
   defp put_anthropic_stream_efforts(%{"protocol" => protocol} = data)

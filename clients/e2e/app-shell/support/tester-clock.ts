@@ -280,6 +280,9 @@ export function installTesterClock() {
   // Vitest's own selector engine, through a locator of its own kind.
   const locator = Object.getPrototypeOf(page.getByText("")) as object;
   findElements = (selector) => {
+    // Vitest unhovers by hovering html > body. Its locator searches below
+    // documentElement, so it misses the html ancestor and waits all 600 frames.
+    if (selector === "html > body") return [...document.querySelectorAll(selector)];
     const found = Object.create(locator) as { elements(): Element[] };
     Object.assign(found, { _pwSelector: selector });
     return found.elements();

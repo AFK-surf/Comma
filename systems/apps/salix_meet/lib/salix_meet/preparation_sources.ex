@@ -186,6 +186,7 @@ defmodule SalixMeet.PreparationSources do
     with file <- API.file_info(token, file_id),
          :ok <- shared_file(file, file_id, channel),
          :ok <- text_file(file),
+         :ok <- not_external(file),
          url when is_binary(url) and url != "" <-
            file["url_private_download"] || file["url_private"],
          {:ok, text} <- download_text(token, url),
@@ -227,6 +228,15 @@ defmodule SalixMeet.PreparationSources do
   end
 
   defp shared_file(_file, _file_id, _channel), do: {:error, :meeting_shared_source_required}
+
+  # An external file's URL is another service's, not ours to fetch with the
+  # workspace token; a file that is not a map is no file to fetch either.
+  defp not_external(file),
+    do:
+      if(is_map(file) and file["is_external"] != true,
+        do: :ok,
+        else: {:error, :meeting_file_external}
+      )
 
   defp text_file(file) do
     size = file["size"]

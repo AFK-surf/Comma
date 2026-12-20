@@ -57,7 +57,8 @@ defmodule SalixAgent.BuiltinSkillsTest do
     assert {:ok, <<0, 255, 1, 2>>} =
              SkillProjection.read(ctx, "/.runtime/skills/proof-skill/references/proof.bin")
 
-    assert SkillProjection.prompt_section(ctx) =~ "A local skill."
+    assert {:ok, projection} = SkillProjection.materialize(ctx)
+    assert Enum.any?(projection.skills, &(&1["skill_id"] == "proof-skill"))
     assert {:error, "skill is read-only"} = FileBackend.prepare_write(ctx, path, "overwrite")
     assert {:error, :not_found} = SalixStore.S3.get(SalixStore.Keys.ctl_skill_scope_global())
   end

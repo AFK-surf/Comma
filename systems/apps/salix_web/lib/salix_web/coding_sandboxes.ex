@@ -3625,7 +3625,7 @@ defmodule SalixWeb.CodingSandboxes do
       # Not made yet, or its create was not answered (`created` false).
       is_nil(spec["sandbox"]) or spec["created"] == false ->
         if since_start > @start_budget_ms,
-          do: start_timed_out(workload),
+          do: start_timed_out(workload, nil),
           else: create_sandbox(workload)
 
       true ->
@@ -3634,7 +3634,9 @@ defmodule SalixWeb.CodingSandboxes do
         over_budget? =
           min(since_start, elapsed_ms(spec["pinned_at"] || spec["state_at"])) > @start_budget_ms
 
-        case L4ES.get(spec["group_id"], spec["sandbox"]) do
+        l4es = L4ES.get(spec["group_id"], spec["sandbox"])
+
+        case l4es do
           # Started again from its disk and waiting for that disk's node. The
           # start budget does not run meanwhile: L4ES answers after it, by
           # placing the sandbox or by stopping it with its disk kept
@@ -3651,7 +3653,7 @@ defmodule SalixWeb.CodingSandboxes do
             stop(workload, "failed", "the sandbox stopped: #{s["failure"] || state}")
 
           _ when over_budget? ->
-            start_timed_out(workload)
+            start_timed_out(workload, l4es)
 
           {:ok, %{"state" => _starting_or_running} = s} ->
             workload |> rotate_github() |> waiting(waiting_for(s))
@@ -3662,7 +3664,8 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  defp start_timed_out(%{spec: spec} = workload) do
+  # `l4es` is L4ES's last answer for the made sandbox, or nil when none was made.
+  defp start_timed_out(%{spec: spec} = workload, l4es) do
     why =
       cond do
         spec["remade_at"] -> "the sandbox did not start within 5 minutes of being made again"
@@ -3670,8 +3673,81 @@ defmodule SalixWeb.CodingSandboxes do
         true -> "the sandbox did not start within 5 minutes"
       end
 
-    stop(workload, "failed", why <> last_reason(spec))
+    stop(workload, "failed", why <> last_reason(spec), start_timeout(workload, l4es))
   end
+
+  # What a start that ran out of its budget waited for, as a finite reason
+  # (`salix.sandbox.start.timeouts.total`), and a log line with what L4ES and
+  # the station's device record said. Prod 2026-12-15: five Tasks were told
+  # "the sandbox runs, but its station has not connected", and nothing told a
+  # station that never connected from one that connected and went silent.
+  #
+  # The device is read here, outside the Workload lock. The returned function
+  # counts and logs, and `stop/4` calls it under the lock only when it writes
+  # the starting Workload as failed, as it counts the failed start.
+  defp start_timeout(%{spec: spec} = workload, l4es) do
+    reason = start_timeout_reason(l4es)
+
+    device =
+      try do
+        case SalixEnv.Registry.get_device(spec["tenant_id"], spec["group_id"], spec["device_id"]) do
+          {:ok, %{} = device} -> device
+          _ -> %{}
+        end
+      rescue
+        _ -> %{}
+      end
+
+    sandbox_state =
+      case l4es do
+        {:ok, %{"state" => state}} -> state
+        {:error, error} -> "error: " <> describe(error)
+        _ -> nil
+      end
+
+    fn ->
+      try do
+        log_start_timeout(workload, reason, sandbox_state, device)
+      rescue
+        _ -> :ok
+      end
+    end
+  end
+
+  defp log_start_timeout(%{spec: spec} = workload, reason, sandbox_state, device) do
+    SystemsRuntime.Telemetry.execute([:salix_web, :sandbox, :start_timeout], %{}, %{
+      reason: reason
+    })
+
+    Logger.warning(
+      "coding sandbox start timeout: reason=#{reason} workload=#{workload.id} " <>
+        "generation=#{workload.generation} sandbox=#{spec["sandbox"]} l4es_state=#{inspect(sandbox_state)} " <>
+        "device_status=#{inspect(device["status"])} heartbeat_at=#{inspect(device["heartbeat_at"])}",
+      coding_sandbox_start_timeout: true,
+      reason: reason,
+      workload_id: workload.id,
+      generation: workload.generation,
+      conversation_id: spec["conversation_id"],
+      group_id: spec["group_id"],
+      device_id: spec["device_id"],
+      sandbox: spec["sandbox"],
+      l4es_state: sandbox_state,
+      device_status: device["status"],
+      heartbeat_at: device["heartbeat_at"],
+      state_at: spec["state_at"],
+      remade_at: spec["remade_at"],
+      pinned_at: spec["pinned_at"]
+    )
+  end
+
+  # `check_starting/1` gives no L4ES answer when it made no sandbox, and
+  # answers it took elsewhere (waiting for a disk's node, a failed or gone
+  # sandbox) never end here.
+  defp start_timeout_reason(nil), do: :not_created
+  defp start_timeout_reason({:ok, %{"state" => "pending"}}), do: :no_capacity
+  defp start_timeout_reason({:ok, %{"state" => "running"}}), do: :station_not_connected
+  defp start_timeout_reason({:ok, %{"state" => _}}), do: :l4es_starting
+  defp start_timeout_reason(_l4es), do: :l4es_unreadable
 
   # The carrier owns placement, billing and the aggregate grant. Task
   # checks own invite and idle state. Process bounded pages under the same
@@ -4265,7 +4341,7 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  defp stop_shared(workload, state, reason) do
+  defp stop_shared(workload, state, reason, on_failed_start \\ nil) do
     # Set the stopped state before contacting L4ES. Attach and idle stop take
     # the same Workload lock. A new Task either holds this run or waits until
     # its stop request settles. The run's last metering segments are queued in
@@ -4308,7 +4384,10 @@ defmodule SalixWeb.CodingSandboxes do
                   state: state
                 })
 
-            if w.spec["state"] == "starting" and state == "failed", do: started(w, :failed)
+            if w.spec["state"] == "starting" and state == "failed" do
+              started(w, :failed)
+              if on_failed_start, do: on_failed_start.()
+            end
 
             {:ok,
              w.spec
@@ -5494,7 +5573,12 @@ defmodule SalixWeb.CodingSandboxes do
 
   # Stops the sandbox, if there is one (L4ES keeps its disk), and records the
   # end state.
-  defp stop(%{task_id: task_id} = task, state, reason) when is_binary(task_id) do
+  # `on_failed_start`, when given, runs under the Workload lock only when this
+  # writes a starting Workload as failed (`start_timeout/2`).
+  defp stop(workload, state, reason, on_failed_start \\ nil)
+
+  defp stop(%{task_id: task_id} = task, state, reason, _on_failed_start)
+       when is_binary(task_id) do
     case state do
       "stopped" ->
         transition_shared_task(task, "idle", nil)
@@ -5515,10 +5599,10 @@ defmodule SalixWeb.CodingSandboxes do
     end
   end
 
-  defp stop(%{spec: %{"member_user_id" => _}} = workload, state, reason),
-    do: stop_shared(workload, state, reason)
+  defp stop(%{spec: %{"member_user_id" => _}} = workload, state, reason, on_failed_start),
+    do: stop_shared(workload, state, reason, on_failed_start)
 
-  defp stop(%{spec: spec} = workload, state, reason) do
+  defp stop(%{spec: spec} = workload, state, reason, on_failed_start) do
     # L4ES runs a sandbox until it is stopped (`keep`): one that was not is
     # stopped again at the next checks (`sweep/1`), whatever the Task does.
     leftover =
@@ -5555,8 +5639,10 @@ defmodule SalixWeb.CodingSandboxes do
       if s["state"] in ~w(starting ready) and is_binary(s["sandbox"]),
         do: SystemsRuntime.Telemetry.execute([:salix_web, :sandbox, :end], %{}, %{state: state})
 
-      if s["state"] == "starting" and state == "failed",
-        do: started(%{workload | spec: s}, :failed)
+      if s["state"] == "starting" and state == "failed" do
+        started(%{workload | spec: s}, :failed)
+        if on_failed_start, do: on_failed_start.()
+      end
 
       s
       |> Keepalive.enqueue(workload.generation, now, owner_now, :stop)

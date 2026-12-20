@@ -409,8 +409,9 @@ class PeopleShellTest {
     @Test fun `Inbox opens RequestDetailPage when tapping an incoming task request`() = shell { activity, shell, _, _ ->
         activity.findViewById<View>(R.id.tab_inbox).performClick()
         settle(40)
-        val row = shell.descendants.filterIsInstance<TextView>()
-            .first { it.isShown && it.text == "Review the venue contract" }.parent.parent as View
+        // The row is the first clickable view around its title.
+        var row: View = shell.descendants.filterIsInstance<TextView>().first { it.isShown && it.text == "Review the venue contract" }
+        while (!row.isClickable) row = row.parent as View
         row.performClick()
         settle(60)
         val accept = shell.descendants.filterIsInstance<TextView>().firstOrNull {

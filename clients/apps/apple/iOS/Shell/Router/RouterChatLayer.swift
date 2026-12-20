@@ -351,6 +351,8 @@ final class RouterLayerController: UIViewController, UINavigationControllerDeleg
     /// below it a downward drag scrolls the transcript, and toward the trailing edge not on a message, which that drag
     /// answers instead, nor on anything that scrolls sideways.
     func canDismiss(at point: CGPoint, velocity: CGVector) -> Bool {
+        // Over a pushed thread the edge swipe goes back to the chat, and the header's drag is the thread's.
+        if !hosting.rootView.content.store.router.threadPath.isEmpty { return false }
         if velocity.dy > abs(velocity.dx) {
             #if canImport(SwiftUI, _version: 8.0.85)
             if #available(iOS 27.1, *), traitCollection.verticalBarEdge != .unspecified { return false }

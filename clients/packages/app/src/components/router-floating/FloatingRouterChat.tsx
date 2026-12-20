@@ -60,6 +60,13 @@ import {
   parseSystemFileLink,
 } from "../links/useLinkPreview";
 import { useSyncRouterCreatedTasks } from "./useSyncRouterCreatedTasks";
+import { useNavigate } from "@tanstack/react-router";
+import {
+  FloatingRouterThreadProvider,
+  type RouterThreadOpenOptions,
+  type RouterThreadTarget,
+} from "../router-threads/routerThreadHost";
+import { routerThreadHomeSearch } from "../router-threads/HomeThreadDeepLink";
 import { useOnboardingOpen } from "../onboarding/onboardingPresence";
 import { useOnboardingAhead } from "../onboarding/useOnboardingAhead";
 import type { RecommendationComposerPrompt } from "../recommendations/briefingShared";
@@ -181,7 +188,30 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   routeWorkspaceId?: string | undefined;
   settingsOpen: boolean;
 }) {
-  const registerBridge = useOptionalRouterChatFloatingActions()?.registerBridge;
+  const floatingActions = useOptionalRouterChatFloatingActions();
+  const registerBridge = floatingActions?.registerBridge;
+  const closeFloating = floatingActions?.close;
+  const navigate = useNavigate();
+  // A thread opened here is read in Home, beside its chat: the window gives way and Home opens it.
+  const openThreadInHome = useCallback(
+    (
+      target: RouterThreadTarget,
+      rootMessageId: string,
+      options?: RouterThreadOpenOptions
+    ) => {
+      closeFloating?.();
+      void navigate({
+        search: routerThreadHomeSearch({
+          ...(options?.intent === "reply" ? { focus: "reply" as const } : {}),
+          messageId: options?.messageId,
+          rootMessageId,
+          workspaceId: target.workspaceId,
+        }),
+        to: "/",
+      });
+    },
+    [closeFloating, navigate]
+  );
   const locale = useCommaLocale();
   const messages = useCommaMessages();
   const registry = useChatRegistry();
@@ -264,7 +294,8 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
         const lease = attempt.retain(
           resolution.workspaceId,
           resolution.groupId,
-          resolution.conversation.id
+          resolution.conversation.id,
+          { routerChat: true }
         );
         const pendingIds = new Set(
           lease.channel.getSnapshot().pending.map((pending) => pending.clientRequestId)
@@ -366,7 +397,9 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   const conversationId = conversationTarget?.conversationId;
   const groupId = conversationTarget?.groupId;
   const workspaceId = conversationTarget?.workspaceId;
-  const conversation = useConversation(workspaceId, groupId, conversationId);
+  const conversation = useConversation(workspaceId, groupId, conversationId, {
+    routerChat: true,
+  });
   // The skill catalog feeds only the composer's mention menu: no subscription
   // while the window is closed.
   const skills = useWorkspaceSkills(isOpen ? (workspaceId ?? "") : "");
@@ -678,20 +711,22 @@ const FloatingRouterChatSession = memo(function FloatingRouterChatSession({
   );
 
   return (
-    <ConversationView
-      actions={actions}
-      composerPresentation={composerPresentation}
-      draftSource={draftSource}
-      groupId={groupId}
-      live
-      onOpenConversationRef={handleOpenConversationRef}
-      onOpenInCommaBrowser={handleOpenInCommaBrowser}
-      skills={isBound ? skills : noSkills}
-      state={state}
-      surfaceActive={isOpen && !settingsOpen}
-      variant="home"
-      workspaceId={workspaceId}
-    />
+    <FloatingRouterThreadProvider onOpen={openThreadInHome} target={conversationTarget}>
+      <ConversationView
+        actions={actions}
+        composerPresentation={composerPresentation}
+        draftSource={draftSource}
+        groupId={groupId}
+        live
+        onOpenConversationRef={handleOpenConversationRef}
+        onOpenInCommaBrowser={handleOpenInCommaBrowser}
+        skills={isBound ? skills : noSkills}
+        state={state}
+        surfaceActive={isOpen && !settingsOpen}
+        variant="home"
+        workspaceId={workspaceId}
+      />
+    </FloatingRouterThreadProvider>
   );
 });
 

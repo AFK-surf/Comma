@@ -1,16 +1,8 @@
 defmodule SalixVerifiedKernel.ProviderToolHistoryTest do
   use ExUnit.Case, async: true
 
-  defp chat(messages) do
-    assert {:ok, {:value, wire}} =
-             SalixVerifiedKernel.invoke(
-               :provider,
-               :chat_messages,
-               {messages, "google/gemini-3.8-flash"}
-             )
-
-    wire
-  end
+  defp chat(messages),
+    do: SalixVerifiedKernel.Provider.call(:chat_messages, {messages, "google/gemini-3.8-flash"})
 
   defp assistant(id, name, extra \\ %{}) do
     Map.merge(
@@ -37,12 +29,11 @@ defmodule SalixVerifiedKernel.ProviderToolHistoryTest do
   @safe_id ~r/\A[A-Za-z0-9_-]{1,64}\z/
 
   defp body(protocol, history) do
-    assert {:ok, {:value, body}} =
-             SalixVerifiedKernel.invoke(
-               :provider,
-               :encoded_body,
-               {protocol, %{model: "test"}, history, [], "stream"}
-             )
+    body =
+      SalixVerifiedKernel.Provider.call(
+        :encoded_body,
+        {protocol, %{model: "test"}, history, [], "stream"}
+      )
 
     :json.decode(body)
   end
@@ -195,12 +186,11 @@ defmodule SalixVerifiedKernel.ProviderToolHistoryTest do
     ]
 
     for mode <- ["stream", "complete"] do
-      assert {:ok, {:value, body}} =
-               SalixVerifiedKernel.invoke(
-                 :provider,
-                 :encoded_body,
-                 {"chat", %{model: "google/gemini-3.8-flash"}, history, [], mode}
-               )
+      body =
+        SalixVerifiedKernel.Provider.call(
+          :encoded_body,
+          {"chat", %{model: "google/gemini-3.8-flash"}, history, [], mode}
+        )
 
       wire = :json.decode(body)["messages"] |> assert_adjacent()
       ids = for %{"tool_calls" => calls} <- wire, call <- calls, do: call["id"]
@@ -216,12 +206,11 @@ defmodule SalixVerifiedKernel.ProviderToolHistoryTest do
         [assistant("call_#{n}", "call"), tool("call_#{n}", String.duplicate("r", 256))]
       end)
 
-    assert {:ok, {:value, body}} =
-             SalixVerifiedKernel.invoke(
-               :provider,
-               :encoded_body,
-               {"chat", %{model: "google/gemini-3.8-flash"}, history, [], "stream"}
-             )
+    body =
+      SalixVerifiedKernel.Provider.call(
+        :encoded_body,
+        {"chat", %{model: "google/gemini-3.8-flash"}, history, [], "stream"}
+      )
 
     wire = :json.decode(body)["messages"]
     assert length(wire) == 8_000

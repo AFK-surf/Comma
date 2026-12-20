@@ -118,6 +118,21 @@ export function formatErrorResult(text: string): string {
   return chars(text, 1000);
 }
 
+/// What a result frame says: `text` to classify, with its status codes and wording, and the `message` people read.
+/// A failure that is not the model's answer (`error_during_execution`, `error_max_turns`) has no `result`: its
+/// reasons are in `errors`, after the subtype. Each is shortened on its own, so an `API Error: <status> {json}`
+/// among them still shows only its message.
+function resultText(frame: Json, subtype: string): { text: string; message: string } {
+  if (typeof frame.result === "string" && frame.result.trim() !== "") return { text: frame.result, message: formatErrorResult(frame.result) };
+  const errors = (Array.isArray(frame.errors) ? frame.errors : [])
+    .filter((e: unknown): e is string => typeof e === "string")
+    .map((e: string) => e.trim())
+    .filter((e: string) => e !== "");
+  if (errors.length === 0) return { text: subtype, message: formatErrorResult(subtype) };
+  const head = subtype === "" ? "" : `${subtype}: `;
+  return { text: head + errors.join("; "), message: chars(head + errors.map(formatErrorResult).join("; "), 1000) };
+}
+
 /// What a frame does to the turn (claude.rs on_frame). `interrupt` is how an auth failure stops the turn.
 export function onFrame(frame: Json, turn: Turn, emit: (event: RuntimeEvent) => void, interrupt: () => void) {
   const kind = typeof frame?.type === "string" ? frame.type : "";
@@ -135,11 +150,11 @@ export function onFrame(frame: Json, turn: Turn, emit: (event: RuntimeEvent) => 
       turn.aborting = true;
     }
   } else if (kind === "result") {
-    const text = typeof frame.result === "string" ? frame.result : subtype;
+    const { text, message } = resultText(frame, subtype);
     let outcome: TurnOutcome;
     if (turn.authFailure !== null) outcome = { kind: "failed", reason: "auth", message: turn.authFailure };
     else if (turn.aborting) outcome = { kind: "aborted" };
-    else if (frame.is_error === true) outcome = { kind: "failed", reason: classifyResult(text), message: formatErrorResult(text) };
+    else if (frame.is_error === true) outcome = { kind: "failed", reason: classifyResult(text), message };
     else outcome = { kind: "completed" };
     turn.busy = false;
     turn.aborting = false;

@@ -16,6 +16,7 @@ import type {
   ChatLeasedSetTaskStatusInput,
   ChatLeasedTarget,
   ChatPickAttachmentError,
+  ChatQuestionPart,
   ChatReadGroupImageInput,
   ChatReleaseInput,
   ChatRetainInput,
@@ -53,6 +54,10 @@ export type ChatCoordinatorOptions = {
   createApi?: () => CommaApiClient;
   createSessionBoundApi?: () => ChatSessionBoundApi;
   activeWorkspaceId?: () => string | null | undefined;
+  findExternalQuestion?: (
+    target: ChatTarget,
+    messageId: string
+  ) => ChatQuestionPart | undefined;
   getClientDeviceId?: (workspaceId: string) => string | undefined;
   locale?: CommaLocale;
   onCanonicalMessagesAppended?: (input: {
@@ -87,7 +92,14 @@ export interface ChatConversationStore {
   seed(
     target: ChatTarget,
     scope?: ChatThreadScope
-  ): { state: ConversationChannelState; resend: string[] } | undefined;
+  ):
+    | {
+        state: ConversationChannelState;
+        resend: string[];
+        questionDeciders?: ChatMessage[];
+        unverifiedQuestionIds?: string[];
+      }
+    | undefined;
   /**
    * `target` changed: keep it (the store decides when to write). `canonicalServerMessages` must be the channel's raw
    * server messages before display-only question-answer hiding (`channel.getCanonicalServerMessages()`).
@@ -98,7 +110,9 @@ export interface ChatConversationStore {
     state: ConversationChannelState,
     canonicalServerMessages: ChatMessage[],
     receivedCanonicalSnapshot: boolean,
-    scope?: ChatThreadScope
+    scope?: ChatThreadScope,
+    questionDeciders?: ChatMessage[],
+    unverifiedQuestionIds?: string[]
   ): void;
 }
 

@@ -28,8 +28,8 @@ struct CcRig {
   mut next : Int
 }
 
-fn cc_rig() -> CcRig {
-  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+fn cc_rig(platform~ : comma_app_state::Platform = comma_app_state::Platform::MacOS) -> CcRig {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")], platform=platform)
   let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() }, w=320.0, h=240.0, platform=3)
   let q : ui::EventQueue[ClientControlCall] = ui::EventQueue::new()
   let written : ui::EventQueue[(Int, Bool)] = ui::EventQueue::new()
@@ -290,8 +290,14 @@ test "client control host r2: revision, launch, permission and shortcut states s
   debug_assert(g4.get_str("systemNotificationsStatus") == Some("denied") && g4.get_str("systemMicrophoneStatus") == Some("authorized") && g4.get_str("systemLocationStatus") == Some("notDetermined") && g4.get_str("openCommaShortcutStatus") == Some("unavailable"), "the host's: " + cc_e(g4))
   debug_assert(g4.get_str("quickControlComputerShortcutStatus") == Some("unset"), "QCC unset while disabled")
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_pref, "true"))))
+  let (_, cold) = r.call("global-settings", "get", "{}")
+  debug_assert(cold.get_str("quickControlComputerShortcutStatus") == Some("unset"), "no registration before the first host report")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickControlComputerShortcutStatus", "unset"))))
+  let (_, idle) = r.call("global-settings", "get", "{}")
+  debug_assert(idle.get_str("quickControlComputerShortcutStatus") == Some("unset") && idle.get_i64("revision") == cold.get_i64("revision"), "inactive host leaves revision unchanged")
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickControlComputerShortcutStatus", "registered"))))
   let (_, g4b) = r.call("global-settings", "get", "{}")
-  debug_assert(g4b.get_str("quickControlComputerShortcutStatus") == Some("registered"), "QCC registered via cc_shortcut_status when enabled")
+  debug_assert(g4b.get_str("quickControlComputerShortcutStatus") == Some("registered"), "QCC registered by the host")
   r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickControlComputerShortcutStatus", "unavailable"))))
   let (_, g4c) = r.call("global-settings", "get", "{}")
   debug_assert(g4c.get_str("quickControlComputerShortcutStatus") == Some("unavailable"), "QCC unavailable when host refused")
@@ -396,5 +402,17 @@ test "client control host r4: each update counted at once, two in one frame two;
   r.t.frame()
   let r3 = rev(r.call("global-settings", "get", "{}").1)
   debug_assert(r2 == r1 + 1L && r3 == r2, "counted once: \{r1} \{r2} \{r3}")
+  r.t.dispose()
+}
+
+test "QCC: Windows client settings round-trip keeps Skydive enabled" {
+  let r = cc_rig(platform=comma_app_state::Platform::Windows)
+  let (_, before) = r.call("client-settings", "get", "{}")
+  let engine = "quickControlComputerEngine"
+  let patch = json::Json::obj([(engine, cc_at(before, engine)), ("quickControlComputerEnabled", json::Json::bool(true))])
+  let (code, after) = r.call("client-settings", "update", cc_e(patch))
+  debug_assert(code == 200 && before.get_str(engine) == Some("skydive") && after.get_str(engine) == Some("skydive"), "Windows keeps its default engine")
+  let m = r.b.model
+  debug_assert(quick_cua_runs(DesktopOs::Windows, false, m.pref_on(comma_app_state::quick_cua_pref, false), m.quick_cua_engine() == "skydive", true), "still runs after write-back")
   r.t.dispose()
 }

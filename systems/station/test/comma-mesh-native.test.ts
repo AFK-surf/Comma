@@ -96,7 +96,7 @@ test("a connection on the addon asks whether the client's end is there: a live o
 // A device gone half way through its handshake (a browser closed while it dialled, an app updating) holds up no other:
 // the station takes the next device while the first is still unanswered. Taken one at a time, every connection behind
 // it waited until the first timed out (`CONNECTION_IDLE_MS`, ten minutes), not even its first packet answered. The first
-// dials through a hole that carries its packets to the station and drops the station's answers.
+// dials through a hole that carries its packets to the station and holds the station's answers until the second handshake finishes.
 test("a handshake left hanging on the addon holds up no other device's", async (t) => {
   const mesh = loadMesh();
   const bind = (n: number, alpns: Buffer[]) => mesh.bind({ secretKey: Buffer.alloc(32, n), alpns, relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
@@ -106,9 +106,17 @@ test("a handshake left hanging on the addon holds up no other device's", async (
   await new Promise<void>((resolve) => hole.bind(0, "127.0.0.1", resolve));
   let answered!: () => void;
   const answering = new Promise<void>((resolve) => (answered = resolve));
+  let peer = 0;
+  let blocked = true;
+  const pending: Buffer[] = [];
   hole.on("message", (packet, from) => {
-    if (from.port === stationPort) answered();
-    else hole.send(packet, stationPort, "127.0.0.1");
+    if (from.port !== stationPort) {
+      peer = from.port;
+      hole.send(packet, stationPort, "127.0.0.1");
+    } else if (blocked) {
+      pending.push(packet);
+      answered();
+    } else hole.send(packet, peer, "127.0.0.1");
   });
   t.after(async () => {
     await Promise.all([gone.close(), next.close(), station.close()]);
@@ -131,8 +139,11 @@ test("a handshake left hanging on the addon holds up no other device's", async (
   const conn = await next.connect({ id: station.id(), ips: [`127.0.0.1:${stationPort}`] }, Buffer.from(MESH_ALPN));
   assert.equal(conn.remoteId(), station.id());
   assert.equal(goneSettled, false, "the first device's handshake is still left hanging");
-  await gone.close();
+  // Let the first handshake finish so closing it need not wait for the dead path to expire.
+  blocked = false;
+  for (const packet of pending) hole.send(packet, peer, "127.0.0.1");
   await dialled;
+  await gone.close();
   await station.close();
   await accepting;
 });

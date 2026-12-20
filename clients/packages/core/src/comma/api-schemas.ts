@@ -253,6 +253,7 @@ export const salixMessageSchema = lazySchema(() =>
       message_id: z.string().min(1),
       reply_to_message_id: z.string().min(1).optional(),
       thread_root_message_id: z.string().min(1).optional(),
+      thread_muted: z.boolean().optional(),
       thread_summary: salixThreadSummarySchema.optional().catch(undefined),
       reply_preview: salixReplyPreviewSchema.optional().catch(undefined),
       kind: z.string().min(1),
@@ -450,6 +451,7 @@ export const commaConversationSchema = lazySchema(() =>
       activity_status: z.string().optional(),
       message_count: z.number().optional(),
       messages: z.array(salixMessageSchema).optional(),
+      question_answers: z.array(salixMessageSchema).optional(),
       /** Read after this seq (`after_seq`): `messages` are only those after it. */
       after_seq: z.number().int().nonnegative().optional(),
       /** Label ids from the Group catalog (`commaTaskLabelCatalogSchema`). */
@@ -700,6 +702,7 @@ export const commaConversationEventSchema = lazySchema(() =>
       applied_scope: z.enum(["main", "all"]).optional(),
       thread_root_message_id: z.string().min(1).optional(),
       messages: z.array(salixMessageSchema).optional(),
+      question_answers: z.array(salixMessageSchema).optional(),
       /** A snapshot of only the messages after this seq: the one its stream was asked after. */
       after_seq: z.number().int().nonnegative().optional(),
     })
@@ -949,6 +952,7 @@ export const commaMessagePageSchema = lazySchema(() =>
       has_older: z.boolean().optional(),
       threads_indexed: z.boolean().optional(),
       applied_scope: z.enum(["main", "all"]).optional(),
+      question_answers: z.array(salixMessageSchema).optional(),
     })
     .passthrough()
 );
@@ -975,6 +979,7 @@ export const commaThreadMessagesPageSchema = lazySchema(() =>
       covered: commaSeqRangeSchema.nullable().optional(),
       has_older: z.boolean().default(false),
       has_newer: z.boolean().default(false),
+      question_answers: z.array(salixMessageSchema).optional(),
     })
     .passthrough()
 );

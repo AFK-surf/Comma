@@ -623,3 +623,46 @@ test "model picker: its trigger's ring stays 1 while open, hovered on bg-seconda
   t.dispose()
   ui::set_pointing(None)
 }
+
+test "media dialogs: a floating button anchored inside wins the press above the preview" {
+  for video in [false, true] {
+    let outer = Layer::new()
+    let media = Layer::new()
+    let open = signals::signal(true)
+    let t = ui::Tester::tree(fn(root : view::View) {
+      layer_node(root, outer)
+      layer_node(root, media)
+      if video {
+        let _ = media.node().box(fn(s : view::View) {
+          full_window(s, fn() { open.get() }, fn(_ : Bool) { open.set(false) }, fn() { (640.0, 360.0) }, fn(_ : view::View) { () }, fn(_ : view::View) { () })
+        })
+      } else {
+        lightbox_node(media, fn() { [group_image("a", "First")] }, open, signals::signal(0))
+      }
+    }, w=960.0, h=640.0)
+    t.run_for(400.0)
+    debug_assert(t.query(view::Role::Dialog) is Some(_), "preview is open")
+    let tree = media.node().tree
+    let focused = tree.focus_order()
+    debug_assert(focused.length() > 0, "preview has a focusable control")
+    let owner = match tree.view_of(focused[0].id) {
+      Some(v) => v
+      None => abort("missing preview control")
+    }
+    let holder = outer.holder(owner)
+    let overlay = match modal_layer.get(owner) {
+      Some(v) => v
+      None => abort("missing media modal layer")
+    }
+    debug_assert(tree.holds(overlay.id(), holder.id()) && !tree.holds(outer.node().id(), holder.id()), "holder belongs to the preview overlay")
+    let hits = signals::ref_new(0)
+    let _ = holder.box(fn(btn : view::View) -> Unit {
+      let _ = btn.says(view::Live::Is(Some(view::said(view::Role::Button, label="Preview action")))).over(view::Live::Is(true)).presses(view::Live::Is(true)).on_press(fn() { hits.v = hits.v + 1 })
+    })
+    t.run_for(50.0)
+    t.tap(480.0, 320.0)
+    t.run_for(50.0)
+    debug_assert(hits.v == 1 && open.get(), "the overlay receives the tap and the preview stays open")
+    t.dispose()
+  }
+}

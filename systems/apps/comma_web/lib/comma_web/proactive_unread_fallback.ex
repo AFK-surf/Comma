@@ -242,16 +242,17 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
         nil ->
           dispatch = Keyword.get(opts, :dispatch, &default_dispatch/4)
-          bounded_text = bound_text(text)
 
           Enum.each(targets, fn target ->
+            formatted_text = format_and_bound(text, target["provider"])
+
             send_target(
               workspace_id,
               home_id,
               reminder_seq,
               workspace["router_agent_id"],
               target,
-              bounded_text,
+              formatted_text,
               dispatch
             )
           end)
@@ -681,14 +682,142 @@ defmodule CommaWeb.ProactiveUnreadFallback do
 
   defp turn_window_for(messages, _key, _reminder_seq), do: messages
 
-  defp bound_text(text) do
-    if String.length(text) <= @max_text_chars do
-      text
+  @md_link_or_url_re ~r/\[((?:\\.|[^\]\\])*)\]\((https?:\/\/(?:\\.|[^\s()\\]|\([^\s()]*\))+)\)|(https?:\/\/(?:[^\s<>\]\)\("'）】，。；、|]+|\([^\s<>\]\)\("'）】，。；、|]*\))+)/u
+
+  @doc false
+  def format_for_provider(text, provider)
+      when is_binary(text) and provider in ~w(imessage line) do
+    text
+    |> tokenize_links()
+    |> Enum.map_join(&render_segment(&1, :plain))
+  end
+
+  def format_for_provider(text, _provider) when is_binary(text), do: text
+  def format_for_provider(_text, _provider), do: ""
+
+  @doc false
+  def format_and_bound(text, provider) when is_binary(text) do
+    mode = if provider in ~w(imessage line), do: :plain, else: :rich
+    segments = tokenize_links(text)
+    rendered = Enum.map_join(segments, &render_segment(&1, mode))
+
+    if String.length(rendered) <= @max_text_chars do
+      rendered
     else
-      text
-      |> String.slice(0, @max_text_chars - 1)
-      |> String.trim_trailing()
-      |> Kernel.<>("…")
+      bound_segments(segments, mode, @max_text_chars - 1)
+    end
+  end
+
+  def format_and_bound(_text, _provider), do: ""
+
+  @doc false
+  def bound_text(text) when is_binary(text), do: format_and_bound(text, :rich)
+  def bound_text(_text), do: ""
+
+  defp tokenize_links(text) do
+    matches = Regex.scan(@md_link_or_url_re, text, return: :index)
+
+    {rev_segments, tail_pos} =
+      Enum.reduce(matches, {[], 0}, fn
+        [{start, len}, {l_start, l_len}, {u_start, u_len} | _], {acc, pos}
+        when l_start >= 0 and u_start >= 0 ->
+          acc = maybe_prepend_text(acc, text, pos, start)
+          raw = binary_part(text, start, len)
+          label = binary_part(text, l_start, l_len) |> unescape_md_label()
+          url = binary_part(text, u_start, u_len)
+          {[{:md_link, raw, label, url} | acc], start + len}
+
+        [{start, len} | _], {acc, pos} ->
+          acc = maybe_prepend_text(acc, text, pos, start)
+          raw_url = binary_part(text, start, len)
+          clean_url = Comma.ProactiveText.strip_trailing_url_punct(raw_url)
+          acc = [{:bare_url, clean_url} | acc]
+
+          acc =
+            if byte_size(clean_url) < byte_size(raw_url) do
+              tail =
+                binary_part(
+                  raw_url,
+                  byte_size(clean_url),
+                  byte_size(raw_url) - byte_size(clean_url)
+                )
+
+              [{:text, tail} | acc]
+            else
+              acc
+            end
+
+          {acc, start + len}
+      end)
+
+    rev_segments
+    |> maybe_prepend_text(text, tail_pos, byte_size(text))
+    |> Enum.reverse()
+  end
+
+  defp maybe_prepend_text(acc, text, from, to) when to > from do
+    [{:text, binary_part(text, from, to - from)} | acc]
+  end
+
+  defp maybe_prepend_text(acc, _text, _from, _to), do: acc
+
+  defp unescape_md_label(label) do
+    Regex.replace(~r/\\([\\\[\]])/u, label, "\\1")
+  end
+
+  defp render_segment({:text, str}, _mode), do: str
+  defp render_segment({:bare_url, url}, _mode), do: url
+  defp render_segment({:md_link, raw, _label, _url}, :rich), do: raw
+
+  defp render_segment({:md_link, _raw, label, url}, :plain) do
+    clean_label = String.trim(label)
+
+    if clean_label == "" or clean_label == url,
+      do: url,
+      else: "#{clean_label} (#{url})"
+  end
+
+  defp bound_segments(segments, mode, limit) do
+    {rev_parts, _used} =
+      Enum.reduce_while(segments, {[], 0}, fn segment, {acc, used} ->
+        chunk = render_segment(segment, mode)
+        len = String.length(chunk)
+
+        cond do
+          used + len <= limit ->
+            {:cont, {[chunk | acc], used + len}}
+
+          match?({:text, _}, segment) ->
+            remaining = max(limit - used, 0)
+            sliced = slice_plain_text(chunk, remaining)
+            next_acc = if sliced == "", do: acc, else: [sliced | acc]
+            {:halt, {next_acc, limit}}
+
+          true ->
+            {:halt, {acc, used}}
+        end
+      end)
+
+    rev_parts
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+    |> String.trim_trailing()
+    |> Kernel.<>("…")
+  end
+
+  defp slice_plain_text(_text, remaining) when remaining <= 0, do: ""
+
+  defp slice_plain_text(text, remaining) do
+    prefix = String.slice(text, 0, remaining)
+
+    case Regex.run(~r/^(.*)\s+\S*\z/su, prefix) do
+      [_, before_last] when byte_size(before_last) > 0 ->
+        if String.length(prefix) - String.length(before_last) <= 64,
+          do: before_last,
+          else: prefix
+
+      _ ->
+        prefix
     end
   end
 

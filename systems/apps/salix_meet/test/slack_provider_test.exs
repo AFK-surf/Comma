@@ -1165,6 +1165,23 @@ defmodule SalixMeet.SlackProviderTest do
                SalixMeet.PreparationSources.authorize_files(plan, [result["source_file"]])
     end
 
+    test "an external file is refused before its URL is fetched", %{source_plan: plan} do
+      # An external file's URL_private is another service's: the workspace
+      # token never rides there, however Slack-shaped the file looks.
+      file = Map.put(shared_preparation_file(10), "is_external", true)
+      MockSlack.respond("files.info", %{"ok" => true, "file" => file})
+      MockSlack.respond("canvas_download", "transcript")
+
+      assert {:error, :meeting_file_external} =
+               SalixMeet.PreparationSources.read(plan, %{
+                 "operation" => "file",
+                 "channel" => "CPUBLIC01",
+                 "file_id" => "FTRANSCRIPT"
+               })
+
+      assert MockSlack.requests("canvas_download") == []
+    end
+
     test "private unshared or mismatched files refuse before download", %{source_plan: plan} do
       file = shared_preparation_file(10)
 

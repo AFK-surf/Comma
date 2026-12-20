@@ -60,6 +60,12 @@ data class ConversationState(
     val codingSandbox: Boolean = false,
     /** Orders this state against the receipt of a call: a receipt's revision is in every later state. */
     val revision: Long = 0,
+    /** Router Chat threads with replies the account has not read, as the core counts them; null when it did not say. */
+    val unreadThreadCount: Int? = null,
+    /** Whether the server indexes this conversation's threads (summaries can be trusted); null when it did not say. */
+    val threadsIndexed: Boolean? = null,
+    /** The message scope the core's window shows (`main` folds thread replies, `all` shows them); null for the default. */
+    val appliedScope: String? = null,
     /** Identity only, used to reject prepared rows after their account generation ends. */
     internal val scope: ConversationScope? = null,
 )
@@ -137,6 +143,47 @@ data class ChatMessage(
     val replyPreview: ReplyPreviewData? = null,
     /** Message subtype from metadata (`quick_chat`, ...), as the core reports it. */
     val messageType: String? = null,
+    /** On a Router Chat root message with replies: its thread as the core summarises it. */
+    val threadSummary: ThreadSummary? = null,
+)
+
+/** Someone who wrote in a Router Chat thread, most recent first (at most 8, as the server keeps them). */
+data class ThreadParticipant(
+    /** `user`, `agent` or `system`. */
+    val actorType: String,
+    val userId: String? = null,
+    val agentId: String? = null,
+    val name: String? = null,
+    val platformSource: String? = null,
+)
+
+/**
+ * One Router Chat thread as the core summarises it (`ChatThreadSummary`): on its root message in the main chat, in the
+ * Inbox's Threads list and over the thread's own page. [unread] and [muted] are the account's own state.
+ */
+data class ThreadSummary(
+    val rootMessageId: String,
+    val rootSeq: Long,
+    val replyCount: Int,
+    val lastReplySeq: Long,
+    val lastReplyMessageId: String,
+    val lastReplyAt: Long,
+    val participants: List<ThreadParticipant> = emptyList(),
+    val hasPendingCard: Boolean = false,
+    val unread: Boolean = false,
+    val muted: Boolean = false,
+    val readSeq: Long = 0,
+    val lastReplyPreview: String? = null,
+    val lastReplyActorType: String? = null,
+    val lastReplyPlatformSource: String? = null,
+    /** Only on the Inbox's list: the root's own words. */
+    val rootPreview: String? = null,
+    val rootActorType: String? = null,
+    val rootPlatformSource: String? = null,
+    val rootCreatedAt: Long? = null,
+    /** The Task the thread started, when it started one: its title and its conversation. */
+    val taskTitle: String? = null,
+    val taskConversationId: String? = null,
 )
 
 /** Structured provider/account detail accompanying a participant `issue`. */
@@ -283,6 +330,8 @@ data class ReplyDraft(
     val text: String,
     /** The server ended the draft; the text stays until the canonical message replaces it. */
     val ended: Boolean,
+    /** The Router Chat thread this reply streams into, when the server said. */
+    val threadRootMessageId: String? = null,
 ) {
     val key: String get() = draftKey(responseKey, sourceMessageIds)
 }

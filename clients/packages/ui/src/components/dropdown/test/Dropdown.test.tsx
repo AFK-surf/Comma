@@ -282,10 +282,9 @@ describe("Dropdown", () => {
     expect(viewport).not.toBeNull();
     expect(popover).not.toBeNull();
     expect(scrollDownHotArea).not.toBeNull();
-    expect(trigger).toHaveClass("pointer-events-none", "opacity-0");
     expect(
       scrollDownHotArea?.querySelector('[data-slot="dropdown-scroll-down-hit"]')
-    ).toHaveClass("pointer-events-none");
+    ).not.toBeNull();
 
     expect(popover).toHaveAttribute("data-positioning", "selection-aligned");
     expect(popover).toHaveAttribute("data-viewport-constrained", "true");

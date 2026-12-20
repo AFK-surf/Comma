@@ -161,12 +161,24 @@ defmodule SalixAgent.Tools.Schedules do
     end
   end
 
-  # Who asked for this schedule. A fire acts with its creator's authority, so
+  # Who asked for this schedule. A fire acts with its creator's delegated
+  # authority across all person-bound tools (not limited to personal IM), so
   # the creator is recorded when the schedule is made: at fire time there is
-  # no one to ask. Nobody asking leaves no authority. The stored key is
-  # `ifc_creator`.
-  defp put_creator(params, ctx),
-    do: put_present(params, :ifc_creator, SalixAgent.Principal.creator(ctx))
+  # no one to ask. Verified personal-Workspace owner 1:1 DM turns stamp
+  # `"comma_user|<owner_uid>"` via `verified_personal_owner_principal/1`; group
+  # chats, stranger DMs, and Team/CFT turns return `nil` there and fall through
+  # to `Principal.creator/1` and then `verified_sole_owner_principal/1` (for
+  # owner-requested `agent_task` reports or mixed batches in sole-owner Router
+  # turns). Unverified, `proactive_handoff`, or external-origin turns keep
+  # `nil` and grant no authority. The stored key is `ifc_creator`.
+  defp put_creator(params, ctx) do
+    creator =
+      SalixAgent.Tools.PersonalIMSend.verified_personal_owner_principal(ctx) ||
+        SalixAgent.Principal.creator(ctx) ||
+        SalixAgent.Tools.PersonalIMSend.verified_sole_owner_principal(ctx)
+
+    put_present(params, :ifc_creator, creator)
+  end
 
   # The next fire time and, for a recurring schedule, the one after it.
   defp fire_times(sched) do

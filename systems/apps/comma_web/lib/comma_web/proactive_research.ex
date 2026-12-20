@@ -801,6 +801,9 @@ defmodule CommaWeb.ProactiveResearch do
           "url" => item.url,
           "outcome" => get_in(item.attention || %{}, ["outcome"]),
           "at" => pool_item_timestamp(item),
+          "message_timestamp" => get_in(item.facts || %{}, ["messageTimestamp"]),
+          "sender" =>
+            get_in(item.facts || %{}, ["from"]) || get_in(item.facts || %{}, ["sender"]),
           "text" => text
         }
       end)

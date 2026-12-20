@@ -3370,6 +3370,22 @@
    }
   ]
  ],
+ "parts:[{\"kind\":\"markdown\",\"text\":\"Done. Friday 3:00 PM works for everyone, and I sent the update.\"}]": [
+  [
+   "p",
+   [
+    "Done. Friday 3:00 PM works for everyone, and I sent the update."
+   ]
+  ]
+ ],
+ "parts:[{\"kind\":\"markdown\",\"text\":\"Done.\"}]": [
+  [
+   "p",
+   [
+    "Done."
+   ]
+  ]
+ ],
  "parts:[{\"kind\":\"markdown\",\"text\":\"First \"},{\"task\":{\"unavailable\":false,\"conversationId\":\"cnv_a\",\"title\":\"Draft\"},\"kind\":\"inline-task\"},{\"kind\":\"markdown\",\"text\":\".\"}]": [
   [
    "p",
@@ -3424,6 +3440,14 @@
    ]
   ]
  ],
+ "parts:[{\"kind\":\"markdown\",\"text\":\"Here's a draft: \\\"We're moving launch to Tuesday, May 12 so QA can finish the payments pass. Thanks for the extra push this week.\\\"\"}]": [
+  [
+   "p",
+   [
+    "Here's a draft: \"We're moving launch to Tuesday, May 12 so QA can finish the payments pass. Thanks for the extra push this week.\""
+   ]
+  ]
+ ],
  "parts:[{\"kind\":\"markdown\",\"text\":\"I found a Comma device nearby.\"},{\"kind\":\"device-setup-offer\",\"offer\":{\"offerId\":\"dso_test\",\"name\":\"Comma-5D28\",\"model\":\"t-circle-s3\",\"shortId\":\"5D28\",\"reporterDeviceId\":\"phone-one\",\"status\":\"done\",\"expiresAt\":9223372036854775807,\"revision\":2}}]": [
   [
    "p",
@@ -3435,6 +3459,14 @@
       "key": "element-1"
      }
     ]
+   ]
+  ]
+ ],
+ "parts:[{\"kind\":\"markdown\",\"text\":\"I need access to GitHub first.\"}]": [
+  [
+   "p",
+   [
+    "I need access to GitHub first."
    ]
   ]
  ],
@@ -3649,11 +3681,27 @@
    ]
   ]
  ],
+ "parts:[{\"kind\":\"markdown\",\"text\":\"Sure. Checking everyone's calendars now.\"}]": [
+  [
+   "p",
+   [
+    "Sure. Checking everyone's calendars now."
+   ]
+  ]
+ ],
  "parts:[{\"kind\":\"markdown\",\"text\":\"Time window: today. Output: the summary.\"}]": [
   [
    "p",
    [
     "Time window: today. Output: the summary."
+   ]
+  ]
+ ],
+ "parts:[{\"kind\":\"markdown\",\"text\":\"Which room?\"}]": [
+  [
+   "p",
+   [
+    "Which room?"
    ]
   ]
  ],

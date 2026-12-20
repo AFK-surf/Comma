@@ -165,7 +165,9 @@ export const cardLengthTokens = [
     "10xl",
     "11xl",
   ].map((step) => `--spacing-${step}`),
-  ...["xs", "sm", "md", "lg", "xl", "2xl"].map((step) => `--radius-${step}`),
+  ...["xs", "sm", "md", "lg", "xl", "2xl", "3xl", "4xl"].map(
+    (step) => `--radius-${step}`
+  ),
   ...[
     "micro",
     "xs",
@@ -198,6 +200,7 @@ export const cardRawTokens = [
   "--opacity-disabled",
   "--shadow-xs",
   "--shadow-sm",
+  "--shadow-lg",
   "--motion-duration-feedback-in",
   "--motion-duration-feedback-out",
   "--motion-duration-state-change",

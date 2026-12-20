@@ -23,9 +23,16 @@ defmodule SalixStore.StationTaskIndex do
   lists exclude `still.fail` stations (`list_for_members/1`), while CFT and
   Router backend tools read them through `list_group/2` and `page_group/2`.
 
-  A station holds at most 10,000 rows here. Removing a station, or moving
-  it to another Group, deletes its rows (`delete_station/1`, called inside the
-  roster's own transaction by `SalixStore.Stations`).
+  A single Comma station holds at most 10,000 rows here; a still.fail
+  workspace station (`SalixStore.StillfailStations.Station`) holds at most
+  50,000 rows. When a page would exceed that cap, Salix evicts the oldest
+  terminal rows (`archived`, then `cancelled`, then `done`, ordered by
+  `last_activity_at`, `rev`, `thread`) so active Tasks stay indexed and
+  `index_through` keeps advancing. If non-terminal rows alone still exceed
+  the cap, Salix rolls the page back with `:too_many_tasks`. Removing a
+  station, or moving it to another Group, deletes its rows
+  (`delete_station/1`, called inside the roster's own transaction by
+  `SalixStore.Stations`).
   """
 
   import Ecto.Query
@@ -35,6 +42,8 @@ defmodule SalixStore.StationTaskIndex do
   alias SalixStore.StillfailStations
 
   @max_rows 10_000
+  @max_stillfail_rows 50_000
+  @evict_status_order ~w(archived cancelled done)
   @max_page_rows 200
   @max_page_bytes 64 * 1024
   @max_title 120
@@ -87,6 +96,9 @@ defmodule SalixStore.StationTaskIndex do
 
   @doc "How many rows one station holds at most."
   def max_rows, do: @max_rows
+
+  @doc "How many rows one still.fail workspace station holds at most."
+  def max_stillfail_rows, do: @max_stillfail_rows
 
   @doc "How many rows one page carries at most."
   def max_page_rows, do: @max_page_rows
@@ -542,7 +554,7 @@ defmodule SalixStore.StationTaskIndex do
 
           write_rows(station, device_id, new_rows(station, page))
 
-          if count(station_id) > @max_rows, do: Repo.rollback(:too_many_tasks)
+          enforce_row_limit!(station_id, station.group_id, max_rows_for(kind))
 
           through =
             if page.reset,
@@ -598,7 +610,7 @@ defmodule SalixStore.StationTaskIndex do
           station_scope = %{id: station_id, tenant_id: tenant_id, group_id: group_id}
           write_rows(station_scope, device_id, new_rows(held_cursor, page))
 
-          if count(station_id) > @max_rows, do: Repo.rollback(:too_many_tasks)
+          enforce_row_limit!(station_id, group_id, @max_rows)
 
           through =
             if page.reset,
@@ -716,6 +728,56 @@ defmodule SalixStore.StationTaskIndex do
 
   defp count(station_id),
     do: Repo.aggregate(from(r in Row, where: r.station_id == ^station_id), :count)
+
+  defp max_rows_for(StillfailStations.Station), do: @max_stillfail_rows
+  defp max_rows_for(Station), do: @max_rows
+
+  defp enforce_row_limit!(station_id, group_id, limit) do
+    total = count(station_id)
+
+    if total > limit do
+      deleted = evict_terminal_rows(station_id, group_id, total - limit)
+      if total - deleted > limit, do: Repo.rollback(:too_many_tasks)
+    end
+
+    :ok
+  end
+
+  defp evict_terminal_rows(station_id, group_id, excess) when excess > 0 do
+    Enum.reduce_while(@evict_status_order, 0, fn status, deleted ->
+      remaining = excess - deleted
+
+      if remaining <= 0 do
+        {:halt, deleted}
+      else
+        {:cont, deleted + delete_oldest_by_status(station_id, group_id, status, remaining)}
+      end
+    end)
+  end
+
+  defp delete_oldest_by_status(station_id, group_id, status, limit) do
+    threads =
+      from(r in Row,
+        where: r.group_id == ^group_id and r.status == ^status and r.station_id == ^station_id,
+        order_by: [asc: r.last_activity_at, asc: r.rev, asc: r.thread],
+        limit: ^limit,
+        select: r.thread
+      )
+      |> Repo.all()
+
+    threads
+    |> Enum.chunk_every(1_000)
+    |> Enum.reduce(0, fn chunk, acc ->
+      {deleted, _} =
+        Repo.delete_all(
+          from(r in Row,
+            where: r.station_id == ^station_id and r.group_id == ^group_id and r.thread in ^chunk
+          )
+        )
+
+      acc + deleted
+    end)
+  end
 
   # Rows of an active Comma station, of a still.fail station still connected to
   # the Group, or (when `owned_device_ids` is non-empty) of the caller's own

@@ -156,6 +156,7 @@ export interface ChatApi {
       after?: number;
       view?: "activity";
       scope?: ChatThreadScope;
+      openQuestionIds?: readonly string[];
     }
   ): Effect.Effect<CommaMessagePage, Error>;
   listThreads?(
@@ -249,6 +250,7 @@ export interface ChatApi {
       afterSeq?: number;
       /** Timeline scope for `user_chat`: `"main"` folds thread replies, `"all"` shows inline. */
       scope?: ChatThreadScope;
+      openQuestionIds?: readonly string[];
       onEvent: (event: CommaConversationEvent, eventName: string) => void;
     }
   ): Effect.Effect<void, Error>;
@@ -275,4 +277,5 @@ export type CommaMessagePage = {
   hasOlder: boolean;
   threadsIndexed?: boolean | undefined;
   appliedScope?: ChatThreadScope | undefined;
+  questionAnswers?: SalixMessage[] | undefined;
 };

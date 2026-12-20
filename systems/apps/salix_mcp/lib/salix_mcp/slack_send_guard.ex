@@ -37,24 +37,35 @@ defmodule SalixMCP.SlackSendGuard do
   def call(scope, binding, tool_name, operation_id, args, ctx, upstream_call_fn)
       when is_map(scope) and is_map(binding) and is_binary(tool_name) and
              is_binary(operation_id) and is_function(upstream_call_fn, 0) do
-    with :ok <- require_human_requester(ctx),
-         {:ok, mapped_args} <- extract_and_validate_args(args) do
-      if PersonalIMSendPort.impl() != nil do
-        run_sole_owner_or_fallback(
-          scope,
-          binding,
-          tool_name,
-          operation_id,
-          mapped_args,
-          ctx,
-          upstream_call_fn
-        )
-      else
-        run_non_sole_owner_path(scope, binding, mapped_args, upstream_call_fn)
+    tenant_id = Map.get(scope, :tenant_id)
+    group_id = Map.get(scope, :group_id)
+
+    if PersonalIMSendPort.impl() != nil and is_binary(tenant_id) and is_binary(group_id) and
+         PersonalIMSendPort.workspace_policy_mode(tenant_id, group_id) == :personal do
+      case PersonalIMSend.verify_personal_workspace_access_for_mcp(tenant_id, group_id, ctx) do
+        :ok -> invoke_upstream_guarded(upstream_call_fn)
+        {:tool_result, result} -> {:tool_result, result}
       end
     else
-      {:error, {code, message}} ->
-        {:tool_result, failure(code, message)}
+      case extract_and_validate_args(args) do
+        {:ok, mapped_args} ->
+          if PersonalIMSendPort.impl() != nil do
+            run_sole_owner_or_fallback(
+              scope,
+              binding,
+              tool_name,
+              operation_id,
+              mapped_args,
+              ctx,
+              upstream_call_fn
+            )
+          else
+            run_non_sole_owner_path(scope, binding, mapped_args, ctx, upstream_call_fn)
+          end
+
+        {:error, {code, message}} ->
+          {:tool_result, failure(code, message)}
+      end
     end
   end
 
@@ -69,7 +80,7 @@ defmodule SalixMCP.SlackSendGuard do
        ) do
     case PersonalIMSend.send_message_for_mcp(mapped_args, operation_id, ctx) do
       :not_sole_owner ->
-        run_non_sole_owner_path(scope, binding, mapped_args, upstream_call_fn)
+        run_non_sole_owner_path(scope, binding, mapped_args, ctx, upstream_call_fn)
 
       {:tool_result, result} ->
         {:tool_result, result}
@@ -87,7 +98,7 @@ defmodule SalixMCP.SlackSendGuard do
        ) do
     case PersonalIMSend.verify_scheduled_slack_send(mapped_args, ctx) do
       :not_sole_owner ->
-        run_non_sole_owner_path(scope, binding, mapped_args, upstream_call_fn)
+        run_non_sole_owner_path(scope, binding, mapped_args, ctx, upstream_call_fn)
 
       {:ok, _prepared} ->
         invoke_upstream_guarded(upstream_call_fn)
@@ -97,11 +108,11 @@ defmodule SalixMCP.SlackSendGuard do
     end
   end
 
-  defp run_non_sole_owner_path(scope, binding, mapped_args, upstream_call_fn) do
-    case verify_target_if_token_available(scope, binding, mapped_args) do
-      :ok ->
-        invoke_upstream_guarded(upstream_call_fn)
-
+  defp run_non_sole_owner_path(scope, binding, mapped_args, ctx, upstream_call_fn) do
+    with :ok <- require_human_requester(ctx),
+         :ok <- verify_target_if_token_available(scope, binding, mapped_args) do
+      invoke_upstream_guarded(upstream_call_fn)
+    else
       {:error, {code, message}} ->
         {:tool_result, failure(code, message)}
     end
@@ -262,42 +273,78 @@ defmodule SalixMCP.SlackSendGuard do
         else
           :ok
         end
+
+      {:error, :token_lookup_failed} ->
+        {:error,
+         {"target_verification_unavailable",
+          "Could not resolve Slack OAuth token for pre-send target verification; refusing to send."}}
     end
   end
 
   defp resolve_slack_token(scope, binding) do
-    token_from_headers =
-      with {:ok, _b, definition, _conn} <-
-             Store.get_binding_with_definition(
-               scope.tenant_id,
-               scope.group_id,
-               binding["binding_id"]
-             ),
-           {:ok, headers} when is_map(headers) <-
-             Credentials.resolve_remote_headers(definition, binding) do
-        extract_bearer_token(headers)
-      else
-        _ -> nil
-      end
+    with {:ok, token_from_headers} <- resolve_header_token(scope, binding),
+         {:ok, token_from_env} <- resolve_env_token(binding, token_from_headers) do
+      token = token_from_headers || token_from_env
+      if is_binary(token) and token != "", do: {:ok, token}, else: :none
+    end
+  rescue
+    _ -> {:error, :token_lookup_failed}
+  end
 
-    token =
-      token_from_headers ||
-        case Credentials.resolve(binding) do
-          {:ok, env} when is_map(env) ->
-            first_present([
-              env["SLACK_USER_TOKEN"],
-              env["SLACK_BOT_TOKEN"],
-              env["access_token"]
-            ])
+  defp resolve_header_token(scope, binding) do
+    case Store.get_binding_with_definition(scope.tenant_id, scope.group_id, binding["binding_id"]) do
+      {:ok, _b, definition, _conn} ->
+        case Credentials.resolve_remote_headers(definition, binding) do
+          {:ok, headers} when is_map(headers) ->
+            {:ok, extract_bearer_token(headers)}
 
-          _ ->
-            nil
+          {:error, reason} ->
+            if missing_credential_error?(reason),
+              do: {:ok, nil},
+              else: {:error, :token_lookup_failed}
+
+          _other ->
+            {:error, :token_lookup_failed}
         end
 
-    if is_binary(token) and token != "", do: {:ok, token}, else: :none
-  rescue
-    _ -> :none
+      {:error, :not_found} ->
+        {:ok, nil}
+
+      {:error, _reason} ->
+        {:error, :token_lookup_failed}
+    end
   end
+
+  defp resolve_env_token(_binding, token) when is_binary(token) and token != "",
+    do: {:ok, token}
+
+  defp resolve_env_token(binding, _token) do
+    case Credentials.resolve(binding) do
+      {:ok, env} when is_map(env) ->
+        {:ok,
+         first_present([
+           env["SLACK_USER_TOKEN"],
+           env["SLACK_BOT_TOKEN"],
+           env["access_token"]
+         ])}
+
+      {:error, reason} ->
+        if missing_credential_error?(reason),
+          do: {:ok, nil},
+          else: {:error, :token_lookup_failed}
+
+      _other ->
+        {:error, :token_lookup_failed}
+    end
+  end
+
+  defp missing_credential_error?(:not_found), do: true
+  defp missing_credential_error?(:sign_in_required), do: true
+  defp missing_credential_error?(:reauthorization_required), do: true
+  defp missing_credential_error?({:missing_oauth, _}), do: true
+  defp missing_credential_error?({:sign_in_required, _}), do: true
+  defp missing_credential_error?({:reauthorization_required, _}), do: true
+  defp missing_credential_error?(_), do: false
 
   defp extract_bearer_token(headers) do
     Enum.find_value(headers, fn {k, v} ->

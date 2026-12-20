@@ -14,27 +14,29 @@ defmodule SalixStore.StatementList do
   @redacted "[redacted]"
 
   @credential_patterns [
-    ~r/-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)/s,
-    ~r/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/,
-    ~r/\bgh[pousr]_[A-Za-z0-9]{20,}/,
-    ~r/\bgithub_pat_[A-Za-z0-9_]{20,}/,
-    ~r/\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+    ~r/(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)/s,
+    ~r/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}/,
+    ~r/\bgh[pousr]_[A-Za-z0-9]{16,}/,
+    ~r/\bgithub_pat_[A-Za-z0-9_]{10,}/,
+    ~r/\b(?:xox[abpeors]|xapp)-[A-Za-z0-9-]{6,}/,
     ~r/\bglpat-[A-Za-z0-9_-]{16,}/,
     ~r/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
     ~r/\b\d{8,10}:[A-Za-z0-9_-]{35}\b/,
     ~r/\bAIza[0-9A-Za-z_-]{35}\b/,
     ~r/\b[a-z]{2,8}_sk_[A-Za-z0-9]{16,}/,
     ~r/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+    # 16+ chars avoids false-positive redaction of prose like "Bearer authentication" / "Bearer authorization".
     ~r/(?i)\bbearer\s+[A-Za-z0-9._~+\/-]{16,}=*/
   ]
 
   @named_credential_quoted_patterns [
-    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(")((?:\\.|[^"\r\n])+)"/u,
-    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(')((?:\\.|[^'\r\n])+)'/u,
-    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(`)((?:\\.|[^`\r\n])+)`/u
+    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|(?:access|auth|refresh|bot|oauth|bearer|verification)[_ -]?token|(?:client|app|signing|webhook)[_ -]?secret|secret|token|password|passwd|passphrase|session[_ -]?string|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(")((?:\\.|[^"\r\n])+)"/u,
+    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|(?:access|auth|refresh|bot|oauth|bearer|verification)[_ -]?token|(?:client|app|signing|webhook)[_ -]?secret|secret|token|password|passwd|passphrase|session[_ -]?string|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(')((?:\\.|[^'\r\n])+)'/u,
+    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|(?:access|auth|refresh|bot|oauth|bearer|verification)[_ -]?token|(?:client|app|signing|webhook)[_ -]?secret|secret|token|password|passwd|passphrase|session[_ -]?string|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(`)((?:\\.|[^`\r\n])+)`/u
   ]
 
-  @named_credential_unquoted ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(?![\/~"'`])([^\s,;)\]}>"'`]{8,})/u
+  # 8+ chars avoids false-positive redaction of config prose like "token: false" or "password: none".
+  @named_credential_unquoted ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|(?:access|auth|refresh|bot|oauth|bearer|verification)[_ -]?token|(?:client|app|signing|webhook)[_ -]?secret|secret|token|password|passwd|passphrase|session[_ -]?string|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(?![\/~"'`])([^\s,;)\]}>"'`]{8,})/u
 
   @env_var_reference ~r/\A\$\{?[A-Z][A-Z0-9_]+\}?\z/
 

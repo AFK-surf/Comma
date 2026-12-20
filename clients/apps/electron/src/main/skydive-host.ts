@@ -1,3 +1,5 @@
+import { StringDecoder } from "node:string_decoder";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -43,6 +45,7 @@ export interface SkydiveTokens {
   access_token: string;
   refresh_token: string;
   account_id: string;
+  sub?: string;
   expires_at_ms: number;
   email: string;
 }
@@ -75,6 +78,7 @@ function readTokens(value: unknown): SkydiveTokens | undefined {
     access_token: access,
     refresh_token: text("refresh_token", 64 * 1024),
     account_id: text("account_id", 512),
+    ...(text("sub", 512) ? { sub: text("sub", 512) } : {}),
     expires_at_ms:
       typeof expires === "number" && Number.isSafeInteger(expires) && expires >= 0
         ? expires
@@ -148,6 +152,9 @@ export interface SkydiveSnapshot {
   activity: string;
   agentMessage: string;
   dryRun: boolean;
+  paused?: boolean;
+  annotationsCount?: number;
+  online: boolean;
   micOn: boolean;
   micRms: number;
   confirmId: string;
@@ -184,19 +191,34 @@ export function parseSkydiveSnapshot(m: Record<string, unknown>): SkydiveSnapsho
     activity: words(m.activity, 2000),
     agentMessage: words(m.agent_message, 2000),
     dryRun: m.dry_run === true,
+    paused: m.paused_by_user === true,
+    annotationsCount: count(m.annotations_count),
+    online: m.online === true,
     micOn: m.mic_on === true,
     micRms: Math.min(1, Math.max(0, rms)),
     confirmId: words(m.confirm_id, 256),
-    confirmAction: words(m.confirm_action, 400),
+    confirmAction: words(m.confirm_action, 8192),
     confirmRemainingMs: count(m.confirm_remaining_ms),
     confirmTotalMs: count(m.confirm_total_ms),
     lastError: words(m.last_error, 400),
   };
 }
 
+interface TextStatus {
+  sessionGen: number;
+  submissionId: string;
+  status: "queued" | "sent" | "accepted" | "failed" | "unconfirmed";
+  text?: string;
+  error?: string;
+}
+
 /** The helper's process, as the host uses it (`child_process.spawn` with pipes). */
 export interface SkydiveChild {
-  stdin: { write(line: string): unknown; end(): unknown };
+  stdin: {
+    write(line: string, callback?: (error?: Error | null) => void): unknown;
+    on?(event: "error", listener: () => void): unknown;
+    end(): unknown;
+  };
   stdout: { on(event: "data", listener: (chunk: Buffer | string) => void): unknown };
   stderr?: { on(event: "data", listener: (chunk: Buffer | string) => void): unknown };
   on(event: "exit" | "error", listener: (...args: unknown[]) => void): unknown;
@@ -248,11 +270,25 @@ export class SkydiveHost implements SkydiveAuthProvider {
   #child: SkydiveChild | undefined;
   #ready: Promise<boolean> | undefined;
   #buffer = "";
+  #authGen = 0;
+  #logoutCount = 0;
+  #storage: Promise<void> | undefined;
   #auth: SkydiveAuthState = { revision: 0, status: "signed_out" };
-  #loaded = false;
+  #loadPromise: Promise<void> | undefined;
+  #stoppedGen = -1;
+  #acceptingRun = false;
+  #pendingStops = 0;
+  #stopCount = 0;
+  #inFlight = new Map<string, { text: string; generation: number }>();
+  #submissionGen = 0;
+  #onlineDone = false;
+  #textListeners = new Set<(event: TextStatus) => void>();
   #stored: SkydiveTokens | undefined;
+  #reasoning = "medium";
   #dryRun = false;
   #running = false;
+  // Each new helper starts at generation one.
+  #genOffset = 0;
   #lastSessionGen = 0;
   #lastRev = 0;
   #snapshotListeners = new Set<(snapshot: SkydiveSnapshot) => void>();
@@ -279,7 +315,9 @@ export class SkydiveHost implements SkydiveAuthProvider {
   }
 
   async login(): Promise<SkydiveAuthState> {
-    if (!(await this.#ensure())) return this.authState();
+    const generation = this.#logoutCount;
+    if (!(await this.#ensure()) || generation !== this.#logoutCount)
+      return this.authState();
     this.#write({ type: "auth_login" });
     return this.#setAuth({ status: "pending", error: undefined });
   }
@@ -292,35 +330,135 @@ export class SkydiveHost implements SkydiveAuthProvider {
   }
 
   async importAuthFile(): Promise<SkydiveAuthState> {
+    const generation = this.#logoutCount;
     if (!(await this.#ensure())) return this.authState();
     const path = await this.opts.pickAuthFile?.();
-    if (path) this.#write({ type: "auth_import_file", path });
+    if (path && generation === this.#logoutCount)
+      this.#write({ type: "auth_import_file", path });
     return this.#auth;
   }
 
   async logout(): Promise<SkydiveAuthState> {
+    this.#logoutCount++;
+    this.#loadPromise = Promise.resolve();
+    if (this.#lastSessionGen > this.#stoppedGen) {
+      this.#emit({
+        ...parseSkydiveSnapshot({}),
+        phase: "idle",
+        sessionGen: this.#lastSessionGen,
+        rev: ++this.#lastRev,
+      });
+    }
+    this.#forgetRun();
     this.#stored = undefined;
-    await this.opts.store.clear().catch(() => undefined);
-    if (this.#child) this.#write({ type: "auth_logout" });
-    return this.#setAuth({
+    if (this.#child) {
+      this.#authGen++;
+      if (this.#write({ type: "auth_logout" })) this.#pendingStops++;
+    }
+    this.#setAuth({
       status: this.available ? "signed_out" : "unavailable",
       email: undefined,
       error: undefined,
     });
+    await this.#persist(() => this.opts.store.clear());
+    return this.#auth;
+  }
+
+  #persist(write: () => Promise<void>) {
+    const pending = this.#storage ? this.#storage.then(write) : write();
+    this.#storage = pending.catch(() => this.#log("warn", "skydive.store_failed"));
+    return this.#storage;
   }
 
   /** Quick Control Computer listens: the helper starts a run, by voice, and the overlay follows its snapshots. */
   async start({ dryRun, prompt = "" }: { dryRun: boolean; prompt?: string }) {
-    if (!(await this.#ensure())) return false;
+    const stop = this.#stopCount;
+    if (!(await this.#ensure()) || stop !== this.#stopCount) return false;
     this.#dryRun = dryRun;
-    this.#running = true;
-    return this.#write({
+    const written = this.#write({
       type: "start",
       prompt,
-      reasoning: "medium",
+      reasoning: this.#reasoning,
       voice_mode: true,
       dry_run: dryRun,
     });
+    if (written) {
+      if (!this.#running) this.#inFlight.clear();
+      this.#expectRun();
+    }
+    return written;
+  }
+
+  #expectRun() {
+    this.#acceptingRun = true;
+    this.#running = true;
+  }
+
+  #localGen() {
+    return Math.max(1, this.#lastSessionGen, this.#stoppedGen + 1);
+  }
+
+  setReasoning(reasoning: "low" | "medium" | "high") {
+    if (this.#reasoning === reasoning) return;
+    this.#reasoning = reasoning;
+    if (this.#child) this.#write({ type: "set_reasoning", reasoning });
+  }
+
+  onTextStatus(listener: (event: TextStatus) => void) {
+    this.#textListeners.add(listener);
+    return () => void this.#textListeners.delete(listener);
+  }
+
+  #delivery(
+    submissionId: string,
+    status: TextStatus["status"],
+    error?: string,
+    sessionGen = this.#localGen()
+  ) {
+    const text = this.#inFlight.get(submissionId)?.text;
+    if (text === undefined) return;
+    if (status !== "queued" && status !== "sent") this.#inFlight.delete(submissionId);
+    const event: TextStatus = {
+      sessionGen,
+      submissionId,
+      status,
+    };
+    if (status === "failed" || status === "unconfirmed") {
+      event.text = text;
+      event.error =
+        error ||
+        (status === "failed"
+          ? "Failed to send follow-up."
+          : "Delivery unconfirmed. Check before resending.");
+    }
+    for (const listener of this.#textListeners) listener(event);
+  }
+
+  sendText(text: string, submissionId: string = randomUUID()) {
+    if (!submissionId) submissionId = randomUUID();
+    if (this.#inFlight.has(submissionId)) return;
+    // A completed task can still accept an append on the current channel.
+    if (!this.#running && !this.#onlineDone)
+      this.#submissionGen = this.#lastSessionGen + 1;
+    this.#inFlight.set(submissionId, { text, generation: this.#submissionGen });
+    // A false return from Node's Writable.write signals backpressure, not rejection.
+    const failed = () => this.#delivery(submissionId, "failed");
+    if (
+      this.#inFlight.size > 64 ||
+      !this.#write({ type: "send_text", text, submission_id: submissionId }, failed)
+    ) {
+      failed();
+    } else if (this.#inFlight.has(submissionId)) {
+      this.#expectRun();
+    }
+  }
+
+  control(action: string, value: string) {
+    if (action === "send_text") return this.sendText(value);
+    if (!this.#child) return;
+    if (action === "pause" || action === "resume" || action === "clear_annotations")
+      this.#write({ type: action });
+    if (action === "set_mic") this.#write({ type: action, on: value === "1" });
   }
 
   setDryRun(dryRun: boolean) {
@@ -334,14 +472,24 @@ export class SkydiveHost implements SkydiveAuthProvider {
     this.#write({ type: "confirm_reply", command_id: commandId, review });
   }
 
-  stop() {
+  #forgetRun() {
+    this.#stopCount++;
+    this.#acceptingRun = false;
+    this.#onlineDone = false;
+    this.#stoppedGen = Math.max(this.#stoppedGen, this.#lastSessionGen);
     this.#running = false;
-    if (this.#child) this.#write({ type: "stop" });
+    this.#inFlight.clear();
+  }
+
+  stop() {
+    this.#forgetRun();
+    if (this.#child && this.#write({ type: "stop" })) this.#pendingStops++;
   }
 
   close() {
     this.#closed = true;
-    this.#running = false;
+    this.#pendingStops = 0;
+    this.#forgetRun();
     const child = this.#child;
     this.#child = undefined;
     this.#ready = undefined;
@@ -354,10 +502,20 @@ export class SkydiveHost implements SkydiveAuthProvider {
     }
   }
 
-  async #load() {
-    if (this.#loaded) return;
-    this.#loaded = true;
-    this.#stored = await this.opts.store.load().catch(() => undefined);
+  #load() {
+    return (this.#loadPromise ??= this.#readStore());
+  }
+
+  async #readStore() {
+    const generation = this.#logoutCount;
+    let stored: SkydiveTokens | undefined;
+    try {
+      stored = await this.opts.store.load();
+    } catch {
+      stored = undefined;
+    }
+    if (generation !== this.#logoutCount) return;
+    this.#stored = stored;
     if (this.#stored && this.#auth.status === "signed_out") this.#setAuth(this.#kept());
   }
 
@@ -391,10 +549,13 @@ export class SkydiveHost implements SkydiveAuthProvider {
         this.#log("warn", "skydive.spawn_failed");
         return false;
       }
+      this.#authGen = 0;
       this.#child = child;
       this.#buffer = "";
+      const decoder = new StringDecoder("utf8");
       child.stdout.on("data", (chunk) => {
-        if (this.#child === child) this.#receive(String(chunk));
+        if (this.#child === child)
+          this.#receive(typeof chunk === "string" ? chunk : decoder.write(chunk));
       });
       child.stderr?.on("data", () => undefined);
       const gone = () => {
@@ -402,19 +563,30 @@ export class SkydiveHost implements SkydiveAuthProvider {
         this.#child = undefined;
         this.#ready = undefined;
         this.#log("warn", "skydive.exited");
+        for (const id of this.#inFlight.keys()) this.#delivery(id, "unconfirmed");
         if (this.#auth.status === "pending") this.#setAuth(this.#kept());
         if (this.#running) {
           this.#running = false;
+          const exitGen = this.#localGen();
+          this.#lastSessionGen = exitGen;
           this.#lastRev += 1;
           this.#emit({
             ...parseSkydiveSnapshot({}),
-            sessionGen: Math.max(1, this.#lastSessionGen),
+            sessionGen: exitGen,
             rev: this.#lastRev,
             phase: "error",
             lastError: "Skydive stopped.",
           });
         }
+        this.#acceptingRun = false;
+        this.#pendingStops = 0;
+        this.#genOffset = Math.max(
+          this.#genOffset,
+          this.#lastSessionGen,
+          this.#stoppedGen
+        );
       };
+      child.stdin.on?.("error", gone);
       child.on("exit", gone);
       child.on("error", gone);
       this.#write({
@@ -430,11 +602,13 @@ export class SkydiveHost implements SkydiveAuthProvider {
     return ready;
   }
 
-  #write(frame: object) {
+  #write(frame: object, failed?: () => void) {
     const child = this.#child;
     if (!child) return false;
     try {
-      child.stdin.write(`${JSON.stringify(frame)}\n`);
+      child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
+        if (error && this.#child === child) failed?.();
+      });
       return true;
     } catch {
       return false;
@@ -476,6 +650,7 @@ export class SkydiveHost implements SkydiveAuthProvider {
         return;
       }
       case "auth_state": {
+        if ((m.auth_gen ?? 0) !== this.#authGen) return;
         const status = m.status;
         if (
           status !== "signed_out" &&
@@ -486,36 +661,108 @@ export class SkydiveHost implements SkydiveAuthProvider {
           return;
         const email = words(m.email, 320);
         const error = words(m.error, 400);
+        if (status === "signed_out" && error) {
+          this.#stored = undefined;
+          void this.#persist(() => this.opts.store.clear());
+        }
         this.#setAuth({
           status,
           email:
             email ||
             (status === "signed_in" ? this.#stored?.email || undefined : undefined),
-          error: status === "error" ? error || undefined : undefined,
+          error:
+            status === "error" || status === "signed_out"
+              ? error || undefined
+              : undefined,
         });
         return;
       }
       case "auth_tokens": {
+        if ((m.auth_gen ?? 0) !== this.#authGen) return;
         const tokens = readTokens(m);
         if (!tokens) return;
         this.#stored = tokens;
-        void this.opts.store
-          .save(tokens)
-          .catch(() => this.#log("warn", "skydive.store_failed"));
+        void this.#persist(() => this.opts.store.save(tokens));
+        return;
+      }
+      case "text_status": {
+        const { submission_id: id, status, session_gen: gen } = m;
+        if (
+          this.#pendingStops > 0 ||
+          !this.#acceptingRun ||
+          typeof id !== "string" ||
+          typeof gen !== "number" ||
+          gen + this.#genOffset !== this.#localGen() ||
+          gen + this.#genOffset <= this.#stoppedGen
+        )
+          return;
+        if (
+          status === "queued" ||
+          status === "sent" ||
+          status === "accepted" ||
+          status === "failed" ||
+          status === "unconfirmed"
+        )
+          this.#delivery(
+            id,
+            status,
+            typeof m.error === "string" ? m.error : undefined,
+            gen + this.#genOffset
+          );
         return;
       }
       case "snapshot": {
         const snapshot = parseSkydiveSnapshot(m);
-        if (snapshot.sessionGen > this.#lastSessionGen)
-          this.#lastSessionGen = snapshot.sessionGen;
-        if (snapshot.rev > this.#lastRev) this.#lastRev = snapshot.rev;
+        snapshot.sessionGen += this.#genOffset;
+        // Each stop or logout produces one idle snapshot in command order.
+        // A follow-up after done can reuse the channel, so only the helper knows which generation stopped.
+        if (this.#pendingStops > 0) {
+          if (snapshot.phase === "idle") {
+            this.#pendingStops--;
+            if (snapshot.sessionGen > this.#lastSessionGen)
+              this.#lastRev = snapshot.rev;
+            else if (snapshot.sessionGen === this.#lastSessionGen)
+              this.#lastRev = Math.max(this.#lastRev, snapshot.rev);
+            this.#lastSessionGen = Math.max(this.#lastSessionGen, snapshot.sessionGen);
+            this.#stoppedGen = Math.max(this.#stoppedGen, snapshot.sessionGen);
+          }
+          return;
+        }
+        if (!this.#acceptingRun) return;
         if (
+          snapshot.sessionGen < this.#lastSessionGen ||
+          snapshot.sessionGen <= this.#stoppedGen
+        )
+          return;
+        if (
+          snapshot.sessionGen === this.#lastSessionGen &&
+          snapshot.rev < this.#lastRev
+        )
+          return;
+        const unresolved: string[] = [];
+        if (
+          snapshot.sessionGen > this.#lastSessionGen &&
+          this.#lastSessionGen > this.#stoppedGen &&
+          this.#lastSessionGen > 0
+        ) {
+          for (const [id, entry] of this.#inFlight) {
+            if (entry.generation !== snapshot.sessionGen) unresolved.push(id);
+          }
+        }
+        this.#onlineDone = snapshot.phase === "done" && snapshot.online === true;
+        this.#submissionGen = snapshot.sessionGen;
+        this.#lastSessionGen = snapshot.sessionGen;
+        this.#lastRev = snapshot.rev;
+        this.#running = !(
           snapshot.phase === "done" ||
           snapshot.phase === "error" ||
           snapshot.phase === "idle"
-        )
-          this.#running = false;
+        );
+        if (snapshot.phase === "idle") this.#inFlight.clear();
         this.#emit(snapshot);
+        // Let the overlay switch generations before publishing recoverable text.
+        for (const id of unresolved)
+          this.#delivery(id, "unconfirmed", undefined, snapshot.sessionGen);
         return;
       }
       default:

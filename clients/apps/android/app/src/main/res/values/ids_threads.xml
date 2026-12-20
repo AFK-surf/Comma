@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="thread_timeline" type="id" />
+    <item name="thread_mute" type="id" />
+    <item name="thread_mark_unread" type="id" />
+    <item name="thread_composer_field" type="id" />
+    <item name="thread_send" type="id" />
+    <item name="thread_pages" type="id" />
+    <item name="thread_open_in_chat" type="id" />
+    <item name="inbox_tab_all" type="id" />
+    <item name="inbox_unread_only" type="id" />
+    <item name="inbox_category_bar" type="id" />
+    <item name="inbox_tab_tasks" type="id" />
+    <item name="inbox_tab_threads" type="id" />
+    <item name="inbox_threads_list" type="id" />
+    <item name="inbox_threads_retry" type="id" />
+    <item name="settings_router_thread_replies" type="id" />
+</resources>

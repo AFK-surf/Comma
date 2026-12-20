@@ -906,4 +906,640 @@ defmodule CommaWeb.RouterThreadsEndpointsTest do
     assert root_in_main["thread_summary"]["task_conversation_id"] == task_id
     assert root_in_main["thread_summary"]["task_title"] == "Live Renamed Deploy Task"
   end
+
+  test "agent_task draft state skips resolve_draft_thread_root_message_id and omits thread_root_message_id",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    msg_id = Ids.new_message_id()
+    participant_id = Ids.new_participant_id()
+
+    {:ok, encoded_source_id} =
+      SalixIM.ConversationSourceIdentity.encode(task_id, msg_id, participant_id)
+
+    Process.put(:track_message_reads, true)
+    Process.put(:message_read_count, 0)
+
+    response_key = "rsp_" <> Base.url_encode64(<<2::144>>, padding: false)
+
+    draft = %{
+      "response_key" => response_key,
+      "revision" => 1,
+      "source_message_ids" => [encoded_source_id],
+      "text" => "Working"
+    }
+
+    {:ok, ws_map} = Comma.Workspaces.get(ctx.workspace.id)
+
+    stream_context = %{
+      conversation_id: task_id,
+      kind: "agent_task",
+      source_conversation_id: task_id,
+      participant_id: participant_id,
+      workspace: ws_map
+    }
+
+    state = CommaWeb.Router.participant_draft_state(draft, stream_context)
+    assert is_map(state)
+    assert state.thread_root_message_id == nil
+    assert Process.get(:message_read_count) == 0
+  end
+
+  test "GET /messages?scope=main and GET /events?scope=main return question_answers sidecar without mixing into data/messages",
+       ctx do
+    q_msg =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Proceed with rollout?",
+            "choices" => [%{"id" => "c1", "label" => "Proceed"}]
+          }
+        ]
+      })
+
+    ans_msg =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "reply_to_message_id" => q_msg["message_id"],
+        "thread_root_message_id" => q_msg["message_id"],
+        "client_request_id" => "question-answer:" <> q_msg["message_id"],
+        "request_identity" => "client_request:question-answer:" <> q_msg["message_id"],
+        "content" => [
+          %{"type" => "text", "text" => "Proceed"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_msg["message_id"],
+            "choice_ids" => ["c1"]
+          }
+        ]
+      })
+
+    base = "/v1/comma/groups/#{ctx.group}/conversations/#{ctx.router_id}"
+
+    # 1. GET /messages?scope=main
+    conn_msgs = authed_conn(:get, "#{base}/messages?scope=main", ctx.session)
+    assert conn_msgs.status == 200
+    body = Jason.decode!(conn_msgs.resp_body)
+    assert Enum.map(body["data"], & &1["message_id"]) == [q_msg["message_id"]]
+    assert Enum.map(body["question_answers"], & &1["message_id"]) == [ans_msg["message_id"]]
+
+    # 2. GET /events?scope=main&wait=0 SSE snapshot
+    conn_sse = authed_conn(:get, "#{base}/events?scope=main&wait=0", ctx.session)
+    assert conn_sse.status == 200
+
+    snapshot_json =
+      conn_sse.resp_body
+      |> String.split("\n\n", trim: true)
+      |> Enum.find_value(fn frame ->
+        if String.contains?(frame, "event: snapshot") do
+          frame
+          |> String.split("\n")
+          |> Enum.find_value(fn
+            "data: " <> json -> json
+            _ -> nil
+          end)
+        end
+      end)
+
+    assert is_binary(snapshot_json)
+    snapshot = Jason.decode!(snapshot_json)
+    assert Enum.map(snapshot["messages"], & &1["message_id"]) == [q_msg["message_id"]]
+    assert Enum.map(snapshot["question_answers"], & &1["message_id"]) == [ans_msg["message_id"]]
+
+    # 3. GET /events?scope=main&after_seq=<q_seq>&open_question_ids=<q_id>&wait=0 returns incremental folded question_answers with empty messages
+    conn_sse_inc =
+      authed_conn(
+        :get,
+        "#{base}/events?scope=main&after_seq=#{q_msg["seq"]}&open_question_ids=#{q_msg["message_id"]}&wait=0",
+        ctx.session
+      )
+
+    assert conn_sse_inc.status == 200
+
+    inc_snapshot =
+      conn_sse_inc.resp_body
+      |> String.split("\n\n", trim: true)
+      |> Enum.find_value(fn frame ->
+        if String.contains?(frame, "event: snapshot") do
+          frame
+          |> String.split("\n")
+          |> Enum.find_value(fn
+            "data: " <> json -> Jason.decode!(json)
+            _ -> nil
+          end)
+        end
+      end)
+
+    assert inc_snapshot["messages"] == []
+
+    assert Enum.map(inc_snapshot["question_answers"], & &1["message_id"]) == [
+             ans_msg["message_id"]
+           ]
+
+    # 4. Long thread (>50 replies): GET /threads/:root_id/messages forwards question_answers sidecar
+    for i <- 1..55 do
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "reply_to_message_id" => q_msg["message_id"],
+        "thread_root_message_id" => q_msg["message_id"],
+        "content" => [%{"type" => "text", "text" => "reply #{i}"}]
+      })
+    end
+
+    # Ordinary user direct reply on tail page must NOT shadow off-page explicit answer
+    append_msg!(ctx, %{
+      "actor_type" => "user",
+      "user_id" => ctx.user["id"],
+      "reply_to_message_id" => q_msg["message_id"],
+      "thread_root_message_id" => q_msg["message_id"],
+      "content" => [%{"type" => "text", "text" => "Tail direct reply"}]
+    })
+
+    conn_thread =
+      authed_conn(:get, "#{base}/threads/#{q_msg["message_id"]}/messages?limit=50", ctx.session)
+
+    assert conn_thread.status == 200
+    thread_body = Jason.decode!(conn_thread.resp_body)
+    refute Enum.any?(thread_body["data"], &(&1["message_id"] == ans_msg["message_id"]))
+
+    assert Enum.map(thread_body["question_answers"], & &1["message_id"]) == [
+             ans_msg["message_id"]
+           ]
+
+    # 5. Real ConversationActor write path: independent: true answer is marked silent (no empty thread) and Step 1 hits after 55 replies
+    real_tenant = SalixAgent.TestSupport.new_tenant_id()
+    real_group = Ids.new_group_id(real_tenant)
+    SalixAgent.TestSupport.create_control_group!(real_group, %{"name" => "Question Write Path"})
+
+    real_router =
+      SalixAgent.TestSupport.create_control_agent_in_group!(real_tenant, real_group, %{
+        "name" => "Router",
+        "role" => "router"
+      })
+
+    real_router_id = real_router["agent_id"]
+
+    {:ok, _group} =
+      SalixStore.CasRecord.update(SalixStore.Keys.ctl_group(real_group), fn group ->
+        Map.put(group, "router_agent_id", real_router_id)
+      end)
+
+    {:ok, real_conv} =
+      SalixIM.ConversationInput.create_group_conversation(real_group, %{
+        "kind" => "user_chat",
+        "title" => "Real Router",
+        "participants" => [
+          %{
+            "actor_type" => "user",
+            "user_id" => ctx.user["id"],
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          },
+          %{
+            "actor_type" => "agent",
+            "agent_id" => real_router_id,
+            "state" => "active",
+            "notification_filter" => %{"messages" => "all", "statuses" => "none"}
+          }
+        ]
+      })
+
+    real_conv_id = real_conv["conversation_id"]
+    real_scope = ConversationPGStore.new(real_group, real_conv_id)
+
+    # Append an independent: true question (as server mark_independent/1 produces)
+    {:ok, conv, rev} = ConversationPGStore.read(real_scope)
+    q_indep_id = Ids.new_message_id()
+
+    {:ok, :inserted, _updated, inserted_indep, _next_rev} =
+      ConversationPGStore.append(real_scope, {conv, rev}, %{
+        "message_id" => q_indep_id,
+        "thread_root_message_id" => q_indep_id,
+        "actor_type" => "agent",
+        "agent_id" => real_router_id,
+        "created_at" => SystemsClock.system_time(:millisecond) + 1000,
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Independent confirm?",
+            "independent" => true,
+            "choices" => [%{"id" => "c1", "label" => "Confirm"}]
+          }
+        ]
+      })
+
+    q_indep_marked = inserted_indep[:appended_message]
+
+    {:ok, ans_indep} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "question-answer:" <> q_indep_marked["message_id"],
+        "reply_to_message_id" => q_indep_marked["message_id"],
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{"type" => "text", "text" => "Confirm"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_indep_marked["message_id"],
+            "choice_ids" => ["c1"]
+          }
+        ]
+      })
+
+    {:ok, stored_ans_indep} =
+      ConversationPGStore.message_by_id(real_scope, ans_indep["message_id"])
+
+    assert get_in(stored_ans_indep, ["metadata", "silent_question_answer"]) == true
+
+    {:ok, real_threads} =
+      SalixIM.Conversations.list_group_conversation_threads(real_group, real_conv_id, [])
+
+    refute q_indep_marked["message_id"] in Enum.map(real_threads["data"], & &1["root_message_id"])
+
+    # Independent question answer WITH content attachment (image/file block) must NOT be marked silent
+    {:ok, conv2, rev2} = ConversationPGStore.read(real_scope)
+    q_indep_att_id = Ids.new_message_id()
+
+    {:ok, :inserted, _updated, inserted_att, _next_rev} =
+      ConversationPGStore.append(real_scope, {conv2, rev2}, %{
+        "message_id" => q_indep_att_id,
+        "thread_root_message_id" => q_indep_att_id,
+        "actor_type" => "agent",
+        "agent_id" => real_router_id,
+        "created_at" => SystemsClock.system_time(:millisecond) + 2000,
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Independent with file?",
+            "independent" => true,
+            "choices" => [%{"id" => "c1", "label" => "Confirm"}]
+          }
+        ]
+      })
+
+    q_indep_att = inserted_att[:appended_message]
+
+    {:ok, ans_indep_att} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "question-answer:" <> q_indep_att["message_id"],
+        "reply_to_message_id" => q_indep_att["message_id"],
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{"type" => "text", "text" => "Confirm with file"},
+          %{"type" => "file", "file_name" => "spec.pdf", "mime_type" => "application/pdf"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_indep_att["message_id"],
+            "choice_ids" => ["c1"]
+          }
+        ]
+      })
+
+    {:ok, stored_ans_att} =
+      ConversationPGStore.message_by_id(real_scope, ans_indep_att["message_id"])
+
+    refute get_in(stored_ans_att, ["metadata", "silent_question_answer"]) == true
+
+    {:ok, real_threads_after_att} =
+      SalixIM.Conversations.list_group_conversation_threads(real_group, real_conv_id, [])
+
+    assert q_indep_att["message_id"] in Enum.map(
+             real_threads_after_att["data"],
+             & &1["root_message_id"]
+           )
+
+    {:ok, q_late} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "agent",
+        "agent_id" => real_router_id,
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Late Step 1?",
+            "choices" => [%{"id" => "c1", "label" => "Yes"}]
+          }
+        ]
+      })
+
+    for i <- 1..55 do
+      {:ok, _} =
+        SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+          "actor_type" => "agent",
+          "agent_id" => real_router_id,
+          "reply_to_message_id" => q_late["message_id"],
+          "delivery_filter" => %{"participant_ids" => []},
+          "content" => [%{"type" => "text", "text" => "chatter #{i}"}]
+        })
+    end
+
+    {:ok, ans_late} =
+      SalixIM.ConversationServer.append_group_conversation_message(real_group, real_conv_id, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "question-answer:" <> q_late["message_id"],
+        "reply_to_message_id" => q_late["message_id"],
+        "delivery_filter" => %{"participant_ids" => []},
+        "content" => [
+          %{"type" => "text", "text" => "Yes"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_late["message_id"],
+            "choice_ids" => ["c1"]
+          }
+        ]
+      })
+
+    {:ok, real_main_page} =
+      SalixIM.Conversations.list_group_conversation_message_page(real_group, real_conv_id,
+        scope: "main"
+      )
+
+    late_answers = real_main_page["question_answers"] || []
+    assert Enum.any?(late_answers, &(&1["message_id"] == ans_late["message_id"]))
+    assert Enum.any?(late_answers, &(&1["message_id"] == ans_indep["message_id"]))
+  end
+
+  test "GET /messages and GET /events with scope=main and open_question_ids return ordinary direct reply R2 even after 250 folded agent replies + new root",
+       ctx do
+    q1 =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Ordinary question?",
+            "choices" => [%{"id" => "c1", "label" => "Yes"}]
+          }
+        ]
+      })
+
+    # Ordinary direct reply R2 (no question_answer block, no canonical request_identity)
+    r2 =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "reply_to_message_id" => q1["message_id"],
+        "thread_root_message_id" => q1["message_id"],
+        "content" => [%{"type" => "text", "text" => "Let's do it tomorrow"}]
+      })
+
+    for i <- 1..250 do
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "reply_to_message_id" => q1["message_id"],
+        "thread_root_message_id" => q1["message_id"],
+        "content" => [%{"type" => "text", "text" => "folded agent follow-up #{i}"}]
+      })
+    end
+
+    m253 =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [%{"type" => "text", "text" => "New root after 250 replies"}]
+      })
+
+    base = "/v1/comma/groups/#{ctx.group}/conversations/#{ctx.router_id}"
+
+    conn_msgs =
+      authed_conn(
+        :get,
+        "#{base}/messages?scope=main&after=#{q1["seq"]}&open_question_ids=#{q1["message_id"]}",
+        ctx.session
+      )
+
+    assert conn_msgs.status == 200
+    body = Jason.decode!(conn_msgs.resp_body)
+    assert Enum.map(body["data"], & &1["message_id"]) == [m253["message_id"]]
+    assert Enum.map(body["question_answers"], & &1["message_id"]) == [r2["message_id"]]
+
+    conn_sse =
+      authed_conn(
+        :get,
+        "#{base}/events?scope=main&after_seq=#{q1["seq"]}&open_question_ids=#{q1["message_id"]}&wait=0",
+        ctx.session
+      )
+
+    assert conn_sse.status == 200
+
+    {_ev, snapshot} =
+      conn_sse.resp_body
+      |> parse_sse_events()
+      |> Enum.find(fn {name, _} -> name == "snapshot" end)
+
+    assert Enum.map(snapshot["messages"], & &1["message_id"]) == [m253["message_id"]]
+    assert Enum.map(snapshot["question_answers"], & &1["message_id"]) == [r2["message_id"]]
+  end
+
+  test "GET /messages and GET /events with scope=main return 56th ordinary direct reply after 55 agent replies on incremental catch-up and fresh reopen",
+       ctx do
+    q1 =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Late direct reply?",
+            "choices" => [%{"id" => "c1", "label" => "Yes"}]
+          }
+        ]
+      })
+
+    for i <- 1..55 do
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "reply_to_message_id" => q1["message_id"],
+        "thread_root_message_id" => q1["message_id"],
+        "content" => [%{"type" => "text", "text" => "agent reply #{i}"}]
+      })
+    end
+
+    r56 =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "reply_to_message_id" => q1["message_id"],
+        "thread_root_message_id" => q1["message_id"],
+        "content" => [%{"type" => "text", "text" => "56th ordinary direct reply"}]
+      })
+
+    new_root =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [%{"type" => "text", "text" => "New root after R56"}]
+      })
+
+    base = "/v1/comma/groups/#{ctx.group}/conversations/#{ctx.router_id}"
+
+    # 1. Incremental HTTP GET /messages?scope=main&after=...&open_question_ids=Q1
+    conn_inc =
+      authed_conn(
+        :get,
+        "#{base}/messages?scope=main&after=#{q1["seq"]}&open_question_ids=#{q1["message_id"]}",
+        ctx.session
+      )
+
+    assert conn_inc.status == 200
+    inc_body = Jason.decode!(conn_inc.resp_body)
+    assert Enum.map(inc_body["data"], & &1["message_id"]) == [new_root["message_id"]]
+    assert Enum.map(inc_body["question_answers"], & &1["message_id"]) == [r56["message_id"]]
+
+    # 2. Incremental SSE GET /events?scope=main&after_seq=...&open_question_ids=Q1
+    conn_sse =
+      authed_conn(
+        :get,
+        "#{base}/events?scope=main&after_seq=#{q1["seq"]}&open_question_ids=#{q1["message_id"]}&wait=0",
+        ctx.session
+      )
+
+    assert conn_sse.status == 200
+
+    {_ev, snapshot} =
+      conn_sse.resp_body
+      |> parse_sse_events()
+      |> Enum.find(fn {name, _} -> name == "snapshot" end)
+
+    assert Enum.map(snapshot["messages"], & &1["message_id"]) == [new_root["message_id"]]
+    assert Enum.map(snapshot["question_answers"], & &1["message_id"]) == [r56["message_id"]]
+
+    # 3. Fresh reopen GET /messages?scope=main
+    conn_fresh = authed_conn(:get, "#{base}/messages?scope=main", ctx.session)
+    assert conn_fresh.status == 200
+    fresh_body = Jason.decode!(conn_fresh.resp_body)
+
+    assert Enum.map(fresh_body["data"], & &1["message_id"]) == [
+             q1["message_id"],
+             new_root["message_id"]
+           ]
+
+    assert Enum.map(fresh_body["question_answers"], & &1["message_id"]) == [r56["message_id"]]
+  end
+
+  test "GET /threads/:root_id/messages returns 503 question_state_indexing before backfill, returns earliest winning explicit answer sidecar over tail B(c2) after backfill, and omits sidecar when winner is on a has_older=true page",
+       ctx do
+    q_root =
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Pick first?",
+            "choices" => [
+              %{"id" => "c1", "label" => "First"},
+              %{"id" => "c2", "label" => "Second"}
+            ]
+          }
+        ]
+      })
+
+    # Put 10 earlier replies before ans_a so a page containing ans_a still has has_older == true
+    for i <- 1..10 do
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "reply_to_message_id" => q_root["message_id"],
+        "thread_root_message_id" => q_root["message_id"],
+        "content" => [%{"type" => "text", "text" => "Before A #{i}"}]
+      })
+    end
+
+    ans_a =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "custom-first-ans",
+        "reply_to_message_id" => q_root["message_id"],
+        "thread_root_message_id" => q_root["message_id"],
+        "content" => [
+          %{"type" => "text", "text" => "First"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_root["message_id"],
+            "choice_ids" => ["c1"]
+          }
+        ]
+      })
+
+    for i <- 1..55 do
+      append_msg!(ctx, %{
+        "actor_type" => "agent",
+        "agent_id" => ctx.router_agent_id,
+        "reply_to_message_id" => q_root["message_id"],
+        "thread_root_message_id" => q_root["message_id"],
+        "content" => [%{"type" => "text", "text" => "Follow-up #{i}"}]
+      })
+    end
+
+    ans_b =
+      append_msg!(ctx, %{
+        "actor_type" => "user",
+        "user_id" => ctx.user["id"],
+        "client_request_id" => "question-answer:" <> q_root["message_id"],
+        "request_identity" => "client_request:question-answer:" <> q_root["message_id"],
+        "reply_to_message_id" => q_root["message_id"],
+        "thread_root_message_id" => q_root["message_id"],
+        "content" => [
+          %{"type" => "text", "text" => "Second"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => q_root["message_id"],
+            "choice_ids" => ["c2"]
+          }
+        ]
+      })
+
+    base = "/v1/comma/groups/#{ctx.group}/conversations/#{ctx.router_id}"
+
+    # 0. Before question_state backfill catches up -> 503 question_state_indexing on long question-root thread
+    SalixStore.Repo.query!(
+      "UPDATE salix_conversations SET question_state_indexed_seq = 0 WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group, ctx.router_id]
+    )
+
+    conn_503 =
+      authed_conn(:get, "#{base}/threads/#{q_root["message_id"]}/messages?limit=50", ctx.session)
+
+    assert conn_503.status == 503
+    assert Jason.decode!(conn_503.resp_body)["error"] == "question_state_indexing"
+
+    SalixStore.Repo.query!(
+      "UPDATE salix_conversations SET question_state_indexed_seq = message_tail_seq WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group, ctx.router_id]
+    )
+
+    # 1. Tail page (contains later ans_b, has_older: true) MUST still return earliest ans_a as sidecar
+    conn_tail =
+      authed_conn(:get, "#{base}/threads/#{q_root["message_id"]}/messages?limit=50", ctx.session)
+
+    assert conn_tail.status == 200
+    tail_body = Jason.decode!(conn_tail.resp_body)
+    assert tail_body["has_older"] == true
+    assert Enum.any?(tail_body["data"], &(&1["message_id"] == ans_b["message_id"]))
+    assert Enum.map(tail_body["question_answers"], & &1["message_id"]) == [ans_a["message_id"]]
+
+    # 2. Page that contains winning ans_a AND has_older: true omits redundant question_answers sidecar
+    conn_mid =
+      authed_conn(
+        :get,
+        "#{base}/threads/#{q_root["message_id"]}/messages?before=#{ans_a["seq"] + 3}&limit=5",
+        ctx.session
+      )
+
+    assert conn_mid.status == 200
+    mid_body = Jason.decode!(conn_mid.resp_body)
+    assert mid_body["has_older"] == true
+    assert Enum.any?(mid_body["data"], &(&1["message_id"] == ans_a["message_id"]))
+    refute Map.has_key?(mid_body, "question_answers")
+  end
 end

@@ -34,6 +34,11 @@ export interface CommaHomeRailState {
   /** Shut by the route width: the rail no longer has a legible width. */
   folds: CommaHomeRailFolds;
   toggleCollapsed: (rail: CommaHomeRailName) => void;
+  /**
+   * Rails whose shutting the chat follows frame by frame instead of holding its width (Home's thread: its chat's
+   * text rarely rewraps, and a held column would jump to its new width at rest).
+   */
+  chatFollows?: Partial<CommaHomeRailFolds>;
 }
 
 const homeRailStateOpen: CommaHomeRailState = {
@@ -67,9 +72,13 @@ export function HomeRailFoldProvider({
  * lands at once, in the same layout as whatever moved the route (the Chat
  * Sidebar opening, a window drag), which moves it in one step too.
  *
+ * A fold the route width forces while the other rail plays a reader's move
+ * (Greeting returning as the thread closes) plays the same spring beside it.
+ *
  * When the reader shuts a rail, the chat column keeps its current width and
  * rides the growing track, then takes the new width once at rest. The thread
- * wraps its text once instead of on every frame of the fold.
+ * wraps its text once instead of on every frame of the fold. A rail the chat
+ * follows (`chatFollows`) widens it with the spring instead.
  */
 function useHomeRailFoldMotion(
   layoutRef: RefObject<HTMLDivElement | null>,
@@ -77,14 +86,19 @@ function useHomeRailFoldMotion(
   shut: boolean,
   readerCollapsed: boolean,
   autoFolded: boolean,
-  preferredWidth: number
+  preferredWidth: number,
+  chatFollows: boolean
 ) {
   const previousReaderCollapsed = useRef(readerCollapsed);
   const readerMoved = previousReaderCollapsed.current !== readerCollapsed;
   const foldProperty = `--comma-home-${rail}-fold`;
   useRailFoldSpring(shut, {
     span: () => preferredWidth + commaHomeRailGutter,
-    timing: () => (readerMoved ? { kind: "spring" } : { kind: "instant" }),
+    // A fold the other rail's reader move forces (the width it frees or takes) rides along with that move.
+    timing: () =>
+      readerMoved || otherRailMoving(layoutRef.current, rail)
+        ? { kind: "spring" }
+        : { kind: "instant" },
     write: (progress, phase) => {
       const layout = layoutRef.current;
       if (!layout) return;
@@ -113,7 +127,7 @@ function useHomeRailFoldMotion(
     );
     if (!chat) return;
     // An auto-folded rail is already shut, so a reader collapse moves nothing.
-    const opensRoom = shut && readerMoved && !autoFolded;
+    const opensRoom = shut && readerMoved && !autoFolded && !chatFollows;
     if (opensRoom && !chat.dataset.foldHeldBy && !isReducedMotionEnabled()) {
       chat.style.width = `${chat.getBoundingClientRect().width}px`;
       chat.style.justifySelf = "center";
@@ -122,11 +136,19 @@ function useHomeRailFoldMotion(
       // Reopened mid-fold: the track now narrows, so the chat follows it.
       releaseChatWidth(chat);
     }
-  }, [autoFolded, layoutRef, rail, readerMoved, shut]);
+  }, [autoFolded, chatFollows, layoutRef, rail, readerMoved, shut]);
 
   useLayoutEffect(() => {
     previousReaderCollapsed.current = readerCollapsed;
   }, [readerCollapsed]);
+}
+
+function otherRailMoving(layout: HTMLElement | null, rail: CommaHomeRailName) {
+  return Boolean(
+    layout?.querySelector(
+      `:scope > .comma-home-rail:not(.comma-home-${rail}-rail)[data-fold-moving]`
+    )
+  );
 }
 
 function releaseChatWidth(chat: HTMLElement) {
@@ -143,7 +165,7 @@ export function HomeLayout({
   children: ReactNode;
   testId?: string;
 }) {
-  const { collapsed, folds, widths } = useContext(HomeRailStateContext);
+  const { chatFollows, collapsed, folds, widths } = useContext(HomeRailStateContext);
   const shut = mergeHomeRailFolds(folds, collapsed);
   // React renders only the first value of each fold; the fold motion writes
   // every later one. A value React wrote in the commit would land the rail at
@@ -156,7 +178,8 @@ export function HomeLayout({
     shut.greet,
     collapsed.greet,
     folds.greet,
-    widths?.greet ?? commaHomeGreetPreferredMinWidth
+    widths?.greet ?? commaHomeGreetPreferredMinWidth,
+    chatFollows?.greet ?? false
   );
   useHomeRailFoldMotion(
     layoutRef,
@@ -164,7 +187,8 @@ export function HomeLayout({
     shut.tasks,
     collapsed.tasks,
     folds.tasks,
-    widths?.tasks ?? commaHomeTasksPreferredWidth
+    widths?.tasks ?? commaHomeTasksPreferredWidth,
+    chatFollows?.tasks ?? false
   );
   const style = {
     "--comma-home-greet-preferred": `${widths?.greet ?? commaHomeGreetPreferredMinWidth}px`,
@@ -260,6 +284,9 @@ export function HomeRailFolds({
   greetWidth = commaHomeGreetPreferredMinWidth,
   greetCollapsed = false,
   tasksCollapsed = false,
+  tasksFirst = false,
+  tasksWidth,
+  tasksMinWidth,
   onStateChange,
   routeRef,
 }: {
@@ -267,6 +294,11 @@ export function HomeRailFolds({
   greetWidth?: number;
   greetCollapsed?: boolean;
   tasksCollapsed?: boolean;
+  /** The trailing rail keeps its column and Greeting yields first, as beside an open Chat Sidebar. */
+  tasksFirst?: boolean;
+  tasksWidth?: number | undefined;
+  /** The narrowest the trailing rail may get before it leaves the layout. */
+  tasksMinWidth?: number | undefined;
   onStateChange: (folds: CommaHomeRailFolds) => void;
   routeRef: RefObject<HTMLElement | null>;
 }) {
@@ -287,13 +319,23 @@ export function HomeRailFolds({
         greetWidth: preferredGreetWidth,
         greetCollapsed,
         tasksCollapsed,
-        tasksFirst: trailingOpen,
+        tasksFirst: trailingOpen || tasksFirst,
+        ...(tasksWidth !== undefined ? { tasksWidth } : {}),
+        ...(tasksMinWidth !== undefined ? { tasksMinWidth } : {}),
       });
       if (folds === publishedRef.current) return;
       publishedRef.current = folds;
       onStateChangeRef.current(folds);
     },
-    [greetWidth, greetCollapsed, tasksCollapsed, trailingOpen]
+    [
+      greetWidth,
+      greetCollapsed,
+      tasksCollapsed,
+      tasksFirst,
+      tasksMinWidth,
+      tasksWidth,
+      trailingOpen,
+    ]
   );
 
   // The fold has to land while a drag runs, at the threshold, not as a

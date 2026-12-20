@@ -80,7 +80,6 @@ defmodule SalixAgent.StandardSwarmSkillTest do
 
       {:ok, config} = RoundConfig.build_runtime_session_config(agent_id, role, %{})
       assert @skill in Enum.map(config.miniskill_projection.skills, & &1["skill_id"])
-      assert config.system_prompt =~ "- #{@skill}: "
 
       ctx = %{
         tenant_id: tenant_id,
@@ -116,7 +115,6 @@ defmodule SalixAgent.StandardSwarmSkillTest do
 
       {:ok, config} = RoundConfig.build_runtime_session_config(agent_id, role, %{})
       refute @skill in Enum.map(config.miniskill_projection.skills, & &1["skill_id"])
-      refute config.system_prompt =~ "- #{@skill}: "
 
       ctx = %{
         tenant_id: tenant_id,
@@ -180,7 +178,6 @@ defmodule SalixAgent.StandardSwarmSkillTest do
       })
 
     assert config.miniskill_projection.skills == []
-    refute config.system_prompt =~ "- #{@skill}: "
   end
 
   test "the cache never serves one Swarm scope's projection to the other" do

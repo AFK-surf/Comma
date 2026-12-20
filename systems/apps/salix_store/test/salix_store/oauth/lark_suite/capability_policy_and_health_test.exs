@@ -200,4 +200,42 @@ defmodule SalixStore.OAuth.LarkSuite.CapabilityPolicyAndHealthTest do
     assert EgressPolicy.path_capability("GET", "/open-apis/suite/docs-api/meta") == "docs_read"
     assert EgressPolicy.path_capability("GET", "/open-apis/unknown/v1/resource") == nil
   end
+
+  defmodule UnexpectedShapeWorkspaces do
+    def get_by_group("grp_unexpected"), do: :unexpected_atom
+    def get_by_group("grp_team_missing_org"), do: {:ok, %{"kind" => "team"}}
+    def get_by_group("grp_personal"), do: {:ok, %{"kind" => "personal"}}
+    def get_by_group(_), do: {:error, :not_found}
+  end
+
+  test "OrgPolicy.for_group/1 fails closed on unexpected return shapes and team workspaces missing org_id" do
+    alias SalixStore.OAuth.LarkSuite.OrgPolicy
+
+    prev_ws = SystemsRuntime.get_env(:salix_agent, :workspaces_mod)
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, UnexpectedShapeWorkspaces)
+
+    on_exit(fn ->
+      if is_nil(prev_ws),
+        do: SystemsRuntime.delete_env(:salix_agent, :workspaces_mod),
+        else: SystemsRuntime.put_env(:salix_agent, :workspaces_mod, prev_ws)
+    end)
+
+    assert {:error, :org_policy_unavailable} = OrgPolicy.for_group("grp_unexpected")
+    assert {:error, :org_policy_unavailable} = OrgPolicy.for_group("grp_team_missing_org")
+    assert {:ok, :not_team} = OrgPolicy.for_group("grp_personal")
+    assert {:ok, :not_team} = OrgPolicy.for_group("grp_missing")
+
+    assert {:error, :directory_email_verification_required} =
+             OrgPolicy.check_member_connection("grp_unexpected", nil)
+
+    assert {:error, :directory_email_verification_required} =
+             OrgPolicy.check_member_connection("grp_unexpected", %{
+               "verification_method" => "browser_oauth"
+             })
+
+    assert {:error, :org_policy_unavailable} =
+             OrgPolicy.check_member_connection("grp_unexpected", %{
+               "verification_method" => "device_directory_email"
+             })
+  end
 end

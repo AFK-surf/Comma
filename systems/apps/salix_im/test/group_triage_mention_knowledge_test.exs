@@ -30,8 +30,6 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     SystemsRuntime.put_env(:salix_im, :group_triage_scope, Scope)
     :ok = SalixStore.S3.Fake.reset()
 
-    :ok = SalixIM.TestSupport.ChannelContextMarker.open!()
-
     tenant_id = SalixAgent.TestSupport.new_tenant_id()
     group_id = Ids.new_group_id(tenant_id)
     router_id = Ids.new_agent_id(group_id)
@@ -93,8 +91,8 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     grant_a = add_chat(ctx, "oc_a")
     grant_b = add_chat(ctx, "oc_b")
 
-    {:ok, %{"active_count" => 1}} = record(ctx, grant_a, "rollout", "Ship to 10% on Friday")
-    {:ok, %{"active_count" => 1}} = record(ctx, grant_b, "rollout", "Ship to staff on Monday")
+    {:ok, _} = record(ctx, grant_a, "rollout", "Ship to 10% on Friday")
+    {:ok, _} = record(ctx, grant_b, "rollout", "Ship to staff on Monday")
 
     {:ok, Map.put(ctx, :key, Keys.ctl_im_connect(group_id, @connect))}
   end
@@ -107,18 +105,24 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
              mention(ctx, "oc_a", provider_call: provider_call)
 
     assert [_frame, json] = String.split(content, "UNTRUSTED_CHANNEL_KNOWLEDGE_JSON=")
+    assert byte_size(content) <= 13_984
+    refute content =~ "actor_id"
 
-    assert Jason.decode!(json) == %{
+    assert %{
              "chat" => "feishu:oc_a",
              "entries" => [
                %{
                  "kind" => "decision",
                  "subject" => "rollout",
                  "value" => "Ship to 10% on Friday",
-                 "scope" => "channel"
-               }
+                 "scope" => "channel",
+                 "updated_at" => updated_at
+               } = entry_a
              ]
-           }
+           } = Jason.decode!(json)
+
+    assert Map.keys(entry_a) |> Enum.sort() == ~w(kind scope subject updated_at value)
+    assert {:ok, %DateTime{}, 0} = DateTime.from_iso8601(updated_at)
 
     assert calls.() == []
 
@@ -175,6 +179,53 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
              )
 
     assert c_unwatched =~ "Tuesday 10:00"
+
+    # A project-scoped follow_up is also surfaced in mention_pre_delivery with next_check_at.
+    follow_up_entry = %{
+      "kind" => "follow_up",
+      "subject" => "canary check",
+      "value" => "Verify error rate after rollout",
+      "confidence" => "explicit",
+      "next_check_at" => "2026-02-05T12:00:00Z",
+      "source_refs" => ["feishu://#{@connect}/oc_a/om_fu"],
+      "source_attribution" => [
+        %{
+          "source_ref" => "feishu://#{@connect}/oc_a/om_fu",
+          "actor_id" => "feishu:ou_1",
+          "message_ts" => "2026-02-02T00:00:20.000Z",
+          "ts_verified" => true
+        }
+      ]
+    }
+
+    {:ok, %{"active_count" => 1}} =
+      TriageProductRuntime.record_group_triage_context(
+        ctx.project_id,
+        "agent-1",
+        "batch-follow-up",
+        [follow_up_entry]
+      )
+
+    assert %{content: c_fu} =
+             mention(ctx, "oc_b",
+               provider_call: provider_call,
+               command_text: "@Comma canary check",
+               channel_mention_query: "canary check"
+             )
+
+    assert [_frame, fu_json] = String.split(c_fu, "UNTRUSTED_CHANNEL_KNOWLEDGE_JSON=")
+
+    assert %{
+             "entries" => [
+               %{
+                 "kind" => "follow_up",
+                 "subject" => "canary check",
+                 "value" => "Verify error rate after rollout",
+                 "scope" => "project",
+                 "next_check_at" => "2026-02-05T12:00:00Z"
+               }
+             ]
+           } = Jason.decode!(fu_json)
 
     # External chat (external: true) still reads workspace knowledge and never calls get_chat
     {ext_call, ext_calls} = audience(%{"external" => true})
@@ -451,7 +502,7 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
       Map.put(decision(subject, value, ref), "knowledge_scope", "project")
     end
 
-    {:ok, %{"active_count" => 2}} =
+    {:ok, %{"active_count" => 2, "entries" => [%{"entry_id" => rollout_proj_id} | _]}} =
       TriageProductRuntime.record_group_triage_context(ctx.project_id, "agent-1", "batch-p", [
         project_fact.("rollout", "Ship on Monday"),
         project_fact.("rollout owner", "Lin")
@@ -484,6 +535,43 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
              |> Enum.map(&{&1["subject"], &1["value"], &1["scope"]})
              |> Enum.sort() == expected
     end
+
+    # Resolving the active project row follows the existing fallback contract:
+    # chat A sees its own active legacy channel row again, while DM and unbound project reads do not.
+    assert {:ok, %{"disposition" => "resolved"}} =
+             TriageProductRuntime.resolve_project_context(
+               ctx.project_id,
+               "agent-1",
+               rollout_proj_id
+             )
+
+    %{content: c_a_after} = mention(ctx, "oc_a", [provider_call: provider_call], %{})
+    assert c_a_after =~ "Ship to 10% on Friday"
+    refute c_a_after =~ "Ship on Monday"
+
+    %{content: c_dm_after} =
+      mention(
+        ctx,
+        "oc_p2p",
+        [
+          provider_call: provider_call,
+          command_text: nil,
+          channel_mention_query: nil,
+          trusted_source_text: "rollout"
+        ],
+        %{"chat_type" => "p2p"}
+      )
+
+    refute c_dm_after =~ "Ship to 10% on Friday"
+    refute c_dm_after =~ "Ship on Monday"
+
+    assert {:ok, project_only} =
+             TriageProductRuntime.list_active_context(ctx.project_id,
+               query: "rollout",
+               knowledge_scopes: ["project"]
+             )
+
+    refute Enum.any?(project_only, &(&1.payload["subject"] == "rollout"))
   end
 
   test "missing sender, missing query source, or bare mention inputs read nothing and never call the provider; app senders retrieve knowledge",
@@ -655,13 +743,53 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
   end
 
   defp record(ctx, grant, subject, value) do
-    TriageProductRuntime.record_group_triage_context(
-      ctx.project_id,
-      "agent-1",
-      "batch-" <> grant.chat_id,
-      [decision(subject, value, "feishu://#{@connect}/#{grant.chat_id}/om_1")],
-      channel: grant
+    entry_id = "legacy-mention-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    ref = "feishu://#{@connect}/#{grant.chat_id}/om_1"
+    {lp, sp} = if grant.provider == "slack", do: {nil, "slack"}, else: {grant.provider, nil}
+
+    payload = %{
+      "knowledge_scope" => "channel",
+      "channel_key" => grant.channel_key,
+      "connect_id" => grant.connect_id,
+      "authority_generation" => grant.authority_generation,
+      "subject" => subject,
+      "value" => value,
+      "source_refs" => [ref],
+      "source_attribution" => [
+        %{
+          "source_ref" => ref,
+          "actor_id" => "#{grant.provider}:ou_1",
+          "message_ts" => "2026-02-01T00:01:00.000Z",
+          "ts_verified" => true
+        }
+      ]
+    }
+
+    Repo.query!(
+      """
+      INSERT INTO triage_channel_context_entries
+        (entry_id, tenant_id, project_id, agent_id, provider, lark_provider, slack_provider,
+         connect_id, chat_id, authority_generation, kind, subject_key, value_key, evidence_key, state, payload)
+      VALUES ($1,$2,$3,'agent-1',$4,$5,$6,$7,$8,$9,'decision',$10,$11,$12,'active',$13)
+      """,
+      [
+        entry_id,
+        grant.tenant_id,
+        ctx.project_id,
+        grant.provider,
+        lp,
+        sp,
+        grant.connect_id,
+        grant.chat_id,
+        grant.authority_generation,
+        SalixStore.Crypto.hex(["mention-subj", entry_id, subject]),
+        SalixStore.Crypto.hex(["mention-val", entry_id, value]),
+        SalixStore.Crypto.hex(["mention-ev", entry_id, ref]),
+        payload
+      ]
     )
+
+    {:ok, entry_id}
   end
 
   defp add_chat(ctx, chat_id) do

@@ -42,43 +42,19 @@ defmodule SalixAgent.InternalSessionStoreWithSessionTest do
     %{agent_id: agent_id}
   end
 
-  # A reader must not keep the handle. The tests below do, only to show that
-  # the handle is dead once `with_session/3` returns.
   test "returns the reader's value and releases the state", %{agent_id: agent_id} do
     assert {:ok, 2} =
              InternalSessionStore.with_session(agent_id, @session_id, fn session ->
-               send(self(), {:handle, session})
                {:ok, InternalSession.last_ack_message_id(session)}
              end)
-
-    assert_received {:handle, session}
-    assert_raise ArgumentError, fn -> InternalSession.export(session) end
   end
 
   test "releases the state when the reader raises", %{agent_id: agent_id} do
     assert_raise RuntimeError, "reader failed", fn ->
-      InternalSessionStore.with_session(agent_id, @session_id, fn session ->
-        send(self(), {:handle, session})
+      InternalSessionStore.with_session(agent_id, @session_id, fn _session ->
         raise "reader failed"
       end)
     end
-
-    assert_received {:handle, session}
-    assert_raise ArgumentError, fn -> InternalSession.export(session) end
-  end
-
-  test "a read leaves no resident state once the reader is done", %{agent_id: agent_id} do
-    before = SalixVerifiedKernel.memory_stats().residents
-
-    assert {:ok, 2} =
-             InternalSessionStore.with_session(agent_id, @session_id, fn session ->
-               {:ok, InternalSession.last_ack_message_id(session)}
-             end)
-
-    # A read admits, restores, and revisions the state before it returns it;
-    # every handle of that chain must be gone. The count is node-wide, and
-    # handles that other processes release meanwhile only lower it.
-    assert SalixVerifiedKernel.memory_stats().residents <= before
   end
 
   test "passes a missing session through as the read error", %{agent_id: agent_id} do
@@ -94,5 +70,44 @@ defmodule SalixAgent.InternalSessionStoreWithSessionTest do
 
     assert {:ok, %{"message_count" => 2}} =
              InternalAgentRuntime.session_status(agent_id, @session_id)
+  end
+
+  test "InternalSessionActor.format_status/1 redacts session handles and checkpoints" do
+    handle = InternalSession.open(%{secret: "secret-session-payload"})
+
+    revision = %InternalSessionStore.Revision{
+      cursor: handle,
+      state: handle,
+      revision: 7,
+      pending: %{marker: "secret-pending"}
+    }
+
+    actor_state = %SalixAgent.InternalSessionActor{
+      agent_id: "agt_1",
+      session_id: @session_id,
+      revision: revision,
+      session_checkpoint: %{secret: "secret-checkpoint"},
+      pending_llm: %{secret: "secret-llm"},
+      control_prefetch: {:done, %{secret: "secret-prefetch"}}
+    }
+
+    formatted = SalixAgent.InternalSessionActor.format_status(%{state: actor_state})
+    redacted_text = inspect(formatted)
+
+    assert formatted.state.revision == %{
+             revision: 7,
+             pending: true,
+             state: :redacted,
+             cursor: :redacted
+           }
+
+    assert formatted.state.session_checkpoint == :redacted
+    assert formatted.state.pending_llm == :redacted
+    assert formatted.state.control_prefetch == :redacted
+    refute redacted_text =~ "secret-session-payload"
+    refute redacted_text =~ "secret-pending"
+    refute redacted_text =~ "secret-checkpoint"
+    refute redacted_text =~ "secret-llm"
+    refute redacted_text =~ "secret-prefetch"
   end
 end

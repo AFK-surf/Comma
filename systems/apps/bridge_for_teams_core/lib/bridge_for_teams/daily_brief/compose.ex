@@ -27,6 +27,7 @@ defmodule BridgeForTeams.DailyBrief.Compose do
   alias BridgeForTeams.DailyBrief.{ActorRef, Members, People, SharedSource, SourceItem, Sources}
   alias BridgeForTeams.DailyBrief.Sources.Slack
   alias BridgeForTeams.Schema.{DailyBriefMember, DailyBriefSetting, Project}
+  alias SalixStore.{CredentialRedaction, TriageProductRuntime}
 
   # The binding refuses input above 450 KB: the items take what the rest of
   # the request leaves, and a request still over it after the estimate loses
@@ -35,6 +36,7 @@ defmodule BridgeForTeams.DailyBrief.Compose do
   @max_request_bytes 440_000
   @min_items_bytes 20_000
   @brief_bytes 8_000
+  @team_knowledge_bytes 6_000
   @text_cap 600
   # A bot's write-up (meeting notes, a summary) keeps its decisions and
   # action items, which come after the attendees and the agenda.
@@ -83,12 +85,19 @@ defmodule BridgeForTeams.DailyBrief.Compose do
              settings,
              shared
            ),
-         rest = %{
-           "now" => local_iso(now, zone),
-           # The organization chose whether the team brief names people.
-           "names" => if(settings.team_names == "shown", do: "important", else: "none"),
-           "previous_brief" => previous && src.label_text(previous, people)
-         },
+         rest =
+           %{
+             "now" => local_iso(now, zone),
+             # The organization chose whether the team brief names people.
+             "names" => if(settings.team_names == "shown", do: "important", else: "none"),
+             "previous_brief" => previous && src.label_text(previous, people)
+           }
+           |> put_team_knowledge(
+             if(settings.team_names == "shown",
+               do: team_knowledge(settings, src, people),
+               else: []
+             )
+           ),
          # The latest messages are the ones a team brief cannot do without.
          {picked, earlier} =
            select(candidates, budget(rest), :newest, settings, shared, members),
@@ -164,12 +173,14 @@ defmodule BridgeForTeams.DailyBrief.Compose do
              settings,
              shared
            ),
-         rest = %{
-           "me" => me(member, people, Map.get(shared, :app_id)),
-           "now" => local_iso(now, member.timezone),
-           "team_brief" => team_brief && src.label_text(team_brief, people),
-           "previous_brief" => previous && src.label_text(previous, people)
-         },
+         rest =
+           %{
+             "me" => me(member, people, Map.get(shared, :app_id)),
+             "now" => local_iso(now, member.timezone),
+             "team_brief" => team_brief && src.label_text(team_brief, people),
+             "previous_brief" => previous && src.label_text(previous, people)
+           }
+           |> put_team_knowledge(team_knowledge(settings, src, people)),
          {picked, earlier} =
            select(candidates, budget(rest), :oldest, settings, shared, members),
          endings = thread_endings(src, picked, shared.messages, @max_endings),
@@ -1211,6 +1222,82 @@ defmodule BridgeForTeams.DailyBrief.Compose do
 
   defp put_station_tasks(request, []), do: request
   defp put_station_tasks(request, tasks), do: Map.put(request, "station_tasks", tasks)
+
+  defp put_team_knowledge(rest, []), do: rest
+  defp put_team_knowledge(rest, knowledge), do: Map.put(rest, "team_knowledge", knowledge)
+
+  defp team_knowledge(%{project_id: pid}, src, people) when is_binary(pid) and pid != "" do
+    (fetch_project_knowledge(pid, "decision", 15) ++
+       fetch_project_knowledge(pid, "project_fact", 25))
+    |> Enum.uniq_by(& &1.entry_id)
+    |> Enum.sort_by(
+      &{if(&1.kind == "decision", do: 0, else: 1), -(&1.updated_at || 0), &1.entry_id || ""}
+    )
+    |> Enum.flat_map(&project_team_knowledge_entry(&1, src, people))
+    |> cap_team_knowledge()
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
+  end
+
+  defp team_knowledge(_settings, _src, _people), do: []
+
+  defp fetch_project_knowledge(pid, kind, limit) do
+    with {:ok, rows} when is_list(rows) <-
+           TriageProductRuntime.list_active_context(pid,
+             limit: limit,
+             kinds: [kind],
+             knowledge_scopes: ~w(project)
+           ),
+         do: rows,
+         else: (_ -> [])
+  end
+
+  defp project_team_knowledge_entry(
+         %{kind: k, payload: %{"subject" => s, "value" => v}} = e,
+         src,
+         people
+       )
+       when k in ~w(decision project_fact) and is_binary(s) and is_binary(v) do
+    {rs, rv} = {String.trim(s), String.trim(v)}
+
+    {ls, lv} =
+      {rs |> src.label_text(people) |> String.trim(),
+       rv |> src.label_text(people) |> String.trim()}
+
+    texts = [rs, rv, "#{rs}: #{rv}", ls, lv, "#{ls}: #{lv}"]
+
+    if ls != "" and lv != "" and not CredentialRedaction.contains_credential?(texts),
+      do: [
+        %{"kind" => k, "subject" => ls, "value" => lv}
+        |> put_if("updated_at", format_knowledge_ts(e[:updated_at]))
+      ],
+      else: []
+  end
+
+  defp project_team_knowledge_entry(_entry, _src, _people), do: []
+
+  defp format_knowledge_ts(ms) when is_integer(ms) and ms > 0 do
+    with {:ok, dt} <- DateTime.from_unix(div(ms, 1_000), :second),
+         do: DateTime.to_iso8601(dt),
+         else: (_ -> nil)
+  end
+
+  defp format_knowledge_ts(_ms), do: nil
+
+  defp cap_team_knowledge(items) do
+    items
+    |> Enum.reduce({[], 2}, fn item, {acc, used} ->
+      bytes = byte_size(Jason.encode!(item)) + if(acc == [], do: 0, else: 1)
+
+      if used + bytes <= @team_knowledge_bytes,
+        do: {[item | acc], used + bytes},
+        else: {acc, used}
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
 
   defp station_task_views(tasks, zone) when is_list(tasks) do
     tasks

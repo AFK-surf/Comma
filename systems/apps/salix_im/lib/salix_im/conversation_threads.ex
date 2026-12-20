@@ -7,7 +7,7 @@ defmodule SalixIM.ConversationThreads do
   transaction with zero S3 I/O inside the write transaction.
   """
 
-  alias SalixIM.{ConversationArchive, ConversationPGStore, PlatformMessage}
+  alias SalixIM.{ConversationArchive, ConversationPGStore, ConversationQuestion, PlatformMessage}
   alias SalixStore.Repo
 
   @max_preview_chars 200
@@ -42,13 +42,21 @@ defmodule SalixIM.ConversationThreads do
   """
   def project_message!(scope, %{"kind" => "user_chat"}, message) when is_map(message) do
     normalized = normalize_for_projection(message)
+    root_id = normalized["thread_root_message_id"] || normalized["message_id"]
 
-    if visible_normalized_message?(normalized) do
-      root_id = normalized["thread_root_message_id"] || normalized["message_id"]
+    record_question_decider!(scope, normalized)
 
-      if normalized["message_id"] != root_id do
-        upsert_reply!(scope, root_id, normalized)
-      end
+    cond do
+      visible_normalized_message?(normalized) ->
+        if normalized["message_id"] != root_id do
+          upsert_reply!(scope, root_id, normalized)
+        end
+
+      silent_question_answer_for_projection?(normalized) and normalized["message_id"] != root_id ->
+        clear_existing_thread_pending_card!(scope, root_id, normalized)
+
+      true ->
+        :ok
     end
 
     :ok
@@ -480,17 +488,15 @@ defmodule SalixIM.ConversationThreads do
       has_more = length(snapshots) > batch_size
       page_snaps = Enum.take(snapshots, batch_size)
 
-      with {:ok, messages} <- ConversationArchive.hydrate_many(page_snaps) do
-        resolved = resolve_batch_roots(scope, messages)
-
-        affected_roots =
-          resolved
-          |> Enum.filter(fn {msg, root_id} -> msg["message_id"] != root_id end)
-          |> Enum.map(&elem(&1, 1))
-          |> Enum.uniq()
-
-        hydrated_threads = load_hydrated_threads_outside_tx(scope, affected_roots, resolved)
-
+      with {:ok, messages} <- ConversationArchive.hydrate_many(page_snaps),
+           resolved = resolve_batch_roots(scope, messages),
+           affected_roots =
+             resolved
+             |> Enum.filter(fn {msg, root_id} -> msg["message_id"] != root_id end)
+             |> Enum.map(&elem(&1, 1))
+             |> Enum.uniq(),
+           {:ok, hydrated_threads} <-
+             load_hydrated_threads_outside_tx(scope, affected_roots, resolved) do
         next_seq =
           case resolved do
             [] -> after_seq
@@ -510,6 +516,732 @@ defmodule SalixIM.ConversationThreads do
   end
 
   @doc """
+  Prepares one bounded O(batch_size) batch of `question_state_indexed_seq`
+  backfill work outside the write transaction: hydrates at most `batch_size`
+  messages (`seq > effective_after_seq`) and, for any non-root reply whose root
+  is neither in this batch nor already staged in `salix_conversation_thread_backfill`,
+  hydrates only that root message itself (never re-reading full threads).
+  """
+  def prepare_question_state_backfill_batch(
+        scope,
+        effective_after_seq,
+        batch_size \\ @default_backfill_batch
+      )
+      when is_integer(effective_after_seq) and effective_after_seq >= 0 and
+             is_integer(batch_size) do
+    batch_size = batch_size |> max(1) |> min(500)
+
+    with {:ok, snap_pairs} <-
+           ConversationPGStore.message_snapshots_with_thread_root(
+             scope,
+             "m.seq > $3 AND NOT m.tombstone ORDER BY m.seq ASC LIMIT $4",
+             [effective_after_seq, batch_size + 1]
+           ) do
+      has_more = length(snap_pairs) > batch_size
+      page_pairs = Enum.take(snap_pairs, batch_size)
+      page_snaps = Enum.map(page_pairs, &elem(&1, 0))
+      sql_roots = Map.new(page_pairs, fn {snap, sql_root} -> {snap.message_id, sql_root} end)
+
+      with {:ok, raw_messages} <- ConversationArchive.hydrate_many(page_snaps) do
+        messages =
+          Enum.map(raw_messages, fn msg ->
+            case Map.get(sql_roots, msg["message_id"]) do
+              root when is_binary(root) and root != "" ->
+                Map.put(msg, "thread_root_message_id", root)
+
+              _ ->
+                msg
+            end
+          end)
+
+        normalized = Enum.map(messages, &normalize_for_projection/1)
+        batch_deciders = extract_question_deciders_batch(normalized)
+
+        batch_msg_ids = MapSet.new(messages, & &1["message_id"])
+
+        candidate_roots =
+          messages
+          |> Enum.filter(fn msg ->
+            root_id = msg["thread_root_message_id"]
+            is_binary(root_id) and root_id != "" and root_id != msg["message_id"]
+          end)
+          |> Enum.map(& &1["thread_root_message_id"])
+          |> Enum.uniq()
+          |> Enum.reject(&MapSet.member?(batch_msg_ids, &1))
+
+        with {:ok, already_staged} <-
+               if(effective_after_seq > 0,
+                 do: staged_backfill_roots(scope, candidate_roots),
+                 else: {:ok, MapSet.new()}
+               ),
+             missing_root_ids =
+               Enum.reject(candidate_roots, &MapSet.member?(already_staged, &1)),
+             {:ok, missing_roots} <- load_single_messages_by_ids(scope, missing_root_ids) do
+          next_seq =
+            case messages do
+              [] -> effective_after_seq
+              list -> list |> List.last() |> Map.get("seq", effective_after_seq)
+            end
+
+          {:ok,
+           %{
+             messages: messages,
+             missing_roots: missing_roots,
+             batch_deciders: batch_deciders,
+             after_seq: next_seq,
+             has_more: has_more,
+             updated: length(messages)
+           }}
+        end
+      end
+    end
+  end
+
+  defp staged_backfill_roots(_scope, []), do: {:ok, MapSet.new()}
+
+  defp staged_backfill_roots(scope, root_ids) do
+    case query(
+           """
+           SELECT root_message_id
+           FROM salix_conversation_thread_backfill
+           WHERE group_id = $1 AND conversation_id = $2
+             AND root_message_id = ANY($3::text[])
+           """,
+           [scope.group_id, scope.conversation_id, root_ids]
+         ) do
+      {:ok, %{rows: rows}} -> {:ok, MapSet.new(rows, &hd/1)}
+      {:error, _} -> {:error, :unavailable}
+    end
+  end
+
+  defp load_single_messages_by_ids(_scope, []), do: {:ok, %{}}
+
+  defp load_single_messages_by_ids(scope, message_ids) do
+    with {:ok, snaps} <-
+           ConversationPGStore.message_snapshots(
+             scope,
+             "m.message_id = ANY($3::text[]) AND NOT m.tombstone",
+             [message_ids]
+           ),
+         {:ok, msgs} <- ConversationArchive.hydrate_many(snaps) do
+      {:ok, Map.new(msgs, &{&1["message_id"], &1})}
+    end
+  end
+
+  @doc """
+  Applies one O(batch_size) forward incremental backfill batch into
+  `salix_conversation_thread_backfill` and `salix_conversation_question_deciders`
+  inside an active `locked(scope)` write transaction.
+  """
+  def apply_question_state_backfill_batch_in_tx!(scope, batch, _effective_after_seq) do
+    messages = batch.messages
+    missing_roots = batch.missing_roots
+    roots_in_batch = Map.new(messages, &{&1["message_id"], &1})
+
+    touched_roots =
+      messages
+      |> Enum.filter(fn msg ->
+        root_id = msg["thread_root_message_id"]
+        is_binary(root_id) and root_id != "" and root_id != msg["message_id"]
+      end)
+      |> Enum.map(& &1["thread_root_message_id"])
+      |> Enum.uniq()
+
+    if touched_roots != [] do
+      existing_staged =
+        case Repo.query!(
+               """
+               SELECT root_message_id, summary
+               FROM salix_conversation_thread_backfill
+               WHERE group_id = $1 AND conversation_id = $2
+                 AND root_message_id = ANY($3::text[])
+               """,
+               [scope.group_id, scope.conversation_id, touched_roots]
+             ) do
+          %{rows: rows} -> Map.new(rows, fn [rid, summary] -> {rid, summary} end)
+        end
+
+      updated_staged =
+        Enum.reduce(messages, existing_staged, fn raw_msg, staged ->
+          norm = normalize_for_projection(raw_msg)
+          root_id = norm["thread_root_message_id"]
+
+          if is_binary(root_id) and root_id != "" and root_id != norm["message_id"] do
+            entry =
+              Map.get(staged, root_id) ||
+                init_backfill_entry(
+                  root_id,
+                  Map.get(roots_in_batch, root_id) || Map.get(missing_roots, root_id),
+                  norm
+                )
+
+            Map.put(staged, root_id, fold_reply_into_backfill_entry(entry, norm))
+          else
+            staged
+          end
+        end)
+
+      upsert_staged_backfill_batch!(scope, Map.take(updated_staged, touched_roots))
+    end
+
+    upsert_question_deciders_batch!(scope, batch.batch_deciders)
+    touched_roots
+  end
+
+  @doc """
+  Publishes one bounded batch (at most `batch_size` roots) from
+  `salix_conversation_thread_backfill` into `salix_conversation_threads` using
+  single-statement `unnest` batch upsert and `ANY` batch delete, tagging each
+  published row with `"_gen" => gen` in `pending_question_state`.
+  Returns `{processed_count, next_cursor, has_more_staged?}`.
+  """
+  def publish_question_state_backfill_batch_in_tx!(scope, gen, cursor, batch_size)
+      when is_integer(gen) and is_integer(batch_size) and batch_size >= 1 do
+    %{rows: rows} =
+      if is_binary(cursor) and cursor != "" do
+        Repo.query!(
+          """
+          SELECT root_message_id, summary
+          FROM salix_conversation_thread_backfill
+          WHERE group_id = $1 AND conversation_id = $2
+            AND root_message_id > $3
+          ORDER BY root_message_id ASC
+          LIMIT $4
+          """,
+          [scope.group_id, scope.conversation_id, cursor, batch_size]
+        )
+      else
+        Repo.query!(
+          """
+          SELECT root_message_id, summary
+          FROM salix_conversation_thread_backfill
+          WHERE group_id = $1 AND conversation_id = $2
+          ORDER BY root_message_id ASC
+          LIMIT $3
+          """,
+          [scope.group_id, scope.conversation_id, batch_size]
+        )
+      end
+
+    publish_staged_rows_in_tx!(scope, gen, rows)
+
+    next_cursor =
+      case List.last(rows) do
+        [last_root_id, _] -> last_root_id
+        nil -> cursor
+      end
+
+    {length(rows), next_cursor, length(rows) >= batch_size}
+  end
+
+  @doc """
+  Publishes a bounded set of specific `root_ids` (`<= batch_size`) from
+  `salix_conversation_thread_backfill` into `salix_conversation_threads` tagged
+  with `"_gen" => gen`. Used to keep already-published roots fresh when new
+  messages arrive during `"publish"` or `"cleanup"` without resetting cursors.
+  """
+  def publish_staged_roots_in_tx!(_scope, _gen, []), do: :ok
+
+  def publish_staged_roots_in_tx!(scope, gen, root_ids) when is_integer(gen) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        SELECT root_message_id, summary
+        FROM salix_conversation_thread_backfill
+        WHERE group_id = $1 AND conversation_id = $2
+          AND root_message_id = ANY($3::text[])
+        """,
+        [scope.group_id, scope.conversation_id, root_ids]
+      )
+
+    publish_staged_rows_in_tx!(scope, gen, rows)
+    :ok
+  end
+
+  defp publish_staged_rows_in_tx!(_scope, _gen, []), do: :ok
+
+  defp publish_staged_rows_in_tx!(scope, gen, rows) do
+    {to_upsert, to_delete} =
+      Enum.reduce(rows, {[], []}, fn [root_id, s], {ups, dels} ->
+        if (s["reply_count"] || 0) > 0 do
+          pqs =
+            (s["pending_question_state"] || empty_pending_question_state())
+            |> Map.put("_gen", gen)
+
+          entry = %{
+            root_message_id: root_id,
+            root_seq: s["root_seq"],
+            root_actor_type: s["root_actor_type"],
+            root_platform_source: s["root_platform_source"],
+            root_preview: s["root_preview"],
+            root_created_at: parse_staged_datetime(s["root_created_at"]),
+            reply_count: s["reply_count"],
+            last_reply_seq: s["last_reply_seq"],
+            last_reply_message_id: s["last_reply_message_id"],
+            last_reply_at: parse_staged_datetime(s["last_reply_at"]),
+            last_reply_preview: s["last_reply_preview"],
+            last_reply_actor_type: s["last_reply_actor_type"],
+            last_reply_platform_source: s["last_reply_platform_source"],
+            participants: s["participants"] || [],
+            has_pending_card: pending_card_open?(pqs),
+            latest_task_conversation_id: s["latest_task_conversation_id"],
+            pending_question_state: pqs
+          }
+
+          {[entry | ups], dels}
+        else
+          {ups, [root_id | dels]}
+        end
+      end)
+
+    if to_upsert != [] do
+      upsert_rebuilt_summaries_batch!(scope, Enum.reverse(to_upsert))
+    end
+
+    if to_delete != [] do
+      Repo.query!(
+        """
+        DELETE FROM salix_conversation_threads
+        WHERE group_id = $1 AND conversation_id = $2
+          AND root_message_id = ANY($3::text[])
+        """,
+        [scope.group_id, scope.conversation_id, to_delete]
+      )
+    end
+  end
+
+  @doc """
+  Scans at most `batch_size` rows in `salix_conversation_threads` in PK order
+  (`root_message_id > cursor`), deleting any rows whose `pending_question_state`
+  does not carry the current backfill generation `gen`. Zero filtered-out rows.
+  Returns `{scanned_count, deleted_count, last_root_id}`.
+  """
+  def cleanup_stale_threads_page_in_tx!(scope, gen, cursor, batch_size)
+      when is_integer(gen) and is_integer(batch_size) and batch_size >= 1 do
+    %{rows: rows} =
+      if is_binary(cursor) and cursor != "" do
+        Repo.query!(
+          """
+          SELECT root_message_id,
+                 (pending_question_state IS NULL
+                  OR COALESCE((pending_question_state->>'_gen')::bigint, 0) <> $3) AS is_stale
+          FROM salix_conversation_threads
+          WHERE group_id = $1 AND conversation_id = $2
+            AND root_message_id > $4
+          ORDER BY root_message_id ASC
+          LIMIT $5
+          """,
+          [scope.group_id, scope.conversation_id, gen, cursor, batch_size]
+        )
+      else
+        Repo.query!(
+          """
+          SELECT root_message_id,
+                 (pending_question_state IS NULL
+                  OR COALESCE((pending_question_state->>'_gen')::bigint, 0) <> $3) AS is_stale
+          FROM salix_conversation_threads
+          WHERE group_id = $1 AND conversation_id = $2
+          ORDER BY root_message_id ASC
+          LIMIT $4
+          """,
+          [scope.group_id, scope.conversation_id, gen, batch_size]
+        )
+      end
+
+    stale_ids =
+      for [root_id, true] <- rows, do: root_id
+
+    if stale_ids != [] do
+      Repo.query!(
+        """
+        DELETE FROM salix_conversation_threads
+        WHERE group_id = $1 AND conversation_id = $2
+          AND root_message_id = ANY($3::text[])
+        """,
+        [scope.group_id, scope.conversation_id, stale_ids]
+      )
+    end
+
+    last_root_id =
+      case List.last(rows) do
+        [rid, _] -> rid
+        nil -> cursor
+      end
+
+    {length(rows), length(stale_ids), last_root_id}
+  end
+
+  @doc """
+  Deletes at most `batch_size` staging rows from `salix_conversation_thread_backfill`
+  for a conversation that has already reached `question_state_complete?` (no
+  conversation write lock required).
+  """
+  def prune_completed_staging_for_scope(scope, batch_size \\ @default_backfill_batch)
+      when is_integer(batch_size) and batch_size >= 1 do
+    case query(
+           """
+           DELETE FROM salix_conversation_thread_backfill
+           WHERE ctid IN (
+             SELECT b.ctid
+             FROM salix_conversation_thread_backfill b
+             JOIN salix_conversations c USING (group_id, conversation_id)
+             WHERE b.group_id = $1 AND b.conversation_id = $2
+               AND c.threads_indexed
+               AND c.question_state_indexed_seq >= c.message_tail_seq
+             LIMIT $3
+           )
+           """,
+           [scope.group_id, scope.conversation_id, batch_size]
+         ) do
+      {:ok, %{num_rows: deleted}} -> {:ok, deleted}
+      {:error, _} -> {:error, :unavailable}
+    end
+  end
+
+  @doc """
+  Scans one bounded PK keyset page (at most `batch_size` rows) of
+  `salix_conversation_thread_backfill` with zero filter-discarded rows, then
+  deletes only the rows on that page whose conversation has already reached
+  `question_state_complete?`.
+  """
+  def prune_completed_staging_page(after_key \\ nil, batch_size \\ @default_backfill_batch)
+      when is_integer(batch_size) and batch_size >= 1 do
+    page_result =
+      case after_key do
+        {g, c, r} when is_binary(g) and is_binary(c) and is_binary(r) ->
+          query(
+            """
+            SELECT group_id, conversation_id, root_message_id
+            FROM salix_conversation_thread_backfill
+            WHERE (group_id, conversation_id, root_message_id) > ($1, $2, $3)
+            ORDER BY group_id ASC, conversation_id ASC, root_message_id ASC
+            LIMIT $4
+            """,
+            [g, c, r, batch_size]
+          )
+
+        _ ->
+          query(
+            """
+            SELECT group_id, conversation_id, root_message_id
+            FROM salix_conversation_thread_backfill
+            ORDER BY group_id ASC, conversation_id ASC, root_message_id ASC
+            LIMIT $1
+            """,
+            [batch_size]
+          )
+      end
+
+    case page_result do
+      {:ok, %{rows: []}} ->
+        {:ok, %{scanned: 0, pruned: 0, next_after_key: nil}}
+
+      {:ok, %{rows: rows}} ->
+        scanned = length(rows)
+
+        next_after_key =
+          if scanned < batch_size do
+            nil
+          else
+            [lg, lc, lr] = List.last(rows)
+            {lg, lc, lr}
+          end
+
+        {gs, cs, rs} =
+          Enum.reduce(rows, {[], [], []}, fn [g, c, r], {ga, ca, ra} ->
+            {[g | ga], [c | ca], [r | ra]}
+          end)
+
+        case query(
+               """
+               DELETE FROM salix_conversation_thread_backfill b
+               USING unnest($1::text[], $2::text[], $3::text[]) AS u(group_id, conversation_id, root_message_id)
+               JOIN salix_conversations c
+                 ON c.group_id = u.group_id AND c.conversation_id = u.conversation_id
+               WHERE b.group_id = u.group_id
+                 AND b.conversation_id = u.conversation_id
+                 AND b.root_message_id = u.root_message_id
+                 AND c.threads_indexed
+                 AND c.question_state_indexed_seq >= c.message_tail_seq
+               """,
+               [Enum.reverse(gs), Enum.reverse(cs), Enum.reverse(rs)]
+             ) do
+          {:ok, %{num_rows: deleted}} ->
+            {:ok, %{scanned: scanned, pruned: deleted, next_after_key: next_after_key}}
+
+          {:error, _} ->
+            {:error, :unavailable}
+        end
+
+      {:error, _} ->
+        {:error, :unavailable}
+    end
+  end
+
+  @doc """
+  Deletes at most `batch_size` staging rows from `salix_conversation_thread_backfill`.
+  """
+  def prune_question_state_staging_batch_in_tx!(scope, batch_size)
+      when is_integer(batch_size) and batch_size >= 1 do
+    %{num_rows: deleted} =
+      Repo.query!(
+        """
+        DELETE FROM salix_conversation_thread_backfill
+        WHERE ctid IN (
+          SELECT ctid
+          FROM salix_conversation_thread_backfill
+          WHERE group_id = $1 AND conversation_id = $2
+          LIMIT $3
+        )
+        """,
+        [scope.group_id, scope.conversation_id, batch_size]
+      )
+
+    deleted
+  end
+
+  defp upsert_rebuilt_summaries_batch!(_scope, []), do: :ok
+
+  defp upsert_rebuilt_summaries_batch!(scope, summaries) do
+    Repo.query!(
+      """
+      INSERT INTO salix_conversation_threads
+        (group_id, conversation_id, root_message_id, root_seq, root_actor_type,
+         root_platform_source, root_preview, root_created_at, reply_count,
+         last_reply_seq, last_reply_message_id, last_reply_at, last_reply_preview,
+         last_reply_actor_type, last_reply_platform_source, participants, has_pending_card,
+         latest_task_conversation_id, pending_question_state)
+      SELECT $1, $2, u.root_message_id, u.root_seq, u.root_actor_type,
+             u.root_platform_source, u.root_preview, u.root_created_at, u.reply_count,
+             u.last_reply_seq, u.last_reply_message_id, u.last_reply_at, u.last_reply_preview,
+             u.last_reply_actor_type, u.last_reply_platform_source, u.participants::jsonb,
+             u.has_pending_card, u.latest_task_conversation_id, u.pending_question_state::jsonb
+      FROM unnest(
+        $3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::timestamptz[],
+        $9::integer[], $10::bigint[], $11::text[], $12::timestamptz[], $13::text[],
+        $14::text[], $15::text[], $16::text[], $17::boolean[], $18::text[], $19::text[]
+      ) AS u(
+        root_message_id, root_seq, root_actor_type, root_platform_source, root_preview,
+        root_created_at, reply_count, last_reply_seq, last_reply_message_id, last_reply_at,
+        last_reply_preview, last_reply_actor_type, last_reply_platform_source,
+        participants, has_pending_card, latest_task_conversation_id, pending_question_state
+      )
+      ON CONFLICT (group_id, conversation_id, root_message_id) DO UPDATE
+      SET root_seq = EXCLUDED.root_seq,
+          root_actor_type = EXCLUDED.root_actor_type,
+          root_platform_source = EXCLUDED.root_platform_source,
+          root_preview = EXCLUDED.root_preview,
+          root_created_at = EXCLUDED.root_created_at,
+          reply_count = EXCLUDED.reply_count,
+          last_reply_seq = EXCLUDED.last_reply_seq,
+          last_reply_message_id = EXCLUDED.last_reply_message_id,
+          last_reply_at = EXCLUDED.last_reply_at,
+          last_reply_preview = EXCLUDED.last_reply_preview,
+          last_reply_actor_type = EXCLUDED.last_reply_actor_type,
+          last_reply_platform_source = EXCLUDED.last_reply_platform_source,
+          participants = EXCLUDED.participants,
+          has_pending_card = EXCLUDED.has_pending_card,
+          latest_task_conversation_id = EXCLUDED.latest_task_conversation_id,
+          pending_question_state = EXCLUDED.pending_question_state
+      """,
+      [
+        scope.group_id,
+        scope.conversation_id,
+        Enum.map(summaries, & &1.root_message_id),
+        Enum.map(summaries, & &1.root_seq),
+        Enum.map(summaries, & &1.root_actor_type),
+        Enum.map(summaries, & &1.root_platform_source),
+        Enum.map(summaries, & &1.root_preview),
+        Enum.map(summaries, & &1.root_created_at),
+        Enum.map(summaries, & &1.reply_count),
+        Enum.map(summaries, & &1.last_reply_seq),
+        Enum.map(summaries, & &1.last_reply_message_id),
+        Enum.map(summaries, & &1.last_reply_at),
+        Enum.map(summaries, & &1.last_reply_preview),
+        Enum.map(summaries, & &1.last_reply_actor_type),
+        Enum.map(summaries, & &1.last_reply_platform_source),
+        Enum.map(summaries, &Jason.encode!(&1.participants)),
+        Enum.map(summaries, & &1.has_pending_card),
+        Enum.map(summaries, & &1.latest_task_conversation_id),
+        Enum.map(summaries, &Jason.encode!(&1.pending_question_state))
+      ]
+    )
+
+    :ok
+  end
+
+  defp init_backfill_entry(root_id, raw_root, first_reply_norm) do
+    root_norm = if is_map(raw_root), do: normalize_for_projection(raw_root), else: nil
+
+    visible_root =
+      if root_norm && visible_normalized_message?(root_norm), do: root_norm, else: nil
+
+    root_independent_q? =
+      is_map(visible_root) and agent_question?(visible_root) and
+        match?(
+          %{"independent" => true},
+          ConversationQuestion.question_block(visible_root["content"])
+        )
+
+    initial_pqs =
+      if root_norm do
+        advance_pending_question_state(empty_pending_question_state(), root_norm, root_norm)
+      else
+        empty_pending_question_state()
+      end
+
+    root_dt =
+      if visible_root,
+        do: message_datetime(visible_root),
+        else: message_datetime(first_reply_norm)
+
+    root_participant = if visible_root, do: extract_participant(visible_root), else: nil
+
+    %{
+      "root_message_id" => root_id,
+      "root_seq" => (root_norm && root_norm["seq"]) || first_reply_norm["seq"],
+      "root_actor_type" =>
+        if(visible_root,
+          do: normalize_actor_type(visible_root) || "unknown",
+          else: "unknown"
+        ),
+      "root_platform_source" =>
+        if(visible_root, do: extract_platform_source(visible_root), else: nil),
+      "root_preview" => if(visible_root, do: extract_preview(visible_root), else: nil),
+      "root_created_at" => DateTime.to_iso8601(root_dt),
+      "root_independent_question" => root_independent_q?,
+      "reply_count" => 0,
+      "last_reply_seq" => nil,
+      "last_reply_message_id" => nil,
+      "last_reply_at" => nil,
+      "last_reply_preview" => nil,
+      "last_reply_actor_type" => nil,
+      "last_reply_platform_source" => nil,
+      "participants" => if(root_participant, do: [root_participant], else: []),
+      "latest_task_conversation_id" =>
+        if(visible_root, do: extract_latest_task_id(visible_root), else: nil),
+      "pending_question_state" => initial_pqs
+    }
+  end
+
+  defp fold_reply_into_backfill_entry(entry, reply_norm) do
+    root_id = entry["root_message_id"]
+
+    root_hint =
+      if entry["root_independent_question"] == true do
+        %{"message_id" => root_id, "content" => [%{"type" => "question", "independent" => true}]}
+      else
+        nil
+      end
+
+    next_pqs =
+      advance_pending_question_state(
+        entry["pending_question_state"] || empty_pending_question_state(),
+        reply_norm,
+        root_hint
+      )
+
+    if visible_normalized_message?(reply_norm, root_hint) do
+      reply_dt = message_datetime(reply_norm)
+
+      entry
+      |> Map.put("reply_count", (entry["reply_count"] || 0) + 1)
+      |> Map.put("last_reply_seq", reply_norm["seq"])
+      |> Map.put("last_reply_message_id", reply_norm["message_id"])
+      |> Map.put("last_reply_at", DateTime.to_iso8601(reply_dt))
+      |> Map.put("last_reply_preview", extract_preview(reply_norm))
+      |> Map.put("last_reply_actor_type", normalize_actor_type(reply_norm))
+      |> Map.put("last_reply_platform_source", extract_platform_source(reply_norm))
+      |> Map.put(
+        "participants",
+        merge_participants(entry["participants"] || [], extract_participant(reply_norm))
+      )
+      |> Map.put(
+        "latest_task_conversation_id",
+        extract_latest_task_id(reply_norm) || entry["latest_task_conversation_id"]
+      )
+      |> Map.put("pending_question_state", next_pqs)
+    else
+      Map.put(entry, "pending_question_state", next_pqs)
+    end
+  end
+
+  defp upsert_staged_backfill_batch!(_scope, staged) when map_size(staged) == 0, do: :ok
+
+  defp upsert_staged_backfill_batch!(scope, staged) do
+    {root_ids, summaries} =
+      Enum.unzip(staged)
+
+    Repo.query!(
+      """
+      INSERT INTO salix_conversation_thread_backfill
+        (group_id, conversation_id, root_message_id, summary)
+      SELECT $1, $2, t.root_message_id, t.summary
+      FROM unnest($3::text[], $4::jsonb[]) AS t(root_message_id, summary)
+      ON CONFLICT (group_id, conversation_id, root_message_id) DO UPDATE
+      SET summary = EXCLUDED.summary
+      """,
+      [scope.group_id, scope.conversation_id, root_ids, summaries]
+    )
+
+    :ok
+  end
+
+  defp parse_staged_datetime(iso) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, dt, _} -> dt
+      _ -> ~U[1970-01-01 00:00:00Z]
+    end
+  end
+
+  defp parse_staged_datetime(_), do: ~U[1970-01-01 00:00:00Z]
+
+  @doc """
+  Batch-upserts earliest `(target_message_id, decider_kind)` entries into
+  `salix_conversation_question_deciders` inside an active write transaction.
+  """
+  def upsert_question_deciders_batch!(_scope, []), do: :ok
+
+  def upsert_question_deciders_batch!(scope, deciders) when is_list(deciders) do
+    deduped =
+      deciders
+      |> Enum.reduce(%{}, fn {target_id, kind, _msg_id, seq} = entry, acc ->
+        key = {target_id, kind}
+
+        case Map.get(acc, key) do
+          nil -> Map.put(acc, key, entry)
+          {_t, _k, _m, prev_seq} when seq < prev_seq -> Map.put(acc, key, entry)
+          _ -> acc
+        end
+      end)
+      |> Map.values()
+
+    if deduped != [] do
+      target_ids = Enum.map(deduped, &elem(&1, 0))
+      kinds = Enum.map(deduped, &elem(&1, 1))
+      msg_ids = Enum.map(deduped, &elem(&1, 2))
+      seqs = Enum.map(deduped, &elem(&1, 3))
+
+      Repo.query!(
+        """
+        INSERT INTO salix_conversation_question_deciders
+          (group_id, conversation_id, target_message_id, decider_kind, decider_message_id, decider_seq)
+        SELECT $1, $2, t.target_message_id, t.decider_kind, t.decider_message_id, t.decider_seq
+        FROM unnest($3::text[], $4::text[], $5::text[], $6::bigint[])
+          AS t(target_message_id, decider_kind, decider_message_id, decider_seq)
+        ON CONFLICT (group_id, conversation_id, target_message_id, decider_kind) DO UPDATE
+        SET decider_message_id = EXCLUDED.decider_message_id,
+            decider_seq = EXCLUDED.decider_seq
+        WHERE EXCLUDED.decider_seq < salix_conversation_question_deciders.decider_seq
+        """,
+        [scope.group_id, scope.conversation_id, target_ids, kinds, msg_ids, seqs]
+      )
+    end
+
+    :ok
+  end
+
+  @doc """
   Idempotently rebuilds `salix_conversation_threads` rows for the given
   pre-hydrated thread groups inside an active `locked(scope)` write transaction.
 
@@ -517,74 +1249,86 @@ defmodule SalixIM.ConversationThreads do
   committed concurrently since pre-hydration so live replies are never lost.
   """
   def rebuild_thread_rows_in_tx!(scope, hydrated_threads) when is_map(hydrated_threads) do
-    Enum.each(hydrated_threads, fn {root_id, prehydrated_msgs} ->
-      max_seq =
-        prehydrated_msgs
-        |> Enum.map(&(&1["seq"] || 0))
-        |> Enum.max(fn -> 0 end)
+    all_deciders =
+      Enum.reduce(hydrated_threads, [], fn {root_id, prehydrated_msgs}, deciders_acc ->
+        max_seq =
+          prehydrated_msgs
+          |> Enum.map(&(&1["seq"] || 0))
+          |> Enum.max(fn -> 0 end)
 
-      newer_hot =
-        case Repo.query!(
-               """
-               SELECT payload
-               FROM salix_conversation_messages
-               WHERE group_id = $1 AND conversation_id = $2
-                 AND thread_root_message_id IS NOT NULL
-                 AND thread_root_message_id = $3
-                 AND seq > $4 AND payload IS NOT NULL AND NOT tombstone
-               ORDER BY seq ASC
-               """,
-               [scope.group_id, scope.conversation_id, root_id, max_seq]
-             ) do
-          %{rows: rows} ->
-            Enum.map(rows, fn [payload] -> :erlang.binary_to_term(payload, [:safe]) end)
+        newer_hot =
+          case Repo.query!(
+                 """
+                 SELECT payload
+                 FROM salix_conversation_messages
+                 WHERE group_id = $1 AND conversation_id = $2
+                   AND thread_root_message_id IS NOT NULL
+                   AND thread_root_message_id = $3
+                   AND seq > $4 AND payload IS NOT NULL AND NOT tombstone
+                 ORDER BY seq ASC
+                 """,
+                 [scope.group_id, scope.conversation_id, root_id, max_seq]
+               ) do
+            %{rows: rows} ->
+              Enum.map(rows, fn [payload] -> :erlang.binary_to_term(payload, [:safe]) end)
+          end
+
+        merged =
+          (prehydrated_msgs ++ newer_hot)
+          |> Enum.uniq_by(& &1["message_id"])
+          |> Enum.sort_by(& &1["seq"])
+
+        thread_deciders =
+          merged
+          |> Enum.map(&normalize_for_projection/1)
+          |> extract_question_deciders_batch()
+
+        case build_summary_from_messages(root_id, merged) do
+          nil ->
+            Repo.query!(
+              """
+              DELETE FROM salix_conversation_threads
+              WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+              """,
+              [scope.group_id, scope.conversation_id, root_id]
+            )
+
+          summary ->
+            upsert_rebuilt_summary!(scope, summary)
         end
 
-      merged =
-        (prehydrated_msgs ++ newer_hot)
-        |> Enum.uniq_by(& &1["message_id"])
-        |> Enum.sort_by(& &1["seq"])
+        thread_deciders ++ deciders_acc
+      end)
 
-      case build_summary_from_messages(root_id, merged) do
-        nil -> :ok
-        summary -> upsert_rebuilt_summary!(scope, summary)
-      end
-    end)
-
+    upsert_question_deciders_batch!(scope, all_deciders)
     :ok
   end
 
   @doc false
-  def load_hydrated_threads_outside_tx(_scope, [], _resolved), do: %{}
+  def load_hydrated_threads_outside_tx(_scope, [], _resolved), do: {:ok, %{}}
 
   def load_hydrated_threads_outside_tx(scope, affected_roots, resolved) do
     batch_by_root =
       resolved
       |> Enum.group_by(&elem(&1, 1), &elem(&1, 0))
 
-    Map.new(affected_roots, fn root_id ->
-      existing =
-        case ConversationPGStore.message_snapshots(
+    Enum.reduce_while(affected_roots, {:ok, %{}}, fn root_id, {:ok, acc} ->
+      with {:ok, snaps} <-
+             ConversationPGStore.message_snapshots(
                scope,
                "NOT m.tombstone AND (m.message_id = $3 OR m.thread_root_message_id = $3) ORDER BY m.seq ASC",
                [root_id]
-             ) do
-          {:ok, snaps} ->
-            case ConversationArchive.hydrate_many(snaps) do
-              {:ok, msgs} -> msgs
-              _ -> []
-            end
+             ),
+           {:ok, existing} <- ConversationArchive.hydrate_many(snaps) do
+        combined =
+          (existing ++ Map.get(batch_by_root, root_id, []))
+          |> Enum.uniq_by(& &1["message_id"])
+          |> Enum.sort_by(& &1["seq"])
 
-          _ ->
-            []
-        end
-
-      combined =
-        (existing ++ Map.get(batch_by_root, root_id, []))
-        |> Enum.uniq_by(& &1["message_id"])
-        |> Enum.sort_by(& &1["seq"])
-
-      {root_id, combined}
+        {:cont, {:ok, Map.put(acc, root_id, combined)}}
+      else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
     end)
   end
 
@@ -623,7 +1367,11 @@ defmodule SalixIM.ConversationThreads do
 
   def visible_thread_message?(_), do: false
 
-  defp visible_normalized_message?(message) when is_map(message) do
+  defp visible_normalized_message?(message, root \\ nil) when is_map(message) do
+    base_visible_normalized_message?(message) and not silent_question_answer?(message, root)
+  end
+
+  defp base_visible_normalized_message?(message) when is_map(message) do
     is_integer(message["seq"]) and message["seq"] > 0 and
       is_binary(message["message_id"]) and message["message_id"] != "" and
       message["visibility"] not in ["hidden", "private"] and
@@ -635,6 +1383,196 @@ defmodule SalixIM.ConversationThreads do
         visible_actor_or_event?(message)
       end
   end
+
+  defp silent_question_answer_for_projection?(message, root \\ nil) when is_map(message) do
+    base_visible_normalized_message?(message) and silent_question_answer?(message, root)
+  end
+
+  defp silent_question_answer?(%{"actor_type" => "user"} = message, root) do
+    content = message["content"]
+
+    case ConversationQuestion.answer_block(content) do
+      nil ->
+        false
+
+      answer ->
+        cond do
+          sf_card_sync_request?(message) ->
+            true
+
+          has_non_empty_list?(message["attachments"]) or has_non_empty_list?(message["refs"]) or
+              has_content_attachment?(content) ->
+            false
+
+          get_in(message, ["metadata", "silent_question_answer"]) == true ->
+            true
+
+          independent_question_target?(root, answer) ->
+            true
+
+          true ->
+            Enum.all?(content, fn
+              %{"type" => "question_answer"} ->
+                true
+
+              %{"type" => "text", "text" => text} when is_binary(text) ->
+                String.trim(text) == ""
+
+              %{"type" => "text"} ->
+                true
+
+              _ ->
+                false
+            end)
+        end
+    end
+  end
+
+  defp silent_question_answer?(_, _root), do: false
+
+  defp independent_question_target?(%{"message_id" => root_id} = root, %{
+         "question_message_id" => root_id
+       }) do
+    case ConversationQuestion.question_block(root["content"]) do
+      %{"independent" => true} -> true
+      _ -> false
+    end
+  end
+
+  defp independent_question_target?(_, _), do: false
+
+  defp extract_question_deciders_batch(normalized_msgs) when is_list(normalized_msgs) do
+    normalized_msgs
+    |> Enum.reduce(%{}, fn msg, acc ->
+      case extract_question_decider(msg) do
+        {target_id, kind, _msg_id, seq} = entry ->
+          key = {target_id, kind}
+
+          case Map.get(acc, key) do
+            nil -> Map.put(acc, key, entry)
+            {_t, _k, _m, prev_seq} when seq < prev_seq -> Map.put(acc, key, entry)
+            _ -> acc
+          end
+
+        nil ->
+          acc
+      end
+    end)
+    |> Map.values()
+  end
+
+  defp extract_question_decider(%{"actor_type" => "user"} = msg) do
+    if base_visible_normalized_message?(msg) and is_binary(msg["message_id"]) and
+         is_integer(msg["seq"]) do
+      case ConversationQuestion.answer_block(msg["content"]) do
+        %{"question_message_id" => qid} when is_binary(qid) and qid != "" ->
+          {qid, "explicit", msg["message_id"], msg["seq"]}
+
+        _ ->
+          reply_to = msg["reply_to_message_id"]
+
+          if is_binary(reply_to) and reply_to != "" do
+            {reply_to, "direct", msg["message_id"], msg["seq"]}
+          end
+      end
+    end
+  end
+
+  defp extract_question_decider(_msg), do: nil
+
+  defp record_question_decider!(scope, msg) do
+    case extract_question_decider(msg) do
+      {target_id, kind, msg_id, seq} ->
+        upsert_question_decider!(scope, target_id, kind, msg_id, seq)
+
+      nil ->
+        :ok
+    end
+
+    :ok
+  end
+
+  defp upsert_question_decider!(scope, target_id, kind, msg_id, seq) do
+    Repo.query!(
+      """
+      INSERT INTO salix_conversation_question_deciders
+        (group_id, conversation_id, target_message_id, decider_kind, decider_message_id, decider_seq)
+      VALUES ($1, $2, $3, $4, $5, $6)
+      ON CONFLICT (group_id, conversation_id, target_message_id, decider_kind) DO UPDATE
+      SET decider_message_id = EXCLUDED.decider_message_id,
+          decider_seq = EXCLUDED.decider_seq
+      WHERE EXCLUDED.decider_seq < salix_conversation_question_deciders.decider_seq
+      """,
+      [scope.group_id, scope.conversation_id, target_id, kind, msg_id, seq]
+    )
+  end
+
+  defp decider_kinds_for_target_in_tx(scope, target_id) do
+    %{rows: rows} =
+      Repo.query!(
+        """
+        SELECT decider_kind
+        FROM salix_conversation_question_deciders
+        WHERE group_id = $1 AND conversation_id = $2 AND target_message_id = $3
+        """,
+        [scope.group_id, scope.conversation_id, target_id]
+      )
+
+    MapSet.new(rows, fn [kind] -> kind end)
+  end
+
+  defp clear_existing_thread_pending_card!(scope, root_id, message)
+       when is_binary(root_id) and is_map(message) do
+    seq = message["seq"]
+
+    if is_integer(seq) do
+      case Repo.query!(
+             """
+             SELECT has_pending_card, last_reply_seq, pending_question_state
+             FROM salix_conversation_threads
+             WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+             FOR UPDATE
+             """,
+             [scope.group_id, scope.conversation_id, root_id]
+           ) do
+        %{rows: [[true, last_reply_seq, existing_pqs]]}
+        when last_reply_seq < seq and is_map(existing_pqs) ->
+          next_pqs = advance_pending_question_state(existing_pqs, message)
+          next_pending = pending_card_open?(next_pqs)
+
+          Repo.query!(
+            """
+            UPDATE salix_conversation_threads
+            SET has_pending_card = $4,
+                pending_question_state = $5::jsonb
+            WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
+              AND last_reply_seq < $6
+            """,
+            [scope.group_id, scope.conversation_id, root_id, next_pending, next_pqs, seq]
+          )
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
+  defp has_content_attachment?(content) when is_list(content) do
+    Enum.any?(content, fn
+      %{"type" => type} when type in ["text", "question_answer"] -> false
+      _ -> true
+    end)
+  end
+
+  defp sf_card_sync_request?(message) do
+    (is_binary(message["client_request_id"]) and
+       String.starts_with?(message["client_request_id"], "sf-card-sync:")) or
+      (is_binary(message["request_identity"]) and
+         String.starts_with?(message["request_identity"], "client_request:sf-card-sync:"))
+  end
+
+  defp has_non_empty_list?(value) when is_list(value), do: value != []
+  defp has_non_empty_list?(_), do: false
 
   defp visible_actor_or_event?(%{"actor_type" => actor_type})
        when actor_type in ["user", "agent", "provider_user"],
@@ -664,16 +1602,29 @@ defmodule SalixIM.ConversationThreads do
 
     case Repo.query!(
            """
-           SELECT participants, has_pending_card
+           SELECT participants, has_pending_card, pending_question_state
            FROM salix_conversation_threads
            WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
            FOR UPDATE
            """,
            [scope.group_id, scope.conversation_id, root_id]
          ) do
-      %{rows: [[existing_participants, existing_pending]]} ->
+      %{rows: [[existing_participants, existing_pending, existing_pqs]]} ->
         merged_participants = merge_participants(existing_participants, reply_participant)
-        next_pending = pending_card_state(existing_pending, message)
+
+        {next_pending, next_pqs} =
+          cond do
+            is_map(existing_pqs) ->
+              pqs = advance_pending_question_state(existing_pqs, message)
+              {pending_card_open?(pqs), pqs}
+
+            existing_pending != true ->
+              pqs = advance_pending_question_state(empty_pending_question_state(), message)
+              {pending_card_open?(pqs), pqs}
+
+            true ->
+              {true, nil}
+          end
 
         Repo.query!(
           """
@@ -691,7 +1642,8 @@ defmodule SalixIM.ConversationThreads do
                 WHEN $12::text IS NOT NULL AND ($4 >= last_reply_seq OR latest_task_conversation_id IS NULL)
                   THEN $12
                 ELSE latest_task_conversation_id
-              END
+              END,
+              pending_question_state = $13::jsonb
           WHERE group_id = $1 AND conversation_id = $2 AND root_message_id = $3
           """,
           [
@@ -706,7 +1658,8 @@ defmodule SalixIM.ConversationThreads do
             reply_platform,
             merged_participants,
             next_pending,
-            reply_task_id
+            reply_task_id,
+            next_pqs
           ]
         )
 
@@ -777,9 +1730,26 @@ defmodule SalixIM.ConversationThreads do
       |> Enum.reject(&is_nil/1)
       |> merge_participants(reply_participant)
 
-    initial_pending =
-      if(visible_root, do: pending_card_state(false, visible_root), else: false)
-      |> pending_card_state(reply)
+    initial_pqs =
+      if visible_root do
+        root_state =
+          if agent_question?(visible_root) do
+            decider_kinds = decider_kinds_for_target_in_tx(scope, root_id)
+            seed_root_question_state(visible_root, decider_kinds)
+          else
+            advance_pending_question_state(
+              empty_pending_question_state(),
+              visible_root,
+              visible_root
+            )
+          end
+
+        advance_pending_question_state(root_state, reply, visible_root)
+      else
+        advance_pending_question_state(empty_pending_question_state(), reply)
+      end
+
+    initial_pending = pending_card_open?(initial_pqs)
 
     initial_task_id =
       reply_task_id || if(visible_root, do: extract_latest_task_id(visible_root), else: nil)
@@ -791,8 +1761,8 @@ defmodule SalixIM.ConversationThreads do
          root_platform_source, root_preview, root_created_at, reply_count,
          last_reply_seq, last_reply_message_id, last_reply_at, last_reply_preview,
          last_reply_actor_type, last_reply_platform_source, participants, has_pending_card,
-         latest_task_conversation_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17)
+         latest_task_conversation_id, pending_question_state)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10, $11, $12, $13, $14, $15::jsonb, $16, $17, $18::jsonb)
       ON CONFLICT (group_id, conversation_id, root_message_id) DO UPDATE
       SET reply_count = salix_conversation_threads.reply_count + 1,
           last_reply_seq = GREATEST(salix_conversation_threads.last_reply_seq, EXCLUDED.last_reply_seq),
@@ -809,7 +1779,8 @@ defmodule SalixIM.ConversationThreads do
                    OR salix_conversation_threads.latest_task_conversation_id IS NULL)
               THEN EXCLUDED.latest_task_conversation_id
             ELSE salix_conversation_threads.latest_task_conversation_id
-          END
+          END,
+          pending_question_state = EXCLUDED.pending_question_state
       """,
       [
         scope.group_id,
@@ -828,7 +1799,8 @@ defmodule SalixIM.ConversationThreads do
         reply_platform,
         participants,
         initial_pending,
-        initial_task_id
+        initial_task_id,
+        initial_pqs
       ]
     )
   end
@@ -914,12 +1886,14 @@ defmodule SalixIM.ConversationThreads do
   end
 
   defp build_summary_from_messages(root_id, messages) do
-    visible =
+    normalized =
       messages
       |> Enum.map(&normalize_for_projection/1)
-      |> Enum.filter(&visible_normalized_message?/1)
       |> Enum.sort_by(& &1["seq"])
 
+    raw_root = Enum.find(normalized, &(&1["message_id"] == root_id))
+
+    visible = Enum.filter(normalized, &visible_normalized_message?(&1, raw_root))
     root = Enum.find(visible, &(&1["message_id"] == root_id))
     replies = Enum.reject(visible, &(&1["message_id"] == root_id))
 
@@ -932,8 +1906,14 @@ defmodule SalixIM.ConversationThreads do
         visible
         |> Enum.reduce([], fn msg, acc -> merge_participants(acc, extract_participant(msg)) end)
 
-      has_pending_card =
-        Enum.reduce(visible, false, fn msg, acc -> pending_card_state(acc, msg) end)
+      pending_question_state =
+        Enum.reduce(
+          normalized,
+          empty_pending_question_state(),
+          &advance_pending_question_state(&2, &1, raw_root)
+        )
+
+      has_pending_card = pending_card_open?(pending_question_state)
 
       latest_task_conversation_id =
         Enum.reduce(visible, nil, fn msg, acc -> extract_latest_task_id(msg) || acc end)
@@ -955,7 +1935,8 @@ defmodule SalixIM.ConversationThreads do
         last_reply_platform_source: extract_platform_source(last_reply),
         participants: participants,
         has_pending_card: has_pending_card,
-        latest_task_conversation_id: latest_task_conversation_id
+        latest_task_conversation_id: latest_task_conversation_id,
+        pending_question_state: pending_question_state
       }
     end
   end
@@ -968,8 +1949,8 @@ defmodule SalixIM.ConversationThreads do
          root_platform_source, root_preview, root_created_at, reply_count,
          last_reply_seq, last_reply_message_id, last_reply_at, last_reply_preview,
          last_reply_actor_type, last_reply_platform_source, participants, has_pending_card,
-         latest_task_conversation_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18)
+         latest_task_conversation_id, pending_question_state)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18, $19::jsonb)
       ON CONFLICT (group_id, conversation_id, root_message_id) DO UPDATE
       SET root_seq = EXCLUDED.root_seq,
           root_actor_type = EXCLUDED.root_actor_type,
@@ -985,7 +1966,8 @@ defmodule SalixIM.ConversationThreads do
           last_reply_platform_source = EXCLUDED.last_reply_platform_source,
           participants = EXCLUDED.participants,
           has_pending_card = EXCLUDED.has_pending_card,
-          latest_task_conversation_id = EXCLUDED.latest_task_conversation_id
+          latest_task_conversation_id = EXCLUDED.latest_task_conversation_id,
+          pending_question_state = EXCLUDED.pending_question_state
       """,
       [
         scope.group_id,
@@ -1005,7 +1987,8 @@ defmodule SalixIM.ConversationThreads do
         s.last_reply_platform_source,
         s.participants,
         s.has_pending_card,
-        s.latest_task_conversation_id
+        s.latest_task_conversation_id,
+        s.pending_question_state
       ]
     )
   end
@@ -1263,17 +2246,182 @@ defmodule SalixIM.ConversationThreads do
 
   defp participant_key(_), do: nil
 
-  # Matches client `questionStates.ts`: a `question` block opens a pending card;
-  # a `question_answer` block or a subsequent visible user message clears it.
-  defp pending_card_state(current, message) do
-    blocks = if is_list(message["content"]), do: message["content"], else: []
+  # Exact finite-state machine for thread `has_pending_card`, isomorphic 1:1
+  # to Core `questionStates.ts:inTranscript` without any `root_id` special case.
+  defp empty_pending_question_state do
+    %{
+      "open_independent" => [],
+      "open_regular" => nil,
+      "regular_claimable" => false,
+      "saw_regular_question" => false,
+      "saw_non_station_agent" => false,
+      "claimed_prefix" => false
+    }
+  end
+
+  defp pending_card_open?(%{
+         "open_regular" => open_regular,
+         "open_independent" => open_indep
+       }) do
+    (is_binary(open_regular) and open_regular != "") or
+      (is_list(open_indep) and open_indep != [])
+  end
+
+  defp pending_card_open?(_), do: false
+
+  defp advance_pending_question_state(state, msg, raw_root \\ nil) do
+    if not base_visible_normalized_message?(msg) do
+      state
+    else
+      visible? = visible_normalized_message?(msg, raw_root)
+
+      a_block =
+        if msg["actor_type"] == "user",
+          do: ConversationQuestion.answer_block(msg["content"]),
+          else: nil
+
+      q_block =
+        if visible? and msg["actor_type"] == "agent",
+          do: ConversationQuestion.question_block(msg["content"]),
+          else: nil
+
+      cond do
+        is_map(q_block) and is_binary(msg["message_id"]) ->
+          qid = msg["message_id"]
+
+          if q_block["independent"] == true do
+            indep = state["open_independent"] || []
+            next_indep = if qid in indep, do: indep, else: indep ++ [qid]
+            Map.put(state, "open_independent", next_indep)
+          else
+            state
+            |> Map.put("open_regular", qid)
+            |> Map.put("regular_claimable", true)
+            |> Map.put("saw_regular_question", true)
+          end
+
+        match?(%{"question_message_id" => qid} when is_binary(qid), a_block) ->
+          qid = a_block["question_message_id"]
+          next_indep = List.delete(state["open_independent"] || [], qid)
+          state = Map.put(state, "open_independent", next_indep)
+
+          if state["open_regular"] == qid do
+            state
+            |> Map.put("open_regular", nil)
+            |> Map.put("regular_claimable", false)
+          else
+            state
+          end
+
+        visible? and normalize_actor_type(msg) == "user" ->
+          reply_to = msg["reply_to_message_id"]
+
+          if is_binary(reply_to) and reply_to != "" do
+            if state["open_regular"] == reply_to do
+              state
+              |> Map.put("open_regular", nil)
+              |> Map.put("regular_claimable", false)
+            else
+              state
+            end
+          else
+            state =
+              if state["regular_claimable"] == true do
+                state
+                |> Map.put("open_regular", nil)
+                |> Map.put("regular_claimable", false)
+              else
+                state
+              end
+
+            if state["saw_regular_question"] != true and state["saw_non_station_agent"] != true do
+              Map.put(state, "claimed_prefix", true)
+            else
+              state
+            end
+          end
+
+        visible? and normalize_actor_type(msg) == "agent" and not background_station_message?(msg) ->
+          state
+          |> Map.put("regular_claimable", false)
+          |> Map.put("saw_non_station_agent", true)
+
+        true ->
+          state
+      end
+    end
+  end
+
+  defp seed_root_question_state(root_norm, decider_kinds) do
+    q_block = ConversationQuestion.question_block(root_norm["content"])
+    root_id = root_norm["message_id"]
+    base = empty_pending_question_state()
+
+    if q_block["independent"] == true do
+      if MapSet.member?(decider_kinds, "explicit") do
+        base
+      else
+        Map.put(base, "open_independent", [root_id])
+      end
+    else
+      if MapSet.member?(decider_kinds, "explicit") or MapSet.member?(decider_kinds, "direct") do
+        Map.put(base, "saw_regular_question", true)
+      else
+        base
+        |> Map.put("open_regular", root_id)
+        |> Map.put("regular_claimable", true)
+        |> Map.put("saw_regular_question", true)
+      end
+    end
+  end
+
+  defp merge_cold_root_into_pending_state(existing_pqs, root_norm, decider_kinds)
+       when is_map(existing_pqs) do
+    q_block =
+      if agent_question?(root_norm),
+        do: ConversationQuestion.question_block(root_norm["content"]),
+        else: nil
+
+    root_id = root_norm["message_id"]
 
     cond do
-      Enum.any?(blocks, &(is_map(&1) and &1["type"] == "question")) -> true
-      Enum.any?(blocks, &(is_map(&1) and &1["type"] == "question_answer")) -> false
-      normalize_actor_type(message) == "user" -> false
-      true -> current == true
+      not is_map(q_block) or not is_binary(root_id) ->
+        existing_pqs
+
+      q_block["independent"] == true ->
+        if MapSet.member?(decider_kinds, "explicit") do
+          existing_pqs
+        else
+          indep = existing_pqs["open_independent"] || []
+          next_indep = if root_id in indep, do: indep, else: [root_id | indep]
+          Map.put(existing_pqs, "open_independent", next_indep)
+        end
+
+      true ->
+        if not MapSet.member?(decider_kinds, "explicit") and
+             not MapSet.member?(decider_kinds, "direct") and
+             existing_pqs["saw_regular_question"] != true and
+             existing_pqs["claimed_prefix"] != true do
+          existing_pqs
+          |> Map.put("open_regular", root_id)
+          |> Map.put("regular_claimable", existing_pqs["saw_non_station_agent"] != true)
+          |> Map.put("saw_regular_question", true)
+        else
+          existing_pqs
+        end
     end
+  end
+
+  defp agent_question?(%{"actor_type" => "agent"} = message),
+    do: ConversationQuestion.question_block(message["content"]) != nil
+
+  defp agent_question?(_), do: false
+
+  defp background_station_message?(message) do
+    (is_binary(message["client_request_id"]) and
+       String.starts_with?(message["client_request_id"], "station-task:")) or
+      (is_binary(message["request_identity"]) and
+         String.starts_with?(message["request_identity"], "client_request:station-task:"))
   end
 
   defp message_datetime(message) do
@@ -1306,7 +2454,7 @@ defmodule SalixIM.ConversationThreads do
           case Repo.transaction(fn ->
                  case Repo.query!(
                         """
-                        SELECT participants
+                        SELECT participants, has_pending_card, pending_question_state
                         FROM salix_conversation_threads
                         WHERE group_id = $1 AND conversation_id = $2
                           AND root_message_id = $3 AND root_actor_type IS NULL
@@ -1314,9 +2462,28 @@ defmodule SalixIM.ConversationThreads do
                         """,
                         [scope.group_id, scope.conversation_id, root_id]
                       ) do
-                   %{rows: [[existing_participants]]} ->
+                   %{rows: [[existing_participants, existing_pending, existing_pqs]]} ->
                      merged_participants =
                        merge_root_participant(existing_participants, root_participant)
+
+                     {next_pending, next_pqs} =
+                       if is_map(existing_pqs) do
+                         decider_kinds =
+                           if agent_question?(root_norm),
+                             do: decider_kinds_for_target_in_tx(scope, root_id),
+                             else: MapSet.new()
+
+                         pqs =
+                           merge_cold_root_into_pending_state(
+                             existing_pqs,
+                             root_norm,
+                             decider_kinds
+                           )
+
+                         {pending_card_open?(pqs), pqs}
+                       else
+                         {existing_pending == true, existing_pqs}
+                       end
 
                      Repo.query!(
                        """
@@ -1325,7 +2492,9 @@ defmodule SalixIM.ConversationThreads do
                            root_platform_source = $5,
                            root_preview = $6,
                            root_created_at = $7,
-                           participants = $8::jsonb
+                           participants = $8::jsonb,
+                           has_pending_card = $9,
+                           pending_question_state = $10::jsonb
                        WHERE group_id = $1 AND conversation_id = $2
                          AND root_message_id = $3 AND root_actor_type IS NULL
                        """,
@@ -1337,7 +2506,9 @@ defmodule SalixIM.ConversationThreads do
                          root_platform,
                          root_preview,
                          root_created_at,
-                         merged_participants
+                         merged_participants,
+                         next_pending,
+                         next_pqs
                        ]
                      )
 

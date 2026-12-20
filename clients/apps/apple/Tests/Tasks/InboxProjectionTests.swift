@@ -196,8 +196,9 @@ final class InboxProjectionTests: XCTestCase {
         model.filter.statuses = [.needsReview, .done]
         XCTAssertEqual(model.appliedCount, 1)
 
+        // Unread only has its own button, so the filter's count leaves it out.
         model.unreadOnly = true
-        XCTAssertEqual(model.appliedCount, 2)
+        XCTAssertEqual(model.appliedCount, 1)
 
         model.clearFilters()
         XCTAssertEqual(model.filter, TaskListFilter())

@@ -46,6 +46,7 @@ struct TaskRowLabel<Details: View>: View {
                 // is not known yet.
                 TaskStatusIcon(bucket: task.listBucket, size: glyphSize, spins: !task.isArchived && !task.status.isEmpty)
                     .padding(.top, glyphInset)
+                    .inboxColumn(.lead)
             }
             titleAndDetails {
                 Text(task.title).font(.body)
@@ -62,6 +63,7 @@ struct TaskRowLabel<Details: View>: View {
                     .fixedSize()
                 }
             }
+            .inboxColumn(.text)
         }
         .padding(10)
         .frame(minHeight: 44)

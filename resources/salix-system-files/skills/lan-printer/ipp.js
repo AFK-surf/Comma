@@ -14,7 +14,16 @@ if (typeof host !== "string" || !host) fail("bad_args", "host is required");
 
 var OPS = { print: 0x0002, validate: 0x0004, job: 0x0009, status: 0x000b };
 if (!OPS[action]) fail("bad_args", "action must be status, print, validate or job");
-var port = args.port || 631, path = args.path || "/ipp/print";
+var portCheck = function (port) {
+  if (port === undefined) return undefined;
+  if (typeof port !== "number" && typeof port !== "string") fail("bad_args", "port must be an integer from 1 to 65535");
+  var text = String(port).trim();
+  if (!/^[0-9]+$/.test(text)) fail("bad_args", "port must be an integer from 1 to 65535");
+  var n = Number(text);
+  if (n < 1 || n > 65535) fail("bad_args", "port must be an integer from 1 to 65535");
+  return n;
+};
+var port = portCheck(args.port) || 631, path = args.path || "/ipp/print";
 
 // ── IPP encoding ──
 var out = [];

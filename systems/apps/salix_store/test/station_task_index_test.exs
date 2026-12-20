@@ -208,7 +208,7 @@ defmodule SalixStore.StationTaskIndexTest do
             group_id: @group,
             task: "EMBER/#{n}",
             title: "t",
-            status: "done",
+            status: "in_progress",
             created_at: 0,
             last_activity_at: 0,
             rev: n,
@@ -231,6 +231,280 @@ defmodule SalixStore.StationTaskIndexTest do
     # An update of a held Task still applies.
     assert {:ok, _} =
              apply_page(page("e1", [row("EMBER/1", since + 1)], since: since))
+  end
+
+  test "evicts oldest archived, then cancelled, then done rows when a page exceeds the cap" do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    max = StationTaskIndex.max_rows()
+
+    1..max
+    |> Enum.chunk_every(2_000)
+    |> Enum.each(fn chunk ->
+      Repo.insert_all(
+        Row,
+        for n <- chunk do
+          {status, active_at} =
+            case n do
+              1 -> {"done", 1}
+              2 -> {"cancelled", 10}
+              3 -> {"archived", 50}
+              _ -> {"in_progress", 100 + n}
+            end
+
+          %{
+            station_id: id(1),
+            thread: "EMBER/#{n}",
+            tenant_id: @tenant,
+            group_id: @group,
+            task: "EMBER/#{n}",
+            title: "t",
+            status: status,
+            created_at: 0,
+            last_activity_at: active_at,
+            rev: n,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+      )
+    end)
+
+    Repo.update_all(from(s in Stations.Station, where: s.id == ^id(1)),
+      set: [index_epoch: "e1", index_through: max]
+    )
+
+    # Strict status order: archived (even newer than cancelled/done) is evicted first.
+    assert {:ok, %{"epoch" => "e1", "through" => through_1}} =
+             apply_page(page("e1", [row("EMBER/new1", max + 1)], since: max))
+
+    assert through_1 == max + 1
+    assert Repo.aggregate(from(r in Row, where: r.station_id == ^id(1)), :count) == max
+    refute Repo.get_by(Row, station_id: id(1), thread: "EMBER/3")
+    assert Repo.get_by(Row, station_id: id(1), thread: "EMBER/2")
+    assert Repo.get_by(Row, station_id: id(1), thread: "EMBER/1")
+    assert Repo.get_by(Row, station_id: id(1), thread: "EMBER/new1")
+
+    # Next, cancelled is evicted while done remains.
+    assert {:ok, %{"epoch" => "e1", "through" => through_2}} =
+             apply_page(page("e1", [row("EMBER/new2", max + 2)], since: through_1))
+
+    assert through_2 == max + 2
+    assert Repo.aggregate(from(r in Row, where: r.station_id == ^id(1)), :count) == max
+    refute Repo.get_by(Row, station_id: id(1), thread: "EMBER/2")
+    assert Repo.get_by(Row, station_id: id(1), thread: "EMBER/1")
+    assert Repo.get_by(Row, station_id: id(1), thread: "EMBER/new2")
+
+    # Once archived and cancelled are exhausted, evict oldest done row instead of deadlocking.
+    assert {:ok, %{"epoch" => "e1", "through" => through_3}} =
+             apply_page(page("e1", [row("EMBER/new3", max + 3)], since: through_2))
+
+    assert through_3 == max + 3
+    assert Repo.aggregate(from(r in Row, where: r.station_id == ^id(1)), :count) == max
+    refute Repo.get_by(Row, station_id: id(1), thread: "EMBER/1")
+    assert Repo.get_by(Row, station_id: id(1), thread: "EMBER/new3")
+
+    # With only non-terminal rows left, exceeding the cap still rolls back with :too_many_tasks.
+    assert {:error, :too_many_tasks} =
+             apply_page(page("e1", [row("EMBER/new4", max + 4)], since: through_3))
+
+    # A previously evicted thread re-inserts cleanly at a newer revision once room exists.
+    assert {:ok, %{"epoch" => "e1", "through" => through_4}} =
+             apply_page(
+               page(
+                 "e1",
+                 [
+                   %{"thread" => "EMBER/new3", "rev" => max + 4, "removed" => true},
+                   row("EMBER/3", max + 5, %{"status" => "in_progress"})
+                 ],
+                 since: through_3
+               )
+             )
+
+    assert through_4 == max + 5
+    assert %{status: "in_progress"} = Repo.get_by(Row, station_id: id(1), thread: "EMBER/3")
+    refute Repo.get_by(Row, station_id: id(1), thread: "EMBER/new3")
+  end
+
+  test "a still.fail station uses max_stillfail_rows and evicts oldest archived rows past the cap" do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    max_single = StationTaskIndex.max_rows()
+    max_sf = StationTaskIndex.max_stillfail_rows()
+    assert max_sf == 50_000
+
+    {:ok, sf} = SalixStore.StillfailStations.ensure(@tenant, @group, "dev_sf_cap")
+    on_exit(fn -> SalixStore.StillfailStations.remove("dev_sf_cap") end)
+
+    1..(max_single + 1)
+    |> Enum.chunk_every(5_000)
+    |> Enum.each(fn chunk ->
+      Repo.insert_all(
+        Row,
+        for n <- chunk do
+          %{
+            station_id: sf.id,
+            thread: "SF/#{n}",
+            tenant_id: @tenant,
+            group_id: @group,
+            device_id: "dev_sf_cap",
+            task: "SF/#{n}",
+            title: "t",
+            status: "in_progress",
+            created_at: 0,
+            last_activity_at: 1_000 + n,
+            rev: n,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+      )
+    end)
+
+    Repo.update_all(
+      from(s in SalixStore.StillfailStations.Station, where: s.id == ^sf.id),
+      set: [index_epoch: "sf1", index_through: max_single + 1]
+    )
+
+    sf_now = Repo.get!(SalixStore.StillfailStations.Station, sf.id)
+
+    assert {:ok, %{"epoch" => "sf1", "through" => through_1}} =
+             StationTaskIndex.apply_page(
+               sf_now,
+               "dev_sf_cap",
+               page("sf1", [row("SF/over_single", max_single + 2)], since: max_single + 1)
+             )
+
+    assert through_1 == max_single + 2
+
+    (max_single + 3)..max_sf
+    |> Enum.chunk_every(5_000)
+    |> Enum.each(fn chunk ->
+      Repo.insert_all(
+        Row,
+        for n <- chunk do
+          %{
+            station_id: sf.id,
+            thread: "SF/#{n}",
+            tenant_id: @tenant,
+            group_id: @group,
+            device_id: "dev_sf_cap",
+            task: "SF/#{n}",
+            title: "t",
+            status: "in_progress",
+            created_at: 0,
+            last_activity_at: 1_000 + n,
+            rev: n,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+      )
+    end)
+
+    # Mark two rows as archived; SF/1 is older and must be evicted first.
+    Repo.update_all(
+      from(r in Row, where: r.station_id == ^sf.id and r.thread in ["SF/1", "SF/2"]),
+      set: [status: "archived", last_activity_at: 1]
+    )
+
+    Repo.update_all(
+      from(r in Row, where: r.station_id == ^sf.id and r.thread == "SF/2"),
+      set: [last_activity_at: 2]
+    )
+
+    Repo.update_all(
+      from(s in SalixStore.StillfailStations.Station, where: s.id == ^sf.id),
+      set: [index_through: max_sf]
+    )
+
+    sf_full = Repo.get!(SalixStore.StillfailStations.Station, sf.id)
+
+    assert {:ok, %{"epoch" => "sf1", "through" => through_2}} =
+             StationTaskIndex.apply_page(
+               sf_full,
+               "dev_sf_cap",
+               page("sf1", [row("SF/over_cap", max_sf + 1)], since: max_sf)
+             )
+
+    assert through_2 == max_sf + 1
+    assert Repo.aggregate(from(r in Row, where: r.station_id == ^sf.id), :count) == max_sf
+    refute Repo.get_by(Row, station_id: sf.id, thread: "SF/1")
+    assert Repo.get_by(Row, station_id: sf.id, thread: "SF/2")
+    assert Repo.get_by(Row, station_id: sf.id, thread: "SF/over_cap")
+  end
+
+  test "apply_device_page eviction stays scoped to the page's group_id" do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    max = StationTaskIndex.max_rows()
+    station_id = "desktop-shared-cap"
+
+    1..max
+    |> Enum.chunk_every(2_000)
+    |> Enum.each(fn chunk ->
+      Repo.insert_all(
+        Row,
+        for n <- chunk do
+          {group_id, status} =
+            if n == 1 do
+              {@other_group, "archived"}
+            else
+              {@group, "in_progress"}
+            end
+
+          %{
+            station_id: station_id,
+            thread: "DEV/#{n}",
+            tenant_id: @tenant,
+            group_id: group_id,
+            device_id: "dev_shared",
+            task: "DEV/#{n}",
+            title: "t",
+            status: status,
+            created_at: 0,
+            last_activity_at: n,
+            rev: n,
+            inserted_at: now,
+            updated_at: now
+          }
+        end
+      )
+    end)
+
+    scope = %{
+      station_id: station_id,
+      tenant_id: @tenant,
+      group_id: @group,
+      device_id: "dev_shared"
+    }
+
+    cursor = %{"epoch" => "d1", "through" => max}
+
+    # Must not evict @other_group's archived row to make room for @group.
+    assert {:error, :too_many_tasks} =
+             StationTaskIndex.apply_device_page(
+               scope,
+               cursor,
+               page("d1", [row("DEV/new1", max + 1)], since: max)
+             )
+
+    assert Repo.get_by(Row, station_id: station_id, thread: "DEV/1")
+
+    # Once @group itself has an archived row, that row is evicted and @other_group stays untouched.
+    Repo.update_all(
+      from(r in Row, where: r.station_id == ^station_id and r.thread == "DEV/2"),
+      set: [status: "archived"]
+    )
+
+    assert {:ok, %{"epoch" => "d1", "through" => through}} =
+             StationTaskIndex.apply_device_page(
+               scope,
+               cursor,
+               page("d1", [row("DEV/new1", max + 1)], since: max)
+             )
+
+    assert through == max + 1
+    assert Repo.get_by(Row, station_id: station_id, thread: "DEV/1")
+    refute Repo.get_by(Row, station_id: station_id, thread: "DEV/2")
+    assert Repo.get_by(Row, station_id: station_id, thread: "DEV/new1")
   end
 
   test "a Group lists its stations' Tasks, the latest activity first" do

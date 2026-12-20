@@ -1,0 +1,379 @@
+// The Inbox's Router threads (bc46b027b2 inbox/threads/InboxSectionTabs.tsx, InboxThreads.tsx, InboxView.tsx,
+// InboxRoute.tsx, inbox/InboxGroup.tsx, ui inbox-item/InboxItem.tsx, styles/router-threads.css): with Router threads
+// on, the rail's second header row (`.comma-inbox-section-bar`): All, Tasks and Threads as pills on the left (a pill
+// not chosen carries a dot while its list holds something unread the chosen one does not show), Unread only and the
+// section's filter as quiet icon buttons on the right; a thread's row (its latest reply, or what waits for the reader,
+// over the thread its first words name, the time beside them; its menu: read or unread, mute, Open in Home); the
+// thread open beside the list (Home's thread pane, with Open in Home among its header's actions); and a Task's row
+// where someone spoke in a Task together (who, over what they said, in the Task).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Where a notification came from as the Inbox names it (InboxAvatars.tsx `inboxOriginLabel`): iMessage and WeCom by
+/// name, else the Task origin's (`taskOriginLabel`), Comma where none.
+pub fn inbox_origin_label(origin : String) -> String {
+  let key = comma_ui::inbox_origin(origin)
+  if key == "imessage" {
+    msg("task_panel_origin_imessage")
+  } else if key == "wecom" {
+    msg("task_panel_origin_wecom")
+  } else {
+    origin_words(if key == "" { "comma" } else { key })
+  }
+}
+
+///|
+/// The rail's quiet icon button (`.comma-inbox-icon-button`: `size-[28px] rounded-full text-secondary`, its glyph 16;
+/// under the pointer or open `bg-secondary-hover text-primary`; while the control is on, Unread only or a filter set,
+/// `bg-tertiary text-primary`). The node.
+pub fn inbox_quiet_button(parent : view::View, icon : String, label : () -> String, press : () -> Unit, on~ : () -> Bool = fn() { false }, open~ : () -> Bool = fn() { false }) -> view::View {
+  plain_button(parent, label, press, fn(b : view::View) {
+    let _ = b
+    .width(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    let hand = comma_ui::hand(b)
+    let lit = fn() { if open() { 1.0 } else { hand.lit_share() } }
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+      let c = comma_ui::colors()
+      if on() { c.bg_tertiary } else { comma_ui::alpha(c.bg_secondary_hover, lit()) }
+    })
+    let _ = comma_ui::icon_node(b, ic(icon), comma_ui::tw(4.0), fn() {
+      let c = comma_ui::colors()
+      if on() { c.text_primary } else { comma_ui::mix(c.text_primary, lit(), c.text_secondary) }
+    })
+  })
+}
+
+// (whether a Task-side row of the Inbox is unread: an unread Task listed, or a request or invitation still waiting for
+// an answer, the Tasks tab's dot: `unreadItems.length > 0 || pendingRequests`)
+fn inbox_tasks_unread(m : comma_app_state::AppModel) -> Bool {
+  let unread = m.inbox_unread.get()
+  for t in m.inbox_shown() {
+    if unread.contains(t.id) {
+      return true
+    }
+  }
+  for t in inbox_filtered_non_task_items(m) {
+    match comma_app_state::inbox_request_of(t.id) {
+      Some((false, _)) => return true
+      _ => ()
+    }
+    if comma_app_state::inbox_collab_of(t.id) is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+// (one pill: `.comma-inbox-section-tab`, `h-[28px] px-[11px] gap-sm rounded-full border border-primary text-sm
+// font-medium text-secondary`; under the pointer `bg-secondary-hover text-primary`; chosen, its border clear on
+// `bg-tertiary text-primary`; its dot `.comma-inbox-section-tab-dot`, `size-[6px] rounded-full bg-brand-solid`)
+fn inbox_section_tab(parent : view::View, m : comma_app_state::AppModel, s : comma_app_state::InboxSection, key : String) -> Unit {
+  let selected = fn() { m.rt_section() == s }
+  let dot = fn() {
+    let now = m.rt_section()
+    match s {
+      comma_app_state::InboxSection::InboxTasks => now == comma_app_state::InboxSection::InboxThreads && inbox_tasks_unread(m)
+      comma_app_state::InboxSection::InboxThreads => now == comma_app_state::InboxSection::InboxTasks && m.rt_inbox_unread()
+      _ => false
+    }
+  }
+  let label = fn() { if dot() { msg(key) + ", " + msg("router_thread_unread") } else { msg(key) } }
+  let _ = plain_button(parent, label, fn() {
+    m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(s)))
+  }, fn(b : view::View) {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+    .shrink(view::Live::Is(0.0))
+    // (`padding-inline: 11px`, inside its 1px border)
+    .padding(view::Live::Is((11.0, 0.0, 11.0, 0.0)))
+    let hand = comma_ui::hand(b)
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+      let c = comma_ui::colors()
+      if selected() { c.bg_tertiary } else { comma_ui::alpha(c.bg_secondary_hover, hand.lit_share()) }
+    }, edge=fn() { (comma_tokens::border_width_default, if selected() { 0L } else { comma_ui::colors().border_primary }) })
+    let _ = words_node(b, fn() { msg(key) }, comma_ui::with_line(comma_tokens::type_small, comma_ui::tw(5.0)), fn() {
+      let c = comma_ui::colors()
+      if selected() { c.text_primary } else { comma_ui::mix(c.text_primary, hand.lit_share(), c.text_secondary) }
+    }, weight=comma_tokens::weight_medium, max_lines=1)
+    b.show(dot, fn(d : view::View) -> Unit {
+      let _ = d.width(view::Live::Is(Some(6.0))).height(view::Live::Is(Some(6.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+    })
+  })
+}
+
+///|
+/// The Threads list's filter (`InboxThreadsFilterMenu`): the platform its threads came from (All platforms, or one),
+/// a quiet icon button filled while one is chosen; its menu (`w-52`, rows `h-8`) at its end.
+pub fn inbox_threads_filter_menu(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let open : signals::Signal[Bool] = signals::signal(false)
+  let btn = inbox_quiet_button(parent, "Filter2Icon", fn() { msg("inbox_threads_filters") }, fn() {
+    comma_ui::cause(fn() { open.set(!open.untracked()) })
+  }, on=fn() { m.rt.inbox_platform.get() != "" }, open=fn() { open.get() })
+  comma_ui::menu_node(f.layer, btn, open, fn() {
+    let now = m.rt.inbox_platform.get()
+    let pick = fn(p : String) { fn() { m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxPlatform(p))) } }
+    let rows = [comma_ui::menu_item(msg("inbox_threads_platform_all"), pick(""), icon=ic("SquareGridCircleIcon"), checked=now == "", key="platform:all")]
+    for k in comma_app_state::inbox_thread_platforms() {
+      // (`icon={<span className="size-4" />}`: the names in a line with All's)
+      rows.push(comma_ui::menu_item(origin_words(k), pick(k), leading=fn(v : view::View) {
+        let _ = v.box(fn(e : view::View) -> Unit {
+          let _ = e.width(view::Live::Is(Some(comma_ui::tw(4.0)))).height(view::Live::Is(Some(comma_ui::tw(4.0))))
+        })
+      }, checked=now == k, key="platform:" + k))
+    }
+    rows
+  }, label=msg("inbox_threads_filters"), width=comma_ui::tw(52.0), along=view::Along::End, live=true)
+}
+
+///|
+/// The rail's second header row in `rail` (`.comma-inbox-section-bar`: `flex items-center justify-between gap-md`,
+/// `padding: 0 xl 10px`): the section's pills (`gap-sm`), and the list's controls (`gap-xxs`): Unread only, then the
+/// section's filter (the Threads platform under Threads, else the Inbox's), as `filter` makes it.
+pub fn inbox_section_bar(rail : view::View, f : Frame, filter : (view::View) -> Unit) -> Unit {
+  let m = f.model
+  let _ = rail.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Between))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 10.0)))
+    let _ = bar.box(fn(tabs : view::View) -> Unit {
+      let _ = tabs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("inbox_tabs")))))
+      inbox_section_tab(tabs, m, comma_app_state::InboxSection::InboxAll, "inbox_tab_all")
+      inbox_section_tab(tabs, m, comma_app_state::InboxSection::InboxTasks, "inbox_tab_tasks")
+      inbox_section_tab(tabs, m, comma_app_state::InboxSection::InboxThreads, "inbox_tab_threads")
+    })
+    let _ = bar.box(fn(ctl : view::View) -> Unit {
+      let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+      // (Unread only: one toggle for every section)
+      let unread = inbox_quiet_button(ctl, "InboxMarkUnreadIcon", fn() { msg("inbox_threads_unread_only") }, fn() {
+        m.act(comma_app_state::AppAction::SetInboxUnreadOnly(!signals::untracked(fn() { m.inbox_unread_only.get() })))
+      }, on=fn() { m.inbox_unread_only.get() })
+      comma_ui::tooltip_node(f.layer, unread, fn() { msg("inbox_threads_unread_only") }, side=view::Side::Bottom)
+      ctl.switch_by(fn() { m.rt_section() == comma_app_state::InboxSection::InboxThreads }, fn(slot : view::View, threads : Bool) -> Unit {
+        if threads { inbox_threads_filter_menu(slot, f) } else { filter(slot) }
+      })
+    })
+  })
+}
+
+///|
+/// The id of a thread's row among the Inbox's rows, its time when its latest reply came: what the rail sorts and keys
+/// it by beside the Tasks (`inboxThreadEntry`).
+pub fn inbox_thread_item(t : comma_app_state::InboxThread) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{
+    id: comma_app_state::inbox_thread_id(t.bar.root),
+    title: "",
+    state: comma_app_state::TaskState::Done,
+    assignee: "",
+    priority: 0,
+    updated_ms: t.bar.last_reply_at_ms,
+    report: "",
+  }
+}
+
+///|
+/// One thread in the Inbox's rail (`InboxThreadRow`): where it started (its root's app, Comma's mark where none), its
+/// latest reply (`text-warning-primary` "Waiting for you" while a card waits) over "in" the thread its first words name
+/// (or where it came from), its bubble glyph before them and the time beside (a muted thread's bell before the time,
+/// its message quieter), the unread dot while a reply is unread and it is not muted. Its menu (from its "···", a right
+/// press, the ContextMenu key): Mark as read or unread, Mute or Unmute, Open in Home. `live`: the thread as it is now.
+pub fn inbox_thread_row(
+  parent : view::View,
+  f : Frame,
+  first : comma_app_state::InboxThread,
+  live : () -> comma_app_state::InboxThread,
+  selected : () -> Bool,
+  on_open~ : () -> Unit = fn() { () },
+  on_menu_open? : (Bool) -> Unit,
+  register_menu? : (() -> Bool, () -> Unit) -> () -> Unit,
+) -> Unit {
+  let m = f.model
+  let root = first.bar.root
+  let layout = fn() { comma_app_state::thread_row_layout(live()) }
+  let message = fn() {
+    let l = layout()
+    if l.pending { msg("router_thread_pending_card") } else if l.message != "" { l.message } else { msg("router_thread_title") }
+  }
+  let origin = if first.platform == "" { "comma" } else { first.platform }
+  let where_ = fn() { let l = layout(); if l.thread != "" { l.thread } else { inbox_origin_label(origin) } }
+  let unread = fn() { let b = live().bar; b.unread && !b.muted }
+  let muted = fn() { live().bar.muted }
+  let label = fn() {
+    let parts = [message(), msg("inbox_row_thread_in") + " " + where_()]
+    if unread() {
+      parts.push(msg("router_thread_unread"))
+    }
+    parts.join(", ")
+  }
+  let when = fn() { relative_words(live().bar.last_reply_at_ms, m.clock.get()) }
+  let _ = inbox_row(parent, inbox_thread_item(first), selected, unread, when, fn() {
+    m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen(root)))
+    on_open()
+  }, avatar=fn(slot : view::View) { let _ = comma_ui::inbox_origin_avatar(slot, origin) }, subtitle=fn() { "" }, title_by=message, label_by=label, layer=f.layer, actions=fn() {
+    let t = signals::untracked(live)
+    let b = t.bar
+    let rt = fn(a : comma_app_state::RtAct) { m.act(comma_app_state::AppAction::RouterThreads(a)) }
+    let rows = [
+      if b.unread && !b.muted {
+        comma_ui::menu_item(msg("inbox_mark_as_read"), fn() { rt(comma_app_state::RtAct::RowRead(root, b.last_reply_seq)) }, icon=ic("InboxMarkUnreadIcon"))
+      } else {
+        comma_ui::menu_item(msg("inbox_mark_as_unread"), fn() { rt(comma_app_state::RtAct::RowUnread(root, b.last_reply_seq)) }, icon=ic("InboxMarkUnreadIcon"))
+      },
+      comma_ui::menu_item(msg(if b.muted { "router_thread_unmute" } else { "router_thread_mute" }), fn() { rt(comma_app_state::RtAct::RowMuted(root, !b.muted)) }, icon=ic("BellIcon")),
+    ]
+    if signals::untracked(fn() { m.rt.target.get() }) != "" {
+      rows.push(comma_ui::menu_item(msg("router_thread_open_in_home"), fn() { inbox_thread_to_home(m, root) }, icon=ic("HomeIcon")))
+    }
+    rows
+  }, on_menu_open?=on_menu_open, register_menu?=register_menu, footer=(ic("ChatBubbleIcon"), fn() { msg("inbox_row_thread_in") + " " + where_() }), subtitle_shown=false, quiet=muted, title_ink=fn() {
+    let c = comma_ui::colors()
+    if layout().pending { c.text_warning_primary } else if unread() { c.text_primary } else { c.text_secondary }
+  }, time_lead=fn(w : view::View) {
+    w.show(muted, fn(bell : view::View) -> Unit {
+      let _ = bell.says(view::Live::Is(Some(view::said(view::Role::Text, label=msg("router_thread_muted")))))
+      let _ = comma_ui::icon_node(bell, ic("BellIcon"), comma_ui::tw(3.0), fn() { comma_ui::colors().text_quaternary })
+    })
+  }, more_label="router_thread_more")
+}
+
+// (the thread opened in Home, in its workspace's Router chat: `routerThreadHomeSearch`)
+fn inbox_thread_to_home(m : comma_app_state::AppModel, root : String) -> Unit {
+  let ws = signals::untracked(fn() { m.rt.workspace.get() })
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Link(comma_app_state::ThreadLink::{ root, workspace: ws, message: "", reply: false })))
+}
+
+///|
+/// The Inbox's Threads detail (`InboxThreadRoute`): the thread open beside the list, as Home's pane shows it (M and K
+/// through the threads the list shows, R its composer, Escape out of the composer and then back to the list alone),
+/// with Open in Home first among its header's actions (`.comma-router-thread-home-button`: `h-6 gap-xs pl-sm pr-md
+/// rounded-full border-[0.5px] border-primary bg-fg-button shadow-xs text-xs font-medium text-secondary`, its Home
+/// glyph 14; under the pointer `bg-tertiary`). No Router chat yet: "No thread selected".
+pub fn inbox_thread_detail(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let _ = parent.box(fn(d : view::View) -> Unit {
+    let _ = d.fill()
+    d.switch_by(fn() { if m.rt.target.get() == "" { None } else { m.rt_inbox_shown() } }, fn(slot : view::View, shown : Option[comma_app_state::ThreadOpen]) -> Unit {
+      let on = shown != None
+      let _ = slot.fill()
+      if !on {
+        let _ = inbox_no_selection(slot, words="inbox_thread_no_selection")
+        return
+      }
+      // (one pane for each thread opened: made again as another opens, so what it shows is said once)
+      let open = signals::untracked(fn() { m.rt_inbox_shown() })
+      router_thread_pane(slot, f, fn() { true }, shown=fn() { open }, opened=fn() { open }, head=fn(acts : view::View) {
+        let home = plain_button(acts, fn() { msg("router_thread_open_in_home") }, fn() {
+          inbox_thread_to_home(m, signals::untracked(fn() { m.rt_inbox_root() }))
+        }, fn(b : view::View) {
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_xs))
+          .height(view::Live::Is(Some(comma_ui::tw(6.0))))
+          .shrink(view::Live::Is(0.0))
+          .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_md, 0.0)))
+          let hand = comma_ui::hand(b)
+          comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_tertiary, hand.lit_share(), c.fg_button) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+          let _ = comma_ui::icon_node(b, ic("HomeIcon"), 14.0, fn() { comma_ui::colors().text_secondary })
+          let _ = words_node(b, fn() { msg("router_thread_open_in_home") }, comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_ui::tw(4.0)), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+        })
+        comma_ui::tooltip_node(f.layer, home, fn() { msg("router_thread_open_in_home") }, side=view::Side::Bottom)
+      })
+    })
+  })
+}
+
+///|
+/// Who spoke in a Task together as its row names them (InboxGroup.tsx `speakerName`): "You" for the reader, else the
+/// name the list gave, the person's name People knows, or "Someone".
+pub fn inbox_speaker_name(m : comma_app_state::AppModel, id : String, name : String) -> String {
+  if id != "" && id == m.user_id() {
+    return msg("inbox_speaker_you")
+  }
+  if name != "" {
+    return name
+  }
+  let known = inbox_person_name(m, id)
+  if known != "" { known } else { msg("inbox_speaker_someone") }
+}
+
+///|
+/// The speaker's own name for their face (`speakerFaceName`): the reader's for them, else the list's or People's.
+pub fn inbox_speaker_face_name(m : comma_app_state::AppModel, id : String, name : String) -> String {
+  if id != "" && id == m.user_id() {
+    return comma_app_state::squish(m.account.get().name)
+  }
+  if name != "" { name } else { inbox_person_name(m, id) }
+}
+
+// (`usePersonName`: People's name for a User id, "" unknown)
+fn inbox_person_name(m : comma_app_state::AppModel, id : String) -> String {
+  if id == "" {
+    return ""
+  }
+  for p in m.settings_feed.get().people.unwrap_or([]) {
+    if p.id == id {
+      return comma_app_state::squish(p.name)
+    }
+  }
+  ""
+}
+
+///|
+/// A Task's row where someone spoke in it, a Task together (InboxGroup.tsx InboxRow, `taskRowLayout` "collab"): their
+/// face (People's avatar, their name's initials) with the together badge (`PeopleGroupFilledIcon`, brand), who
+/// (`text-secondary`) over what they said, the time at the eyebrow's end, and "in" the Task's title in the footer with
+/// its people glyph. Its menu and opening are a Task row's. `live`: the Task as it is now.
+pub fn inbox_said_row(
+  parent : view::View,
+  f : Frame,
+  t : comma_app_state::TaskItem,
+  selected : () -> Bool,
+  unread : () -> Bool,
+  when : () -> String,
+  live : () -> comma_app_state::TaskItem,
+  on_row_open~ : (Bool) -> Unit,
+  on_menu_open~ : (Bool) -> Unit,
+  register_menu~ : (() -> Bool, () -> Unit) -> () -> Unit,
+) -> Unit {
+  let m = f.model
+  let id = t.id
+  let said = fn() {
+    match comma_app_state::task_row_layout(m.inbox_said(id)) {
+      comma_app_state::TaskRowLayout::TaskRowCollab(words, who, name) => (words, who, name)
+      _ => ("", "", "")
+    }
+  }
+  let speaker = fn() { let (_, who, name) = said(); inbox_speaker_name(m, who, name) }
+  let task_title = fn() { let x = comma_app_state::squish(live().title); if x == "" { msg("inbox_task_untitled") } else { x } }
+  let where_ = fn() { msg("inbox_row_collab_in") + " " + task_title() }
+  let _ = inbox_row(parent, t, selected, unread, when, fn() {
+    open_row(m, id)
+    on_row_open(true)
+  }, avatar=fn(slot : view::View) {
+    // (their face follows who last spoke: their name's initials, their picture)
+    slot.switch_by(fn() { let (_, who, name) = said(); inbox_speaker_face_name(m, who, name) }, fn(s : view::View, face_name : String) -> Unit {
+      inbox_person_face(s, m, face_name, fn() { people_avatar_of(m, said().1) })
+    })
+  }, badge=comma_ui::InboxBadge::{ icon: ic("PeopleGroupFilledIcon"), tone: comma_ui::InboxBadgeTone::InboxBrand, spins: false }, subtitle=fn() { "" }, title_by=fn() { said().0 }, label_by=fn() { [speaker(), said().0, where_()].join(", ") }, layer=f.layer, actions=fn() { inbox_item_actions(m, id, signals::untracked(fn() { m.inbox_unread.get().contains(id) })) }, on_menu_open~, register_menu~, eyebrow=speaker, footer=(ic("PeopleGroupIcon"), where_), subtitle_shown=false)
+}

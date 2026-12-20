@@ -16,7 +16,7 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
 
   alias BridgeForTeams.{Agents, Memberships, Observability, Projects, Repo}
   alias BridgeForTeams.Salix.Reconciler
-  alias BridgeForTeams.Schema.{Agent, ReconcileOutbox}
+  alias BridgeForTeams.Schema.{Agent, Project, ReconcileOutbox}
 
   setup %{conn: conn} do
     SalixStore.S3.Fake.reset()
@@ -132,6 +132,131 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
                  |> get(agents_path(org, project, "/#{agent_id}"))
                  |> json_response(404)
       end
+    end
+  end
+
+  describe "CMFT model" do
+    test "a bound Monoid workspace shows the runtime and model the swarm names", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      put_platform_router!(org.salix_tenant_id, "gpt-6.1-sol")
+      {:ok, router} = Agents.current_router(project)
+
+      assert %{"model" => "GPT-6.1 Sol", "model_platform_provided" => true} =
+               agent_detail(conn, org, project, router)
+
+      for {config, shown} <- [
+            {%{}, "Workspace or station default"},
+            {%{"runtime" => "codex"}, "codex (workspace or station default)"},
+            {%{"model" => "gpt-6.2-sol"}, "gpt-6.2-sol"},
+            {%{"runtime" => "codex", "model" => "gpt-6.2-sol"}, "codex / gpt-6.2-sol"}
+          ] do
+        cmft!(project, config, "full")
+
+        assert %{"model" => ^shown, "model_platform_provided" => false} =
+                 agent_detail(conn, org, project, router)
+      end
+    end
+
+    test "a workspace that runs Workers only keeps the Router in the cloud, not its Workers", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      put_platform_router!(org.salix_tenant_id, "gpt-6.1-sol")
+      {:ok, router} = Agents.current_router(project)
+      {:ok, worker} = create_agent(project, %{"name" => "free", "role" => "worker"})
+      cmft!(project, %{}, "workers_only")
+
+      assert %{"model" => "GPT-6.1 Sol", "model_platform_provided" => true} =
+               agent_detail(conn, org, project, router)
+
+      assert %{"model" => "Workspace or station default", "model_platform_provided" => false} =
+               agent_detail(conn, org, project, worker)
+    end
+
+    test "a managed station runs claude unless the swarm names a model", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      {:ok, router} = Agents.current_router(project)
+      project = cmft!(project, %{})
+
+      assert %{"model" => "claude (station default)", "model_platform_provided" => false} =
+               agent_detail(conn, org, project, router)
+
+      cmft!(project, %{"model" => "claude-opus-5-5"})
+
+      assert %{"model" => "claude / claude-opus-5-5", "model_platform_provided" => false} =
+               agent_detail(conn, org, project, router)
+    end
+
+    test "only the swarm's canonical Router runs on CMFT", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      put_platform_router!(org.salix_tenant_id, "gpt-6.1-sol")
+      {:ok, router} = Agents.current_router(project)
+      {:ok, second} = create_agent(project, %{"name" => "router-2", "role" => "router"})
+      project = cmft!(project, %{})
+
+      assert %{"model" => "claude (station default)"} = agent_detail(conn, org, project, router)
+
+      assert %{"model" => "GPT-6.1 Sol", "model_platform_provided" => true} =
+               agent_detail(conn, org, project, second)
+    end
+
+    test "a project that is not active keeps the cloud model", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      put_platform_router!(org.salix_tenant_id, "gpt-6.1-sol")
+      {:ok, router} = Agents.current_router(project)
+      project |> cmft!(%{}) |> Ecto.Changeset.change(status: "paused") |> Repo.update!()
+
+      assert %{"model" => "GPT-6.1 Sol", "model_platform_provided" => true} =
+               agent_detail(conn, org, project, router)
+    end
+
+    test "a Worker made before runs on CMFT unless archived or bound to its own station", %{
+      conn: conn,
+      org: org,
+      project: project
+    } do
+      model = %{"kind" => "catalog", "model" => "gpt-5.6-sol", "allow_paid" => false}
+
+      {:ok, free} =
+        create_agent(project, %{"name" => "free", "role" => "worker", "model" => model})
+
+      {:ok, archived} =
+        create_agent(project, %{"name" => "archived", "role" => "worker", "model" => model})
+
+      {:ok, bound} =
+        create_agent(project, %{
+          "name" => "bound",
+          "role" => "worker",
+          "model" => model,
+          "station_binding" => %{
+            "runs_on" => %{"kind" => "station", "device_id" => "dev-own"},
+            "model" => %{"kind" => "runtime", "provider" => "codex"}
+          }
+        })
+
+      _ = SalixAgent.AgentControl.archive_any(archived.salix_agent_id, org.salix_tenant_id)
+      assert %{"lifecycle" => "archived"} = agent_detail(conn, org, project, archived)
+      cloud = %{"model" => "GPT-5.6 Sol", "model_platform_provided" => false}
+      assert cloud == Map.take(agent_detail(conn, org, project, bound), Map.keys(cloud))
+      project = cmft!(project, %{})
+
+      assert %{"model" => "claude (station default)"} = agent_detail(conn, org, project, free)
+
+      for agent <- [archived, bound],
+          do: assert(cloud == Map.take(agent_detail(conn, org, project, agent), Map.keys(cloud)))
     end
   end
 
@@ -704,6 +829,37 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmAgentsTest do
 
     {:ok, _count} = SalixAgent.PlatformRouter.apply(tenant)
     :ok
+  end
+
+  defp agent_detail(conn, org, project, agent),
+    do:
+      conn
+      |> get(agent_path(org, project, agent))
+      |> json_response(200)
+      |> data()
+      |> Map.fetch!("agent")
+
+  # The swarm runs on CMFT: on a bound Monoid workspace in `workspace_mode`,
+  # or on a managed station without one.
+  defp cmft!(project, config, workspace_mode \\ nil) do
+    {:ok, project} =
+      project
+      |> Project.cmft_changeset(%{"execution_mode" => "cmft", "cmft_config" => config})
+      |> Repo.update()
+
+    if workspace_mode do
+      {:ok, project} =
+        project
+        |> Project.cmft_workspace_changeset(%{
+          "cmft_workspace_device_id" => "dev-workspace",
+          "cmft_workspace_mode" => workspace_mode
+        })
+        |> Repo.update()
+
+      project
+    else
+      project
+    end
   end
 
   defp agents_path(org, project, rest \\ ""),

@@ -66,6 +66,7 @@ export type SurfaceProjectionState = {
 /** The host hooks every retained conversation channel is built with. */
 export type ChatChannelHost = {
   env: ChatEnv;
+  findExternalQuestion: ChatCoordinatorOptions["findExternalQuestion"];
   getClientDeviceId: ChatCoordinatorOptions["getClientDeviceId"];
   locale: CommaLocale;
   onCanonicalMessagesAppended: ChatCoordinatorOptions["onCanonicalMessagesAppended"];
@@ -91,12 +92,21 @@ export function createChatEntry(
   const kept = host.store?.seed(target, initialScope);
   const channel = new ConversationChannel({
     api: boundary.api,
+    ...(host.findExternalQuestion
+      ? {
+          findExternalQuestion: (messageId) =>
+            host.findExternalQuestion?.(target, messageId),
+        }
+      : {}),
     getClientDeviceId: () => host.getClientDeviceId?.(target.workspaceId),
     conversationId: target.conversationId,
     groupId: target.groupId,
     env: channelEnv(host.env, host.transcodeAttachment),
     ...(initialScope ? { initialScope } : {}),
     ...(kept ? { initialState: kept.state } : {}),
+    ...(kept?.questionDeciders?.length
+      ? { initialQd: [kept.questionDeciders, kept.unverifiedQuestionIds] as const }
+      : {}),
     locale: host.locale,
     ...(host.onLocalFilesCommitted
       ? { onLocalFilesCommitted: host.onLocalFilesCommitted }
@@ -146,12 +156,15 @@ export function createChatEntry(
     workspaceId: target.workspaceId,
   };
   entry.releaseSubscription = channel.subscribe(() => {
+    const [qd, uqd] = channel.getQd();
     host.store?.changed(
       target,
       channel.getSnapshot(),
       channel.getCanonicalServerMessages(),
       channel.hasReceivedCanonicalSnapshot(),
-      channel.getMessageScope()
+      channel.getMessageScope(),
+      qd,
+      uqd
     );
     onChanged(entry);
   });

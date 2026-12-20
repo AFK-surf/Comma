@@ -18,16 +18,22 @@ defmodule SalixAgent.StorageAuthorization do
 
   @spec authorize_write(map()) :: :ok | {:error, term()}
   def authorize_write(attrs) when is_map(attrs) do
-    billing_context = billing_context(attrs)
+    if storage_mutation?(attrs[:events] || attrs["events"] || []) and impl() != __MODULE__.Noop do
+      case resolve_billing_context(attrs) do
+        {:ok, nil} ->
+          :ok
 
-    if storage_mutation?(attrs[:events] || attrs["events"] || []) and
-         billing_account_id(billing_context) do
-      attrs =
-        attrs
-        |> Map.put(:billing_context, billing_context)
-        |> Map.put("billing_context", billing_context)
+        {:ok, billing_context} ->
+          attrs =
+            attrs
+            |> Map.put(:billing_context, billing_context)
+            |> Map.put("billing_context", billing_context)
 
-      apply(impl(), :authorize_write, [attrs])
+          apply(impl(), :authorize_write, [attrs])
+
+        {:error, _reason} = error ->
+          error
+      end
     else
       :ok
     end
@@ -114,41 +120,85 @@ defmodule SalixAgent.StorageAuthorization do
 
   defp auth_value(_context_or_opts, _key, default), do: default
 
-  defp billing_context(attrs) do
+  defp resolve_billing_context(attrs) do
     context = attrs[:billing_context] || attrs["billing_context"] || %{}
 
     if billing_account_id(context) do
-      context
+      {:ok, context}
     else
       derive_billing_context(attrs)
     end
   end
 
   defp derive_billing_context(attrs) do
-    agent_id = attrs[:agent_id] || attrs["agent_id"]
+    case attrs[:agent_id] || attrs["agent_id"] do
+      agent_id when not is_binary(agent_id) or agent_id == "" ->
+        {:ok, nil}
 
-    with agent_id when is_binary(agent_id) and agent_id != "" <- agent_id,
-         {:ok, agent} <- Control.get_record(agent_id),
-         group_id when is_binary(group_id) and group_id != "" <- agent["group_id"],
-         tenant_id when is_binary(tenant_id) and tenant_id != "" <- agent["tenant_id"],
-         {:ok, group} <- GroupContext.get(group_id, tenant_id),
-         owner when is_map(owner) <- group["billing_owner"],
-         account_id when is_binary(account_id) and account_id != "" <- owner["billing_account_id"] do
-      %{
-        "billing_account_id" => account_id,
-        "surface" => owner["surface"],
-        "product_owner_type" => owner["product_owner_type"],
-        "product_owner_id" => owner["product_owner_id"],
-        "tenant_id" => owner["salix_tenant_id"] || tenant_id,
-        "group_id" => owner["salix_group_id"] || group_id,
-        "salix_tenant_id" => owner["salix_tenant_id"] || tenant_id,
-        "salix_group_id" => owner["salix_group_id"] || group_id,
-        "charge_policy" => owner["charge_policy"]
-      }
-      |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
-      |> Map.new()
+      agent_id ->
+        with {:ok, agent} when is_map(agent) <- fetch_agent_record(agent_id),
+             {:ok, group_id, tenant_id} <- extract_agent_scope(agent),
+             {:ok, group} when is_map(group) <- fetch_group_context(group_id, tenant_id) do
+          build_billing_context(group, group_id, tenant_id)
+        else
+          {:ok, nil} -> {:ok, nil}
+          {:error, _reason} = error -> error
+        end
+    end
+  end
+
+  defp fetch_agent_record(agent_id) do
+    case Control.get_record(agent_id) do
+      {:ok, agent} when is_map(agent) -> {:ok, agent}
+      {:error, :not_found} -> {:ok, nil}
+      {:error, reason} -> {:error, {:billing_context_unavailable, reason}}
+      _other -> {:error, {:billing_context_unavailable, :invalid_agent_record}}
+    end
+  end
+
+  defp extract_agent_scope(agent) do
+    group_id = agent["group_id"]
+    tenant_id = agent["tenant_id"]
+
+    if is_binary(group_id) and group_id != "" and is_binary(tenant_id) and tenant_id != "" do
+      {:ok, group_id, tenant_id}
     else
-      _ -> %{}
+      {:error, {:billing_context_unavailable, :missing_agent_scope}}
+    end
+  end
+
+  defp fetch_group_context(group_id, tenant_id) do
+    case GroupContext.get(group_id, tenant_id) do
+      {:ok, group} when is_map(group) -> {:ok, group}
+      {:error, :not_found} -> {:ok, nil}
+      {:error, reason} -> {:error, {:billing_context_unavailable, reason}}
+      _other -> {:error, {:billing_context_unavailable, :invalid_group_context}}
+    end
+  end
+
+  defp build_billing_context(group, group_id, tenant_id) do
+    case group["billing_owner"] do
+      %{"billing_account_id" => account_id} = owner
+      when is_binary(account_id) and account_id != "" ->
+        context =
+          %{
+            "billing_account_id" => account_id,
+            "surface" => owner["surface"],
+            "product_owner_type" => owner["product_owner_type"],
+            "product_owner_id" => owner["product_owner_id"],
+            "tenant_id" => owner["salix_tenant_id"] || tenant_id,
+            "group_id" => owner["salix_group_id"] || group_id,
+            "salix_tenant_id" => owner["salix_tenant_id"] || tenant_id,
+            "salix_group_id" => owner["salix_group_id"] || group_id,
+            "charge_policy" => owner["charge_policy"]
+          }
+          |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
+          |> Map.new()
+
+        {:ok, context}
+
+      _no_billing_owner ->
+        {:ok, nil}
     end
   end
 

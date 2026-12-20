@@ -1,0 +1,1090 @@
+// Router Chat threads on Home (bc46b027b2 `routerThreadHost.tsx`, `useRouterThreads.ts`, `ThreadReplyBar.tsx`,
+// `HomeThreadDeepLink.tsx`, `ConversationView.tsx`; 0839504e96 `message-notifications.ts`, `conversationChannel.ts`):
+// whether the Router chat has threads (a Debug setting, off by default) and folds their replies behind their roots
+// (General's "Show thread replies in Router chat", off), each root's thread bar, the thread open beside Home's chat
+// (or the one just closed while its sidebar leaves), what that thread shows, a thread marked unread by hand while it
+// shows, and a link to a thread held until Home shows its workspace. Which threads are muted is the core's to keep.
+// The core keeps the threads (`comma_core` router_threads.pion); the bridge tells this model what they are and carries
+// out its `RtFx`.
+
+import "signals"
+import "url"
+
+///|
+/// Debug › Router threads (`routerThreadsEnabled`, AppSettingsRoute.tsx `debug.router-threads.enabled`): off by
+/// default. Off, the Router chat is one flat chat as before threads.
+pub let router_threads_pref : String = "routerThreadsEnabled"
+
+///|
+/// General › Show thread replies in Router chat (`showThreadRepliesInMain`): off by default, so replies stay folded
+/// behind their roots.
+pub let thread_replies_in_main_pref : String = "showThreadRepliesInMain"
+
+///|
+/// How long a closed thread stays mounted while Home's sidebar folds or slides away (`ROUTER_THREAD_EXIT_MS`).
+pub let router_thread_exit_ms : Double = 480.0
+
+///|
+/// How long a message a link pointed at stays marked once the thread scrolled to it (RouterThreadPane.tsx
+/// `HIGHLIGHT_MS`).
+pub let router_thread_highlight_ms : Double = 1600.0
+
+///|
+/// The thread bar's faces at most (ThreadParticipants.tsx `MAX_SHOWN`).
+pub let thread_faces_max : Int = 4
+
+///|
+/// One face of a thread's participants (ThreadParticipants.tsx): the Router's mark (`agent`) or a person's initial
+/// (`user`).
+#derive(Eq)
+pub struct ThreadFace {
+  pub kind : String
+  pub initial : String
+}
+
+///|
+/// A thread under its root as the Router chat shows it (`ChatThreadSummary`): its root, how many replies, its last
+/// reply (when, which, its seq), how far it was read, whether it is unread, muted or waits on the reader, and who took
+/// part (newest first).
+#derive(Eq)
+pub struct ThreadBar {
+  pub root : String
+  pub replies : Int
+  pub last_reply_at_ms : Int64
+  pub last_reply : String
+  pub last_reply_seq : Int64
+  pub read_seq : Int64
+  pub unread : Bool
+  pub muted : Bool
+  pub pending_card : Bool
+  pub faces : Array[ThreadFace]
+}
+
+///|
+/// Why a thread opens (`RouterThreadIntent`): browsing (a bar, a step, a link) leaves the keyboard on the thread;
+/// replying (a message's Reply) puts it in the thread's composer.
+#derive(Eq)
+pub enum ThreadIntent {
+  ThreadBrowse
+  ThreadReply
+}
+
+///|
+/// The thread asked open (`RouterThreadRequest`): its root, why, a message in it to scroll to and mark ("" none) and
+/// the count of opens (opening the open thread again moves focus as its intent asks).
+#derive(Eq)
+pub struct ThreadOpen {
+  pub root : String
+  pub intent : ThreadIntent
+  pub message : String
+  pub seq : Int
+}
+
+///|
+/// The open thread as its pane shows it (`routerThreadMessages`): where its read is (`loading`, `ready`, `error`,
+/// `not-found`), its root, its replies (those still sending last, by their `client_request_id`), the reply the Router
+/// is writing now, whether older replies are there to load and are loading, the thread's own draft and its bar.
+#derive(Eq)
+pub struct ThreadPane {
+  pub root_id : String
+  pub status : String
+  pub root : Option[Message]
+  pub replies : Array[Message]
+  pub sending : Array[String]
+  pub streaming : Option[Message]
+  pub has_older : Bool
+  pub loading_older : Bool
+  pub draft : String
+  pub bar : Option[ThreadBar]
+}
+
+///|
+/// A link to a thread (`/?thread=<root>&workspace=<ws>&message=<msg>`, HomeThreadDeepLink.tsx): its root, its
+/// workspace ("" the one shown), a message in it ("" none) and whether its composer takes the keyboard (`focus=reply`).
+#derive(Eq)
+pub struct ThreadLink {
+  pub root : String
+  pub workspace : String
+  pub message : String
+  pub reply : Bool
+}
+
+///|
+/// What changes the threads' part of the model.
+#derive(Eq)
+pub enum RtAct {
+  // A thread opened: its root, why, a message in it ("" none) (`host.open`).
+  Open(String, ThreadIntent, String)
+  // The open thread closed (`host.close`); its sidebar leaves.
+  Close
+  // The closed thread's sidebar is gone (`ROUTER_THREAD_EXIT_MS` after its close: the open count it closed at).
+  Left(Int)
+  // M and K: the next (1) or previous (-1) thread in the Inbox's order.
+  Step(Int)
+  // Home's Router chat now (its workspace, group and conversation joined by `/`; "" none): another one closes the
+  // thread at once, so no thread, draft or unread mark crosses a workspace.
+  Target(String, String)
+  // The roots' bars of Home's Router chat, all of them (the bridge, from the core's thread summaries).
+  Bars(Array[ThreadBar])
+  // The root the Router is writing a reply into now ("" none).
+  Streaming(String)
+  // The chat's threads, newest reply first (the order M and K step through).
+  Order(Array[ThreadBar])
+  // The open thread as the core holds it (None: none open).
+  Pane(Option[ThreadPane])
+  // The reader typed in the open thread's composer.
+  SetDraft(String)
+  // The thread's composer sent.
+  Send(String)
+  // A thread's send went (its row left the sends, no refusal said): its composer is free again.
+  Sent(String)
+  // A thread's read position failed to be written (its root, the seq): the reader's next look writes it again.
+  ReadFailed(String, Int64)
+  // The send failed: its words back in the composer if it is empty (`router_thread_send_failed`).
+  SendFailed(String, String)
+  // The cards folded threads hold (an Agent's requests, open questions), as the dock's messages (each in the message
+  // that raised it: the chat does not hold it, the dock still names it, `allRequests`), and the thread each such
+  // message is in (message, root).
+  FoldedCards(Array[Message], Array[(String, String)])
+  // The thread's menu: read, unread, mute or unmute.
+  MarkRead
+  MarkUnread
+  SetMuted(Bool)
+  // Older replies asked for (`ScrollAreaLoadMore`).
+  LoadOlder
+  // The threads either side of the open one, or a bar's under the pointer, read ahead (`prefetch`).
+  Prefetch(Array[String])
+  // The reader is looking at the open thread now (the window shown and focused, and they arrived there or acted inside
+  // it): it is marked read up to its latest reply, once for each.
+  Seen
+  // The reader acted inside the open thread (a card run in it moves on only after that).
+  Touched
+  // R: the open thread's composer takes the keyboard.
+  Compose
+  // A link to a thread (a notification, the floating Router): opened once Home shows its workspace's chat.
+  Link(ThreadLink)
+  // A link held let go (the address it came at left meanwhile): nothing of it opens.
+  CancelLink
+  // The Inbox's lists (inbox_threads.pion): the section chosen, the Threads platform filter ("" all), the core's lists
+  // as the Inbox reads them (its filter's, and all of them) with whether any thread is unread, a thread opened beside
+  // the list, the list's next page, Mark all as read, and a row's menu (read up to a seq, unread, muted).
+  InboxSection(InboxSection)
+  InboxPlatform(String)
+  InboxLists(InboxThreadList, InboxThreadList, Bool)
+  InboxOpen(String)
+  // The Inbox's open thread as its detail reads it (None: not read, or none open).
+  InboxDetail(Option[InboxThread])
+  InboxMore
+  InboxMarkAllRead
+  RowRead(String, Int64)
+  RowUnread(String, Int64)
+  RowMuted(String, Bool)
+}
+
+///|
+/// What the threads ask of the host (the bridge, over the core's `RouterThreadsCmd`), each about a thread of Home's
+/// Router chat by its root.
+#derive(Eq)
+pub enum RtFx {
+  RtSetDraft(String, String)
+  // The root and the words (the host gives the send its request id).
+  RtSend(String, String)
+  // Read up to a reply's seq.
+  RtMarkRead(String, Int64)
+  RtMarkUnread(String)
+  RtSetMuted(String, Bool)
+  RtLoadOlder(String)
+  RtPrefetch(Array[String])
+  // All the Router chat's threads read (`markAllRead`).
+  RtMarkAllRead
+  // The Inbox's thread list's next page, by its filter (Unread only, the platform).
+  RtLoadMoreList(Bool, String)
+}
+
+///|
+/// The threads' state (signals the pages read; the bridge reads `open` and `target` to follow the open thread).
+pub struct RouterThreadsModel {
+  pub open : signals::Signal[Option[ThreadOpen]]
+  pub leaving : signals::Signal[Option[ThreadOpen]]
+  mut seq : Int
+  pub target : signals::Signal[String]
+  pub workspace : signals::Signal[String]
+  bars : Map[String, signals::Signal[Option[ThreadBar]]]
+  mut bars_said : Map[String, ThreadBar]
+  pub streaming : signals::Signal[String]
+  pub order : signals::Signal[Array[ThreadBar]]
+  pub pane : signals::Signal[Option[ThreadPane]]
+  // A thread marked unread by hand while its pane shows it: kept unread up to that reply's seq (`keptUnreadSeq`).
+  pub kept_unread : signals::Signal[Option[(String, Int64)]]
+  // The read positions sent (`root:seq`): each sent once.
+  mut read_sent : String
+  // A link held until Home shows its workspace's chat.
+  pub link : signals::Signal[Option[ThreadLink]]
+  // The open count the reader acted inside (`hostTouched`).
+  pub touched : signals::Signal[Int]
+  // The threads with a send under way (their composer's button spins, `submitPending`).
+  pub sending : signals::Signal[Array[String]]
+  // The dock's cards of folded threads (`RtAct::FoldedCards`), and the thread each card's message is in.
+  pub folded_cards : signals::Signal[Array[Message]]
+  mut card_roots : Map[String, String]
+  // A held link's workspace already asked for (it is selected once).
+  mut link_asked : String
+  // Asks for the open thread's composer to take the keyboard (R), counted.
+  pub compose : signals::Signal[Int]
+  // The keys the open thread took (M, K, R, Escape), counted: the window's handler says each taken, none passed on.
+  pub keyed : signals::Signal[Int]
+  // The Inbox's (inbox_threads.pion): the section chosen, the Threads platform filter, the core's thread list by the
+  // Inbox's filter and all of them, whether a thread is unread, the thread held under Unread only, and the Router chat
+  // (target) the Inbox's open thread was opened in.
+  pub inbox_section : signals::Signal[InboxSection]
+  pub inbox_platform : signals::Signal[String]
+  pub inbox_list : signals::Signal[InboxThreadList]
+  pub inbox_all : signals::Signal[InboxThreadList]
+  pub inbox_unread : signals::Signal[Bool]
+  pub held : signals::Signal[Option[HeldThread]]
+  pub inbox_detail : signals::Signal[Option[InboxThread]]
+  mut inbox_opened_in : String
+  // The last workspace told ("" none since signing in).
+  mut ws_known : String
+  // What the route says of the Inbox's thread (its root, "" none) and whether the Inbox shows: read through these, a
+  // route's change wakes the Inbox's readers only as what they read changes.
+  mut inbox_root_said : Option[signals::Computed[String]]
+  mut on_inbox_said : Option[signals::Computed[Bool]]
+  mut section_said : Option[signals::Computed[InboxSection]]
+}
+
+///|
+pub fn RouterThreadsModel::new() -> RouterThreadsModel {
+  RouterThreadsModel::{
+    open: signals::signal(None),
+    leaving: signals::signal(None),
+    seq: 0,
+    target: signals::signal(""),
+    workspace: signals::signal(""),
+    bars: Map::new(),
+    bars_said: Map::new(),
+    streaming: signals::signal(""),
+    order: signals::signal([]),
+    pane: signals::signal(None),
+    kept_unread: signals::signal(None),
+    read_sent: "",
+    link: signals::signal(None),
+    touched: signals::signal(0),
+    sending: signals::signal([]),
+    folded_cards: signals::signal([]),
+    card_roots: Map::new(),
+    link_asked: "",
+    compose: signals::signal(0),
+    keyed: signals::signal(0),
+    inbox_section: signals::signal(InboxSection::InboxAll),
+    inbox_platform: signals::signal(""),
+    inbox_list: signals::signal(inbox_threads_none),
+    inbox_all: signals::signal(inbox_threads_none),
+    inbox_unread: signals::signal(false),
+    held: signals::signal(None),
+    inbox_detail: signals::signal(None),
+    inbox_opened_in: "",
+    ws_known: "",
+    inbox_root_said: None,
+    on_inbox_said: None,
+    section_said: None,
+  }
+}
+
+///|
+/// Whether the Router chat has threads here (`useRouterThreadsEnabled`): the Debug setting, never for a guest (the
+/// threads API refuses one).
+pub fn AppModel::rt_enabled(self : AppModel) -> Bool {
+  self.pref_on(router_threads_pref, false) && !self.more.guest_session.get()
+}
+
+///|
+/// Whether the Router chat folds thread replies behind their roots (`useRouterThreadsFolded`: threads on and the
+/// replies not shown in the chat).
+pub fn AppModel::rt_folded(self : AppModel) -> Bool {
+  self.rt_enabled() && !self.pref_on(thread_replies_in_main_pref, false)
+}
+
+///|
+/// The scope Home's Router chat is read in (`useRouterThreadScope`): `main` while folded, `all` with threads shown
+/// inline, "" without threads (read as before them).
+pub fn AppModel::rt_scope(self : AppModel) -> String {
+  if !self.rt_enabled() {
+    ""
+  } else if self.pref_on(thread_replies_in_main_pref, false) {
+    "all"
+  } else {
+    "main"
+  }
+}
+
+///|
+/// The bar under the root `id` of Home's Router chat (read by that root alone: one bar's change wakes only its row).
+pub fn AppModel::rt_bar(self : AppModel, id : String) -> Option[ThreadBar] {
+  let sig = match self.rt.bars.get(id) {
+    Some(s) => s
+    None => {
+      let s = signals::signal(self.rt.bars_said.get(id))
+      self.rt.bars.set(id, s)
+      s
+    }
+  }
+  sig.get()
+}
+
+///|
+/// The thread open now: the Inbox's on the Inbox (inbox_threads.pion), else the one beside Home's chat; "" none.
+pub fn AppModel::rt_open_root(self : AppModel) -> String {
+  let inbox = self.rt_inbox_root()
+  if inbox != "" {
+    return inbox
+  }
+  match self.rt.open.get() {
+    Some(o) => o.root
+    None => ""
+  }
+}
+
+///|
+/// The thread Home's sidebar shows: the open one, or the one just closed while its sidebar leaves (`host.shown`).
+pub fn AppModel::rt_shown(self : AppModel) -> Option[ThreadOpen] {
+  match self.rt.open.get() {
+    Some(o) => Some(o)
+    None => self.rt.leaving.get()
+  }
+}
+
+///|
+/// Whether the open thread's pane is kept unread while it shows (`keepUnread`): marked unread by hand, and no newer
+/// reply came since.
+pub fn AppModel::rt_kept_unread(self : AppModel) -> Bool {
+  match (self.rt.kept_unread.get(), self.rt.pane.get()) {
+    (Some((root, seq)), Some(p)) if p.root_id == root =>
+      match p.bar {
+        Some(b) => b.last_reply_seq <= seq
+        None => true
+      }
+    _ => false
+  }
+}
+
+///|
+/// Where the open thread is in the Inbox's order (its index, the count; -1 when it is not there).
+pub fn AppModel::rt_position(self : AppModel) -> (Int, Int) {
+  if self.rt_inbox_root() != "" {
+    return self.rt_inbox_position()
+  }
+  let root = self.rt_open_root()
+  let order = self.rt.order.get()
+  let mut at = -1
+  for i, b in order {
+    if b.root == root {
+      at = i
+      break
+    }
+  }
+  (at, order.length())
+}
+
+///|
+/// The bar state the open thread's pane shows: the core's summary for it, else its row in the order, else its root's
+/// bar in the chat (`value?.summary ?? order[index] ?? root?.threadSummary`).
+pub fn AppModel::rt_pane_bar(self : AppModel) -> Option[ThreadBar] {
+  let root = self.rt_open_root()
+  match self.rt.pane.get() {
+    Some(p) if p.root_id == root && p.bar is Some(_) => return p.bar
+    _ => ()
+  }
+  for b in self.rt.order.get() {
+    if b.root == root {
+      return Some(b)
+    }
+  }
+  if root == "" { None } else { self.rt_bar(root) }
+}
+
+///|
+/// The folded thread a message of the chat is the latest reply of (`threadSummary.lastReplyMessageId`, never guessed):
+/// its root, "" none.
+pub fn AppModel::rt_root_of_last_reply(self : AppModel, message : String) -> String {
+  if message == "" {
+    return ""
+  }
+  for k in self.rt.bars_said.keys() {
+    match self.rt.bars_said.get(k) {
+      Some(b) if b.last_reply == message => return b.root
+      _ => ()
+    }
+  }
+  ""
+}
+
+///|
+/// A pending card's message brought into view from Home's dock (`openMessageReplyThread`): a card a folded thread
+/// holds (its message's thread as the host told it: a root with replies, a reply in it, never guessed) opens that thread
+/// in the sidebar (true); else the chat shows it (false).
+pub fn AppModel::rt_reveal_card(self : AppModel, message : String) -> Bool {
+  if message == "" || !signals::untracked(fn() { self.rt_folded() }) {
+    return false
+  }
+  let root = match self.rt.card_roots.get(message) {
+    Some(r) => r
+    None => return false
+  }
+  self.act(AppAction::RouterThreads(RtAct::Open(root, ThreadIntent::ThreadBrowse, if message == root { "" } else { message })))
+  true
+}
+
+///|
+/// Whether the open thread's composer may send `words` now (RouterThreadPane.tsx `submitDisabled`): words to send, its
+/// root read, and no send of the thread under way.
+pub fn AppModel::rt_can_send(self : AppModel, words : String) -> Bool {
+  let root = self.rt_open_root()
+  let has_root = match self.rt.pane.get() {
+    Some(p) => p.root_id == root && p.root is Some(_)
+    None => false
+  }
+  root != "" && has_root && words.trim(" \t\r\n").to_string() != "" && !self.rt.sending.get().contains(root)
+}
+
+///|
+/// Whether a send of the open thread is under way.
+pub fn AppModel::rt_sending(self : AppModel) -> Bool {
+  let root = self.rt_open_root()
+  root != "" && self.rt.sending.get().contains(root)
+}
+
+// (what one Router chat's threads told: let go as another chat is shown, or the account goes)
+fn AppModel::rt_forget_chat(self : AppModel) -> Unit {
+  self.rt.bars_said = Map::new()
+  self.rt.card_roots = Map::new()
+  signals::batch(fn() {
+    for k in self.rt.bars.keys() {
+      match self.rt.bars.get(k) {
+        Some(sig) => if sig.untracked() != None { sig.set(None) }
+        None => ()
+      }
+    }
+    if self.rt.streaming.untracked() != "" { self.rt.streaming.set("") }
+    if self.rt.order.untracked().length() > 0 { self.rt.order.set([]) }
+    if self.rt.folded_cards.untracked().length() > 0 { self.rt.folded_cards.set([]) }
+    if self.rt.sending.untracked().length() > 0 { self.rt.sending.set([]) }
+  })
+}
+
+///|
+/// The account signed out or switched: nothing of its threads stays, a link held for it neither.
+pub fn AppModel::rt_signed_out(self : AppModel) -> Unit {
+  self.rt_reset()
+  self.rt_forget_chat()
+  if self.rt.link.untracked() != None { self.rt.link.set(None) }
+  self.rt.link_asked = ""
+  if self.rt.target.untracked() != "" { self.rt.target.set("") }
+  if self.rt.workspace.untracked() != "" { self.rt.workspace.set("") }
+  self.rt_inbox_forget(all=true)
+  self.rt.ws_known = ""
+  // (the Inbox's thread, in the route and its history, and who spoke in the account's Tasks together: never asked of
+  // the next account)
+  self.rt_inbox_unroute()
+  if self.inbox_task_said.untracked().length() > 0 { self.inbox_task_said.set([]) }
+}
+
+// (the thread state belongs to one Router chat and to threads on: closed at once, nothing left to leave)
+fn AppModel::rt_reset(self : AppModel) -> Unit {
+  signals::batch(fn() {
+    if self.rt.open.untracked() != None {
+      self.rt.open.set(None)
+    }
+    if self.rt.leaving.untracked() != None {
+      self.rt.leaving.set(None)
+    }
+    if self.rt.kept_unread.untracked() != None {
+      self.rt.kept_unread.set(None)
+    }
+    if self.rt.pane.untracked() != None {
+      self.rt.pane.set(None)
+    }
+  })
+  self.rt.read_sent = ""
+  self.refold()
+}
+
+// (a thread opened in Home: the floating Router gives way and Home shows it, `openThreadInHome`)
+fn AppModel::rt_open(self : AppModel, root : String, intent : ThreadIntent, message : String) -> Array[Effect] {
+  if root == "" || !signals::untracked(fn() { self.rt_enabled() }) {
+    return []
+  }
+  if signals::untracked(fn() { self.ui.router_open.get() }) {
+    self.set_router_open(false)
+  }
+  if signals::untracked(fn() { self.route.get() }) != Route::Home {
+    self.go(Route::Home)
+  }
+  let was = self.rt.open.untracked()
+  let prev = match was {
+    Some(o) => o.seq
+    None =>
+      match self.rt.leaving.untracked() {
+        Some(l) => l.seq
+        None => self.rt.seq
+      }
+  }
+  let seq = (if prev > self.rt.seq { prev } else { self.rt.seq }) + 1
+  self.rt.seq = seq
+  let other = match was {
+    Some(o) => o.root != root
+    None => true
+  }
+  signals::batch(fn() {
+    self.rt.open.set(Some(ThreadOpen::{ root, intent, message, seq }))
+    if self.rt.leaving.untracked() != None {
+      self.rt.leaving.set(None)
+    }
+    // (a mark kept unread holds only while its thread shows: another thread, or this one opened again, lets it go)
+    if self.rt.kept_unread.untracked() != None {
+      self.rt.kept_unread.set(None)
+    }
+    // (the pane already read for this thread (the Inbox's, opened in Home) stays: nothing new comes to say it again)
+    if other && (match self.rt.pane.untracked() { Some(p) => p.root_id != root; None => false }) {
+      self.rt.pane.set(None)
+    }
+  })
+  self.refold()
+  []
+}
+
+fn AppModel::rt_mark_read_fx(self : AppModel, root : String, seq : Int64) -> Array[Effect] {
+  let key = root + ":" + seq.to_string()
+  if self.rt.read_sent == key {
+    return []
+  }
+  self.rt.read_sent = key
+  [Effect::RouterThreads(RtFx::RtMarkRead(root, seq))]
+}
+
+// (Home's Router chat now: another one closes the thread at once; a link held for it opens)
+fn AppModel::rt_target_said(self : AppModel, key : String, ws : String) -> Array[Effect] {
+  // (another workspace for real: the Inbox's section, filters and held thread start afresh there)
+  let opened_before = self.rt.inbox_opened_in
+  if self.rt.workspace.untracked() != ws {
+    self.rt.workspace.set(ws)
+  }
+  // (the last workspace known, through any time none is: `ws1 -> "" -> ws2` is a switch as `ws1 -> ws2` is; the first
+  // one known is no switch)
+  if ws != "" {
+    if self.rt.ws_known != "" && self.rt.ws_known != ws {
+      self.rt_inbox_forget(all=true)
+      if self.inbox_unread_only.untracked() {
+        self.inbox_unread_only.set(false)
+      }
+      if self.inbox_filters.untracked() != inbox_unfiltered() {
+        self.inbox_filters.set(inbox_unfiltered())
+      }
+    }
+    self.rt.ws_known = ws
+  }
+  if self.rt.target.untracked() != key {
+    let had = self.rt.target.untracked() != ""
+    let opened_in = opened_before
+    self.rt.target.set(key)
+    if had {
+      self.rt_reset()
+      self.rt_forget_chat()
+      self.rt_inbox_forget(all=false)
+    }
+    // (a thread belongs to its workspace's Router chat: switched to another, the Inbox lets it go rather than ask the
+    // other chat for it, `movedAway`)
+    if opened_in != "" && opened_in != key {
+      self.rt.inbox_opened_in = ""
+      self.rt_inbox_unroute()
+    }
+  }
+  self.rt_link_held()
+}
+
+// (a link held: opened once this device's settings, threads on and Home's chat of its workspace are known; another
+// workspace's selected once, as its chat comes; where threads are off, the Router's chat opened as any notification's)
+fn AppModel::rt_link_held(self : AppModel) -> Array[Effect] {
+  let l = match self.rt.link.untracked() {
+    Some(l) => l
+    None => return []
+  }
+  if !self.prefs_ready.untracked() {
+    return []
+  }
+  if !signals::untracked(fn() { self.rt_enabled() }) {
+    self.rt.link.set(None)
+    self.rt.link_asked = ""
+    return self.apply(AppAction::NoticeOpened(router_notice_opens(l.workspace)))
+  }
+  // (the workspace shown known: another one asked for at once, whether its Home chat came or not; the thread opened
+  // only once Home's chat of the link's workspace is there)
+  let ws = self.rt.workspace.untracked()
+  if ws == "" {
+    return []
+  }
+  if l.workspace != "" && l.workspace != ws {
+    if self.rt.link_asked == l.workspace {
+      return []
+    }
+    self.rt.link_asked = l.workspace
+    return [Effect::Surface(SurfaceFx::SelectWorkspace(l.workspace))]
+  }
+  if self.rt.target.untracked() == "" {
+    return []
+  }
+  self.rt.link.set(None)
+  self.rt.link_asked = ""
+  self.rt_open(l.root, if l.reply { ThreadIntent::ThreadReply } else { ThreadIntent::ThreadBrowse }, l.message)
+}
+
+// The threads' part of `apply`.
+fn AppModel::apply_rt(self : AppModel, a : RtAct) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match a {
+    RtAct::Open(root, intent, message) => self.rt_open(root, intent, message)
+    RtAct::Close => {
+      if signals::untracked(fn() { self.rt_inbox_root() }) != "" {
+        if self.rt.kept_unread.untracked() != None {
+          self.rt.kept_unread.set(None)
+        }
+        self.rt_inbox_close()
+        return none
+      }
+      match self.rt.open.untracked() {
+        Some(o) =>
+          signals::batch(fn() {
+            self.rt.open.set(None)
+            self.rt.leaving.set(Some(o))
+            if self.rt.kept_unread.untracked() != None {
+              self.rt.kept_unread.set(None)
+            }
+          })
+        None => ()
+      }
+      self.refold()
+      none
+    }
+    RtAct::Left(seq) => {
+      match self.rt.leaving.untracked() {
+        Some(l) if l.seq == seq => {
+          self.rt.leaving.set(None)
+          if self.rt.open.untracked() == None && signals::untracked(fn() { self.rt_inbox_root() }) == "" && self.rt.pane.untracked() != None {
+            self.rt.pane.set(None)
+          }
+        }
+        _ => ()
+      }
+      none
+    }
+    RtAct::Step(by) => {
+      let (at, total) = signals::untracked(fn() { self.rt_position() })
+      let next = at + by
+      if at < 0 || next < 0 || next >= total {
+        return none
+      }
+      if signals::untracked(fn() { self.rt_inbox_root() }) != "" {
+        let root = signals::untracked(fn() { self.rt_inbox_rows() })[next].bar.root
+        self.rt_inbox_open(root)
+        return none
+      }
+      let root = self.rt.order.untracked()[next].root
+      self.rt_open(root, ThreadIntent::ThreadBrowse, "")
+    }
+    RtAct::Target(key, ws) => {
+      self.rt_target_said(key, ws)
+    }
+    RtAct::Bars(bars) => {
+      let next : Map[String, ThreadBar] = Map::new()
+      for b in bars {
+        next.set(b.root, b)
+      }
+      let prev = self.rt.bars_said
+      self.rt.bars_said = next
+      signals::batch(fn() {
+        for k in self.rt.bars.keys() {
+          match self.rt.bars.get(k) {
+            Some(sig) => {
+              let now = next.get(k)
+              if sig.untracked() != now {
+                sig.set(now)
+              }
+            }
+            None => ()
+          }
+        }
+      })
+      let _ = prev
+      none
+    }
+    RtAct::Streaming(root) => {
+      if self.rt.streaming.untracked() != root {
+        self.rt.streaming.set(root)
+      }
+      none
+    }
+    RtAct::Order(items) => {
+      if self.rt.order.untracked() != items {
+        self.rt.order.set(items)
+      }
+      none
+    }
+    RtAct::Pane(p) => {
+      // (only the open thread's, or the leaving one's while it leaves)
+      let shown = signals::untracked(fn() { self.rt_followed() })
+      let next = match p {
+        Some(x) if x.root_id == shown => Some(x)
+        _ => None
+      }
+      if self.rt.pane.untracked() != next {
+        self.rt.pane.set(next)
+      }
+      none
+    }
+    RtAct::SetDraft(words) => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      if root == "" {
+        return none
+      }
+      match self.rt.pane.untracked() {
+        Some(p) if p.root_id == root && p.draft != words => self.rt.pane.set(Some(ThreadPane::{ ..p, draft: words }))
+        _ => ()
+      }
+      [Effect::RouterThreads(RtFx::RtSetDraft(root, words))]
+    }
+    RtAct::Send(words) => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      if !signals::untracked(fn() { self.rt_can_send(words) }) {
+        return none
+      }
+      let body = words.trim(" \t\r\n").to_string()
+      match self.rt.pane.untracked() {
+        Some(p) => self.rt.pane.set(Some(ThreadPane::{ ..p, draft: "" }))
+        None => ()
+      }
+      let busy = self.rt.sending.untracked().copy()
+      busy.push(root)
+      self.rt.sending.set(busy)
+      [Effect::RouterThreads(RtFx::RtSend(root, body))]
+    }
+    RtAct::Sent(root) => {
+      self.rt_send_settled(root)
+      none
+    }
+    RtAct::FoldedCards(msgs, roots) => {
+      let m : Map[String, String] = Map::new()
+      for x in roots {
+        m.set(x.0, x.1)
+      }
+      self.rt.card_roots = m
+      if self.rt.folded_cards.untracked() != msgs {
+        self.rt.folded_cards.set(msgs)
+      }
+      none
+    }
+    RtAct::SendFailed(root, words) => {
+      self.rt_send_settled(root)
+      self.ui_toast_error(root, words)
+      // (what the reader wrote comes back to its thread's composer, unless they already began another reply there)
+      match self.rt.pane.untracked() {
+        Some(p) if p.root_id == root && p.draft == "" => {
+          self.rt.pane.set(Some(ThreadPane::{ ..p, draft: words }))
+          return [Effect::RouterThreads(RtFx::RtSetDraft(root, words))]
+        }
+        _ => ()
+      }
+      none
+    }
+    RtAct::ReadFailed(root, seq) => {
+      if self.rt.read_sent == root + ":" + seq.to_string() {
+        self.rt.read_sent = ""
+      }
+      none
+    }
+    RtAct::MarkRead => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      if root == "" {
+        return none
+      }
+      if self.rt.kept_unread.untracked() != None {
+        self.rt.kept_unread.set(None)
+      }
+      match signals::untracked(fn() { self.rt_pane_bar() }) {
+        Some(b) => {
+          self.rt.read_sent = ""
+          self.rt_mark_read_fx(root, b.last_reply_seq)
+        }
+        None => none
+      }
+    }
+    RtAct::MarkUnread => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      if root == "" {
+        return none
+      }
+      let seq = match signals::untracked(fn() { self.rt_pane_bar() }) {
+        Some(b) => b.last_reply_seq
+        None => 0L
+      }
+      self.rt.kept_unread.set(Some((root, seq)))
+      self.rt.read_sent = ""
+      [Effect::RouterThreads(RtFx::RtMarkUnread(root))]
+    }
+    RtAct::SetMuted(on) => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      if root == "" {
+        return none
+      }
+      [Effect::RouterThreads(RtFx::RtSetMuted(root, on))]
+    }
+    RtAct::LoadOlder => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      match self.rt.pane.untracked() {
+        Some(p) if root != "" && p.root_id == root && p.has_older && !p.loading_older => [Effect::RouterThreads(RtFx::RtLoadOlder(root))]
+        _ => none
+      }
+    }
+    RtAct::Prefetch(ids) => {
+      let kept : Array[String] = []
+      for id in ids {
+        if id != "" && !kept.contains(id) {
+          kept.push(id)
+        }
+      }
+      if kept.length() == 0 || !signals::untracked(fn() { self.rt_enabled() }) {
+        none
+      } else {
+        [Effect::RouterThreads(RtFx::RtPrefetch(kept))]
+      }
+    }
+    RtAct::Seen => {
+      let root = signals::untracked(fn() { self.rt_open_root() })
+      let ready = match self.rt.pane.untracked() {
+        Some(p) => p.root_id == root && p.status == "ready"
+        None => false
+      }
+      if root == "" || !ready || signals::untracked(fn() { self.rt_kept_unread() }) {
+        return none
+      }
+      match signals::untracked(fn() { self.rt_pane_bar() }) {
+        Some(b) if b.unread || b.read_seq < b.last_reply_seq => self.rt_mark_read_fx(root, b.last_reply_seq)
+        _ => none
+      }
+    }
+    RtAct::Compose => {
+      if self.rt.open.untracked() != None || signals::untracked(fn() { self.rt_inbox_root() }) != "" {
+        self.rt.compose.set(self.rt.compose.untracked() + 1)
+      }
+      none
+    }
+    RtAct::Touched => {
+      match self.rt.open.untracked() {
+        Some(o) if self.rt.touched.untracked() != o.seq => self.rt.touched.set(o.seq)
+        _ => ()
+      }
+      none
+    }
+    RtAct::InboxSection(_) | RtAct::InboxPlatform(_) | RtAct::InboxLists(_, _, _) | RtAct::InboxOpen(_) | RtAct::InboxDetail(_) | RtAct::InboxMore | RtAct::InboxMarkAllRead | RtAct::RowRead(_, _) | RtAct::RowUnread(_, _) | RtAct::RowMuted(_, _) => self.apply_rt_inbox(a)
+    RtAct::CancelLink => {
+      self.rt_let_link_go()
+      none
+    }
+    RtAct::Link(l) => {
+      if l.root == "" {
+        return none
+      }
+      self.set_settings_tab(None)
+      if signals::untracked(fn() { self.ui.router_open.get() }) {
+        self.set_router_open(false)
+      }
+      if signals::untracked(fn() { self.route.get() }) != Route::Home {
+        self.go(Route::Home)
+      }
+      let known = self.prefs_ready.untracked()
+      // (without threads a link opens nothing: Home shows its chat)
+      if known && !signals::untracked(fn() { self.rt_enabled() }) {
+        if self.rt.link.untracked() != None {
+          self.rt.link.set(None)
+        }
+        return none
+      }
+      let ws = self.rt.workspace.untracked()
+      if known && self.rt.target.untracked() != "" && (l.workspace == "" || l.workspace == ws) {
+        if self.rt.link.untracked() != None {
+          self.rt.link.set(None)
+        }
+        return self.rt_open(l.root, if l.reply { ThreadIntent::ThreadReply } else { ThreadIntent::ThreadBrowse }, l.message)
+      }
+      // (another workspace's thread, or one asked before this device's settings or Home's chat are known (a cold
+      // start from a notification): held till Home shows that workspace's chat)
+      self.rt.link.set(Some(l))
+      if l.workspace != "" && l.workspace != ws && ws != "" {
+        [Effect::Surface(SurfaceFx::SelectWorkspace(l.workspace))]
+      } else {
+        none
+      }
+    }
+  }
+}
+
+// (a link held let go: it never pulls the reader back to Home)
+fn AppModel::rt_let_link_go(self : AppModel) -> Unit {
+  if self.rt.link.untracked() != None {
+    self.rt.link.set(None)
+  }
+  self.rt.link_asked = ""
+}
+
+///|
+/// The route moved: a link held for Home's chat lets go as the reader goes anywhere else than Home (the late Home chat
+/// of its workspace never takes them back there).
+pub fn AppModel::rt_route_moved(self : AppModel) -> Unit {
+  if signals::untracked(fn() { self.route.get() }) != Route::Home {
+    self.rt_let_link_go()
+  }
+}
+
+// (a thread's send settled: its composer free again)
+fn AppModel::rt_send_settled(self : AppModel, root : String) -> Unit {
+  let now = self.rt.sending.untracked()
+  if now.contains(root) {
+    let kept : Array[String] = []
+    for r in now {
+      if r != root {
+        kept.push(r)
+      }
+    }
+    self.rt.sending.set(kept)
+  }
+}
+
+// (a send that failed says so as a toast: `router_thread_send_failed`)
+fn AppModel::ui_toast_error(self : AppModel, _root : String, _words : String) -> Unit {
+  self.say("", said="router_thread_send_failed", tone=NoticeTone::NoticeFailed)
+}
+
+///|
+/// Settings › General's or Debug's switch for the threads changed: Home's thread closes as threads go off, and Home's
+/// folds are worked out again (the trailing rail is the thread's only while threads are on).
+pub fn AppModel::rt_prefs_changed(self : AppModel) -> Unit {
+  if !signals::untracked(fn() { self.rt_enabled() }) {
+    self.rt_reset()
+    // (without threads a thread's place in the Inbox leads nowhere: the list alone, and Back never brings it again)
+    self.rt_inbox_unroute()
+  } else {
+    self.refold()
+  }
+  let _ = self.rt_link_held()
+}
+
+// --- Links ---------------------------------------------------------------------------------------------------------
+
+fn rt_hex(c : Int) -> Int {
+  if c >= 0x30 && c <= 0x39 {
+    c - 0x30
+  } else if c >= 0x41 && c <= 0x46 {
+    c - 0x41 + 10
+  } else if c >= 0x61 && c <= 0x66 {
+    c - 0x61 + 10
+  } else {
+    -1
+  }
+}
+
+// (`encodeURIComponent`)
+fn rt_encode(s : String) -> String {
+  url::percent_encode(s, url::EncodeSet::Component)
+}
+
+// (`URLSearchParams` value: `%XX` its byte, `+` a space, read as UTF-8)
+fn rt_decode(s : String) -> String {
+  let src = s.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < src.length() {
+    let c = src[i].to_int()
+    if c == 0x25 && i + 2 < src.length() && rt_hex(src[i + 1].to_int()) >= 0 && rt_hex(src[i + 2].to_int()) >= 0 {
+      out.push((rt_hex(src[i + 1].to_int()) * 16 + rt_hex(src[i + 2].to_int())).to_byte())
+      i = i + 3
+    } else if c == 0x2B {
+      out.push(0x20.to_byte())
+      i = i + 1
+    } else {
+      out.push(src[i])
+      i = i + 1
+    }
+  }
+  let b = Bytes::new(out.length())
+  for j in 0..<out.length() {
+    b[j] = out[j]
+  }
+  b.to_string()
+}
+
+///|
+/// Home's link to a Router thread (`routerThreadHomeSearch`, message-notifications.ts `routerNotificationRoute`):
+/// `/?thread=<root>&workspace=<ws>`, with `message` for one inside it other than its root and `focus=reply` where its
+/// composer takes the keyboard.
+pub fn router_thread_link_path(l : ThreadLink) -> String {
+  let b = StringBuilder::new()
+  b.write_string("/?thread=")
+  b.write_string(rt_encode(l.root))
+  b.write_string("&workspace=")
+  b.write_string(rt_encode(l.workspace))
+  if l.message != "" && l.message != l.root {
+    b.write_string("&message=")
+    b.write_string(rt_encode(l.message))
+  }
+  if l.reply {
+    b.write_string("&focus=reply")
+  }
+  b.to_string()
+}
+
+///|
+/// The thread a Home link names (`/?thread=…&workspace=…&message=…&focus=reply`), None for one that names none (index.tsx
+/// `validateSearch`: a thread is a non-empty string; `focus` only `reply`).
+pub fn parse_router_thread_link(path : String) -> Option[ThreadLink] {
+  let q_at = path.index_of("?")
+  if q_at < 0 {
+    return None
+  }
+  let route = path.slice(0, q_at).to_string()
+  if route != "/" && route != "" {
+    return None
+  }
+  let query = path.slice(q_at + 1, path.length()).to_string()
+  let mut root = ""
+  let mut ws = ""
+  let mut message = ""
+  let mut reply = false
+  for part in query.split("&") {
+    let s = part.to_string()
+    let eq = s.index_of("=")
+    if eq < 0 {
+      continue
+    }
+    let k = rt_decode(s.slice(0, eq).to_string())
+    let v = rt_decode(s.slice(eq + 1, s.length()).to_string())
+    if k == "thread" && root == "" {
+      root = v
+    } else if k == "workspace" && ws == "" {
+      ws = v
+    } else if k == "message" && message == "" {
+      message = v
+    } else if k == "focus" {
+      reply = v == "reply"
+    }
+  }
+  if root == "" || root.length() > 256 {
+    return None
+  }
+  Some(ThreadLink::{ root, workspace: ws, message: if message == root { "" } else { message }, reply })
+}
+
+///|
+/// Puts `words` in the composer of `thread` as a follow-up taken in does (`composer_fill`): its words and tokens
+/// through the composer's own way in.
+pub fn AppModel::rt_fill(self : AppModel, thread : String, words : String) -> Unit {
+  self.composer_fill.set((self.next_fill(), thread, words))
+}

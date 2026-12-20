@@ -141,16 +141,18 @@ defmodule CommaWeb.ProactiveDirectHome do
 
     human_title = Comma.ProviderDisplay.humanize_text(item["title"], item["facts"] || %{})
     human_excerpt = Comma.ProviderDisplay.humanize_text(item["excerpt"], item["facts"] || %{})
-    short_title = shorten_link_label(human_title, item["app"] || item["toolkit"])
+    short_title = fallback_link_label(item, human_title)
     visible_text = Proactive.message(String.trim(message), short_title, item["url"])
     content = build_content(visible_text, item, pool, evidence["execution"], zh?)
+
+    scope = SalixIM.ProactiveScope.from_item(item)
 
     direct_meta =
       %{
         "proactive_direct" => true,
         "proactive_pool" => pool,
         "source_url" => item["url"],
-        "proactive_scope" => SalixIM.ProactiveScope.from_item(item),
+        "proactive_scope" => scope,
         "proactive_locale" => locale
       }
       |> reject_blank()
@@ -161,6 +163,7 @@ defmodule CommaWeb.ProactiveDirectHome do
         "account_id" => item["sourceId"],
         "toolkit" => item["toolkit"],
         "channel" => channel,
+        "scope" => scope,
         "url" => item["url"],
         "subject" => clip_text(human_title, @max_subject_chars),
         "excerpt" => clip_text(human_excerpt, @max_excerpt_chars),
@@ -228,7 +231,11 @@ defmodule CommaWeb.ProactiveDirectHome do
   def shorten_link_label(title, fallback \\ "Source")
 
   def shorten_link_label(title, fallback) when is_binary(title) do
-    clean = title |> String.replace(~r/\s+/u, " ") |> String.trim()
+    clean =
+      title
+      |> strip_link_label_markup()
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
 
     cond do
       clean == "" ->
@@ -243,6 +250,41 @@ defmodule CommaWeb.ProactiveDirectHome do
   end
 
   def shorten_link_label(_title, fallback), do: fallback_label(fallback)
+
+  defp fallback_link_label(item, human_title) do
+    fallback = item["app"] || item["toolkit"]
+
+    if item["toolkit"] == "slack" do
+      case get_in(item, ["facts", "channelName"]) do
+        ch when is_binary(ch) ->
+          trimmed = ch |> String.trim() |> String.trim_leading("#")
+
+          if trimmed != "" and not Regex.match?(~r/^[CDG][A-Z0-9]{7,}$/, trimmed),
+            do: "#" <> String.slice(trimmed, 0, 32),
+            else: shorten_link_label(human_title, fallback)
+
+        _ ->
+          shorten_link_label(human_title, fallback)
+      end
+    else
+      shorten_link_label(human_title, fallback)
+    end
+  end
+
+  defp strip_link_label_markup(text) do
+    text
+    |> String.replace(~r/<https?:\/\/[^>|]+\|[^>]+>/u, "")
+    |> String.replace(~r/<https?:\/\/[^>]+>/u, "")
+    |> String.replace(~r/<#[A-Z0-9]+\|([^>]+)>/u, "#\\1")
+    |> String.replace(~r/<@[UW][A-Z0-9]+\|([^>]+)>/u, "@\\1")
+    |> String.replace(~r/<@[UW][A-Z0-9]+>/u, "")
+    |> String.replace(~r/<https?:\/\/[^\s>|]+(?:\|[^>]*)?\z/u, "")
+    |> String.replace(~r/<[@#][A-Z0-9]+(?:\|[^>]*)?\z/u, "")
+    |> String.replace(~r/[\p{Co}\p{Cc}]+/u, " ")
+    |> String.replace(~r/[(（]\s*[)）]/u, "")
+    |> String.replace(~r/[(（]\s*\z/u, "")
+    |> String.replace(~r/\s+([.,;:!?）】，。；、])/u, "\\1")
+  end
 
   defp fallback_label(label) when is_binary(label) and label != "", do: String.trim(label)
   defp fallback_label(_label), do: "Source"
@@ -288,25 +330,8 @@ defmodule CommaWeb.ProactiveDirectHome do
     if pool in ~w(code prep) or not card_allowed?(item) do
       nil
     else
-      build_grounded_question(execution, zh?) || build_dismiss_only_question(zh?)
+      build_grounded_question(execution, zh?)
     end
-  end
-
-  defp build_dismiss_only_question(zh?) do
-    %{
-      "type" => "question",
-      "prompt" => if(zh?, do: "不需要这类提醒？", else: "Dismiss this reminder?"),
-      "choices" => [
-        %{
-          "id" => "dismiss",
-          "label" => if(zh?, do: "知道了，先不用", else: "Got it, not needed"),
-          "action" => "close"
-        }
-      ],
-      "multi_select" => false,
-      "allow_other" => false,
-      "skip_behavior" => "dismiss"
-    }
   end
 
   defp build_grounded_question(%{"actionable" => true, "suggested_actions" => actions}, zh?)
@@ -315,10 +340,12 @@ defmodule CommaWeb.ProactiveDirectHome do
       actions
       |> Enum.flat_map(&grounded_choice_parts(&1, zh?))
       |> Enum.take(2)
-      |> Enum.map(fn {label, description} ->
+      |> Enum.map(fn {kind, label, description} ->
+        base = %{"kind" => kind, "label" => label}
+
         case clip_text(description, 240) do
-          nil -> %{"label" => label}
-          desc -> %{"label" => label, "description" => desc}
+          nil -> base
+          desc -> Map.put(base, "description", desc)
         end
       end)
 
@@ -344,7 +371,9 @@ defmodule CommaWeb.ProactiveDirectHome do
           "label" => choice["label"]
         }
         |> then(fn map ->
-          if idx == 1, do: Map.put(map, "recommended", true), else: map
+          if idx == 1 and choice["kind"] != "reply_slack",
+            do: Map.put(map, "recommended", true),
+            else: map
         end)
         |> then(fn map ->
           case choice["description"] do
@@ -481,7 +510,7 @@ defmodule CommaWeb.ProactiveDirectHome do
 
     case clip_text(label, 120) do
       nil -> []
-      clean_label -> [{clean_label, description}]
+      clean_label -> [{kind, clean_label, description}]
     end
   end
 
@@ -507,7 +536,10 @@ defmodule CommaWeb.ProactiveDirectHome do
       "composio.execute GMAIL_CREATE_EMAIL_DRAFT, never auto-sending email without explicit send " <>
       "instruction), execute with the grounded fields and mark handled. If the owner " <>
       "replies to mark handled, snooze, or dismiss this reminder, call proactive.act directly with " <>
-      "key and generation above; member timezone is #{tz}."
+      "key and generation above; if they ask to mute, downgrade to daily brief, or unmute this " <>
+      "channel, repo, sender, or site, call proactive.act with action \"scope_rule\", key set to " <>
+      "scope.key, scope_mode (\"muted\", \"brief_only\", or \"clear\"), and title set to " <>
+      "scope.label. Member timezone is #{tz}."
   end
 
   defp code_pool?(item) when is_map(item) do

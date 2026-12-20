@@ -1019,20 +1019,12 @@ defmodule SalixAgent.InternalSessionActor do
   def handle_info({:retry_async_tool_commit, ref, pending, result, attempts}, data) do
     retained = Map.get(data.pending_async_tool_commits, ref)
 
-    owner =
-      case retained do
-        %{pending: _, result: _} -> true
-        nil -> false
-        _ -> :invalid
-      end
-
     data =
-      case SalixVerifiedKernel.AgentLoop.retry_admission(owner, attempts) do
-        :retained ->
-          %{pending: retained_pending, result: retained_result} = retained
+      case {retained, attempts} do
+        {%{pending: retained_pending, result: retained_result}, _} ->
           do_commit_async_tool_result(data, ref, retained_pending, retained_result, attempts)
 
-        :initial ->
+        {nil, 0} ->
           data
           |> retain_async_tool_terminal(ref, pending, result)
           |> do_commit_async_tool_result(
@@ -1042,7 +1034,7 @@ defmodule SalixAgent.InternalSessionActor do
             attempts
           )
 
-        :ignore ->
+        _ ->
           data
       end
 
@@ -1136,6 +1128,31 @@ defmodule SalixAgent.InternalSessionActor do
       do: handle_async_tool_down(ref, reason, data)
 
   def handle_info(_message, data), do: noreply(data)
+
+  @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, fn
+      %__MODULE__{} = state ->
+        %{
+          state
+          | revision: redact_revision(state.revision),
+            session_checkpoint: if(is_nil(state.session_checkpoint), do: nil, else: :redacted),
+            pending_llm: if(is_nil(state.pending_llm), do: nil, else: :redacted),
+            control_prefetch: if(is_nil(state.control_prefetch), do: nil, else: :redacted)
+        }
+
+      other ->
+        other
+    end)
+  end
+
+  defp redact_revision(nil), do: nil
+
+  defp redact_revision(%Revision{revision: rev, pending: pending}) do
+    %{revision: rev, pending: not is_nil(pending), state: :redacted, cursor: :redacted}
+  end
+
+  defp redact_revision(_other), do: :redacted
 
   @impl true
   def terminate(_reason, data) do
@@ -1277,19 +1294,14 @@ defmodule SalixAgent.InternalSessionActor do
   # Background tools remain independently wakeable as before. A handover runs
   # inside a driver step, so no handover is ever pending between steps.
   defp maybe_process_session(data) do
-    case SalixVerifiedKernel.AgentLoop.activation(
-           is_map(data.pending_llm),
-           false,
-           not is_nil(data.session_retry_timer) or not is_nil(data.admission_retry_timer)
-         ) do
-      :pause ->
-        data
-
-      :process ->
-        data
-        |> Map.put(:wake_pending, false)
-        |> Map.put(:activation_started_ms, SalixAgent.PhaseTelemetry.now_ms())
-        |> process_session()
+    if is_map(data.pending_llm) or not is_nil(data.session_retry_timer) or
+         not is_nil(data.admission_retry_timer) do
+      data
+    else
+      data
+      |> Map.put(:wake_pending, false)
+      |> Map.put(:activation_started_ms, SalixAgent.PhaseTelemetry.now_ms())
+      |> process_session()
     end
   end
 
@@ -4224,7 +4236,7 @@ defmodule SalixAgent.InternalSessionActor do
     # The durable outcome of the failed step is unknown; the retry reads.
     data = forget(data)
 
-    if SalixVerifiedKernel.AgentLoop.retry_failure(attempts, @async_commit_retry_budget) == :retry do
+    if attempts + 1 <= @async_commit_retry_budget do
       Logger.warning(
         "internal async tool result #{stage} failed (attempt #{attempts + 1}); " <>
           "retaining the terminal result for retry: #{inspect(reason)}"

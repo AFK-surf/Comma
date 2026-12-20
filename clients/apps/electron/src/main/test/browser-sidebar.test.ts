@@ -635,6 +635,75 @@ describe("NativeBrowserSidebarService", () => {
       })
     ).rejects.toThrow(/domain/i);
 
+    // Cookies of other origins and local files stay out of the agent's reach.
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Network.getAllCookies",
+        params: {},
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/domain/i);
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Storage.getCookies",
+        params: {},
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/domain/i);
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "DOM.setFileInputFiles",
+        params: { files: ["/etc/passwd"], nodeId: 1 },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+    // The drag-event variant of local file attachment (params.data.files)
+    // is the same crossing of the tab's boundary.
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Input.dispatchDragEvent",
+        params: { type: "dragEnter", data: { files: ["/etc/passwd"] } },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Page.setDownloadBehavior",
+        params: { behavior: "allow", downloadPath: "~" },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+    // The Page methods that reach past this tab or this navigation: cookies
+    // of every origin, script persisted into later navigations, CSP off.
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Page.getCookies",
+        params: {},
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Page.addScriptToEvaluateOnNewDocument",
+        params: { source: "document.title" },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Page.setBypassCSP",
+        params: { enabled: true },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+    await expect(
+      harness.service.sendClientCdpCommand({
+        method: "Page.setInterceptFileChooserDialog",
+        params: { enabled: true },
+        tabId: "tab-a",
+      })
+    ).rejects.toThrow(/method/i);
+
     const pngImage = Buffer.from([137, 80, 78, 71]);
     view.webContents.debugger.sendCommand.mockResolvedValueOnce({
       data: pngImage.toString("base64"),

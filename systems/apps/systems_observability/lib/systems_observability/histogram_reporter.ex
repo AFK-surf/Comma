@@ -38,8 +38,6 @@ defmodule SystemsObservability.HistogramReporter do
     |> then(&Exporter.export(time_series, &1))
   end
 
-  def stats(reporter), do: SystemsRuntime.Server.call(reporter, :stats)
-
   @impl true
   def init(opts) do
     metrics = Keyword.fetch!(opts, :metrics)
@@ -64,12 +62,7 @@ defmodule SystemsObservability.HistogramReporter do
     shard_table = SystemsRuntime.ETS.new(:systems_observability_histogram_shards, table_options())
     stats_table = SystemsRuntime.ETS.new(:systems_observability_histogram_stats, table_options())
 
-    SystemsRuntime.ETS.insert(stats_table, [
-      {:reserved_series, 0},
-      {:dropped_series, 0},
-      {:dropped_updates, 0},
-      {:invalid_events, 0}
-    ])
+    SystemsRuntime.ETS.insert(stats_table, [{:reserved_series, 0}])
 
     owner = self()
 
@@ -125,20 +118,6 @@ defmodule SystemsObservability.HistogramReporter do
     {:reply, Map.take(state, [:metrics, :series_table, :shard_table, :shards]), state}
   end
 
-  def handle_call(:stats, _from, state) do
-    stats = %{
-      dropped_series: counter(state.stats_table, :dropped_series),
-      dropped_updates: counter(state.stats_table, :dropped_updates),
-      invalid_events: counter(state.stats_table, :invalid_events),
-      series: SystemsRuntime.ETS.info(state.series_table, :size),
-      series_limit: state.series_limit,
-      shard_entries: SystemsRuntime.ETS.info(state.shard_table, :size),
-      shards: state.shards
-    }
-
-    {:reply, stats, state}
-  end
-
   @impl true
   def terminate(_reason, state) do
     Enum.each(state.handlers, &SystemsRuntime.Telemetry.detach/1)
@@ -155,11 +134,9 @@ defmodule SystemsObservability.HistogramReporter do
 
     :ok
   rescue
-    _exception ->
-      invalid_event(config)
+    _exception -> :ok
   catch
-    _kind, _reason ->
-      invalid_event(config)
+    _kind, _reason -> :ok
   end
 
   defp record(measurements, metadata, config) do
@@ -172,8 +149,7 @@ defmodule SystemsObservability.HistogramReporter do
       update_shard(config, series_id, shard, bucket, measurement, @max_cas_attempts)
     else
       false -> :ok
-      {:error, :series_limit} -> :ok
-      {:error, _reason} -> invalid_event(config)
+      {:error, _reason} -> :ok
     end
   end
 
@@ -235,7 +211,7 @@ defmodule SystemsObservability.HistogramReporter do
 
         case SystemsRuntime.ETS.lookup(config.series_table, key) do
           [{^key, series_id}] -> {:ok, series_id}
-          [] -> drop_series(config)
+          [] -> {:error, :series_limit}
         end
 
       true ->
@@ -268,9 +244,7 @@ defmodule SystemsObservability.HistogramReporter do
     end)
   end
 
-  defp update_shard(config, _series_id, _shard, _bucket, _measurement, 0) do
-    increment(config.stats_table, :dropped_updates)
-  end
+  defp update_shard(_config, _series_id, _shard, _bucket, _measurement, 0), do: :ok
 
   defp update_shard(config, series_id, shard, bucket, measurement, attempts) do
     row_id = row_id(series_id, shard, config.shards)
@@ -339,25 +313,6 @@ defmodule SystemsObservability.HistogramReporter do
   defp bucket_index(measurement, buckets) do
     Enum.find_index(buckets, &(measurement <= &1)) || length(buckets)
   end
-
-  defp drop_series(config) do
-    increment(config.stats_table, :dropped_series)
-    {:error, :series_limit}
-  end
-
-  defp invalid_event(config) do
-    increment(config.stats_table, :invalid_events)
-    :ok
-  rescue
-    _ -> :ok
-  end
-
-  defp increment(table, key) do
-    SystemsRuntime.ETS.update_counter(table, key, {2, 1}, {key, 0})
-    :ok
-  end
-
-  defp counter(table, key), do: SystemsRuntime.ETS.lookup_element(table, key, 2)
 
   defp row_id(series_id, shard, shards), do: series_id * shards + shard
 

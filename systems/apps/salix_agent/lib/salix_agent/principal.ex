@@ -109,9 +109,61 @@ defmodule SalixAgent.Principal do
   def key({:api_key, _id, creator}), do: key(creator)
   def key(principal), do: principal
 
+  @direct_dm_chat_types ~w(p2p private im c2c dm direct)
+
   @doc "True for the key of one provider user (`provider_user|connect|user`)."
   @spec provider_user_key?(term()) :: boolean()
   def provider_user_key?(key), do: match?({:ok, {:provider_user, _, _}}, decode(key))
+
+  @doc """
+  True when a sealed origin or `source_refs` map positively identifies a 1:1 DM
+  (`p2p`, `private`, `im`, `c2c`, `dm`, `direct`). Fails closed on absent
+  `chat_type` / `channel_type`, non-maps, and multi-person chats (`group`,
+  `supergroup`, `channel`, `mpim`, `room`, etc.).
+
+  If `origin["origin_chat"]` is a map (as sealed on Task `source_refs`), that
+  nested map is inspected. WeChat ClawBot is strictly 1:1 and omits `chat_type`,
+  so when no `chat_type` / `channel_type` is present and `provider == "wechat"`,
+  a non-blank `wechat_id` or `scope_id` is required.
+  """
+  @spec direct_dm_origin?(term()) :: boolean()
+  def direct_dm_origin?(origin) when is_map(origin) do
+    target =
+      case value(origin, "origin_chat") do
+        %{} = origin_chat -> origin_chat
+        _ -> origin
+      end
+
+    pctx = value(target, "provider_context")
+
+    types =
+      [
+        value(target, "chat_type"),
+        value(target, "channel_type"),
+        if(is_map(pctx), do: value(pctx, "chat_type")),
+        if(is_map(pctx), do: value(pctx, "channel_type"))
+      ]
+      |> Enum.map(&(&1 |> text() |> String.downcase()))
+      |> Enum.reject(&(&1 == ""))
+
+    cond do
+      types != [] ->
+        Enum.all?(types, &(&1 in @direct_dm_chat_types))
+
+      target |> value("provider") |> text() |> String.downcase() == "wechat" ->
+        [
+          value(target, "wechat_id"),
+          value(target, "scope_id"),
+          if(is_map(pctx), do: value(pctx, "wechat_id"))
+        ]
+        |> Enum.any?(&(text(&1) != ""))
+
+      true ->
+        false
+    end
+  end
+
+  def direct_dm_origin?(_origin), do: false
 
   defp join(parts) do
     if Enum.all?(parts, &valid_part?/1), do: {:ok, Enum.join(parts, @separator)}, else: :error
@@ -228,7 +280,13 @@ defmodule SalixAgent.Principal do
 
   @doc """
   Who a schedule, Loop or Task created in this activation acts for, encoded,
-  or `nil` when nobody asked: the person the sealed origin names.
+  or `nil` when nobody asked: reads only `SalixStore.ActingPerson.person!/1`.
+
+  When this returns `nil`, `SalixAgent.Tools.Schedules` and `SalixAgent.Loops`
+  fall back to `SalixAgent.Tools.PersonalIMSend.verified_sole_owner_principal/1`,
+  sealing the sole owner on schedules/Loops created in verified sole-owner
+  Router turns so their fires act with that owner's delegated authority across
+  person-bound tools.
   """
   @spec creator(term()) :: String.t() | nil
   def creator(%{} = ctx), do: origin_person(SalixStore.ActingPerson.person!(ctx))
@@ -312,7 +370,8 @@ defmodule SalixAgent.Principal do
   @spec human_authored?(term()) :: boolean()
   def human_authored?(trusted_origin) when is_map(trusted_origin) do
     case value(trusted_origin, "authority") do
-      %{} = authority when is_map_key(authority, "integrity") ->
+      %{} = authority
+      when is_map_key(authority, "integrity") or is_map_key(authority, :integrity) ->
         text(value(authority, "integrity")) == "command"
 
       _absent ->
@@ -333,7 +392,11 @@ defmodule SalixAgent.Principal do
 
   defp text(nil), do: ""
   defp text(value) when is_binary(value), do: String.trim(value)
-  defp text(value), do: value |> to_string() |> String.trim()
+
+  defp text(value) when is_atom(value) or is_number(value),
+    do: value |> to_string() |> String.trim()
+
+  defp text(_value), do: ""
 
   defp safe_atom(key) do
     String.to_existing_atom(key)

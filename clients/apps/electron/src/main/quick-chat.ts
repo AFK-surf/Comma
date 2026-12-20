@@ -50,6 +50,7 @@ export interface QuickChatCua {
   /** Skydive hears the person itself: the helper takes no microphone, and shows Skydive's level and cards. */
   readonly skydive?: boolean;
   /** The person's answer (`proceed`: Continue) to the card of the action `commandId` waits on. */
+  control?(action: string, value: string): void;
   confirmReply?(commandId: string, proceed: boolean): void;
   /** The helper's `cuaAudio…` event, of the listening in `workspace`. */
   audio?(event: Record<string, unknown>, workspace: string | undefined): void;
@@ -863,14 +864,10 @@ export class QuickChatService {
       // Only the open listening stops, and only its workspace's run: an earlier one's stop arriving late does nothing.
       const listening = this.#cuaListening;
       if (!listening || event.epoch !== listening.epoch) return;
-      const close = event.keepListening !== true;
-      if (close) this.#cuaListening = undefined;
-      if (listening.workspace) {
-        if (!close && this.#cua.cancel) this.#cua.cancel(listening.workspace);
-        else void this.#cua.stop(listening.workspace);
-      }
+      this.#cuaListening = undefined;
+      if (listening.workspace) void this.#cua.stop(listening.workspace);
       // The later cuaDismiss no longer matches. Release the Router call's view now.
-      if (close) this.#cua.dismiss();
+      this.#cua.dismiss();
       return;
     }
     if (this.#cua && event.type === "cuaOpenTask" && typeof event.taskId === "string") {
@@ -888,6 +885,17 @@ export class QuickChatService {
       if (!this.#cuaListening || !event.commandId || event.commandId.length > 256)
         return;
       this.#cua.confirmReply?.(event.commandId, event.continue);
+      return;
+    }
+    if (
+      this.#cua &&
+      event.type === "cuaControl" &&
+      this.#cuaListening &&
+      event.epoch === this.#cuaListening.epoch &&
+      typeof event.action === "string" &&
+      typeof event.value === "string"
+    ) {
+      this.#cua.control?.(event.action, event.value);
       return;
     }
     if (this.#cua && event.type === "cuaDismiss") {
@@ -936,6 +944,16 @@ export class QuickChatService {
                 stop: messages.quick_control_computer_stop({}, locale),
                 stopped: messages.quick_control_computer_stopped({}, locale),
                 working: messages.quick_control_computer_working({}, locale),
+                controls: {
+                  resume: messages.skydive_resume({}, locale),
+                  paused: messages.skydive_paused({}, locale),
+                  mute: messages.skydive_mute({}, locale),
+                  unmute: messages.skydive_unmute({}, locale),
+                  clear: messages.skydive_clear({}, locale),
+                  type: messages.skydive_type({}, locale),
+                  send: messages.quick_chat_send({}, locale),
+                  copied: messages.skydive_copied({}, locale),
+                },
                 confirmTitle: messages.quick_control_computer_confirm_title({}, locale),
                 confirmContinue: messages.quick_control_computer_confirm_continue(
                   {},

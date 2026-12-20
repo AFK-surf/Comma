@@ -1028,6 +1028,8 @@ pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> 
     [comma_app_state::web_sign_in]
   }
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(abilities))))
+  // (a Router thread's link waits for this device's settings: the browser is told as they are read)
+  b.tell_prefs_ready()
   let pick_waits : Array[(String, comma_app_state::PickFor, hostapi::Pick)] = []
   let _ = ui::on_before_frame(fn() {
     if pick_waits.length() == 0 {

@@ -84,6 +84,9 @@ test("fresh guests reuse fetched Git objects without sharing repository credenti
     writeFileSync(join(first, ".git/hooks/pre-commit"), "SECRET");
     const env = {
       ...process.env,
+      // These jobs publish snapshots: trusted runs, whatever event the CI
+      // job itself runs under.
+      GITHUB_EVENT_NAME: "push",
       RUNNER_TEMP: root,
       GITHUB_SHA: sha,
       GITHUB_REPOSITORY: "fixture/repo",
@@ -261,6 +264,8 @@ test("a push whose base has no snapshot starts from the newest published ancesto
     }
     const env = {
       ...process.env,
+      // A push whose base snapshot may be missing: the run publishes.
+      GITHUB_EVENT_NAME: "push",
       RUNNER_TEMP: root,
       GITHUB_REPOSITORY: "origin",
       GITHUB_SERVER_URL: `file://${root}`,

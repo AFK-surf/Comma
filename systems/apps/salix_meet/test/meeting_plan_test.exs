@@ -2013,13 +2013,14 @@ defmodule SalixMeet.MeetingPlanTest do
 
     assert {:agent, ^worker} = SalixAgent.Principal.from_origin(origin)
 
-    tool_ctx = %{
-      agent_id: worker,
-      session_id: session,
-      group_id: group_id,
-      source_message_ids: [opts[:source_message_id]],
-      acting: {:person, origin, nil}
-    }
+    tool_ctx =
+      SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+        agent_id: worker,
+        session_id: session,
+        group_id: group_id,
+        source_message_ids: [opts[:source_message_id]],
+        acting: {:person, origin, nil}
+      })
 
     args = %{
       "meeting_plan_id" => plan["meeting_plan_id"],

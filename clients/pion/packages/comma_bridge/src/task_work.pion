@@ -476,7 +476,7 @@ fn Bridge::work_shown(self : Bridge) -> Array[String] {
   }
   match self.model.route.get() {
     comma_app_state::Route::Tasks(_, _, Some(id)) => add(id)
-    comma_app_state::Route::InboxOpen(id) => if comma_app_state::inbox_request_of(id) is None { add(id) }
+    comma_app_state::Route::InboxOpen(id) => if comma_app_state::inbox_request_of(id) is None && comma_app_state::inbox_thread_of(id) is None { add(id) }
     _ => ()
   }
   add(self.wire.work.side)

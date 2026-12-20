@@ -1352,7 +1352,6 @@ defmodule Comma.MiniApps do
           "reporter_user_id=#{user["id"]} reason=#{inspect(reason)}"
       )
 
-      SystemsRuntime.Telemetry.execute([:comma_product, :mini_app, :report], %{count: 1}, %{})
       :ok
     end
   end

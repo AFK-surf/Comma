@@ -102,7 +102,28 @@ final class ConversationPane {
         ConversationTarget(workspaceID: workspace.id, groupID: workspace.groupID, conversationID: conversationID)
     }
     private var view: [String: Any] {
-        ["workspace": workspace.id, "group": workspace.groupID, "conversation": conversationID, "surface": Self.surface]
+        var view: [String: Any] = ["workspace": workspace.id, "group": workspace.groupID, "conversation": conversationID,
+                                   "surface": Self.surface]
+        // Only the Router chat folds its threads; a Task keeps every message, a Task together's included.
+        if kind == .router { view["scope"] = threadScope.rawValue }
+        return view
+    }
+
+    /// The Router chat's main timeline: thread roots only (`main`), or every message (`all`). A Task ignores it.
+    private(set) var threadScope: ChatThreadScope = .all
+    /// Thread replies are folded behind their root's thread bar.
+    var foldsThreads: Bool { kind == .router && threadScope == .main }
+
+    /// Shows the Router chat with thread replies folded or inline. The core keeps the draft, its files and sends
+    /// under way; only the timeline is read again.
+    func setThreadScope(_ scope: ChatThreadScope) {
+        guard kind == .router, scope != threadScope else { return }
+        threadScope = scope
+        guard let previous = showing, let store else { return }
+        // The new timeline is followed before the old one is let go, so the core keeps the conversation (its lease and
+        // event stream) throughout; the Agent's requests do not depend on the scope and keep their watch.
+        showing = followView(store)
+        previous.cancel()
     }
 
     // MARK: What the core shows
@@ -271,20 +292,8 @@ final class ConversationPane {
             return
         }
         guard showing == nil else { return }
-        let reader = ChatViewReader()
         let boundary = store.boundaryToken
-        var topic = view
-        topic["topic"] = "chatView"
-        let updates = store.core.subscribe(topic, read: reader.read)
-        showing = Task { [weak self] in
-            for await value in updates {
-                guard let self, !self.closed, self.store?.isCurrent(boundary) == true else { return }
-                switch value {
-                case .value(let next): self.install(next)
-                case .failed(let failure): self.present(failure, as: .server)
-                }
-            }
-        }
+        showing = followView(store)
         let requestUpdates = store.core.subscribe(["topic": "agentRequests", "group": workspace.groupID,
                                                    "conversation": conversationID], read: AgentRequest.list)
         requestWatch = Task { [weak self] in
@@ -295,9 +304,31 @@ final class ConversationPane {
         }
     }
 
+    /// Follows the `chatView` topic for the current scope. A value read for a scope the pane has since left is
+    /// dropped, so the old timeline's last values never land over the new one.
+    private func followView(_ store: CommaStore) -> Task<Void, Never> {
+        let reader = ChatViewReader()
+        let boundary = store.boundaryToken
+        let scope = threadScope
+        var topic = view
+        topic["topic"] = "chatView"
+        let updates = store.core.subscribe(topic, read: reader.read)
+        return Task { [weak self] in
+            for await value in updates {
+                guard let self, !self.closed, self.store?.isCurrent(boundary) == true else { return }
+                guard self.threadScope == scope else { continue }
+                switch value {
+                case .value(let next): self.install(next)
+                case .failed(let failure): self.present(failure, as: .server)
+                }
+            }
+        }
+    }
+
     /// Where the request cards go among the messages shown.
     var requestPlacement: AgentRequestPlacement {
-        requests.isEmpty ? AgentRequestPlacement() : AgentRequestPlacement(requests: requests, messages: messages)
+        requests.isEmpty ? AgentRequestPlacement()
+            : AgentRequestPlacement(requests: requests, messages: messages, foldsThreads: foldsThreads)
     }
 
     /// Declines the Agent's request `id`; its waiting call returns that the person declined, and the card closes as

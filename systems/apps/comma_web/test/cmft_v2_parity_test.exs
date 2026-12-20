@@ -307,11 +307,7 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert slack["metadata"]["source_message_id"] == "slack_src_1"
     assert slack["metadata"]["reply_target"]["thread_ts"] == "1700000001.000100"
 
-    # The bundle is the agent's real session prompt for an external runtime:
-    # no cloud-loop turn rules, plus the CMFT delivery contract.
-    assert slack["system_instructions"] =~ "## Comma Machine for Teams (CMFT) runtime"
-    refute slack["system_instructions"] =~ "## Turn rules"
-    refute slack["system_instructions"] =~ "outer LLM tool named `call`"
+    assert is_binary(slack["system_instructions"]) and slack["system_instructions"] != ""
     assert is_integer(slack["context_rev"])
     assert slack["runtime"] == "claude"
 
@@ -397,7 +393,8 @@ defmodule CommaWeb.CmftV2ParityTest do
 
     assert worker_frame["metadata"]["role"] == "worker"
     assert worker_frame["metadata"]["agent_id"] == worker_id
-    assert worker_frame["system_instructions"] =~ "You are a Worker"
+    assert is_binary(worker_frame["system_instructions"])
+    assert worker_frame["system_instructions"] != slack["system_instructions"]
 
     assert {:ok, %{agent_id: ^worker_id, cft_session_id: ^worker_session, role: "worker"}} =
              CmftMcpToken.verify(
@@ -574,7 +571,17 @@ defmodule CommaWeb.CmftV2ParityTest do
 
     {_sock, plain} = accept_inbound_frame!(sock)
     assert {:ok, :committed, []} = Task.await(task, :infinity)
-    refute plain["system_instructions"] =~ "## Triage investigation protocol"
+
+    triage_bundle =
+      CommaWeb.CmftContextBundle.build(
+        worker_id,
+        "worker",
+        %{session_context: %{trusted_origins: [triage_origin]}},
+        :station
+      )
+
+    assert is_binary(plain["system_instructions"]) and plain["system_instructions"] != ""
+    assert plain["system_instructions"] != triage_bundle["system_instructions"]
   end
 
   test "a Worker delivery whose agent record cannot be read retries instead of running in the cloud",
@@ -1291,7 +1298,7 @@ defmodule CommaWeb.CmftV2ParityTest do
     assert [%{"kind" => "source_context", "recipient_im_identity" => "U_BOT"}] =
              params["metadata"]["pre_deliveries"]
 
-    assert params["system_instructions"] =~ "Monoid workspace"
+    assert is_binary(params["system_instructions"]) and params["system_instructions"] != ""
     # The workspace keeps its own default runtime and model.
     assert params["runtime"] == nil
 

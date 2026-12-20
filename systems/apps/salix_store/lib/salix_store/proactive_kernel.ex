@@ -3,9 +3,9 @@ defmodule SalixStore.ProactiveKernel do
   Pure state-lattice, anchor-equivalence, sensor-gating and bounded-deferral
   kernel shared by Comma proactive consumers and Bridge For Teams daily briefs.
 
-  All inputs and outputs use plain terms (maps, lists, tuples, atoms, integers,
-  booleans, binaries and `MapSet`) with no I/O, database access or clock reads,
-  matching the verified-kernel data boundary.
+  Implemented in pure Elixir: all inputs and outputs use plain terms (maps,
+  lists, tuples, atoms, integers, booleans, binaries and `MapSet`) with no I/O,
+  database access or clock reads.
   """
 
   @default_shared_limit 6
@@ -543,48 +543,123 @@ defmodule SalixStore.ProactiveKernel do
         quiet_choice? = choice in [:quiet, "quiet", :irrelevant, "irrelevant"]
         prob = if is_integer(prob_bp), do: prob_bp, else: 0
         raw_threshold = if is_integer(threshold), do: threshold, else: @default_quiet_threshold_bp
+        clamped = raw_threshold |> max(5_000) |> min(10_000)
 
-        SalixVerifiedKernel.Proactive.gate_jev(quiet_choice?, prob, raw_threshold)
+        if quiet_choice? and prob >= clamped, do: :quiet, else: :escalate_to_llm
     end
   end
 
   @doc """
-  Verified active-worker strong-anchor absorption: returns `true` iff a passive
-  arrival (`direct_human? == false`, `code_hint? == false`, `incomplete? == false`)
+  Active-worker strong-anchor absorption: returns `true` iff a passive arrival
+  (`direct_human? == false`, `code_hint? == false`, `incomplete? == false`)
   shares at least one strong resource anchor with an active `in_progress` station
   worker.
   """
-  def absorb_by_worker?(direct_human?, code_hint?, incomplete?, item_anchors, worker_anchors) do
-    SalixVerifiedKernel.Proactive.absorb_by_worker?(
-      direct_human?,
-      code_hint?,
-      incomplete?,
-      Enum.to_list(item_anchors),
-      Enum.to_list(worker_anchors)
-    )
+  def absorb_by_worker?(direct_human?, code_hint?, incomplete?, item_anchors, worker_anchors)
+      when is_boolean(direct_human?) and is_boolean(code_hint?) and is_boolean(incomplete?) do
+    item_list = item_anchors |> Enum.to_list() |> Enum.map(&to_string/1)
+    worker_set = worker_anchors |> Enum.to_list() |> MapSet.new(&to_string/1)
+
+    if direct_human? or code_hint? or incomplete? do
+      false
+    else
+      Enum.any?(item_list, &MapSet.member?(worker_set, &1))
+    end
   end
 
   @doc """
-  Verified meeting busy-window bypass for `:code` and `:reserve` pools.
+  Meeting busy-window bypass for `:code` and `:reserve` pools.
   """
   def effective_busy_until(pool, meeting_busy_until_ms)
-      when pool in [:ordinary, :reserve, :code] do
-    SalixVerifiedKernel.Proactive.effective_busy_until(pool, meeting_busy_until_ms)
+      when pool in [:ordinary, :reserve, :code] and
+             (is_integer(meeting_busy_until_ms) or is_nil(meeting_busy_until_ms)) do
+    case pool do
+      :ordinary -> meeting_busy_until_ms
+      _ -> nil
+    end
   end
 
   @doc """
-  Verified station-task stop state machine step (`SalixVerifiedKernel.Proactive.step_stop/4`).
+  Station-task stop state machine step.
+
+  Advances `track` against `(phase, at_ms)` with recent cutoff `since_ms`.
   """
-  def step_station_stop(track, phase, at_ms, since_ms) do
-    SalixVerifiedKernel.Proactive.step_stop(track, phase, at_ms, since_ms)
+  def step_station_stop(track, phase, at_ms, since_ms)
+      when is_integer(at_ms) and is_integer(since_ms) do
+    validate_track!(track)
+    {obs, urgent_card?} = decode_stop_phase!(phase, at_ms)
+
+    case obs do
+      nil ->
+        case track do
+          :unseen -> {:unseen, :noop}
+          {:left, _tag, _prev_at} -> {track, :noop}
+          {:open, tag, prev_at} -> {{:left, tag, prev_at}, {:close, {tag, prev_at}}}
+          {:handled, tag, prev_at} -> {{:left, tag, prev_at}, {:close, {tag, prev_at}}}
+        end
+
+      {tag, ^at_ms} ->
+        if track in [{:open, tag, at_ms}, {:handled, tag, at_ms}] do
+          {track, :noop}
+        else
+          pool = if urgent_card?, do: :code, else: :ordinary
+
+          urgency =
+            case phase do
+              :need -> if at_ms >= since_ms, do: :high, else: :normal
+              {:need, _} -> if urgent_card? or at_ms >= since_ms, do: :high, else: :normal
+              :failed -> if at_ms >= since_ms, do: :high, else: :normal
+              _ -> :normal
+            end
+
+          {{:open, tag, at_ms}, {:present, {tag, at_ms}, pool, urgency}}
+        end
+    end
   end
 
   @doc """
-  Verified station-task Router reply absorption (`SalixVerifiedKernel.Proactive.router_replied/1`).
+  Station-task Router reply absorption: transitions `{:open, tag, at_ms}` to
+  `{{:handled, tag, at_ms}, true}` and leaves all other valid states unchanged
+  with `false`.
   """
-  def station_router_replied(track) do
-    SalixVerifiedKernel.Proactive.router_replied(track)
+  def station_router_replied({:open, tag, at_ms})
+      when is_integer(tag) and is_integer(at_ms),
+      do: {{:handled, tag, at_ms}, true}
+
+  def station_router_replied(:unseen), do: {:unseen, false}
+
+  def station_router_replied({state, tag, at_ms} = track)
+      when state in [:handled, :left] and is_integer(tag) and is_integer(at_ms),
+      do: {track, false}
+
+  def station_router_replied(_invalid),
+    do: raise(ArgumentError, "invalid matter track")
+
+  defp validate_track!(:unseen), do: :ok
+
+  defp validate_track!({state, tag, at_ms})
+       when state in [:open, :handled, :left] and is_integer(tag) and is_integer(at_ms),
+       do: :ok
+
+  defp validate_track!(_invalid), do: raise(ArgumentError, "invalid matter track")
+
+  defp decode_stop_phase!(:working, _at_ms), do: {nil, false}
+  defp decode_stop_phase!(:done, at_ms), do: {{2, at_ms}, false}
+  defp decode_stop_phase!(:failed, at_ms), do: {{3, at_ms}, false}
+  defp decode_stop_phase!(:need, at_ms), do: {{1, at_ms}, false}
+
+  defp decode_stop_phase!({:need, card}, at_ms) when is_atom(card) or is_binary(card) do
+    card_name =
+      case card do
+        a when is_atom(a) -> Atom.to_string(a)
+        b when is_binary(b) -> if String.valid?(b), do: b, else: ""
+      end
+
+    urgent? = card_name in ~w(login secret vault signin device adb rig)
+    {{1, at_ms}, urgent?}
   end
+
+  defp decode_stop_phase!(_invalid, _at_ms), do: raise(ArgumentError, "invalid stop phase")
 
   @doc """
   Monotonic status transition for `Comma.OpenThreads` updates.
@@ -837,18 +912,39 @@ defmodule SalixStore.ProactiveKernel do
     reserve_window_at = Map.get(attrs, :reserve_window_at)
     lead_ms = Map.get(attrs, :lead_ms, @default_lead_ms)
 
-    {next_at, due_wake} =
-      SalixVerifiedKernel.Proactive.schedule_deferral(
-        if(is_integer(opens_at), do: opens_at, else: now_ms + 1),
-        now_ms,
-        if(is_integer(lead_ms), do: lead_ms, else: @default_lead_ms),
-        if(is_integer(busy_until_ms), do: busy_until_ms, else: nil),
-        if(is_integer(due_ms), do: due_ms, else: nil),
-        if(is_integer(reserve_window_at), do: reserve_window_at, else: nil),
-        role in ["act", :act]
-      )
+    opens_at = if is_integer(opens_at), do: opens_at, else: now_ms + 1
+    lead_ms = if is_integer(lead_ms), do: lead_ms, else: @default_lead_ms
+    busy_until_ms = if is_integer(busy_until_ms), do: busy_until_ms, else: nil
+    due_ms = if is_integer(due_ms), do: due_ms, else: nil
+    reserve_window_at = if is_integer(reserve_window_at), do: reserve_window_at, else: nil
+    is_act? = role in ["act", :act]
 
-    %{next_at: next_at, due_at: due_wake}
+    due_wake =
+      cond do
+        is_integer(reserve_window_at) and reserve_window_at > now_ms ->
+          reserve_window_at
+
+        is_integer(due_ms) and due_ms - lead_ms > now_ms ->
+          due_ms - lead_ms
+
+        is_integer(due_ms) and due_ms > now_ms ->
+          due_ms
+
+        true ->
+          nil
+      end
+
+    base_open =
+      if is_integer(busy_until_ms) and busy_until_ms > opens_at,
+        do: busy_until_ms,
+        else: opens_at
+
+    bounded =
+      if is_act? and is_integer(reserve_window_at) and reserve_window_at > now_ms,
+        do: min(base_open, reserve_window_at),
+        else: base_open
+
+    %{next_at: max(bounded, now_ms + 1), due_at: due_wake}
   end
 
   # ---------------------------------------------------------------------------

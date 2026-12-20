@@ -358,6 +358,55 @@ describe("message thread layout", () => {
     });
   });
 
+  it("quotes what a member's reply answers when another thread blocks its line", () => {
+    const routerMsg = (
+      id: string,
+      target?: string,
+      root = target ?? id
+    ): ChatMessage => ({
+      ...message(id, "router", target, root),
+      actorRole: "router",
+    });
+    const thread = [
+      routerMsg("A"),
+      routerMsg("X"),
+      { ...message("R", "user", "A", "A"), role: "user" as const },
+    ];
+    // Without Router threads, the member's reply connects only when its line is clear, as before them.
+    expect(messageRelationships(thread, new Set(), "router").replies.has("R")).toBe(
+      false
+    );
+    const blocked = messageRelationships(thread, new Set(), "router", {
+      quoteBlockedMemberReplies: true,
+    });
+    expect(blocked.replies.get("R")).toEqual({
+      messageId: "R",
+      targetId: "A",
+      sourceAnchorId: "R",
+      targetAnchorId: "A",
+      presentation: "preview",
+      fromMember: true,
+    });
+    expect(blocked.crossedByLine.size).toBe(0);
+
+    // The Router's answer to that reply still joins it with a line.
+    const answered = messageRelationships(
+      [
+        routerMsg("A"),
+        routerMsg("X"),
+        { ...message("R", "user", "A", "A"), role: "user" },
+        routerMsg("B", "R", "A"),
+      ],
+      new Set(),
+      "router",
+      { quoteBlockedMemberReplies: true }
+    );
+    expect(answered.replies.get("B")).toMatchObject({
+      targetId: "R",
+      presentation: "line",
+    });
+  });
+
   it("omits a cross-column connector line on a question-answer reply while keeping thread continuity", () => {
     const answer: ChatMessage = {
       ...message("A1", "user", "Q1", "Q1"),

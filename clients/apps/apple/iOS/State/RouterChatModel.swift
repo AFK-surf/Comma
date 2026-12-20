@@ -6,7 +6,39 @@ import Observation
 /// itself is in the transcript's viewport.
 @MainActor @Observable
 final class RouterChatModel {
+    static let threadRepliesKey = "comma.router.show-thread-replies-in-main"
+
     private(set) var pane: ConversationPane?
+    /// Settings › Advanced › Debug: Router chat threads at all. Off, the chat asks for every message (`all`), folds
+    /// nothing, opens no thread page, and the Inbox follows no threads. Kept on this device; off by default.
+    var routerThreadsEnabled: Bool {
+        didSet {
+            guard routerThreadsEnabled != oldValue else { return }
+            preferences.set(routerThreadsEnabled, forKey: DebugFeatureFlags.routerThreadsKey)
+            if !routerThreadsEnabled { threadPath = [] }
+            pane?.setThreadScope(threadScope)
+            // The reply shown is read again under the scope the chat now shows.
+            onVisibilityChanged?()
+        }
+    }
+    /// Settings › Router: thread replies show in the main chat, joined by reply lines, instead of folded behind each
+    /// root's thread bar. Kept on this device; off by default.
+    var showsThreadRepliesInMain: Bool {
+        didSet {
+            guard showsThreadRepliesInMain != oldValue else { return }
+            preferences.set(showsThreadRepliesInMain, forKey: Self.threadRepliesKey)
+            pane?.setThreadScope(threadScope)
+            // The reply shown is read again under the new scope.
+            onVisibilityChanged?()
+        }
+    }
+    /// The threads pushed over the Router chat, the open one last. A new Workspace pops them.
+    var threadPath: [RouterThreadRoute] = [] {
+        didSet { if threadPath.isEmpty != oldValue.isEmpty { setObscured("thread", !threadPath.isEmpty) } }
+    }
+    /// Advances when a thread asks the Router chat to show its root message in place.
+    private(set) var contextRequest: (id: String, revision: Int)?
+    @ObservationIgnored private let preferences: UserDefaults
     private(set) var name = "Comma"
     @ObservationIgnored private var identityWatch: Task<Void, Never>?
     private(set) var isVisible = false
@@ -18,10 +50,36 @@ final class RouterChatModel {
     @ObservationIgnored private var surfaceVisible = false
     /// Surfaces covering the router chat; only an open Task ("task") today.
     @ObservationIgnored private var obscurers: Set<String> = []
+    /// The Router chat's visibility or its unread state changed: the app reads the unread count and the badge again.
     @ObservationIgnored var onVisibilityChanged: (() -> Void)?
     /// A scroll moves many rows in and out of view; the badge hears once the reply in view has settled.
     @ObservationIgnored private var scrollNotice: Task<Void, Never>?
     static let scrollSettle: Duration = .milliseconds(400)
+
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        showsThreadRepliesInMain = preferences.bool(forKey: Self.threadRepliesKey)
+        routerThreadsEnabled = preferences.bool(forKey: DebugFeatureFlags.routerThreadsKey)
+    }
+
+    /// The main timeline the Router chat asks the core for: folded (`main`) only with threads on and their replies
+    /// kept out of the chat.
+    var threadScope: ChatThreadScope { routerThreadsEnabled && !showsThreadRepliesInMain ? .main : .all }
+
+    /// Pushes thread `rootID` of the current Workspace's Router chat, in place of any thread open now. With threads
+    /// off there is no thread page.
+    func openThread(_ rootID: String) {
+        guard routerThreadsEnabled, let pane else { return }
+        let route = RouterThreadRoute(workspaceID: pane.workspace.id, groupID: pane.workspace.groupID,
+                                      conversationID: pane.conversationID, rootID: rootID)
+        if threadPath != [route] { threadPath = [route] }
+    }
+
+    /// Pops the thread and shows its root message in the Router chat.
+    func showInChat(_ rootID: String) {
+        threadPath = []
+        contextRequest = (rootID, (contextRequest?.revision ?? 0) + 1)
+    }
 
     /// The newest router reply the member is looking at, or has already scrolled past to newer messages, if any.
     var displayedReplyID: String? {
@@ -40,9 +98,12 @@ final class RouterChatModel {
     /// A new pane for the selected Workspace; nothing of the previous transcript counts as seen.
     func install(_ pane: ConversationPane) {
         identityWatch?.cancel()
+        pane.setThreadScope(threadScope)
         self.pane = pane
         name = "Comma"
         visibleMessageIDs = []
+        threadPath = []
+        contextRequest = nil
         // One cached Router identity for the current Workspace. No per-Task reads or polling.
         if let store = pane.store {
             let boundary = store.boundaryToken
@@ -88,14 +149,21 @@ final class RouterChatModel {
 
     func reportUnread(_ count: Int) { unreadCount = max(0, count) }
 
+    /// Router threads were read or muted: what counts as unread changed, so the count and the badge read again now
+    /// rather than at the next visibility change.
+    func threadsReadChanged() { onVisibilityChanged?() }
+
     func reset() {
         identityWatch?.cancel(); identityWatch = nil
         name = "Comma"
         pane = nil
-        isVisible = false
-        visibleMessageIDs = []
+        // Hidden first: emptying the thread path then never shows the chat, even for a moment.
         surfaceVisible = false
         obscurers = []
+        isVisible = false
+        threadPath = []
+        contextRequest = nil
+        visibleMessageIDs = []
         unreadCount = 0
         scrollNotice?.cancel(); scrollNotice = nil
     }
@@ -108,4 +176,13 @@ final class RouterChatModel {
         scrollNotice?.cancel(); scrollNotice = nil
         onVisibilityChanged?()
     }
+}
+
+/// A Router chat thread pushed over a chat or the Inbox: the Workspace and chat it belongs to, and its root message.
+struct RouterThreadRoute: Hashable, Identifiable {
+    let workspaceID: String
+    let groupID: String
+    let conversationID: String
+    let rootID: String
+    var id: String { workspaceID + "/" + rootID }
 }

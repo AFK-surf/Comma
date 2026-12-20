@@ -18,11 +18,16 @@ import {
 } from "../../settingsOverlay";
 import {
   RouterChatFloatingProvider,
+  useOptionalRouterChatFloatingActions,
   useOptionalRouterChatFloatingState,
 } from "../../router-floating/RouterChatFloatingContext";
 import { MessageNotificationSync } from "../MessageNotificationSync";
+import { RouterThreadsOn } from "../../../test/routerThreadsOn";
 
-function setup(initialPath = "/tasks", options: { floatingRouter?: boolean } = {}) {
+function setup(
+  initialPath = "/tasks",
+  options: { floatingRouter?: boolean; routerThreads?: boolean } = {}
+) {
   let emitNotificationEvent: ((event: MessageNotificationEvent) => void) | undefined;
   const bridge = installNativeBridgeMock({ platform: "electron", os: "macos" });
   bridge.messageNotifications.onEvent = (listener) => {
@@ -49,8 +54,10 @@ function setup(initialPath = "/tasks", options: { floatingRouter?: boolean } = {
     return null;
   }
   let floatingState: ReturnType<typeof useOptionalRouterChatFloatingState> = null;
+  let floatingActions: ReturnType<typeof useOptionalRouterChatFloatingActions> = null;
   function FloatingProbe() {
     floatingState = useOptionalRouterChatFloatingState();
+    floatingActions = useOptionalRouterChatFloatingActions();
     return null;
   }
 
@@ -98,7 +105,14 @@ function setup(initialPath = "/tasks", options: { floatingRouter?: boolean } = {
   });
 
   render(<RouterProvider router={router} />, {
-    wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
+    wrapper: ({ children }: { children: ReactNode }) =>
+      core.wrap(
+        options.routerThreads === false ? (
+          children
+        ) : (
+          <RouterThreadsOn>{children}</RouterThreadsOn>
+        )
+      ),
   });
 
   return {
@@ -108,6 +122,7 @@ function setup(initialPath = "/tasks", options: { floatingRouter?: boolean } = {
       });
     },
     getFloating: () => floatingState!,
+    getFloatingActions: () => floatingActions!,
     getOverlay: () => overlayState!,
     ready: () =>
       waitFor(() => {
@@ -324,6 +339,208 @@ describe("MessageNotificationSync", () => {
       expect(floatingState?.isExpanded).toBe(true);
     });
     expect(router.state.location.pathname).toBe("/tasks");
+    expect(selectedWorkspaces).toEqual(["ws_personal"]);
+  });
+
+  it("navigates to Home thread deep link and closes settings on hot thread notification click", async () => {
+    const { emit, getFloating, getOverlay, ready, router, selectedWorkspaces } = setup(
+      "/tasks",
+      { floatingRouter: true }
+    );
+    await ready();
+    act(() => {
+      getOverlay().openSettings();
+    });
+    expect(getOverlay().open).toBe(true);
+
+    emit({
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        messageId: "msg_reply_1",
+        threadRootMessageId: "msg_root_1",
+        workspaceId: "ws_personal",
+      },
+      type: "clicked",
+    } as MessageNotificationEvent);
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+      expect(router.state.location.search).toEqual({
+        message: "msg_reply_1",
+        thread: "msg_root_1",
+        workspace: "ws_personal",
+      });
+    });
+    expect(getOverlay().open).toBe(false);
+    expect(getFloating().isOpen).toBe(false);
+    expect(selectedWorkspaces).toEqual(["ws_personal"]);
+  });
+
+  it("preserves Home thread deep link when preload replays a buffered thread click on rebuilt window", async () => {
+    let pending: MessageNotificationEvent | undefined = {
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        messageId: "msg_reply_2",
+        threadRootMessageId: "msg_root_2",
+        workspaceId: "ws_personal",
+      },
+      type: "clicked",
+    } as MessageNotificationEvent;
+    const bridge = installNativeBridgeMock({ platform: "electron", os: "macos" });
+    bridge.messageNotifications.onEvent = (listener) => {
+      if (pending) {
+        const buffered = pending;
+        pending = undefined;
+        listener(buffered);
+      }
+      return () => undefined;
+    };
+
+    const selectedWorkspaces: string[] = [];
+    const core = createScriptedCore({
+      calls: (name, params) => {
+        if (name === "workspace.select") {
+          const { workspace } = params as { workspace: string };
+          selectedWorkspaces.push(workspace);
+        }
+        return null;
+      },
+    });
+
+    const floatingRef: {
+      current: ReturnType<typeof useOptionalRouterChatFloatingState>;
+    } = { current: null };
+    function FloatingProbe() {
+      floatingRef.current = useOptionalRouterChatFloatingState();
+      return null;
+    }
+
+    const rootRoute = createRootRoute({
+      component: () => (
+        <CommaSettingsOverlayProvider>
+          <RouterChatFloatingProvider enabled>
+            <MessageNotificationSync />
+            <FloatingProbe />
+            <Outlet />
+          </RouterChatFloatingProvider>
+        </CommaSettingsOverlayProvider>
+      ),
+    });
+    const homeRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/",
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([homeRoute]),
+      history: createMemoryHistory({
+        initialEntries: [
+          "/?thread=msg_root_2&workspace=ws_personal&message=msg_reply_2",
+        ],
+      }),
+    });
+
+    render(<RouterProvider router={router} />, {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        core.wrap(<RouterThreadsOn>{children}</RouterThreadsOn>),
+    });
+
+    await waitFor(() => {
+      expect(floatingRef.current).not.toBeNull();
+      expect(selectedWorkspaces).toEqual(["ws_personal"]);
+      expect(router.state.location.pathname).toBe("/");
+      expect(router.state.location.search).toEqual({
+        message: "msg_reply_2",
+        thread: "msg_root_2",
+        workspace: "ws_personal",
+      });
+    });
+    expect(floatingRef.current?.isOpen).toBe(false);
+  });
+
+  it("closes an open floating Router and opens Home thread deep link on thread notification click", async () => {
+    const { emit, getFloating, getFloatingActions, ready, router, selectedWorkspaces } =
+      setup("/tasks", { floatingRouter: true });
+    await ready();
+    act(() => {
+      getFloatingActions().open({ expanded: true, focus: true });
+    });
+    expect(getFloating().isOpen).toBe(true);
+
+    emit({
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        threadRootMessageId: "msg_root_3",
+        workspaceId: "ws_personal",
+      },
+      type: "clicked",
+    } as MessageNotificationEvent);
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+      expect(router.state.location.search).toEqual({
+        thread: "msg_root_3",
+        workspace: "ws_personal",
+      });
+      expect(getFloating().isOpen).toBe(false);
+    });
+    expect(selectedWorkspaces).toEqual(["ws_personal"]);
+  });
+
+  it("switches workspace and navigates to Home thread deep link when clicking another workspace's thread notification", async () => {
+    const { emit, ready, router, selectedWorkspaces } = setup("/", {
+      floatingRouter: true,
+    });
+    await ready();
+
+    emit({
+      target: {
+        conversationId: "conv_team",
+        groupId: "grp_team",
+        messageId: "msg_team_reply",
+        threadRootMessageId: "msg_team_root",
+        workspaceId: "ws_team",
+      },
+      type: "clicked",
+    } as MessageNotificationEvent);
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/");
+      expect(router.state.location.search).toEqual({
+        message: "msg_team_reply",
+        thread: "msg_team_root",
+        workspace: "ws_team",
+      });
+    });
+    expect(selectedWorkspaces).toEqual(["ws_team"]);
+  });
+
+  it("opens the Router chat, not a thread, for a thread's notification while Router threads are off", async () => {
+    const { emit, getFloating, ready, router, selectedWorkspaces } = setup("/tasks", {
+      floatingRouter: true,
+      routerThreads: false,
+    });
+    await ready();
+
+    emit({
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        messageId: "msg_reply_4",
+        threadRootMessageId: "msg_root_4",
+        workspaceId: "ws_personal",
+      },
+      type: "clicked",
+    } as MessageNotificationEvent);
+
+    // As any message's notification: the floating Router opens, and no thread link is followed.
+    await waitFor(() => expect(getFloating().isOpen).toBe(true));
+    expect(getFloating().isExpanded).toBe(true);
+    expect(router.state.location.pathname).toBe("/tasks");
+    expect(router.state.location.search).toEqual({});
     expect(selectedWorkspaces).toEqual(["ws_personal"]);
   });
 });

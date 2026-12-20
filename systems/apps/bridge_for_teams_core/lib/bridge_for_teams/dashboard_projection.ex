@@ -100,14 +100,7 @@ defmodule BridgeForTeams.DashboardProjection do
         })
     end
 
-    metadata = %{project_id: project.id, org_id: project.org_id}
     start_time = SystemsClock.monotonic_time()
-
-    SystemsRuntime.Telemetry.execute(
-      [:bridge_for_teams, :dashboard_projection, :refresh, :start],
-      %{},
-      metadata
-    )
 
     try do
       conversations = fetch_conversations(project)
@@ -149,7 +142,7 @@ defmodule BridgeForTeams.DashboardProjection do
           {:error, reason} -> raise RefreshFailed, source: :commit, reason: reason
         end
 
-      emit_refresh_stop(start_time, metadata, :ok)
+      emit_refresh_stop(start_time, :ok)
       {:ok, snapshot}
     rescue
       error ->
@@ -159,7 +152,7 @@ defmodule BridgeForTeams.DashboardProjection do
           _ = update_snapshot_state(project, %{refreshing_at: nil, refresh_error: reason})
         end
 
-        emit_refresh_stop(start_time, metadata, :error)
+        emit_refresh_stop(start_time, :error)
         {:error, refresh_failure(error)}
     catch
       kind, reason ->
@@ -169,7 +162,7 @@ defmodule BridgeForTeams.DashboardProjection do
           _ = update_snapshot_state(project, %{refreshing_at: nil, refresh_error: message})
         end
 
-        emit_refresh_stop(start_time, metadata, :error)
+        emit_refresh_stop(start_time, :error)
         {:error, reason}
     end
   end
@@ -368,19 +361,13 @@ defmodule BridgeForTeams.DashboardProjection do
 
   defp refresh_failure(error), do: error
 
-  defp emit_refresh_stop(start_time, metadata, status) do
+  defp emit_refresh_stop(start_time, status) do
     duration = SystemsClock.monotonic_time() - start_time
 
     BridgeForTeams.Telemetry.emit_operation(
       :projection_refresh,
       if(status in [:ok, "ok"], do: :ok, else: :error),
       duration
-    )
-
-    SystemsRuntime.Telemetry.execute(
-      [:bridge_for_teams, :dashboard_projection, :refresh, :stop],
-      %{duration: duration},
-      Map.put(metadata, :status, status)
     )
   end
 

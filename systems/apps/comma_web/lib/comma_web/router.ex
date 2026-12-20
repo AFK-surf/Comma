@@ -2846,10 +2846,24 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/integrations/telegram/connect/callback" do
     conn = fetch_query_params(conn)
+    state = conn.query_params["state"]
 
+    owner_user_id =
+      with {:ok, attempt} <- Comma.TelegramLinks.peek_oidc_attempt(state || ""),
+           do: attempt.owner_user_id,
+           else: (_ -> nil)
+
+    if CommaWeb.OAuthConnectBinding.authorizes?(conn, "telegram", state, owner_user_id) do
+      telegram_connect_callback(conn, state)
+    else
+      send_telegram_callback_page(conn, false, state, nil, :connect_not_started_by_this_browser)
+    end
+  end
+
+  defp telegram_connect_callback(conn, state) do
     case CommaWeb.TelegramIntegration.complete_connect(
            conn.query_params["code"],
-           conn.query_params["state"]
+           state
          ) do
       {:ok, link} ->
         send_telegram_callback_page(conn, true, conn.query_params["state"], link["workspace_id"])
@@ -2937,11 +2951,29 @@ defmodule CommaWeb.Router do
     conn = fetch_query_params(conn)
     state = conn.query_params["state"]
 
+    owner_user_id =
+      with {:ok, attempt} <- Comma.LinearInstallations.peek_attempt(state || ""),
+           do: attempt.owner_user_id,
+           else: (_ -> nil)
+
+    if CommaWeb.OAuthConnectBinding.authorizes?(conn, "linear", state, owner_user_id) do
+      linear_connect_callback(conn, state)
+    else
+      send_linear_callback_page(conn, false, state, nil, :connect_not_started_by_this_browser)
+    end
+  end
+
+  defp linear_connect_callback(conn, state) do
     case CommaWeb.LinearIntegration.complete_connect(conn.query_params["code"], state) do
       # The person is known; their organization still needs Comma installed:
-      # on to that authorization in the same window.
+      # on to that authorization in the same window, whose binding cookie the
+      # redirect plants for the install attempt's own state.
       {:ok, %{"outcome" => "install", "authorization_url" => url}} ->
         conn
+        |> CommaWeb.OAuthConnectBinding.put_cookie(
+          "linear",
+          CommaWeb.OAuthConnectBinding.state_from_url(url)
+        )
         |> put_resp_header("cache-control", "no-store")
         |> put_resp_header("location", url)
         |> send_resp(302, "")
@@ -4090,8 +4122,16 @@ defmodule CommaWeb.Router do
              workspace_id,
              conn.body_params["environment"]
            ) do
-        {:ok, attempt} -> send_json(conn, 201, attempt)
-        {:error, reason} -> linear_integration_error(conn, reason)
+        {:ok, attempt} ->
+          conn
+          |> CommaWeb.OAuthConnectBinding.put_cookie(
+            "linear",
+            CommaWeb.OAuthConnectBinding.state_from_url(attempt["authorization_url"])
+          )
+          |> send_json(201, attempt)
+
+        {:error, reason} ->
+          linear_integration_error(conn, reason)
       end
     end)
   end
@@ -4140,8 +4180,16 @@ defmodule CommaWeb.Router do
              workspace_id,
              conn.body_params["environment"]
            ) do
-        {:ok, attempt} -> send_json(conn, 201, attempt)
-        {:error, reason} -> telegram_integration_error(conn, reason)
+        {:ok, attempt} ->
+          conn
+          |> CommaWeb.OAuthConnectBinding.put_cookie(
+            "telegram",
+            CommaWeb.OAuthConnectBinding.state_from_url(attempt["authorization_url"])
+          )
+          |> send_json(201, attempt)
+
+        {:error, reason} ->
+          telegram_integration_error(conn, reason)
       end
     end)
   end
@@ -7563,9 +7611,10 @@ defmodule CommaWeb.Router do
           around: conn.query_params["around"],
           limit: conn.query_params["limit"],
           view: conn.query_params["view"],
-          scope: conn.query_params["scope"]
+          scope: conn.query_params["scope"],
+          open_question_ids: parse_open_question_ids(conn)
         ]
-        |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+        |> Enum.reject(fn {_key, value} -> value in [nil, "", []] end)
 
       if page_opts == [] do
         case Comma.Conversations.messages(user, session, group_id, conversation_id) do
@@ -7591,6 +7640,7 @@ defmodule CommaWeb.Router do
     }
     |> maybe_put_page_field("threads_indexed", page["threads_indexed"])
     |> maybe_put_page_field("applied_scope", page["applied_scope"])
+    |> maybe_put_page_field("question_answers", page["question_answers"])
   end
 
   defp maybe_put_page_field(map, _key, nil), do: map
@@ -9276,6 +9326,9 @@ defmodule CommaWeb.Router do
   # Reads open once the backfill has indexed the files of older Messages.
   defp conversation_error(conn, :task_files_indexing),
     do: send_error(conn, 503, :task_files_indexing)
+
+  defp conversation_error(conn, :question_state_indexing),
+    do: send_error(conn, 503, :question_state_indexing)
 
   defp conversation_error(conn, :idempotency_conflict),
     do: send_error(conn, 409, :idempotency_conflict)
@@ -12150,7 +12203,8 @@ defmodule CommaWeb.Router do
     end
   end
 
-  defp participant_draft_state(draft, stream_context, current \\ nil) do
+  @doc false
+  def participant_draft_state(draft, stream_context, current \\ nil) do
     response_identity =
       Comma.Conversations.visible_reply_response_identity(draft["response_key"])
 
@@ -12164,18 +12218,22 @@ defmodule CommaWeb.Router do
     if is_binary(response_identity) and is_integer(revision) and revision > 0 and
          is_binary(text) and is_list(source_message_ids) and source_message_ids != [] and
          length(canonical_source_message_ids) == length(source_message_ids) do
-      # Resolve thread_root_message_id at most once when a draft starts (0 DB reads per delta).
+      # Resolve thread_root_message_id at most once when a user_chat draft starts (0 DB reads per delta).
       thread_root_message_id =
-        case current do
-          %{response_identity: ^response_identity, thread_root_message_id: existing_root} ->
-            existing_root
+        if stream_context[:kind] == "user_chat" do
+          case current do
+            %{response_identity: ^response_identity, thread_root_message_id: existing_root} ->
+              existing_root
 
-          _ ->
-            Comma.Conversations.resolve_draft_thread_root_message_id(
-              draft,
-              canonical_source_message_ids,
-              stream_context
-            )
+            _ ->
+              Comma.Conversations.resolve_draft_thread_root_message_id(
+                draft,
+                canonical_source_message_ids,
+                stream_context
+              )
+          end
+        else
+          nil
         end
 
       %{
@@ -12734,9 +12792,30 @@ defmodule CommaWeb.Router do
         value -> [message_limit: value |> parse_int(1_000) |> max(1) |> min(1_000)]
       end
 
-    case conn.query_params["scope"] do
-      scope when scope in ["main", "all"] -> Keyword.put(opts, :scope, scope)
-      _ -> opts
+    opts =
+      case conn.query_params["scope"] do
+        scope when scope in ["main", "all"] -> Keyword.put(opts, :scope, scope)
+        _ -> opts
+      end
+
+    case parse_open_question_ids(conn) do
+      [] -> opts
+      ids -> Keyword.put(opts, :open_question_ids, ids)
+    end
+  end
+
+  defp parse_open_question_ids(conn) do
+    case conn.query_params["open_question_ids"] do
+      raw when is_binary(raw) ->
+        raw
+        |> String.split(",", trim: true)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.uniq()
+        |> Enum.take(200)
+
+      _ ->
+        []
     end
   end
 

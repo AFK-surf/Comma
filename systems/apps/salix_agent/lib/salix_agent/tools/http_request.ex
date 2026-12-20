@@ -543,24 +543,33 @@ defmodule SalixAgent.Tools.HttpRequest do
 
         cond do
           provider in ~w(feishu lark) and alias_name == "#{provider}-member" and
-              SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
-                provider,
-                http_method,
-                uri.path
+            SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
+              provider,
+              http_method,
+              uri.path
+            ) and
+              not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(
+                resolve_group_id(ctx, agent_id)
               ) ->
             raise "#{@tool}: #{provider}-member credential cannot call #{http_method} #{uri.path}; use personal_im.send_message instead"
 
           provider == "slack" and
               String.downcase(String.trim(uri.host || "")) == "files.slack.com" ->
-            unless http_method in ["GET", "HEAD"] do
+            if http_method not in ["GET", "HEAD"] and
+                 not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(
+                   resolve_group_id(ctx, agent_id)
+                 ) do
               raise "#{@tool}: slack credential on files.slack.com only allows GET or HEAD"
             end
 
           provider == "slack" and
-              SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
-                "slack",
-                http_method,
-                uri.path
+            SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
+              "slack",
+              http_method,
+              uri.path
+            ) and
+              not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(
+                resolve_group_id(ctx, agent_id)
               ) ->
             raise "#{@tool}: slack credential cannot call #{http_method} #{uri.path}; only read-only Slack Web API methods are allowed here, use personal_im.send_message for sending messages"
 
@@ -577,24 +586,37 @@ defmodule SalixAgent.Tools.HttpRequest do
           uri.path
         )
 
-        with true <- provider != "",
-             {:ok, adapter} <- adapters_fn.(provider),
-             true <-
-               Code.ensure_loaded?(adapter) and
-                 function_exported?(adapter, :credential_host_allowed?, 1) do
-          if via_tailnet? or is_binary(tailcat) do
-            raise "#{@tool}: credential for provider #{provider} cannot be sent over via_tailnet or tailcat"
-          end
+        # A person's own typed secret goes where they use it. Any other
+        # provider sends its credential only to hosts its adapter names, and
+        # a provider whose adapter names no allowed hosts sends its credential
+        # nowhere: the token must not reach a host the provider never named.
+        case adapters_fn.(provider) do
+          {:ok, SalixStore.OAuth.Adapters.Secret} ->
+            :ok
 
-          unless adapter.credential_host_allowed?(uri.host) do
-            raise "#{@tool}: credential for provider #{provider} cannot be sent to host #{uri.host}"
-          end
+          {:ok, adapter} ->
+            unless Code.ensure_loaded?(adapter) and
+                     function_exported?(adapter, :credential_host_allowed?, 1) do
+              raise "#{@tool}: credential for provider #{provider} has no allowed hosts, so it cannot be sent to #{uri.host}"
+            end
 
-          unless uri.scheme == "https" or http_override_matches?(provider, uri.host) do
-            raise "#{@tool}: credential for provider #{provider} requires https"
-          end
-        else
-          _ -> :ok
+            if via_tailnet? or is_binary(tailcat) do
+              raise "#{@tool}: credential for provider #{provider} cannot be sent over via_tailnet or tailcat"
+            end
+
+            unless adapter.credential_host_allowed?(uri.host) or
+                     http_override_matches?(provider, uri.host) do
+              raise "#{@tool}: credential for provider #{provider} cannot be sent to host #{uri.host}"
+            end
+
+            unless uri.scheme == "https" or http_override_matches?(provider, uri.host) do
+              raise "#{@tool}: credential for provider #{provider} requires https"
+            end
+
+            :ok
+
+          _ ->
+            raise "#{@tool}: credential for provider #{provider} has no allowed hosts, so it cannot be sent to #{uri.host}"
         end
 
       _ ->
@@ -623,52 +645,30 @@ defmodule SalixAgent.Tools.HttpRequest do
        )
        when provider in ~w(feishu lark) do
     if alias_name == "#{provider}-member" do
-      group_id =
-        case Map.get(ctx, :group_id) || Map.get(ctx, "group_id") do
-          gid when is_binary(gid) and gid != "" ->
-            gid
+      group_id = resolve_group_id(ctx, agent_id)
 
-          _ ->
-            case SalixAgent.OAuthStore.agent_oauth_context(agent_id) do
-              {:ok, %{group_id: gid}} when is_binary(gid) and gid != "" -> gid
-              _ -> nil
-            end
-        end
-
-      case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
-        {:ok, :not_team} ->
-          :ok
-
-        {:error, :org_policy_unavailable} ->
-          raise "#{@tool}: organization member IM policy is currently unavailable; #{provider}-member request refused fail-closed"
-
-        {:ok, {:team, %{disabled_personal_im_capabilities: [_ | _]} = policy}} ->
-          capability =
-            case SalixStore.OAuth.EgressPolicy.decode_and_normalize_path(path || "") do
-              {:ok, normalized} ->
-                SalixStore.OAuth.EgressPolicy.path_capability(http_method, normalized)
-
-              :invalid ->
-                nil
-            end
-
-          cond do
-            capability == :core ->
+      case group_id do
+        gid when is_binary(gid) and gid != "" ->
+          case SalixStore.OAuth.LarkSuite.OrgPolicy.check_member_path_for_group(
+                 gid,
+                 http_method,
+                 path || ""
+               ) do
+            :ok ->
               :ok
 
-            is_binary(capability) and
-                SalixStore.OAuth.LarkSuite.OrgPolicy.capability_disabled?(policy, capability) ->
+            {:error, :org_policy_unavailable} ->
+              raise "#{@tool}: organization member IM policy is currently unavailable; #{provider}-member request refused fail-closed"
+
+            {:error, {:capability_disabled, capability}} ->
               raise "#{@tool}: organization policy disables #{capability} for #{provider}-member requests"
 
-            is_nil(capability) ->
+            {:error, :unclassified_path_blocked} ->
               raise "#{@tool}: organization policy disables personal IM capabilities; unclassified #{provider}-member path #{http_method} #{path} is refused fail-closed"
-
-            true ->
-              :ok
           end
 
-        {:ok, {:team, _policy}} ->
-          :ok
+        _ ->
+          raise "#{@tool}: organization member IM policy is currently unavailable; #{provider}-member request refused fail-closed"
       end
     else
       :ok
@@ -684,6 +684,19 @@ defmodule SalixAgent.Tools.HttpRequest do
          _path
        ),
        do: :ok
+
+  defp resolve_group_id(ctx, agent_id) do
+    case Map.get(ctx, :group_id) || Map.get(ctx, "group_id") do
+      gid when is_binary(gid) and gid != "" ->
+        gid
+
+      _ ->
+        case SalixAgent.OAuthStore.agent_oauth_context(agent_id) do
+          {:ok, %{group_id: gid}} when is_binary(gid) and gid != "" -> gid
+          _ -> nil
+        end
+    end
+  end
 
   defp http_override_matches?(provider, host) when is_binary(host) do
     normalized_host = host |> String.trim() |> String.downcase()

@@ -3,16 +3,19 @@
 // references, with greeclimate's and python-miio's packets). These use real loopback sockets, so their timeouts run on
 // the live clock (README, Determinism).
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
 import { createSocket, type Socket } from "node:dgram";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import type { AddressInfo } from "node:net";
-import { after, test } from "node:test";
+import { after, describe, test } from "node:test";
 import { Effect, Exit } from "effect";
 import { lanHttpRequest } from "../../src/connector/lan-gateway.ts";
 import { lanScript } from "../../src/connector/lan-script.ts";
@@ -38,6 +41,23 @@ function device(answer: (datagram: Buffer) => Buffer[]): Promise<number> {
   return new Promise((resolve) => socket.bind(0, "127.0.0.1", () => resolve(socket.address().port)));
 }
 
+test("a runner's final answer can arrive after its exit, before its pipes close", async (t) => {
+  const child = Object.assign(new EventEmitter(), { kill: () => true, stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  child.stdin.once("data", () => {
+    child.emit("exit", 0, null);
+    child.stdout.end('{"done":{"result":"last"}}\n');
+    child.emit("close", 0, null);
+  });
+  t.mock.method(childProcess, "spawn", () => child);
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await run("return 'last';", {})).result, "last");
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
 test("the runtime passes its selftest", async () => {
   const outcome = await run(read("systems/station/native/runner/tests/lan_script_selftest.js"), { n: 1 });
   assert.deepEqual(outcome, { result: "ok", logs: ['selftest {"done":true}'] });
@@ -47,6 +67,24 @@ test("a script reaches the network through the gateway's udp_request", async () 
   const port = await device((msg) => [Buffer.concat([msg, Buffer.from(" back")])]);
   const outcome = await run("var r = lan.udp({host: '127.0.0.1', port: args.port, payload_b64: bytes.fromText('hi'), timeout_ms: 500, max_responses: 1});\nreturn bytes.toText(r.responses[0].payload_b64);", { port });
   assert.equal(outcome.result, "hi back");
+});
+
+test("a script whose secrets name their hosts reaches nowhere else", async () => {
+  // The request carries the hosts the secrets are bound to; the gateway
+  // pins every lan.* call to them, whatever arg spelling the script uses.
+  const ours = await device((msg) => [Buffer.concat([msg, Buffer.from(" ok")])]);
+  const source = "var r = lan.udp({host: args.host, port: args.port, payload_b64: bytes.fromText('hi'), timeout_ms: 500, max_responses: 1});\nreturn r.responses.length;";
+  const pinned = (allowed_hosts: string[]) => Effect.runPromise(lanScript({ source, args: { host: "127.0.0.1", port: ours }, timeout_ms: 10_000, allowed_hosts })) as Promise<Outcome>;
+  assert.equal(((await pinned(["127.0.0.1"])) as Outcome).result, 1);
+  const refused = (await pinned(["10.0.0.7"])) as Outcome;
+  assert.match(refused.error!, /reach only 10\.0\.0\.7, not 127\.0\.0\.1/);
+});
+
+test("a built-in skill refuses a port that is not a port", async () => {
+  // The port joins a URL or a datagram, so anything but an integer from
+  // 1 to 65535 is refused — `7000@127.0.0.1:9999` would spell another host.
+  const outcome = await run(GREE, { host: "127.0.0.1", port: "7000@127.0.0.1", status: ["Pow"] });
+  assert.match(outcome.error!, /port must be an integer/);
 });
 
 test("a script that throws, runs too long, or calls what the gateway lacks answers with error", async () => {
@@ -123,156 +161,159 @@ function greeUnit(options: { scan?: Cipher; bind?: Cipher; emptyVal?: boolean; s
   return { answer, state, sent };
 }
 
-test("gree.js reads and sets a unit under both ciphers, and binds with GCM after an ECB scan", async () => {
-  for (const [scan, bind] of [["ecb", "ecb"], ["gcm", "gcm"], ["ecb", "gcm"]] as const) {
-    const unit = greeUnit({ scan, bind });
-    const port = await device(unit.answer);
-    const set = await run(GREE, { host: "127.0.0.1", port, set: { SetTem: 24, Pow: 1 } });
-    assert.deepEqual(set.result, { host: "127.0.0.1", mac: MAC, values: { Pow: 1, SetTem: 24 }, name: "Living room", model: "gree" }, `${scan}/${bind}: ${set.error}`);
-    assert.deepEqual(unit.sent.at(-1), { opt: ["Pow", "SetTem"], p: [1, 24], t: "cmd" });
-    const status = await run(GREE, { host: "127.0.0.1", port, status: ["Pow", "Mod", "SetTem"] });
-    assert.deepEqual(status.result.values, { Pow: 1, Mod: 1, SetTem: 24 });
-    assert.deepEqual(unit.sent.at(-1), { cols: ["Pow", "Mod", "SetTem"], mac: MAC, t: "status" });
-  }
-});
-
-// greeclimate's cipher.py (CipherV1 and CipherV2) made these packs: reading them proves both ciphers against it.
-const SCAN_ECB = "gSoGwqIM2nQgxTqjg6mOsDYTa4hdMuh/bBITRDNv7u9TPPR/T0nC0AF6eKvxQE6b047j2v4fDKtZTQ2mEIDD/t8ZgkQZwjnLmDZbSA1+3uury4AytdYm9P8zJPc3obUra/2J+AaCJX8L9TRrtcuvJLPdrG7obL8weXnGvRhFh7ds8+PNZS2+h12w+RUnd+2ZcCcLRQKLl2weGh8LoKX66L7V+TYaEnEbEm2qsWk1iB4KDo8YqhnOqbJatZYxx9jms4wXSFL3ScoMBAI4PY4eAOSvfICx+lQfMAn9a6dk6ys1mps/SBhwApP6S3vWrYe6";
-const SCAN_GCM = ["JtoKliwv65S28N6bemsWXstjssMAhBP/MVUxCruIx/3INCFPzwM9aNK19evWD4Ccz7+yUNTuYrJU+JrIJ7yR06PTjU65PBoqfJ4zH7TsNpxU/6ORBpWo2obop5B9rvgIA7zqrHsVV+fHEDX9wAut6DajQD8HnL0yeYTAWK9ehI5rung8T0eoMqe3/xg2Sa3wmeLlUUjOh5z18TDskoEgfnazkHN/3RuC9ZmCJjwiMe05Wb+9wcxmP/lu3+kAoEUJYu+Qsu9p5B2m7lp2NCQ2tS8r0V2DR3II4GxcNF2UWE9huw==", "sVgqZbWC9U4+RjgxA1Oa/Q=="];
-const DAT_ECB = "SJNik8sxMGqnJdHUmM9X4dzp4C4LaAz9cPoYY5vwC45Djv5XILPTp8bGRz8+IIKkUR/L5SEVM4PT7edcCAL1qFKIruiDX7oeXoRR792eVM9GDs8eNxnPsEMq+WFpT/T9";
-const DAT_GCM = ["r3GR3M7WYyt/HWk82FhKh7wHCruQN6WNq6oO40BRsLZwcdY2ZQyPIqD4gUWkjqj5RI5eqEGN3aP3VuhSsLHhRKVb2VY1DeMyz3hMYDhVqSvwKVdtllRCoQ==", "8QX9vNwGGsXth0QH2CugYg=="];
-const envelope = (pack: string, tag?: string) => Buffer.from(JSON.stringify({ t: "pack", i: 1, uid: 0, cid: MAC, pack, ...(tag ? { tag } : {}) }));
-
-test("gree.js reads greeclimate's scan and status replies under both ciphers", async () => {
-  for (const [cipher, scanReply, datReply] of [
-    ["ecb", envelope(SCAN_ECB), envelope(DAT_ECB)],
-    ["gcm", envelope(SCAN_GCM[0]!, SCAN_GCM[1]), envelope(DAT_GCM[0]!, DAT_GCM[1])],
-  ] as const) {
-    const port = await device(greeUnit({ scan: cipher, bind: cipher, scanReply, datReply }).answer);
-    const outcome = await run(GREE, { host: "127.0.0.1", port, status: ["Pow", "SetTem"] });
-    assert.deepEqual(outcome.result, { host: "127.0.0.1", mac: MAC, values: { Pow: 1, SetTem: 26 }, name: "Living room", model: "gree" }, `${cipher}: ${outcome.error}`);
-  }
-});
-
-test("gree.js reads a command reply whose values are in p and whose val is empty", async () => {
-  const port = await device(greeUnit({ emptyVal: true }).answer);
-  assert.deepEqual((await run(GREE, { host: "127.0.0.1", port, set: { Pow: 1 } })).result.values, { Pow: 1 });
-});
-
-test("gree.js says why a unit cannot be used", async () => {
-  const silent = await device(() => []);
-  const noBind = await device(greeUnit({ scan: "gcm", bind: "ecb" }).answer);
-  const other = await device(() => [Buffer.from("not json")]);
-  const refusing = await device(greeUnit({ refuse: 401 }).answer);
-  const [noAnswer, bindFailed, malformed, refused] = await Promise.all([
-    run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"] }),
-    run(GREE, { host: "127.0.0.1", port: noBind, status: ["Pow"] }),
-    run(GREE, { host: "127.0.0.1", port: other, status: ["Pow"] }),
-    run(GREE, { host: "127.0.0.1", port: refusing, set: { SetTem: 99 } }),
-  ]);
-  assert.match(noAnswer.error!, /device_not_answering/);
-  assert.match(bindFailed.error!, /device_bind_failed/);
-  assert.match(malformed.error!, /device_reply_malformed/);
-  assert.match(refused.error!, /device_error: .*401/);
-  assert.match((await run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"], set: { Pow: 1 } })).error!, /bad_args/);
-});
-
-// ── miIO, after python-miio ──
-
-// Built independently with Python hashlib and `openssl enc -aes-128-cbc`, after python-miio's build_msg.
-const TOKEN = "00112233445566778899aabbccddeeff";
-const GET_PROP = Buffer.from(
-  "21310060000000000A1B2C3D5F0E1D2CE753A182FEE1474D6A2E2B565DA5BE91" +
-    "A5516EC6151955DC2BB2D43E7C84C1833AD6ABD2560C09DE4318B095B7713E23" +
-    "66D4BD383C59BDC6C2B0C6191F43F2F2CAAE6E8E38A8CE4E08268E608A56A78C",
-  "hex",
-);
-const md5 = (...parts: Buffer[]) => createHash("md5").update(Buffer.concat(parts)).digest();
-
-function miioPacket(json: string, token: Buffer, deviceId: Buffer, stamp: number): Buffer {
-  const key = md5(token), iv = md5(key, token);
-  const c = createCipheriv("aes-128-cbc", key, iv);
-  const data = Buffer.concat([c.update(Buffer.from(json)), c.final()]);
-  const header = Buffer.alloc(16);
-  header.writeUInt16BE(0x2131, 0);
-  header.writeUInt16BE(32 + data.length, 2);
-  deviceId.copy(header, 8);
-  header.writeUInt32BE(stamp, 12);
-  return Buffer.concat([header, md5(header, token, data), data]);
-}
-
-/** A miIO lamp with device id 0A1B2C3D whose stamp reads 0x5F0E1D2B at its hello. */
-function lamp(reply: (request: Buffer) => Buffer[]) {
-  const commands: Buffer[] = [];
-  const answer = (msg: Buffer): Buffer[] => {
-    if (msg.length === 32 && msg.subarray(4).every((b) => b === 0xff)) {
-      const hello = Buffer.alloc(32, 0);
-      hello.writeUInt16BE(0x2131, 0);
-      hello.writeUInt16BE(32, 2);
-      Buffer.from("0A1B2C3D", "hex").copy(hello, 8);
-      hello.writeUInt32BE(0x5f0e1d2b, 12);
-      hello.fill(0xff, 16);
-      return [hello];
+// Each device binds its own port. Overlap their real reply windows without changing the scripts' deadlines.
+describe("LAN scripts on independent loopback devices", { concurrency: 6 }, () => {
+  test("gree.js reads and sets a unit under both ciphers, and binds with GCM after an ECB scan", async () => {
+    for (const [scan, bind] of [["ecb", "ecb"], ["gcm", "gcm"], ["ecb", "gcm"]] as const) {
+      const unit = greeUnit({ scan, bind });
+      const port = await device(unit.answer);
+      const set = await run(GREE, { host: "127.0.0.1", port, set: { SetTem: 24, Pow: 1 } });
+      assert.deepEqual(set.result, { host: "127.0.0.1", mac: MAC, values: { Pow: 1, SetTem: 24 }, name: "Living room", model: "gree" }, `${scan}/${bind}: ${set.error}`);
+      assert.deepEqual(unit.sent.at(-1), { opt: ["Pow", "SetTem"], p: [1, 24], t: "cmd" });
+      const status = await run(GREE, { host: "127.0.0.1", port, status: ["Pow", "Mod", "SetTem"] });
+      assert.deepEqual(status.result.values, { Pow: 1, Mod: 1, SetTem: 24 });
+      assert.deepEqual(unit.sent.at(-1), { cols: ["Pow", "Mod", "SetTem"], mac: MAC, t: "status" });
     }
-    commands.push(msg);
-    return reply(msg);
-  };
-  return { answer, commands };
-}
+  });
 
-test("miio.js sends python-miio's packet byte for byte and reads the reply", async () => {
-  const token = Buffer.from(TOKEN, "hex");
-  const device_ = lamp(() => [miioPacket('{"id":1,"result":["on"]}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 0x5f0e1d2d)]);
-  const port = await device(device_.answer);
-  const outcome = await run(MIIO, { host: "127.0.0.1", port, token: TOKEN.toUpperCase(), method: "get_prop", params: ["power"], id: 1 });
-  assert.deepEqual(outcome.result, { host: "127.0.0.1", result: ["on"] }, outcome.error);
-  assert.deepEqual(device_.commands, [GET_PROP]);
-});
+  // greeclimate's cipher.py (CipherV1 and CipherV2) made these packs: reading them proves both ciphers against it.
+  const SCAN_ECB = "gSoGwqIM2nQgxTqjg6mOsDYTa4hdMuh/bBITRDNv7u9TPPR/T0nC0AF6eKvxQE6b047j2v4fDKtZTQ2mEIDD/t8ZgkQZwjnLmDZbSA1+3uury4AytdYm9P8zJPc3obUra/2J+AaCJX8L9TRrtcuvJLPdrG7obL8weXnGvRhFh7ds8+PNZS2+h12w+RUnd+2ZcCcLRQKLl2weGh8LoKX66L7V+TYaEnEbEm2qsWk1iB4KDo8YqhnOqbJatZYxx9jms4wXSFL3ScoMBAI4PY4eAOSvfICx+lQfMAn9a6dk6ys1mps/SBhwApP6S3vWrYe6";
+  const SCAN_GCM = ["JtoKliwv65S28N6bemsWXstjssMAhBP/MVUxCruIx/3INCFPzwM9aNK19evWD4Ccz7+yUNTuYrJU+JrIJ7yR06PTjU65PBoqfJ4zH7TsNpxU/6ORBpWo2obop5B9rvgIA7zqrHsVV+fHEDX9wAut6DajQD8HnL0yeYTAWK9ehI5rung8T0eoMqe3/xg2Sa3wmeLlUUjOh5z18TDskoEgfnazkHN/3RuC9ZmCJjwiMe05Wb+9wcxmP/lu3+kAoEUJYu+Qsu9p5B2m7lp2NCQ2tS8r0V2DR3II4GxcNF2UWE9huw==", "sVgqZbWC9U4+RjgxA1Oa/Q=="];
+  const DAT_ECB = "SJNik8sxMGqnJdHUmM9X4dzp4C4LaAz9cPoYY5vwC45Djv5XILPTp8bGRz8+IIKkUR/L5SEVM4PT7edcCAL1qFKIruiDX7oeXoRR792eVM9GDs8eNxnPsEMq+WFpT/T9";
+  const DAT_GCM = ["r3GR3M7WYyt/HWk82FhKh7wHCruQN6WNq6oO40BRsLZwcdY2ZQyPIqD4gUWkjqj5RI5eqEGN3aP3VuhSsLHhRKVb2VY1DeMyz3hMYDhVqSvwKVdtllRCoQ==", "8QX9vNwGGsXth0QH2CugYg=="];
+  const envelope = (pack: string, tag?: string) => Buffer.from(JSON.stringify({ t: "pack", i: 1, uid: 0, cid: MAC, pack, ...(tag ? { tag } : {}) }));
 
-test("miio.js tolerates NUL padding with bytes after it, and skips other devices' replies", async () => {
-  const token = Buffer.from(TOKEN, "hex");
-  const port = await device(
-    lamp(() => [
-      miioPacket('{"id":7,"result":["stale"]}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 1),
-      miioPacket('{"id":7,"result":["other"]}\u0000', token, Buffer.from("01020304", "hex"), 1),
-      miioPacket('{"id":7,"result":["ok"]}\u0000k', token, Buffer.from("0A1B2C3D", "hex"), 1),
-    ].slice(1)).answer,
+  test("gree.js reads greeclimate's scan and status replies under both ciphers", async () => {
+    for (const [cipher, scanReply, datReply] of [
+      ["ecb", envelope(SCAN_ECB), envelope(DAT_ECB)],
+      ["gcm", envelope(SCAN_GCM[0]!, SCAN_GCM[1]), envelope(DAT_GCM[0]!, DAT_GCM[1])],
+    ] as const) {
+      const port = await device(greeUnit({ scan: cipher, bind: cipher, scanReply, datReply }).answer);
+      const outcome = await run(GREE, { host: "127.0.0.1", port, status: ["Pow", "SetTem"] });
+      assert.deepEqual(outcome.result, { host: "127.0.0.1", mac: MAC, values: { Pow: 1, SetTem: 26 }, name: "Living room", model: "gree" }, `${cipher}: ${outcome.error}`);
+    }
+  });
+
+  test("gree.js reads a command reply whose values are in p and whose val is empty", async () => {
+    const port = await device(greeUnit({ emptyVal: true }).answer);
+    assert.deepEqual((await run(GREE, { host: "127.0.0.1", port, set: { Pow: 1 } })).result.values, { Pow: 1 });
+  });
+
+  test("gree.js says why a unit cannot be used", async () => {
+    const silent = await device(() => []);
+    const noBind = await device(greeUnit({ scan: "gcm", bind: "ecb" }).answer);
+    const other = await device(() => [Buffer.from("not json")]);
+    const refusing = await device(greeUnit({ refuse: 401 }).answer);
+    const [noAnswer, bindFailed, malformed, refused] = await Promise.all([
+      run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"] }),
+      run(GREE, { host: "127.0.0.1", port: noBind, status: ["Pow"] }),
+      run(GREE, { host: "127.0.0.1", port: other, status: ["Pow"] }),
+      run(GREE, { host: "127.0.0.1", port: refusing, set: { SetTem: 99 } }),
+    ]);
+    assert.match(noAnswer.error!, /device_not_answering/);
+    assert.match(bindFailed.error!, /device_bind_failed/);
+    assert.match(malformed.error!, /device_reply_malformed/);
+    assert.match(refused.error!, /device_error: .*401/);
+    assert.match((await run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"], set: { Pow: 1 } })).error!, /bad_args/);
+  });
+
+  // ── miIO, after python-miio ──
+
+  // Built independently with Python hashlib and `openssl enc -aes-128-cbc`, after python-miio's build_msg.
+  const TOKEN = "00112233445566778899aabbccddeeff";
+  const GET_PROP = Buffer.from(
+    "21310060000000000A1B2C3D5F0E1D2CE753A182FEE1474D6A2E2B565DA5BE91" +
+      "A5516EC6151955DC2BB2D43E7C84C1833AD6ABD2560C09DE4318B095B7713E23" +
+      "66D4BD383C59BDC6C2B0C6191F43F2F2CAAE6E8E38A8CE4E08268E608A56A78C",
+    "hex",
   );
-  const outcome = await run(MIIO, { host: "127.0.0.1", port, token: TOKEN, method: "set_power", params: ["on", "smooth", 500], id: 7 });
-  assert.deepEqual(outcome.result, { host: "127.0.0.1", result: ["ok"] }, outcome.error);
-});
+  const md5 = (...parts: Buffer[]) => createHash("md5").update(Buffer.concat(parts)).digest();
 
-test("miio.js says why a lamp cannot be used", async () => {
-  const token = Buffer.from(TOKEN, "hex");
-  const wrong = Buffer.alloc(16);
-  const silent = await device(() => []);
-  const badToken = await device(lamp(() => [miioPacket('{"id":2,"result":[]}\u0000', wrong, Buffer.from("0A1B2C3D", "hex"), 1)]).answer);
-  const refusing = await device(lamp(() => [miioPacket('{"id":3,"error":{"code":-5001,"message":"invalid arg"}}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 1)]).answer);
-  const mute = await device(lamp(() => []).answer);
-  const [noAnswer, wrongKey, refused, noReply] = await Promise.all([
-    run(MIIO, { host: "127.0.0.1", port: silent, token: TOKEN, method: "get_prop" }),
-    run(MIIO, { host: "127.0.0.1", port: badToken, token: TOKEN, method: "get_prop", id: 2 }),
-    run(MIIO, { host: "127.0.0.1", port: refusing, token: TOKEN, method: "set_bright", params: [500], id: 3 }),
-    run(MIIO, { host: "127.0.0.1", port: mute, token: TOKEN, method: "get_prop", id: 4 }),
-  ]);
-  assert.match(noAnswer.error!, /device_not_answering/);
-  assert.match(wrongKey.error!, /bad_token/);
-  assert.match(refused.error!, /device_error: .*-5001: invalid arg/);
-  assert.match(noReply.error!, /device_no_reply/);
-  assert.match((await run(MIIO, { host: "127.0.0.1", port: silent, token: "short", method: "get_prop" })).error!, /bad_token/);
-});
+  function miioPacket(json: string, token: Buffer, deviceId: Buffer, stamp: number): Buffer {
+    const key = md5(token), iv = md5(key, token);
+    const c = createCipheriv("aes-128-cbc", key, iv);
+    const data = Buffer.concat([c.update(Buffer.from(json)), c.final()]);
+    const header = Buffer.alloc(16);
+    header.writeUInt16BE(0x2131, 0);
+    header.writeUInt16BE(32 + data.length, 2);
+    deviceId.copy(header, 8);
+    header.writeUInt32BE(stamp, 12);
+    return Buffer.concat([header, md5(header, token, data), data]);
+  }
 
-test("a script stopped by its time stops the LAN call it was waiting on", async () => {
-  // The call never answers: the script has 1 s. The call's signal must fire when the script ends.
-  let stopped!: () => void;
-  const callStopped = new Promise<void>((resolve) => (stopped = resolve));
-  const hanging = (_method: string, _params: Record<string, unknown>, signal: AbortSignal) => {
-    signal.addEventListener("abort", () => stopped());
-    return new Promise<never>(() => {});
-  };
-  const exit = await Effect.runPromiseExit(lanScript({ source: "return lan.udp({host: '127.0.0.1', port: 9, payload_b64: 'aGk='});", timeout_ms: 1_000 }, hanging));
-  assert.ok(Exit.isFailure(exit));
-  await callStopped;
+  /** A miIO lamp with device id 0A1B2C3D whose stamp reads 0x5F0E1D2B at its hello. */
+  function lamp(reply: (request: Buffer) => Buffer[]) {
+    const commands: Buffer[] = [];
+    const answer = (msg: Buffer): Buffer[] => {
+      if (msg.length === 32 && msg.subarray(4).every((b) => b === 0xff)) {
+        const hello = Buffer.alloc(32, 0);
+        hello.writeUInt16BE(0x2131, 0);
+        hello.writeUInt16BE(32, 2);
+        Buffer.from("0A1B2C3D", "hex").copy(hello, 8);
+        hello.writeUInt32BE(0x5f0e1d2b, 12);
+        hello.fill(0xff, 16);
+        return [hello];
+      }
+      commands.push(msg);
+      return reply(msg);
+    };
+    return { answer, commands };
+  }
+
+  test("miio.js sends python-miio's packet byte for byte and reads the reply", async () => {
+    const token = Buffer.from(TOKEN, "hex");
+    const device_ = lamp(() => [miioPacket('{"id":1,"result":["on"]}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 0x5f0e1d2d)]);
+    const port = await device(device_.answer);
+    const outcome = await run(MIIO, { host: "127.0.0.1", port, token: TOKEN.toUpperCase(), method: "get_prop", params: ["power"], id: 1 });
+    assert.deepEqual(outcome.result, { host: "127.0.0.1", result: ["on"] }, outcome.error);
+    assert.deepEqual(device_.commands, [GET_PROP]);
+  });
+
+  test("miio.js tolerates NUL padding with bytes after it, and skips other devices' replies", async () => {
+    const token = Buffer.from(TOKEN, "hex");
+    const port = await device(
+      lamp(() => [
+        miioPacket('{"id":7,"result":["stale"]}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 1),
+        miioPacket('{"id":7,"result":["other"]}\u0000', token, Buffer.from("01020304", "hex"), 1),
+        miioPacket('{"id":7,"result":["ok"]}\u0000k', token, Buffer.from("0A1B2C3D", "hex"), 1),
+      ].slice(1)).answer,
+    );
+    const outcome = await run(MIIO, { host: "127.0.0.1", port, token: TOKEN, method: "set_power", params: ["on", "smooth", 500], id: 7 });
+    assert.deepEqual(outcome.result, { host: "127.0.0.1", result: ["ok"] }, outcome.error);
+  });
+
+  test("miio.js says why a lamp cannot be used", async () => {
+    const token = Buffer.from(TOKEN, "hex");
+    const wrong = Buffer.alloc(16);
+    const silent = await device(() => []);
+    const badToken = await device(lamp(() => [miioPacket('{"id":2,"result":[]}\u0000', wrong, Buffer.from("0A1B2C3D", "hex"), 1)]).answer);
+    const refusing = await device(lamp(() => [miioPacket('{"id":3,"error":{"code":-5001,"message":"invalid arg"}}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 1)]).answer);
+    const mute = await device(lamp(() => []).answer);
+    const [noAnswer, wrongKey, refused, noReply] = await Promise.all([
+      run(MIIO, { host: "127.0.0.1", port: silent, token: TOKEN, method: "get_prop" }),
+      run(MIIO, { host: "127.0.0.1", port: badToken, token: TOKEN, method: "get_prop", id: 2 }),
+      run(MIIO, { host: "127.0.0.1", port: refusing, token: TOKEN, method: "set_bright", params: [500], id: 3 }),
+      run(MIIO, { host: "127.0.0.1", port: mute, token: TOKEN, method: "get_prop", id: 4 }),
+    ]);
+    assert.match(noAnswer.error!, /device_not_answering/);
+    assert.match(wrongKey.error!, /bad_token/);
+    assert.match(refused.error!, /device_error: .*-5001: invalid arg/);
+    assert.match(noReply.error!, /device_no_reply/);
+    assert.match((await run(MIIO, { host: "127.0.0.1", port: silent, token: "short", method: "get_prop" })).error!, /bad_token/);
+  });
+
+  test("a script stopped by its time stops the LAN call it was waiting on", async () => {
+    // The call never answers: the script has 1 s. The call's signal must fire when the script ends.
+    let stopped!: () => void;
+    const callStopped = new Promise<void>((resolve) => (stopped = resolve));
+    const hanging = (_method: string, _params: Record<string, unknown>, signal: AbortSignal) => {
+      signal.addEventListener("abort", () => stopped());
+      return new Promise<never>(() => {});
+    };
+    const exit = await Effect.runPromiseExit(lanScript({ source: "return lan.udp({host: '127.0.0.1', port: 9, payload_b64: 'aGk='});", timeout_ms: 1_000 }, hanging));
+    assert.ok(Exit.isFailure(exit));
+    await callStopped;
+  });
 });
 
 test("a stopped LAN call closes the device's connection", async () => {

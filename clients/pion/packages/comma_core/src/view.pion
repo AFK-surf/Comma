@@ -170,6 +170,31 @@ pub fn Core::chat_unread_thread_count(self : Core, conv : String) -> Option[Int]
 pub fn Core::chat_threads_indexed(self : Core, conv : String) -> Option[Bool] { match self.chats.get(conv) { Some(c) => c.threads_indexed; None => None } }
 pub fn Core::chat_draft_thread_root(self : Core, conv : String) -> Option[String] { match self.chats.get(conv) { Some(c) => c.presentation.active_thread_root; None => None } }
 
+///|
+/// The thread summaries of a chat's roots it holds (each root's newest: its summary as patched, else the one it came
+/// with), in the transcript's order.
+pub fn Core::chat_thread_summaries(self : Core, conv : String) -> Array[comma_protocol::ThreadSummary] {
+  let out : Array[comma_protocol::ThreadSummary] = []
+  match self.chats.get(conv) {
+    Some(c) => {
+      for m in c.messages {
+        match c.thread_summaries.get(m.message_id) {
+          Some(s) => out.push(s)
+          None =>
+            if m.raw.get("thread_summary") is Some(_) {
+              match m.thread_summary() {
+                Some(s) if s.root_message_id == m.message_id => out.push(s)
+                _ => ()
+              }
+            }
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
 pub fn Core::chat_thread_summary(self : Core, conv : String, root_id : String) -> Option[comma_protocol::ThreadSummary] {
   match self.chats.get(conv) {
     Some(c) => match c.thread_summaries.get(root_id) { Some(s) => Some(s); None => { for m in c.messages { if m.message_id == root_id { return m.thread_summary() } }; None } }

@@ -591,6 +591,12 @@ fn general_category(c : view::View, f : Frame) -> Unit {
         out
       }, fn() { m.home_view() }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("defaultHomeView", id)) })
     })
+    // (`app.thread-replies-in-chat`: only where the Router chat has threads, a Debug setting)
+    card.show(fn() { m.rt_enabled() }, fn(slot : view::View) -> Unit {
+      row(slot, msg("settings_show_thread_replies"), msg("settings_show_thread_replies_description"), fn(x : view::View) {
+        pref_toggle(x, m, comma_app_state::thread_replies_in_main_pref, false, msg("settings_show_thread_replies"))
+      })
+    })
     // (the language: the account's; the pages speak it once the profile has it)
     row(card, msg("settings_language"), msg("settings_language_description"), fn(x : view::View) {
       let _ = choice(x, f.layer, msg("settings_language"), fn() { [("en", msg("settings_language_english")), ("zh-CN", msg("settings_language_simplified_chinese"))] }, fn() { locale_id(locale()) }, fn(id : String) { choose_language(m, id) }, placeholder=msg("settings_language_select"))
@@ -2253,6 +2259,9 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
         }
         let g = msg("settings_general")
         add(t, g, msg("settings_default_home_view"), msg("settings_default_home_view_description"), [])
+        if signals::untracked(fn() { m.rt_enabled() }) {
+          add(t, g, msg("settings_show_thread_replies"), msg("settings_show_thread_replies_description"), ["thread", "replies", "router", "chat", "话题", "回复", "主聊天"])
+        }
         add(t, g, msg("settings_language"), msg("settings_language_description"), [])
         add(t, g, msg("settings_launch_at_login"), msg("settings_launch_at_login_description"), [])
         add(t, g, msg(if mac { "settings_show_in_menu_bar" } else { "settings_show_in_system_tray" }), msg(if mac { "settings_show_in_menu_bar_description" } else { "settings_show_in_system_tray_description" }), [])

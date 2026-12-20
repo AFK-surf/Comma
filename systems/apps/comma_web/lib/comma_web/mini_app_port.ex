@@ -451,9 +451,19 @@ defmodule CommaWeb.MiniAppPort do
   end
 
   # The regular files of a `git archive --format=tar.gz`, with their executable bit.
+  # The archive is gunzipped under the uncompressed cap first (Bundle.limits/0):
+  # `:erl_tar` with `:compressed` would inflate the whole stream — gigabytes
+  # from a few MiB — before any per-entry bound could stop it, and an archive
+  # deployed before those bounds must not extract gigabytes into memory here.
   defp source_files(archive) do
-    with {:ok, entries} <- :erl_tar.table({:binary, archive}, [:compressed, :verbose]),
-         {:ok, contents} <- :erl_tar.extract({:binary, archive}, [:compressed, :memory]) do
+    limits = Comma.MiniApps.Bundle.limits()
+
+    with {:ok, plain} <-
+           Comma.MiniApps.Bundle.bounded_gunzip(archive, limits.source_uncompressed_bytes),
+         {:ok, entries} <- :erl_tar.table({:binary, plain}, [:verbose]),
+         true <-
+           entries_within?(entries, limits.source_uncompressed_bytes, limits.source_files),
+         {:ok, contents} <- :erl_tar.extract({:binary, plain}, [:memory]) do
       modes =
         for {name, :regular, _size, _mtime, mode, _uid, _gid} <- entries,
             into: %{},
@@ -468,8 +478,19 @@ defmodule CommaWeb.MiniAppPort do
 
       {:ok, files}
     else
+      {:error, :too_large} -> {:error, :source_too_large}
+      {:error, :bad_gzip} -> {:error, :source_unavailable}
+      false -> {:error, :source_too_large}
       _ -> {:error, :source_unavailable}
     end
+  end
+
+  # The table's per-entry sizes are the uncompressed ones, and every entry
+  # counts toward the file cap — not only regular files: an archive of
+  # nothing but directories would otherwise hold millions of entries.
+  defp entries_within?(entries, max_bytes, max_files) do
+    regular = for {_name, :regular, size, _mtime, _mode, _uid, _gid} <- entries, do: size
+    length(entries) <= max_files and Enum.sum(regular) <= max_bytes
   end
 
   defp github, do: SalixWeb.CodingSandboxes.github()

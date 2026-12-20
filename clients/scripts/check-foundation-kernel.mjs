@@ -96,6 +96,31 @@ check("renderers make no Comma API requests beyond the shrinking allowlist", () 
 });
 
 check(
+  "Electron proactivity adds no source files beyond the shrinking allowlist",
+  () => {
+    // Electron proactivity is frozen: new desktop proactivity goes to clients/pion
+    // and the shared macOS host. Bugfixes stay in the listed files.
+    const allowlistFile = "scripts/electron-proactivity-allowlist.json";
+    const allowed = new Set(readJson(fromClients(allowlistFile)).files);
+    const found = new Set(
+      listSourceFiles(fromClients("apps/electron/src/main/proactivity"))
+        .map((file) => path.relative(clientsRoot, file).split(path.sep).join("/"))
+        .filter((file) => !/\/test\/|\.test\.|\.spec\./.test(file))
+    );
+    const problems = [];
+    for (const file of found)
+      if (!allowed.has(file))
+        problems.push(
+          `${file} is new in frozen Electron proactivity; build the feature in clients/pion and the shared macOS host`
+        );
+    for (const file of allowed)
+      if (!found.has(file))
+        problems.push(`${file} is gone; remove it from ${allowlistFile}`);
+    if (problems.length > 0) fail(problems.join("\n"));
+  }
+);
+
+check(
   "UI code takes time only from the UI clock, beyond the shrinking allowlist",
   () => {
     // Business timing (polls, retries, expiry) is the client core's, on its Clock.

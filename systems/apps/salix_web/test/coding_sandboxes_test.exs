@@ -16,9 +16,9 @@ defmodule SalixWeb.CodingSandboxesTest do
   alias SalixStore.{Compute.WorkloadCredential, StationTaskSessions}
   alias SalixWeb.{CodingSandboxes, StationTasks}
   alias SalixWeb.CodingSandboxes.Keepalive
-  alias SalixWeb.Migrations.LostSandboxNotices
 
   @start [:salix_web, :sandbox, :start]
+  @start_timeout [:salix_web, :sandbox, :start_timeout]
   @end_event [:salix_web, :sandbox, :end]
   @records [:salix_web, :sandbox, :fleet, :records]
   @oldest_starting [:salix_web, :sandbox, :fleet, :oldest_starting]
@@ -752,7 +752,7 @@ defmodule SalixWeb.CodingSandboxesTest do
     :ok =
       :telemetry.attach_many(
         handler,
-        [@start, @end_event, @records, @oldest_starting],
+        [@start, @start_timeout, @end_event, @records, @oldest_starting],
         fn event, measurements, metadata, pid ->
           SystemsRuntime.Proc.send(pid, {:telemetry, event, measurements, metadata})
         end,
@@ -5824,6 +5824,7 @@ defmodule SalixWeb.CodingSandboxesTest do
 
   test "a new sandbox that no node has room for fails at the start budget, and nothing is deleted",
        %{reservation: r} do
+    watch_telemetry!()
     :ok = CodingSandboxes.reserve(r)
     due!(r)
     sandbox = sandbox_path(r)
@@ -5839,9 +5840,11 @@ defmodule SalixWeb.CodingSandboxesTest do
     refute_received {:l4es, "DELETE", _, _, _}
     assert [%{"content" => told}] = Task.messages()
     assert told =~ "did not start within 5 minutes (no L4ES node had room for it)"
+    assert_received {:telemetry, @start_timeout, _, %{reason: :no_capacity}}
   end
 
   test "a start that runs out of its budget says what it waited for", %{reservation: r} do
+    watch_telemetry!()
     :ok = CodingSandboxes.reserve(r)
     due!(r)
     sandbox = sandbox_path(r)
@@ -5864,6 +5867,22 @@ defmodule SalixWeb.CodingSandboxesTest do
     assert told ==
              "The sandbox could not run: the sandbox did not start within 5 minutes " <>
                "(the sandbox runs, but its station has not connected). Reply to try again."
+
+    # Counted by what it waited for, apart from a start that no node took.
+    assert_received {:telemetry, @start_timeout, _, %{reason: :station_not_connected}}
+  end
+
+  test "a first sandbox never made by its start budget is counted as not made", %{reservation: r} do
+    watch_telemetry!()
+    :ok = CodingSandboxes.reserve(r)
+    SystemsClock.advance(301_000)
+
+    log = capture_log(fn -> assert due!(r).spec["state"] == "failed" end)
+
+    sandboxes = workspace_path(r) <> "/sandboxes"
+    refute_received {:l4es, "POST", ^sandboxes, _, _}
+    assert_received {:telemetry, @start_timeout, _, %{reason: :not_created}}
+    assert log =~ "coding sandbox start timeout: reason=not_created"
   end
 
   test "a station with no account for the Task's runtime says which account the workspace lacks",
@@ -6660,124 +6679,6 @@ defmodule SalixWeb.CodingSandboxesTest do
     :ok = CodingSandboxes.wake(r.group_id, r.device_id)
     assert workload(r).generation == lost.generation + 1
     assert workload(r).spec["state"] == "starting"
-  end
-
-  # A sandbox lost before its Task was told: no notice due, no check due.
-  defp lost_long_ago!(r) do
-    lost = lost!(r)
-
-    {:ok, _} =
-      Store.update(lost.id, fn w ->
-        {:ok, w.spec |> Map.delete("lost_notice") |> Map.put("next_check_at", nil)}
-      end)
-
-    workload(r)
-  end
-
-  test "the pass tells an active Task of a sandbox lost long ago once, and starts nothing",
-       %{reservation: r} do
-    lost = lost_long_ago!(r)
-    flush_asked()
-
-    assert {:ok, _counts} = LostSandboxNotices.run()
-    marked = workload(r)
-
-    assert Map.delete(marked.spec, "lost_notice") |> Map.delete("next_check_at") ==
-             Map.delete(lost.spec, "next_check_at")
-
-    CodingSandboxes.check_due()
-    assert [%{"metadata" => %{"kind" => "sandbox_notice"}}] = Task.messages()
-    assert Task.status("", "") == {:ok, "active"}
-
-    assert {:ok, _counts} = LostSandboxNotices.run()
-    CodingSandboxes.check_due()
-    assert [_notice] = Task.messages()
-
-    assert workload(r).generation == lost.generation
-    assert workload(r).spec["state"] == "lost"
-    refute_received {:asked, _, _}
-  end
-
-  test "the pass tells no Task in review, and marks nothing but lost sandboxes",
-       %{reservation: r} do
-    lost_long_ago!(r)
-    Task.set_status("ready_for_review")
-    assert {:ok, _counts} = LostSandboxNotices.run()
-    CodingSandboxes.check_due()
-    assert Task.messages() == []
-
-    {:ok, _} = Store.update(workload(r).id, &{:ok, Map.put(&1.spec, "state", "stopped")})
-    assert {:ok, _counts} = LostSandboxNotices.run()
-    assert workload(r).spec["lost_notice"] == nil
-  end
-
-  defp stored(id) do
-    {:ok, w} = Store.get(id)
-    w
-  end
-
-  # A second Task's sandbox, lost before its Task was told.
-  defp other_lost!(r) do
-    other = %{r | conversation_id: "cnv_other", device_id: Store.device_id("cnv_other")}
-    :ok = CodingSandboxes.reserve(other)
-
-    {:ok, _} =
-      Store.update(workload(other).id, fn w ->
-        {:ok, Map.merge(w.spec, %{"state" => "lost", "next_check_at" => nil})}
-      end)
-
-    workload(other)
-  end
-
-  test "the pass for one Workload tells its Task once and leaves another lost Workload alone",
-       %{reservation: r} do
-    lost = lost_long_ago!(r)
-    other = other_lost!(r)
-    target = [workload: lost.id, generation: lost.generation]
-
-    assert {:ok, %{marked: 1, pages: 1, cursor: id, done: true}} = LostSandboxNotices.run(target)
-    assert id == lost.id
-    CodingSandboxes.check_due()
-    assert [_notice] = Task.messages()
-
-    assert {:ok, %{marked: 1}} = LostSandboxNotices.run(target)
-    CodingSandboxes.check_due()
-    assert [_notice] = Task.messages()
-
-    untouched = stored(other.id)
-    assert untouched.spec == other.spec
-    assert untouched.generation == other.generation
-  end
-
-  test "the pass for one Workload refuses another generation or state and changes nothing",
-       %{reservation: r} do
-    lost = lost_long_ago!(r)
-
-    assert {:error, :stale_generation} =
-             LostSandboxNotices.run(workload: lost.id, generation: lost.generation + 1)
-
-    assert workload(r).spec == lost.spec
-
-    {:ok, _} = Store.update(lost.id, &{:ok, Map.put(&1.spec, "state", "stopped")})
-
-    assert {:error, :not_lost} =
-             LostSandboxNotices.run(workload: lost.id, generation: lost.generation)
-
-    assert workload(r).spec["lost_notice"] == nil
-  end
-
-  test "the pass stops at its page budget and goes on from its cursor", %{reservation: r} do
-    lost = lost_long_ago!(r)
-    other = other_lost!(r)
-
-    assert {:ok, %{marked: 1, pages: 1, cursor: cursor, done: false}} =
-             LostSandboxNotices.run(page: 1, max_pages: 1)
-
-    assert is_binary(cursor)
-
-    assert {:ok, %{done: true}} = LostSandboxNotices.run(after: cursor, page: 1, max_pages: 1000)
-    assert stored(lost.id).spec["lost_notice"] == true
-    assert stored(other.id).spec["lost_notice"] == true
   end
 
   test "a lost sandbox of a Task in review says nothing: nobody waits on it", %{reservation: r} do

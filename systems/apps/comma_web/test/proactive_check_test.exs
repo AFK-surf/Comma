@@ -1891,6 +1891,184 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(reversible_portrait, matter, @now, [], member_identity: nil)
   end
 
+  test "slack_bystander_veto vetoes link=assigned across all bystander audiences and decisions while preserving addressed, non-Slack, and portrait signal handoffs" do
+    identity = %{
+      "name" => "Alex Chen",
+      "email" => "alex@example.com",
+      "accounts" => [%{"toolkit" => "slack", "userId" => "UOWNER", "name" => "alex"}]
+    }
+
+    bystander_cases = [
+      {"other_users",
+       %{
+         "id" => "i-assigned-other-users",
+         "toolkit" => "slack",
+         "relationship" => "posted_where_your_work_is",
+         "recipient" => "UOWNER",
+         "title" => "<@UOTHER> please review this",
+         "excerpt" => "<@UOTHER> please review this",
+         "facts" => %{"channelName" => "team-eng", "userNames" => %{"UOTHER" => "sam"}}
+       }},
+      {"other_thread",
+       %{
+         "id" => "i-assigned-other-thread",
+         "toolkit" => "slack",
+         "relationship" => "posted_where_your_work_is",
+         "recipient" => "UOWNER",
+         "title" => "Updated the PR, ready to merge?",
+         "excerpt" => "Updated the PR, ready to merge?",
+         "facts" => %{"channelName" => "team-eng"},
+         "linked" => [
+           %{
+             "kind" => "slack_thread",
+             "channel" => "#team-eng",
+             "replies" => 4,
+             "starter" => "Sam",
+             "human_participants" => ["Sam"],
+             "owner_in_thread" => false,
+             "owner_replied" => false
+           }
+         ]
+       }},
+      {"unaddressed_group",
+       %{
+         "id" => "i-assigned-unaddressed",
+         "toolkit" => "slack",
+         "relationship" => "posted_where_your_work_is",
+         "recipient" => "UOWNER",
+         "title" => "General Zan update in the channel",
+         "excerpt" => "General Zan update in the channel",
+         "matchedPortraitTerms" => ["Zan"],
+         "facts" => %{"channelName" => "team-eng"}
+       }}
+    ]
+
+    home_matters = [
+      %{
+        "id" => "m-home-1",
+        "key" => "pr-418",
+        "subject" => "PR #418 release",
+        "urgency" => "high",
+        "decision" => "notify",
+        "reason" => "Tracking PR #418",
+        "changedAt" => "2026-12-01T04:00:00Z"
+      }
+    ]
+
+    now_ms = DateTime.to_unix(@now, :millisecond)
+
+    for {expected_veto, matter} <- bystander_cases,
+        decision <- ~w(interrupt ask signal) do
+      answer =
+        %{
+          "id" => matter["id"],
+          "decision" => decision,
+          "role" => if(decision == "signal", do: "reference", else: "act"),
+          "link" => "assigned",
+          "reversible" => false,
+          "due" => "2026-11-11T10:00:00Z",
+          "cost" => "Claimed assigned to member",
+          "message" => "Needs your attention in #team-eng."
+        }
+        |> then(fn a ->
+          if expected_veto == "other_thread" and decision in ~w(interrupt ask),
+            do: Map.put(a, "continues", "m-home-1"),
+            else: a
+        end)
+
+      matters_arg =
+        if expected_veto == "other_thread" and decision in ~w(interrupt ask),
+          do: home_matters,
+          else: []
+
+      assert {:ok, {:settle, "briefing", vetoed}} =
+               ProactiveCheck.decide(answer, matter, @now, matters_arg, member_identity: identity)
+
+      assert vetoed["role"] == "reference"
+      assert vetoed["link"] == "subscribed"
+      assert vetoed["veto"] == expected_veto
+      assert vetoed["model_decision"] == decision
+      refute Map.has_key?(vetoed, "due")
+      assert ProactiveCheck.due_wake_for(matter, vetoed, now_ms) == nil
+    end
+
+    # Direct @-mention to this member (`mentioned_you` and watched-channel `:addressed`)
+    # with link="assigned" still routes.
+    for {id, relationship} <- [
+          {"i-addressed-slack", "mentioned_you"},
+          {"i-watched-addressed-slack", "posted_where_your_work_is"}
+        ] do
+      addressed_slack = %{
+        "id" => id,
+        "toolkit" => "slack",
+        "relationship" => relationship,
+        "recipient" => "UOWNER",
+        "title" => "<@UOWNER> please sign off on this release",
+        "excerpt" => "<@UOWNER> please sign off on this release",
+        "facts" => %{"channelName" => "team-eng"}
+      }
+
+      if relationship == "posted_where_your_work_is" do
+        assert CommaWeb.ProactiveAttentionSource.slack_audience(addressed_slack, identity) ==
+                 :addressed
+      end
+
+      addressed_answer = %{
+        "id" => id,
+        "decision" => "interrupt",
+        "role" => "act",
+        "link" => "assigned",
+        "cost" => "Release waits on your sign-off",
+        "message" => "Release waits on your sign-off in #team-eng."
+      }
+
+      assert {:ok, {:handoff, _item, _msg}} =
+               ProactiveCheck.decide(addressed_answer, addressed_slack, @now, [],
+                 member_identity: identity
+               )
+    end
+
+    # Non-Slack source (e.g. GitHub assigned issue) with link="assigned" still routes.
+    github_assigned = %{
+      "id" => "i-github-assigned",
+      "toolkit" => "github",
+      "relationship" => "assigned_to_you",
+      "title" => "Fix flaky checkout test",
+      "excerpt" => "Assigned to you on AFK-surf/Cue"
+    }
+
+    github_answer = %{
+      "id" => "i-github-assigned",
+      "decision" => "interrupt",
+      "role" => "act",
+      "link" => "assigned",
+      "cost" => "Assigned GitHub issue blocks release",
+      "message" => "GitHub issue assigned to you blocks release."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(github_answer, github_assigned, @now, [],
+               member_identity: identity
+             )
+
+    # Watched-channel portrait signal (`link: "portrait"`) still routes.
+    {_, unaddressed_matter} = List.last(bystander_cases)
+
+    portrait_signal = %{
+      "id" => unaddressed_matter["id"],
+      "decision" => "signal",
+      "role" => "reference",
+      "link" => "portrait",
+      "cost" => "",
+      "message" => "Notable portrait-grounded update in #team-eng."
+    }
+
+    assert {:ok, {:handoff, _item, _msg}} =
+             ProactiveCheck.decide(portrait_signal, unaddressed_matter, @now, [],
+               member_identity: identity
+             )
+  end
+
   test "started confirmed calendar events never interrupt or spend reserve, and calendar-role pool events skip redundant start-time due wakes" do
     # Staging regression: a 16:00-16:30 CST (08:00-08:30Z) meeting screened at 16:19 CST (08:19Z).
     now_in_progress = ~U[2026-12-01 08:19:52Z]

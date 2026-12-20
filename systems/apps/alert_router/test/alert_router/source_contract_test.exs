@@ -70,7 +70,9 @@ defmodule AlertRouter.SourceContractTest do
       "comma_grafana:stg_meeting_stuck_nonterminal" => "meetings",
       "comma_grafana:stg_meeting_delivery_error" => "meetings",
       "comma_grafana:stg_proactive_tr_accept_rate" => "proactivity",
-      "comma_grafana:prod_proactive_tr_accept_rate" => "proactivity"
+      "comma_grafana:prod_proactive_tr_accept_rate" => "proactivity",
+      "comma_grafana:stg_telemetry_scrape_liveness" => "telemetry",
+      "comma_grafana:stg_event_archive_lost" => "event_archive"
     }
 
     rules = projection["rules"] ++ projection["production_rules"]

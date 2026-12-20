@@ -88,11 +88,13 @@ import {
 } from "@comma/ui/components/selection-action-bar";
 import { taskStatusBucket, taskStatusIcon } from "@comma/ui/components/task-workspace";
 import { copyWithFeedback, toast } from "@comma/ui/components/toast";
+import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import {
   memo,
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -144,6 +146,12 @@ import {
 import { groupLabelProposalsByAnchor } from "../tasks/labels/labelProposalAnchor";
 import { useTaskLabelsCatalog } from "../tasks/labels/useTaskLabelsCatalog";
 import { ChatTaskDock, type ChatTaskDockReplyOptions } from "../tasks/ChatTaskDock";
+import {
+  useRouterThreadHost,
+  useRouterThreadScope,
+} from "../../router-threads/routerThreadHost";
+import { HomeRouterThreadSidebar } from "../../router-threads/RouterThreadSidebar";
+import { RouterThreadBarContext } from "../../router-threads/ThreadReplyBar";
 import { ChatTaskCardsContext, useChatTaskCards } from "../tasks/chatTaskCards";
 import type { TaskDetailsStatusState } from "../tasks/TaskDetailsPanel";
 import { stateSwapExitMs, useLeaving } from "../motion/useLeaving";
@@ -815,10 +823,12 @@ export const ConversationView = memo(function ConversationView({
     workspaceId,
   });
 
+  const routerThreadScope = useRouterThreadScope();
   useMarkHomeRouterRead({
     enabled: variant === "home" && surfaceActive,
     groupId: threadGroupId || undefined,
     latestAssistantMessageId,
+    scope: routerThreadScope,
     surfaceRef: routeRef,
   });
 
@@ -1718,8 +1728,23 @@ export const ConversationView = memo(function ConversationView({
       ?.querySelector<HTMLElement>('.comma-chat-composer [role="textbox"]')
       ?.focus({ preventScroll: true });
   }, []);
+  // In the Router chat a thread opens beside it (Home) or in Home (the floating Router), not over the transcript.
+  const routerThreadHost = useRouterThreadHost();
+  const threadHost = variant === "home" && !isTask ? routerThreadHost : undefined;
+  const threadHostRef = useRef(threadHost);
+  useEffect(() => {
+    threadHostRef.current = threadHost;
+  }, [threadHost]);
   const openReplyThread = useCallback(
     (target: ReplyThreadSelection) => {
+      const host = threadHostRef.current;
+      if (host) {
+        host.open(target.rootId, {
+          intent: "reply",
+          ...(target.targetId !== target.rootId ? { messageId: target.targetId } : {}),
+        });
+        return;
+      }
       setReplyThread(target);
       focusComposer();
     },
@@ -1730,11 +1755,28 @@ export const ConversationView = memo(function ConversationView({
   const openMessageReplyThread = useCallback(
     (messageId: string, options?: ChatTaskDockReplyOptions) => {
       if (!canReply) return undefined;
+      const host = threadHostRef.current;
       const message = stateRef.current.messages.find(
         (item) => item.messageId === messageId
       );
-      if (!canReplyTo(message)) return undefined;
+      if (!canReplyTo(message)) {
+        if (!host?.folded) return undefined;
+        // A pending card raised by a folded thread's latest reply is not in the main chat's messages:
+        // only open when the reply matches a folded root's exact `lastReplyMessageId` (never guess).
+        const matchedByLastReply = stateRef.current.messages.find(
+          (item) => item.threadSummary?.lastReplyMessageId === messageId
+        );
+        const foldedRootId = matchedByLastReply?.threadSummary?.rootMessageId;
+        if (!foldedRootId) return undefined;
+        host.open(foldedRootId, { intent: "browse", messageId });
+        return foldedRootId;
+      }
       const rootId = threadRootOf(message);
+      if (host) {
+        // A card the dock names opens its thread to be read first: M and K go on from it.
+        host.open(rootId, { intent: "browse" });
+        return rootId;
+      }
       openReplyThread({
         advance: options?.advance,
         progress: options?.progress,
@@ -1745,7 +1787,66 @@ export const ConversationView = memo(function ConversationView({
     },
     [canReply, openReplyThread]
   );
-  const closeReplyThread = useCallback(() => setReplyThread(undefined), []);
+  const closeReplyThread = useCallback(() => {
+    if (threadHostRef.current) threadHostRef.current.close();
+    else setReplyThread(undefined);
+  }, []);
+  // A card run in the thread sidebar moves on only after the reader acted inside the thread.
+  const hostRootId = threadHost?.request?.rootMessageId;
+  const hostSeq = threadHost?.request?.seq;
+  const hostSlot = threadHost?.slot;
+  const [hostTouched, setHostTouched] = useState<number>();
+  useEffect(() => {
+    if (!hostSlot || hostSeq === undefined) return undefined;
+    const touch = () => setHostTouched(hostSeq);
+    hostSlot.addEventListener("pointerdown", touch, true);
+    hostSlot.addEventListener("keydown", touch, true);
+    return () => {
+      hostSlot.removeEventListener("pointerdown", touch, true);
+      hostSlot.removeEventListener("keydown", touch, true);
+    };
+  }, [hostSeq, hostSlot]);
+  // The thread bars under the Router chat's roots: only in a Router chat with a thread host, never in a Task.
+  const streamingRootId = state.assistantDraft?.threadRootMessageId;
+  // While Router replies are folded out of the main chat, a draft streaming into a thread belongs in that thread's
+  // sidebar (and its root's thread bar), not at the bottom of the main transcript.
+  const visibleAssistantDraft =
+    threadHost?.folded && streamingRootId ? undefined : state.assistantDraft;
+  const threadBar = useMemo(
+    () => (threadHost ? { host: threadHost, streamingRootId } : undefined),
+    [streamingRootId, threadHost]
+  );
+  const previewLocalFileForThread = actions.previewLocalFile;
+  const threadRowProps = useMemo(
+    () => ({
+      ...(onOpenConversationRef ? { onOpenConversationRef } : {}),
+      ...(previewLocalFileForThread
+        ? { onPreviewLocalFile: previewLocalFileForThread }
+        : {}),
+    }),
+    [onOpenConversationRef, previewLocalFileForThread]
+  );
+  // Stepping to a thread marks its root in the chat and brings it into view if it is there.
+  const revealThreadRoot = useCallback((rootMessageId: string) => {
+    const row = routeRef.current?.querySelector<HTMLElement>(
+      `.comma-chat-scroll-viewport article[data-message-id="${CSS.escape(rootMessageId)}"]`
+    );
+    row?.scrollIntoView({
+      behavior: isReducedMotionEnabled() ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }, []);
+  useLayoutEffect(() => {
+    if (!hostRootId) return undefined;
+    const row = routeRef.current?.querySelector<HTMLElement>(
+      `.comma-chat-scroll-viewport article[data-message-id="${CSS.escape(hostRootId)}"]`
+    );
+    if (!row) return undefined;
+    row.dataset.threadActive = "true";
+    return () => {
+      delete row.dataset.threadActive;
+    };
+  }, [hostRootId, state.messages]);
   const replyThreadOpen = replyThread !== undefined;
   useEffect(() => {
     if (!replyThreadOpen || !surfaceActive) return;
@@ -2761,8 +2862,8 @@ export const ConversationView = memo(function ConversationView({
   // An Agent's requests (connect an account): a card in the reply that owns it, or on the newest turn. A retained
   // surface the reader does not see follows none, as for the rest of the live data.
   const {
+    allRequests: allLiveAgentRequests,
     cards: requestCards,
-    requests: liveAgentRequests,
     tails: requestTails,
   } = useAgentRequests({
     live: surfaceActive && live === true,
@@ -2770,6 +2871,7 @@ export const ConversationView = memo(function ConversationView({
     conversationId,
     workspaceId: threadWorkspaceId || undefined,
     messages: state.messages,
+    threadsFolded: threadHost?.folded === true,
   });
   const anchoredTails = useMemo(
     () =>
@@ -2979,58 +3081,72 @@ export const ConversationView = memo(function ConversationView({
                                           <MiniAppDraftContext.Provider
                                             value={draftFromMiniApp}
                                           >
-                                            <ConversationThread
-                                              live={live}
-                                              routerOnboarding={routerOnboardingConfig}
-                                              assistantDraft={state.assistantDraft}
-                                              assistantResponseSlotId={
-                                                state.conversation?.id ?? "conversation"
-                                              }
-                                              conversationId={state.conversation?.id}
-                                              conversationKind={
-                                                isTask ? "agent_task" : "user_chat"
-                                              }
-                                              defaultAssistantActorRole={
-                                                isTask ? undefined : "router"
-                                              }
-                                              groupId={threadGroupId}
-                                              afterMessages={transcriptTail}
-                                              anchoredTails={anchoredTails}
-                                              responseFeedback={
-                                                isTask ? undefined : responseFeedback
-                                              }
-                                              messages={state.messages}
-                                              originConversationId={
-                                                state.originConversationId
-                                              }
-                                              originMessages={state.originMessages}
-                                              hasEarlier={
-                                                state.history?.hasOlder === true
-                                              }
-                                              loadingEarlier={
-                                                state.history?.loadingOlder === true
-                                              }
-                                              onLoadEarlier={actions.older}
-                                              onOpenConversationRef={
-                                                onOpenConversationRef
-                                              }
-                                              onOutgoingAnimationComplete={
-                                                finishOutgoingLaunch
-                                              }
-                                              onPreviewLocalFile={
-                                                actions.previewLocalFile
-                                              }
-                                              onDiscard={actionsMemo.discard}
-                                              onExitReplyThread={closeReplyThread}
-                                              onRetry={actionsMemo.retry}
-                                              outgoingLaunches={outgoingLaunches}
-                                              replyThread={replyThread}
-                                              revealMessageHandle={
-                                                revealMessageHandleRef
-                                              }
-                                              revealTurnHandle={revealTurnHandleRef}
-                                              workspaceId={threadWorkspaceId}
-                                            />
+                                            <RouterThreadBarContext.Provider
+                                              value={threadBar}
+                                            >
+                                              <ConversationThread
+                                                live={live}
+                                                routerOnboarding={
+                                                  routerOnboardingConfig
+                                                }
+                                                assistantDraft={visibleAssistantDraft}
+                                                assistantResponseSlotId={
+                                                  state.conversation?.id ??
+                                                  "conversation"
+                                                }
+                                                conversationId={state.conversation?.id}
+                                                conversationKind={
+                                                  isTask ? "agent_task" : "user_chat"
+                                                }
+                                                defaultAssistantActorRole={
+                                                  isTask ? undefined : "router"
+                                                }
+                                                groupId={threadGroupId}
+                                                afterMessages={transcriptTail}
+                                                anchoredTails={anchoredTails}
+                                                responseFeedback={
+                                                  isTask ? undefined : responseFeedback
+                                                }
+                                                messages={state.messages}
+                                                originConversationId={
+                                                  state.originConversationId
+                                                }
+                                                originMessages={state.originMessages}
+                                                hasEarlier={
+                                                  state.history?.hasOlder === true
+                                                }
+                                                loadingEarlier={
+                                                  state.history?.loadingOlder === true
+                                                }
+                                                onLoadEarlier={actions.older}
+                                                onOpenConversationRef={
+                                                  onOpenConversationRef
+                                                }
+                                                onOutgoingAnimationComplete={
+                                                  finishOutgoingLaunch
+                                                }
+                                                onPreviewLocalFile={
+                                                  actions.previewLocalFile
+                                                }
+                                                onDiscard={actionsMemo.discard}
+                                                onExitReplyThread={closeReplyThread}
+                                                onRetry={actionsMemo.retry}
+                                                outgoingLaunches={outgoingLaunches}
+                                                replyThread={replyThread}
+                                                revealMessageHandle={
+                                                  revealMessageHandleRef
+                                                }
+                                                revealTurnHandle={revealTurnHandleRef}
+                                                workspaceId={threadWorkspaceId}
+                                              />
+                                            </RouterThreadBarContext.Provider>
+                                            {threadHost?.kind === "home" ? (
+                                              <HomeRouterThreadSidebar
+                                                onRevealRoot={revealThreadRoot}
+                                                rowProps={threadRowProps}
+                                                surfaceActive={surfaceActive}
+                                              />
+                                            ) : null}
                                           </MiniAppDraftContext.Provider>
                                         </MiniAppTaskContext.Provider>
                                       </AgentRequestCardsContext.Provider>
@@ -3065,12 +3181,19 @@ export const ConversationView = memo(function ConversationView({
                 labelCatalog={isTask ? undefined : labelCatalog}
                 messages={state.messages}
                 openReplyThread={openMessageReplyThread}
-                replyRootId={replyThread?.rootId}
-                replyTouched={replyThreadTouched}
-                requests={liveAgentRequests}
+                replyRootId={threadHost ? hostRootId : replyThread?.rootId}
+                replyTouched={
+                  threadHost
+                    ? hostSeq !== undefined && hostTouched === hostSeq
+                    : replyThreadTouched
+                }
+                requests={allLiveAgentRequests}
+                revealMessageHandle={revealMessageHandleRef}
                 revealTurnHandle={revealTurnHandleRef}
                 surfaceActive={surfaceActive}
                 taskLinkAdapter={resolvedInlineTaskLinkAdapter}
+                threadsEnabled={threadHost !== undefined}
+                threadsFolded={threadHost?.folded === true}
                 workspaceId={threadWorkspaceId}
               />
             ) : null}

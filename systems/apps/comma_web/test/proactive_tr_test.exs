@@ -223,6 +223,7 @@ defmodule CommaWeb.ProactiveTrTest do
 
         case entrypoint do
           "proactive_tr_pregate" ->
+            Fake.log(:pregate_questions, args["questions"])
             {choice, bp} = d.pregate
 
             {:ok,
@@ -233,15 +234,49 @@ defmodule CommaWeb.ProactiveTrTest do
              }}
 
           "proactive_tr_evaluate" ->
+            Fake.log(:decide_questions, args["questions"])
+
             {:ok,
              %{
                "answers" => %{
                  "r" => %{"probability_bp" => d.r},
                  "t" => %{"probability_bp" => d.t},
+                 "image" => %{"probability_bp" => Map.get(d, :image, 0)},
+                 "demo" => %{"probability_bp" => Map.get(d, :demo, 0)},
                  "reopen" => %{"probability_bp" => d.reopen}
                }
              }}
         end
+      end,
+      media_resolver: fn _rid ->
+        case Fake.get(:media_config) do
+          %{} = cfg -> {:ok, cfg}
+          _ -> {:error, :unconfigured}
+        end
+      end,
+      demo: fn input, opts ->
+        Fake.log(:demo, {input, opts})
+
+        case Fake.get(:during_demo) do
+          hook when is_function(hook, 0) -> hook.()
+          _ -> :ok
+        end
+
+        Fake.get(:demo_resp) || {:error, :unconfigured}
+      end,
+      image_brief: fn input, opts ->
+        Fake.log(:image_brief, {input, opts})
+
+        case Fake.get(:during_image) do
+          hook when is_function(hook, 0) -> hook.()
+          _ -> :ok
+        end
+
+        Fake.get(:image_brief) || {:error, :unconfigured}
+      end,
+      image_gen: fn prompt, cfg, scope ->
+        Fake.log(:image_gen, {prompt, cfg, scope.owner_id})
+        Fake.get(:image_resp) || {:error, :unconfigured}
       end,
       llm: fn input, opts ->
         Fake.log(:llm, {input, opts})
@@ -3746,5 +3781,1398 @@ defmodule CommaWeb.ProactiveTrTest do
                      "https://user:pass@acme.feishu.cn"
                    )
              })
+  end
+
+  test "GET /drafts/:id/preview materializes on-demand demo and image intents single-flight, rejects lease_only=1 on rev 0, and cleans up expired intents",
+       ctx do
+    saved =
+      for key <- [:proactive_demo_enabled, :proactive_image_enabled],
+          do: {key, SystemsRuntime.get_env(:comma_core, key)}
+
+    SystemsRuntime.put_env(:comma_core, :proactive_demo_enabled, true)
+    SystemsRuntime.put_env(:comma_core, :proactive_image_enabled, true)
+
+    on_exit(fn ->
+      Enum.each(saved, fn {key, val} ->
+        if is_nil(val),
+          do: SystemsRuntime.delete_env(:comma_core, key),
+          else: SystemsRuntime.put_env(:comma_core, key, val)
+      end)
+    end)
+
+    demo_html = "<!doctype html><html><body><div id=\"calc\">Demo</div></body></html>"
+
+    Fake.put(
+      :demo_resp,
+      {:ok,
+       %{
+         "abstain" => false,
+         "title" => "Interactive Pricing Calculator",
+         "caption_markdown" => "Seat pricing prototype.",
+         "demo_html" => demo_html
+       }}
+    )
+
+    png_16 =
+      <<0x89, "PNG", 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 16::32-big, 16::32-big, 8, 2, 0, 0, 0>>
+
+    Fake.put(:media_config, %{
+      "image_config" => %{
+        "provider" => "openai",
+        "model" => "gpt-image-1",
+        "credential_scope" => "platform",
+        "provider_config" => %{"base_url" => "https://img.example.test", "api_key" => "sk-test"}
+      }
+    })
+
+    Fake.put(
+      :image_brief,
+      {:ok,
+       %{
+         "abstain" => false,
+         "title" => "Service Flow Diagram",
+         "caption_markdown" => "Visual architecture overview.",
+         "image_prompt" => "Clean diagram of two services."
+       }}
+    )
+
+    Fake.put(:image_resp, {:ok, %{b64: Base.encode64(png_16), mime_type: "image/png"}})
+
+    auth_get = fn path, caps ->
+      headers = [{"authorization", "Bearer " <> ctx.session["token"]}]
+
+      headers =
+        if caps == [],
+          do: headers,
+          else: [{"x-comma-client-capabilities", Enum.join(caps, ",")} | headers]
+
+      CommaWeb.TestSupport.RouterClient.request!(:get, path, headers: headers, retry: false)
+    end
+
+    auth_post = fn path, body, caps ->
+      headers = [{"authorization", "Bearer " <> ctx.session["token"]}]
+
+      headers =
+        if caps == [],
+          do: headers,
+          else: [{"x-comma-client-capabilities", Enum.join(caps, ",")} | headers]
+
+      CommaWeb.TestSupport.RouterClient.request!(:post, path,
+        json: body,
+        headers: headers,
+        retry: false
+      )
+    end
+
+    # 1. On-demand demo intent (prototype route): 0 demo/llm/oban calls at trigger time
+    demo_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("a1", 16),
+      "device_id" => "mac-preview-demo",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "selection_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "Interactive Pricing Calculator",
+        "text" => "Build an interactive pricing calculator prototype with seat sliders.",
+        "selection_mode" => true,
+        "intent_hint" => "prototype"
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{
+                 "draft_id" => demo_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true,
+                 "artifact_kind" => "demo"
+               }
+             }
+           } = auth_post.("/v1/comma/proactive/anchor-trigger", demo_req, ["proactive-demo"])
+
+    assert Fake.calls(:demo) == []
+    assert Fake.calls(:llm) == []
+    assert Fake.calls(:enqueue) == []
+
+    # lease_only=1 with expected_draft_rev=0 is rejected with 400 and does NOT materialize
+    assert %{status: 400, body: %{"error" => "invalid"}} =
+             auth_get.(
+               "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0&lease_only=1",
+               ["proactive-demo"]
+             )
+
+    assert Fake.calls(:demo) == []
+
+    # Unsupported capability returns 409 without materializing
+    assert %{status: 409, body: %{"error" => "unsupported_artifact_kind"}} =
+             auth_get.(
+               "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0",
+               []
+             )
+
+    assert Fake.calls(:demo) == []
+
+    # Wrong expected_draft_rev=1 while still rev 0 returns 409 without materializing
+    assert %{status: 409, body: %{"error" => "draft_rev_changed"}} =
+             auth_get.(
+               "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=1",
+               ["proactive-demo"]
+             )
+
+    assert Fake.calls(:demo) == []
+
+    # Concurrent dual GET /preview (one with expected_draft_rev=0, one omitted) -> single-flight (1 demo call)
+    test_pid = self()
+
+    Fake.put(:during_demo, fn ->
+      send(test_pid, {:demo_started, self()})
+
+      receive do
+        :release_demo -> :ok
+      end
+    end)
+
+    t1 =
+      Task.async(fn ->
+        auth_get.(
+          "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0",
+          ["proactive-demo"]
+        )
+      end)
+
+    demo_pid =
+      receive do
+        {:demo_started, pid} -> pid
+      end
+
+    t2 =
+      Task.async(fn ->
+        auth_get.(
+          "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}",
+          ["proactive-demo"]
+        )
+      end)
+
+    done_topic = CommaWeb.ProactiveTr.Drafts.intent_done_topic(demo_id)
+
+    wait_for_sub = fn wait_fn ->
+      case Registry.lookup(SalixWeb.PubSub, done_topic) do
+        [_ | _] ->
+          :ok
+
+        [] ->
+          :erlang.yield()
+          wait_fn.(wait_fn)
+      end
+    end
+
+    wait_for_sub.(wait_for_sub)
+    send(demo_pid, :release_demo)
+
+    res1 = Task.await(t1, :infinity)
+    res2 = Task.await(t2, :infinity)
+    Fake.put(:during_demo, nil)
+
+    assert length(Fake.calls(:demo)) == 1
+
+    for res <- [res1, res2] do
+      assert %{
+               status: 200,
+               body: %{
+                 "draft_id" => ^demo_id,
+                 "draft_rev" => 1,
+                 "intent_only" => false,
+                 "artifact_kind" => "demo",
+                 "artifact_mime" => "text/html",
+                 "demo_html" => ^demo_html
+               }
+             } = res
+    end
+
+    # NB1: A late non-lease GET /preview with expected_draft_rev=0 (e.g. double-click or second
+    # device racing intent deletion) returns the materialized rev 1 draft with 0 extra demo calls.
+    assert %{
+             status: 200,
+             body: %{
+               "draft_id" => ^demo_id,
+               "draft_rev" => 1,
+               "intent_only" => false,
+               "artifact_kind" => "demo",
+               "demo_html" => ^demo_html
+             }
+           } =
+             auth_get.(
+               "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0",
+               ["proactive-demo"]
+             )
+
+    assert length(Fake.calls(:demo)) == 1
+
+    # 2. On-demand image intent (high image_bp): 0 image calls at trigger, GET /preview materializes image_base64
+    Fake.put(:decide, %{
+      pregate: {"escalate", 6_000},
+      r: 6_000,
+      t: 5_000,
+      image: 9_200,
+      demo: 0,
+      reopen: 0
+    })
+
+    img_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("a2", 16),
+      "device_id" => "mac-preview-img",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "Service Flow Diagram",
+        "text" => "Sketch the request flow between API gateway and worker pool."
+      }
+    }
+
+    enqueues_before_img = length(Fake.calls(:enqueue))
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{
+                 "draft_id" => img_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true,
+                 "artifact_kind" => "image"
+               }
+             }
+           } = auth_post.("/v1/comma/proactive/anchor-trigger", img_req, ["proactive-image"])
+
+    assert Fake.calls(:image_brief) == []
+    assert Fake.calls(:image_gen) == []
+    assert length(Fake.calls(:enqueue)) == enqueues_before_img
+
+    expected_b64 = Base.encode64(png_16)
+
+    assert %{
+             status: 200,
+             body: %{
+               "draft_id" => ^img_id,
+               "draft_rev" => 1,
+               "intent_only" => false,
+               "artifact_kind" => "image",
+               "artifact_mime" => "image/png",
+               "image_base64" => ^expected_b64
+             }
+           } =
+             auth_get.(
+               "/v1/comma/proactive/drafts/#{img_id}/preview?workspace_id=#{ctx.workspace.id}",
+               ["proactive-image"]
+             )
+
+    assert length(Fake.calls(:image_brief)) == 1
+    assert length(Fake.calls(:image_gen)) == 1
+
+    # 3. Expired intent on GET /preview returns 410 draft_expired, 0 generation calls, and cleans up Redis + Home tr.intent
+    exp_req = %{img_req | "anchor_key" => "desktop_note:" <> String.duplicate("a3", 16)}
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{
+                 "key" => exp_mail_key,
+                 "draft_id" => exp_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true
+               }
+             }
+           } = auth_post.("/v1/comma/proactive/anchor-trigger", exp_req, ["proactive-image"])
+
+    Fake.update(:now, &(&1 + 900_001))
+
+    assert %{status: 410, body: %{"error" => "draft_expired"}} =
+             auth_get.(
+               "/v1/comma/proactive/drafts/#{exp_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0",
+               ["proactive-image"]
+             )
+
+    assert length(Fake.calls(:image_brief)) == 1
+    assert length(Fake.calls(:image_gen)) == 1
+
+    assert :not_found =
+             CommaWeb.ProactiveLocalDocs.get_intent(
+               ctx.user["id"],
+               ctx.workspace.id,
+               exp_id,
+               Fake.get(:now)
+             )
+
+    {:ok, c} = CommaWeb.ProactiveTr.load(ctx.user, ctx.session, ctx.workspace.id)
+    exp_entry = CommaWeb.ProactiveTr.Home.entry(c, exp_mail_key)
+    assert get_in(exp_entry, ["tr", "intent"]) == nil
+  end
+
+  test "ProactiveCheck.Pipeline tr_state forwards local_writing, selection_mode, and intent_hint without mutating non-local-writing state or question wording",
+       ctx do
+    # 1. Non-local-writing discussion omits local_writing/selection_mode/intent_hint keys from decide state
+    #    and preserves the verbatim calibrated PRD question on "r".
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "slack",
+               "anchor_key" => @root_key,
+               "device_id" => "mac-state-1",
+               "auth_epoch" => 1,
+               "client_ts" => @t0,
+               "breakpoint_kind" => "idle_pause"
+             })
+
+    [non_local_state | _] = Fake.calls(:states)
+    refute Map.has_key?(non_local_state, "local_writing")
+    refute Map.has_key?(non_local_state, "selection_mode")
+    refute Map.has_key?(non_local_state, "intent_hint")
+
+    [slack_questions] = Fake.calls(:decide_questions)
+
+    assert slack_questions["r"]["instructions"] ==
+             "The owner is responsible here. Has the discussion settled enough scope " <>
+               "that a short PRD of what was decided would help the owner start now?"
+
+    # 2. Local writing with selection_mode: true + intent_hint: "comparison" passes all three into decide state,
+    #    narrows the "r" evaluation question to comparison table, and produces deliverable_format: "comparison" + site_host.
+    before_count = length(Fake.calls(:states))
+    before_q_count = length(Fake.calls(:decide_questions))
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{
+                 "draft_rev" => 0,
+                 "intent_only" => true,
+                 "deliverable_format" => "comparison",
+                 "site_host" => "acme.feishu.cn"
+               }
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "desktop_note",
+               "anchor_key" => "desktop_note:" <> String.duplicate("b4", 16),
+               "device_id" => "mac-state-2",
+               "auth_epoch" => 1,
+               "client_ts" => @t0,
+               "breakpoint_kind" => "selection_pause",
+               "on_demand_draft" => true,
+               "local_writing" => %{
+                 "app_name" => "Chrome",
+                 "title" => "Database Comparison",
+                 "text" => "Compare Postgres and SQLite for local caching and sync latency.",
+                 "selection_mode" => true,
+                 "intent_hint" => "comparison",
+                 "page_origin" => "https://acme.feishu.cn"
+               }
+             })
+
+    local_states = Enum.drop(Fake.calls(:states), before_count)
+    assert local_states != []
+
+    for state <- local_states do
+      assert state["local_writing"] == true
+      assert state["selection_mode"] == true
+      assert state["intent_hint"] == "comparison"
+    end
+
+    [comparison_questions] = Enum.drop(Fake.calls(:decide_questions), before_q_count)
+    assert comparison_questions["r"]["instructions"] =~ "comparison table"
+    refute comparison_questions["r"]["instructions"] =~ "short PRD"
+
+    # 3. Local writing without intent_hint or page_origin narrows the "r" question to short PRD
+    #    and omits "site_host" from proposal.
+    before_no_hint_q = length(Fake.calls(:decide_questions))
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" =>
+                 %{
+                   "draft_rev" => 0,
+                   "intent_only" => true,
+                   "deliverable_format" => "prd"
+                 } = no_origin_proposal
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "desktop_note",
+               "anchor_key" => "desktop_note:" <> String.duplicate("b5", 16),
+               "device_id" => "mac-state-3",
+               "auth_epoch" => 1,
+               "client_ts" => @t0,
+               "breakpoint_kind" => "idle_pause",
+               "on_demand_draft" => true,
+               "local_writing" => %{
+                 "app_name" => "Notes",
+                 "title" => "Offline Sync Spec",
+                 "text" => "Drafting requirements for local-first sync conflict resolution."
+               }
+             })
+
+    refute Map.has_key?(no_origin_proposal, "site_host")
+    [no_hint_questions] = Enum.drop(Fake.calls(:decide_questions), before_no_hint_q)
+    assert no_hint_questions["r"]["instructions"] =~ "short PRD"
+  end
+
+  test "R1-B1: local_writing.page_origin rejects oversized, NUL, CR/LF, and invalid UTF-8 payloads with 400 while ignoring semantically invalid origins",
+       ctx do
+    base_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("c1", 16),
+      "device_id" => "mac-b1",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Origin Validation Spec",
+        "text" => "Drafting API validation rules for local writing page origin headers."
+      }
+    }
+
+    bad_origins = [
+      "https://" <> String.duplicate("a", 505),
+      "https://acme.feishu.cn" <> <<0>>,
+      "https://acme.feishu.cn\nX-Injected: 1",
+      "https://acme.feishu.cn\r\n"
+    ]
+
+    for bad_origin <- bad_origins do
+      req = put_in(base_req, ["local_writing", "page_origin"], bad_origin)
+
+      assert %{status: 400, body: %{"error" => "invalid"}} =
+               post(ctx, "/v1/comma/proactive/anchor-trigger", req)
+    end
+
+    # Invalid UTF-8 binary cannot be JSON-encoded, so invoke the endpoint directly with decoded params.
+    invalid_utf8_req = put_in(base_req, ["local_writing", "page_origin"], <<0xFF, 0xFE>>)
+
+    conn =
+      Plug.Test.conn(:post, "/v1/comma/proactive/anchor-trigger")
+      |> Map.put(:body_params, invalid_utf8_req)
+      |> CommaWeb.ProactiveTrEndpoints.trigger(ctx.user, ctx.session)
+
+    assert conn.status == 400
+    assert Jason.decode!(conn.resp_body) == %{"error" => "invalid"}
+
+    # Semantically invalid origin (userinfo) and empty string satisfy framing bounds and are ignored (200).
+    for {hex, origin} <- [
+          {"c2", "https://user:pass@acme.feishu.cn"},
+          {"c3", ""}
+        ] do
+      ignored_req =
+        base_req
+        |> Map.put("anchor_key", "desktop_note:" <> String.duplicate(hex, 16))
+        |> put_in(["local_writing", "page_origin"], origin)
+
+      assert %{status: 200, body: %{"ok" => true, "lane" => "R", "proposal" => proposal}} =
+               post(ctx, "/v1/comma/proactive/anchor-trigger", ignored_req)
+
+      refute Map.has_key?(proposal, "site_host")
+    end
+  end
+
+  test "R1-B2: Notion and Google Docs proposals expose site_host on trigger/claim (including legacy entries) and honor site_host mute",
+       ctx do
+    notion_key = "notion:" <> String.duplicate("1a", 16)
+    drive_key = "drive:1234567890abcdefghij"
+
+    notion_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "notion",
+      "anchor_key" => notion_key,
+      "device_id" => "mac-b2",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Notion Launch Plan",
+        "text" => "Drafting the Q4 Notion launch checklist and milestone owners."
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{"site_host" => "notion.so", "source_kind" => "notion"}
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", notion_req)
+
+    drive_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "drive",
+      "anchor_key" => drive_key,
+      "device_id" => "mac-b2",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Drive Architecture Doc",
+        "text" => "Drafting the Google Docs architecture review notes and rollout plan.",
+        "page_origin" => "https://drive.google.com"
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{"site_host" => "drive.google.com", "source_kind" => "drive"}
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", drive_req)
+
+    # Drive without page_origin defaults to docs.google.com
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{"site_host" => "docs.google.com", "source_kind" => "drive"}
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               drive_req
+               | "anchor_key" => "drive:defaultdocs123456789",
+                 "local_writing" => Map.delete(drive_req["local_writing"], "page_origin")
+             })
+
+    # Also verify claim path for a materialized Notion draft returns site_host
+    Fake.put(:prd, %{
+      "title" => "Notion Launch Plan",
+      "abstain" => false,
+      "verbatim_facts" => [
+        %{"text" => "Q4 Notion launch checklist.", "cites" => ["root#note#1"]}
+      ],
+      "agreed_scope" => [%{"text" => "Track milestone owners.", "cites" => ["root#note#1"]}],
+      "deferred" => [],
+      "open_questions" => []
+    })
+
+    notion_claim_key = "notion:" <> String.duplicate("2b", 16)
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R", "claimed" => false}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               notion_req
+               | "anchor_key" => notion_claim_key,
+                 "on_demand_draft" => false
+             })
+
+    assert [%{args: job_args}] = Fake.calls(:enqueue)
+    assert {:ok, _row} = CommaWeb.ProactiveTr.draft(job_args)
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "claimed" => true,
+               "proposal" => %{"site_host" => "notion.so", "source_kind" => "notion"}
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "notion",
+               "anchor_key" => notion_claim_key,
+               "device_id" => "mac-b2",
+               "auth_epoch" => 1,
+               "client_ts" => @t0
+             })
+
+    # Muting site_host:notion.so and site_host:drive.google.com suppresses subsequent triggers
+    for host <- ["notion.so", "drive.google.com"] do
+      assert %{status: 200, body: %{"ok" => true, "mode" => "muted"}} =
+               post(ctx, "/v1/comma/proactive/scopes/mute", %{
+                 "workspace_id" => ctx.workspace.id,
+                 "scope_key" => "site_host:" <> host,
+                 "mode" => "muted",
+                 "label" => host
+               })
+    end
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               notion_req
+               | "anchor_key" => "notion:" <> String.duplicate("3c", 16)
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               drive_req
+               | "anchor_key" => "drive:abcdefghij1234567890"
+             })
+  end
+
+  test "R1-B2 spoofed page_origin cannot pollute notion/drive site_host or bypass site_host mute",
+       ctx do
+    notion_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "notion",
+      "anchor_key" => "notion:" <> String.duplicate("4d", 16),
+      "device_id" => "mac-b2-spoof",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Notion Spoof Test",
+        "text" => "Drafting Notion doc with spoofed page origin header to test mute isolation.",
+        "page_origin" => "https://evil.example.com"
+      }
+    }
+
+    drive_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "drive",
+      "anchor_key" => "drive:spoof1234567890abcde",
+      "device_id" => "mac-b2-spoof",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Drive Spoof Test",
+        "text" => "Drafting Google Doc with spoofed page origin header to test mute isolation.",
+        "page_origin" => "https://evil.example.com"
+      }
+    }
+
+    # 1. Before muting: spoofed page_origin must not pollute proposal.site_host
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{"site_host" => "notion.so", "source_kind" => "notion"}
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", notion_req)
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{"site_host" => "docs.google.com", "source_kind" => "drive"}
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", drive_req)
+
+    # 2. After muting site_host:notion.so and site_host:docs.google.com,
+    #    spoofed evil.example.com and team.notion.so cannot bypass mute.
+    for host <- ["notion.so", "docs.google.com"] do
+      assert %{status: 200, body: %{"ok" => true, "mode" => "muted"}} =
+               post(ctx, "/v1/comma/proactive/scopes/mute", %{
+                 "workspace_id" => ctx.workspace.id,
+                 "scope_key" => "site_host:" <> host,
+                 "mode" => "muted",
+                 "label" => host
+               })
+    end
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               notion_req
+               | "anchor_key" => "notion:" <> String.duplicate("5e", 16)
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               notion_req
+               | "anchor_key" => "notion:" <> String.duplicate("6f", 16),
+                 "local_writing" =>
+                   Map.put(notion_req["local_writing"], "page_origin", "https://team.notion.so")
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               drive_req
+               | "anchor_key" => "drive:spoof9999999999abcde"
+             })
+  end
+
+  test "R1-B2 cross-host docs.google.com <-> drive.google.com mute blocks unclaimed draft delivery and claim in both directions",
+       ctx do
+    Fake.put(:prd, %{
+      "title" => "Drive Cross-Host Spec",
+      "abstain" => false,
+      "verbatim_facts" => [
+        %{"text" => "Cross-host mute regression.", "cites" => ["root#note#1"]}
+      ],
+      "agreed_scope" => [
+        %{"text" => "Block delivery across docs/drive.", "cites" => ["root#note#1"]}
+      ],
+      "deferred" => [],
+      "open_questions" => []
+    })
+
+    # Direction 1: Draft created on docs.google.com -> mute docs.google.com -> trigger/claim from drive.google.com is muted
+    docs_key = "drive:crossdocs12345678901"
+
+    docs_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "drive",
+      "anchor_key" => docs_key,
+      "device_id" => "mac-cross-1",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => false,
+      "local_writing" => %{
+        "app_name" => "Chrome",
+        "title" => "Docs Origin Draft",
+        "text" => "Drafting a Google Docs spec that should stay muted from Drive.",
+        "page_origin" => "https://docs.google.com"
+      }
+    }
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R", "claimed" => false}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", docs_req)
+
+    [%{args: docs_job_args}] = Fake.calls(:enqueue)
+    assert {:ok, _row} = CommaWeb.ProactiveTr.draft(docs_job_args)
+
+    assert %{status: 200, body: %{"ok" => true, "mode" => "muted"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:docs.google.com",
+               "mode" => "muted",
+               "label" => "docs.google.com"
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               docs_req
+               | "local_writing" =>
+                   Map.put(docs_req["local_writing"], "page_origin", "https://drive.google.com")
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "drive",
+               "anchor_key" => docs_key,
+               "device_id" => "mac-cross-1",
+               "auth_epoch" => 1,
+               "client_ts" => @t0
+             })
+
+    # Clear docs.google.com mute, then test Direction 2:
+    # Draft created on drive.google.com -> mute drive.google.com -> trigger/claim from docs.google.com is muted
+    assert %{status: 200, body: %{"ok" => true, "mode" => "clear"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:docs.google.com",
+               "mode" => "clear"
+             })
+
+    enqueues_before = length(Fake.calls(:enqueue))
+    drive_key = "drive:crossdrive1234567890"
+
+    drive_req = %{
+      docs_req
+      | "anchor_key" => drive_key,
+        "local_writing" =>
+          Map.put(docs_req["local_writing"], "page_origin", "https://drive.google.com")
+    }
+
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R", "claimed" => false}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", drive_req)
+
+    [%{args: drive_job_args}] = Enum.drop(Fake.calls(:enqueue), enqueues_before)
+    assert {:ok, _row} = CommaWeb.ProactiveTr.draft(drive_job_args)
+
+    assert %{status: 200, body: %{"ok" => true, "mode" => "muted"}} =
+             post(ctx, "/v1/comma/proactive/scopes/mute", %{
+               "workspace_id" => ctx.workspace.id,
+               "scope_key" => "site_host:drive.google.com",
+               "mode" => "muted",
+               "label" => "drive.google.com"
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               drive_req
+               | "local_writing" =>
+                   Map.put(drive_req["local_writing"], "page_origin", "https://docs.google.com")
+             })
+
+    assert %{status: 200, body: %{"ok" => false, "skipped_reason" => "scope_muted"}} =
+             post(ctx, "/v1/comma/proactive/proposals/claim", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "drive",
+               "anchor_key" => drive_key,
+               "device_id" => "mac-cross-1",
+               "auth_epoch" => 1,
+               "client_ts" => @t0
+             })
+  end
+
+  test "R1-B3: expired Redis local_writing does not burn daily draft quota, and exhausted budget preserves Redis local_writing",
+       ctx do
+    owner_id = ctx.user["id"]
+
+    draft_usage_count = fn ->
+      Repo.aggregate(
+        from(u in Comma.Data.ProactiveTrUsage,
+          where: u.owner_user_id == ^owner_id and u.kind in ["draft", "draft_image", "draft_demo"]
+        ),
+        :count
+      )
+    end
+
+    make_req = fn hex ->
+      %{
+        "workspace_id" => ctx.workspace.id,
+        "anchor_type" => "desktop_note",
+        "anchor_key" => "desktop_note:" <> String.duplicate(hex, 16),
+        "device_id" => "mac-b3",
+        "auth_epoch" => 1,
+        "client_ts" => @t0,
+        "breakpoint_kind" => "idle_pause",
+        "on_demand_draft" => true,
+        "local_writing" => %{
+          "app_name" => "Notes",
+          "title" => "Quota Safety Note #{hex}",
+          "text" =>
+            "Drafting quota safety requirements for on-demand stream materialization #{hex}."
+        }
+      }
+    end
+
+    # 1. Stage on-demand intent, then evict its Redis local_writing ciphertext so pop_writing returns :error.
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => exp_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", make_req.("d1"))
+
+    {:ok, %{"root_key" => exp_rk, "evidence_rev" => exp_rev, "context_token" => exp_tok}} =
+      CommaWeb.ProactiveLocalDocs.get_intent(owner_id, ctx.workspace.id, exp_id, @t0)
+
+    assert {:ok, _} =
+             CommaWeb.ProactiveLocalDocs.pop_writing(%{
+               "root_key" => exp_rk,
+               "evidence_rev" => exp_rev,
+               "context_token" => exp_tok
+             })
+
+    before_count = draft_usage_count.()
+
+    assert %{status: 200, body: exp_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{exp_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert exp_body =~ "event: error\ndata: {\"error\":\"draft_expired\"}\n\n"
+    assert draft_usage_count.() == before_count
+
+    # 2. Exhaust daily draft cap (5/day), then stream another staged intent -> budget error without popping Redis writing.
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => quota_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", make_req.("d2"))
+
+    now_dt = DateTime.from_unix!(@t0 * 1000, :microsecond)
+
+    for i <- 1..5 do
+      assert :ok =
+               Comma.ProactiveTrUsage.admit(
+                 owner_id,
+                 ctx.workspace.id,
+                 :draft,
+                 "rk1:b3_cap_#{i}",
+                 now_dt
+               )
+    end
+
+    assert %{status: 200, body: quota_body} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{quota_id}/stream?workspace_id=#{ctx.workspace.id}"
+             )
+
+    assert quota_body =~ "event: error\ndata: {\"error\":\"daily_budget_exhausted\"}\n\n"
+
+    assert {:ok, %{"root_key" => q_rk, "evidence_rev" => q_rev, "context_token" => q_tok}} =
+             CommaWeb.ProactiveLocalDocs.get_intent(owner_id, ctx.workspace.id, quota_id, @t0)
+
+    assert {:ok, _read} =
+             CommaWeb.ProactiveLocalDocs.pop_writing(%{
+               "root_key" => q_rk,
+               "evidence_rev" => q_rev,
+               "context_token" => q_tok
+             })
+
+    # 3. Last-slot (4/5 used) race: two distinct intents race for slot 5 -> exactly one succeeds
+    #    and consumes slot 5, while the loser returns daily_budget_exhausted WITHOUT popping its Redis writing.
+    Fake.update(:now, &(&1 + 86_401_000))
+    now_day2 = Fake.get(:now)
+    now_day2_dt = DateTime.from_unix!(now_day2 * 1000, :microsecond)
+
+    Fake.put(:prd, %{
+      "title" => "Quota Race Note",
+      "abstain" => false,
+      "verbatim_facts" => [%{"text" => "Quota race test.", "cites" => ["root#note#1"]}],
+      "agreed_scope" => [%{"text" => "Reserve before pop.", "cites" => ["root#note#1"]}],
+      "deferred" => [],
+      "open_questions" => []
+    })
+
+    for i <- 1..4 do
+      assert :ok =
+               Comma.ProactiveTrUsage.admit(
+                 owner_id,
+                 ctx.workspace.id,
+                 :draft,
+                 "rk1:b3_slot4_#{i}",
+                 now_day2_dt
+               )
+    end
+
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => race_a_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               make_req.("d3")
+               | "client_ts" => now_day2
+             })
+
+    assert %{status: 200, body: %{"proposal" => %{"draft_id" => race_b_id}}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               make_req.("d4")
+               | "client_ts" => now_day2
+             })
+
+    t_a =
+      Task.async(fn ->
+        get(
+          ctx,
+          "/v1/comma/proactive/drafts/#{race_a_id}/stream?workspace_id=#{ctx.workspace.id}"
+        )
+      end)
+
+    t_b =
+      Task.async(fn ->
+        get(
+          ctx,
+          "/v1/comma/proactive/drafts/#{race_b_id}/stream?workspace_id=#{ctx.workspace.id}"
+        )
+      end)
+
+    res_a = Task.await(t_a, :infinity)
+    res_b = Task.await(t_b, :infinity)
+
+    {winner_id, loser_id} =
+      cond do
+        res_a.body =~ "event: done\n" and res_b.body =~ "daily_budget_exhausted" ->
+          {race_a_id, race_b_id}
+
+        res_b.body =~ "event: done\n" and res_a.body =~ "daily_budget_exhausted" ->
+          {race_b_id, race_a_id}
+
+        true ->
+          flunk(
+            "expected 1 done and 1 daily_budget_exhausted, got:\nA=#{inspect(res_a.body)}\nB=#{inspect(res_b.body)}"
+          )
+      end
+
+    assert winner_id != loser_id
+
+    # The loser's staged intent and encrypted local_writing must remain intact in Redis!
+    assert {:ok, %{"root_key" => l_rk, "evidence_rev" => l_rev, "context_token" => l_tok}} =
+             CommaWeb.ProactiveLocalDocs.get_intent(
+               owner_id,
+               ctx.workspace.id,
+               loser_id,
+               now_day2
+             )
+
+    assert {:ok, _read} =
+             CommaWeb.ProactiveLocalDocs.pop_writing(%{
+               "root_key" => l_rk,
+               "evidence_rev" => l_rev,
+               "context_token" => l_tok
+             })
+  end
+
+  test "R1-B4: proactive_tr_pregate enforces quiet/escalate behavior for local_writing and uses a distinct choice gate contract from Slack",
+       ctx do
+    # 1. Non-local-writing Slack discussion pre-gate structure
+    assert %{status: 200, body: %{"ok" => true, "lane" => "R"}} =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               "workspace_id" => ctx.workspace.id,
+               "anchor_type" => "slack",
+               "anchor_key" => @root_key,
+               "device_id" => "mac-b4-slack",
+               "auth_epoch" => 1,
+               "client_ts" => @t0,
+               "breakpoint_kind" => "idle_pause"
+             })
+
+    [slack_pregate] = Fake.calls(:pregate_questions)
+    assert slack_pregate["gate"]["type"] == "choice"
+
+    assert MapSet.new(Map.keys(slack_pregate["gate"]["criteria"])) ==
+             MapSet.new(["quiet", "escalate"])
+
+    # 2. Local writing: quiet pre-gate (>= 9000 bp) blocks downstream decide & creates no intent/draft
+    Fake.put(:decide, %{pregate: {"quiet", 9_500}, r: 9_300, t: 7_000, reopen: 0})
+    before_quiet_decide = length(Fake.calls(:decide_questions))
+    before_quiet_pregate = length(Fake.calls(:pregate_questions))
+
+    local_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("f4", 16),
+      "device_id" => "mac-b4-local",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "selection_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "API Migration Notes",
+        "text" => "Compare v1 and v2 pagination tokens for the mobile sync client.",
+        "selection_mode" => true,
+        "intent_hint" => "comparison"
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{"ok" => false, "skipped_reason" => "quiet", "proposal" => nil}
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", local_req)
+
+    assert length(Fake.calls(:decide_questions)) == before_quiet_decide
+    [local_pregate] = Enum.drop(Fake.calls(:pregate_questions), before_quiet_pregate)
+    assert local_pregate["gate"]["type"] == "choice"
+
+    assert MapSet.new(Map.keys(local_pregate["gate"]["criteria"])) ==
+             MapSet.new(["quiet", "escalate"])
+
+    assert local_pregate["gate"] != slack_pregate["gate"]
+
+    # 3. Local writing: escalate pre-gate proceeds to decide and yields a proposal
+    Fake.put(:decide, %{pregate: {"escalate", 6_000}, r: 9_300, t: 7_000, reopen: 0})
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "lane" => "R",
+               "proposal" => %{"intent_only" => true, "deliverable_format" => "comparison"}
+             }
+           } =
+             post(ctx, "/v1/comma/proactive/anchor-trigger", %{
+               local_req
+               | "anchor_key" => "desktop_note:" <> String.duplicate("f5", 16)
+             })
+
+    assert length(Fake.calls(:decide_questions)) == before_quiet_decide + 1
+  end
+
+  test "R1-B3 stale Redis intent after materialization returns existing rev 1 draft without withdrawing Home tr.draft",
+       ctx do
+    saved = SystemsRuntime.get_env(:comma_core, :proactive_demo_enabled)
+    SystemsRuntime.put_env(:comma_core, :proactive_demo_enabled, true)
+
+    on_exit(fn ->
+      if is_nil(saved),
+        do: SystemsRuntime.delete_env(:comma_core, :proactive_demo_enabled),
+        else: SystemsRuntime.put_env(:comma_core, :proactive_demo_enabled, saved)
+    end)
+
+    demo_html = "<!doctype html><html><body><div id=\"stale-ok\">Demo</div></body></html>"
+
+    Fake.put(
+      :demo_resp,
+      {:ok,
+       %{
+         "abstain" => false,
+         "title" => "Stale Intent Recovery Demo",
+         "caption_markdown" => "Prototype for stale Redis intent recovery.",
+         "demo_html" => demo_html
+       }}
+    )
+
+    auth_req = fn method, path, opts ->
+      headers = [
+        {"authorization", "Bearer " <> ctx.session["token"]},
+        {"x-comma-client-capabilities", "proactive-demo"}
+      ]
+
+      CommaWeb.TestSupport.RouterClient.request!(
+        method,
+        path,
+        Keyword.merge([headers: headers, retry: false], opts)
+      )
+    end
+
+    demo_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("e9", 16),
+      "device_id" => "mac-stale-demo",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "selection_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "Stale Intent Recovery Demo",
+        "text" => "Build an interactive prototype calculator for tiered usage seats.",
+        "selection_mode" => true,
+        "intent_hint" => "prototype"
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{
+                 "draft_id" => demo_id,
+                 "draft_rev" => 0,
+                 "intent_only" => true,
+                 "artifact_kind" => "demo",
+                 "key" => mail_key
+               }
+             }
+           } = auth_req.(:post, "/v1/comma/proactive/anchor-trigger", json: demo_req)
+
+    # Save the staged Redis intent before materializing so we can re-inject it to simulate
+    # a failed delete_intent or process crash right after committing rev 1.
+    {:ok, saved_intent} =
+      CommaWeb.ProactiveLocalDocs.get_intent(ctx.user["id"], ctx.workspace.id, demo_id, @t0)
+
+    # Truly unmaterialized placeholder still rejects expected_draft_rev=1 with 409 on both /preview and /stream
+    assert %{status: 409, body: %{"error" => "draft_rev_changed"}} =
+             auth_req.(
+               :get,
+               "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=1",
+               []
+             )
+
+    assert %{status: 409, body: %{"error" => "draft_rev_changed"}} =
+             auth_req.(
+               :get,
+               "/v1/comma/proactive/drafts/#{demo_id}/stream?workspace_id=#{ctx.workspace.id}&expected_draft_rev=1",
+               []
+             )
+
+    assert %{
+             status: 200,
+             body: %{
+               "draft_id" => ^demo_id,
+               "draft_rev" => 1,
+               "intent_only" => false,
+               "demo_html" => ^demo_html
+             }
+           } =
+             auth_req.(
+               :get,
+               "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0",
+               []
+             )
+
+    assert length(Fake.calls(:demo)) == 1
+
+    # Re-inject stale Redis intent independently before each request (testing rev=1 FIRST, then rev=0)
+    # on both /preview and /stream: committed PG/Home draft wins without extra demo calls.
+    for rev <- [1, 0] do
+      assert :ok =
+               CommaWeb.ProactiveLocalDocs.stage_intent(
+                 ctx.user["id"],
+                 ctx.workspace.id,
+                 demo_id,
+                 saved_intent
+               )
+
+      assert %{
+               status: 200,
+               body: %{
+                 "draft_id" => ^demo_id,
+                 "draft_rev" => 1,
+                 "intent_only" => false,
+                 "demo_html" => ^demo_html
+               }
+             } =
+               auth_req.(
+                 :get,
+                 "/v1/comma/proactive/drafts/#{demo_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=#{rev}",
+                 []
+               )
+
+      assert :ok =
+               CommaWeb.ProactiveLocalDocs.stage_intent(
+                 ctx.user["id"],
+                 ctx.workspace.id,
+                 demo_id,
+                 saved_intent
+               )
+
+      assert %{status: 200, body: stream_body} =
+               auth_req.(
+                 :get,
+                 "/v1/comma/proactive/drafts/#{demo_id}/stream?workspace_id=#{ctx.workspace.id}&expected_draft_rev=#{rev}",
+                 []
+               )
+
+      assert stream_body =~ "event: done\n"
+      assert stream_body =~ "\"draft_rev\":1"
+    end
+
+    assert length(Fake.calls(:demo)) == 1
+
+    {:ok, c} = CommaWeb.ProactiveTr.load(ctx.user, ctx.session, ctx.workspace.id)
+    entry = CommaWeb.ProactiveTr.Home.entry(c, mail_key)
+    assert get_in(entry, ["tr", "draft", "draft_id"]) == demo_id
+    assert get_in(entry, ["tr", "draft", "draft_rev"]) == 1
+
+    # Also verify intent_only: true on tr_withdraw never withdraws an already-committed tr.draft.
+    assert {:ok, after_withdraw} =
+             CommaWeb.ProactiveTr.Home.mail_tr(c, %{
+               "action" => "tr_withdraw",
+               "key" => mail_key,
+               "intent_epoch" => saved_intent["intent_epoch"],
+               "draft_id" => demo_id,
+               "intent_only" => true
+             })
+
+    assert get_in(after_withdraw, ["tr", "draft", "draft_id"]) == demo_id
+    assert get_in(after_withdraw, ["tr", "draft", "draft_rev"]) == 1
+  end
+
+  test "R1-B3 stale Redis intent after steer to rev 2 strictly rejects expected_draft_rev=0 (409) and serves expected_draft_rev=2 (200) on /preview and /stream",
+       ctx do
+    Fake.put(:prd, %{
+      "title" => "Steer Rev 2 Spec",
+      "abstain" => false,
+      "verbatim_facts" => [%{"text" => "Initial spec.", "cites" => ["root#note#1"]}],
+      "agreed_scope" => [
+        %{"text" => "Keep expected_draft_rev strict.", "cites" => ["root#note#1"]}
+      ],
+      "deferred" => [],
+      "open_questions" => []
+    })
+
+    prd_req = %{
+      "workspace_id" => ctx.workspace.id,
+      "anchor_type" => "desktop_note",
+      "anchor_key" => "desktop_note:" <> String.duplicate("ea", 16),
+      "device_id" => "mac-stale-steer",
+      "auth_epoch" => 1,
+      "client_ts" => @t0,
+      "breakpoint_kind" => "idle_pause",
+      "on_demand_draft" => true,
+      "local_writing" => %{
+        "app_name" => "Notes",
+        "title" => "Steer Rev 2 Spec",
+        "text" => "Drafting a local spec that will be steered to revision 2."
+      }
+    }
+
+    assert %{
+             status: 200,
+             body: %{
+               "ok" => true,
+               "proposal" => %{"draft_id" => prd_id, "draft_rev" => 0, "intent_only" => true}
+             }
+           } = post(ctx, "/v1/comma/proactive/anchor-trigger", prd_req)
+
+    {:ok, saved_intent} =
+      CommaWeb.ProactiveLocalDocs.get_intent(ctx.user["id"], ctx.workspace.id, prd_id, @t0)
+
+    # Materialize rev 1 via /preview
+    assert %{status: 200, body: %{"draft_id" => ^prd_id, "draft_rev" => 1}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{prd_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0"
+             )
+
+    # Steer rev 1 -> rev 2
+    Fake.put(:prd, %{
+      "title" => "Steer Rev 2 Spec (Updated)",
+      "markdown" => "# Steer Rev 2 Spec (Updated)\n\n- Updated body.\n"
+    })
+
+    assert %{status: 200, body: %{"draft_id" => ^prd_id, "draft_rev" => 2}} =
+             post(ctx, "/v1/comma/proactive/drafts/#{prd_id}/steer", %{
+               "workspace_id" => ctx.workspace.id,
+               "draft_rev" => 1,
+               "instruction" => "Make it concise."
+             })
+
+    # Re-inject stale Redis intent before each request:
+    # expected_draft_rev=0 MUST return 409 draft_rev_changed (never leak rev 2) on both /preview and /stream
+    for path <- [
+          "/v1/comma/proactive/drafts/#{prd_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0",
+          "/v1/comma/proactive/drafts/#{prd_id}/stream?workspace_id=#{ctx.workspace.id}&expected_draft_rev=0"
+        ] do
+      assert :ok =
+               CommaWeb.ProactiveLocalDocs.stage_intent(
+                 ctx.user["id"],
+                 ctx.workspace.id,
+                 prd_id,
+                 saved_intent
+               )
+
+      assert %{status: 409, body: %{"error" => "draft_rev_changed"}} = get(ctx, path)
+    end
+
+    # expected_draft_rev=2 MUST return 200 with draft_rev 2 on both /preview and /stream
+    assert :ok =
+             CommaWeb.ProactiveLocalDocs.stage_intent(
+               ctx.user["id"],
+               ctx.workspace.id,
+               prd_id,
+               saved_intent
+             )
+
+    assert %{status: 200, body: %{"draft_id" => ^prd_id, "draft_rev" => 2}} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{prd_id}/preview?workspace_id=#{ctx.workspace.id}&expected_draft_rev=2"
+             )
+
+    assert :ok =
+             CommaWeb.ProactiveLocalDocs.stage_intent(
+               ctx.user["id"],
+               ctx.workspace.id,
+               prd_id,
+               saved_intent
+             )
+
+    assert %{status: 200, body: rev2_stream} =
+             get(
+               ctx,
+               "/v1/comma/proactive/drafts/#{prd_id}/stream?workspace_id=#{ctx.workspace.id}&expected_draft_rev=2"
+             )
+
+    assert rev2_stream =~ "event: done\n"
+    assert rev2_stream =~ "\"draft_rev\":2"
   end
 end

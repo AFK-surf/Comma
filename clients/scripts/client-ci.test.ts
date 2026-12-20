@@ -52,6 +52,14 @@ describe("client CI CLI", () => {
     expect(clientCiChanged(["docs/testing.md", "systems/README.md"])).toBe(false);
   });
 
+  it("selects the checks that use the pinned Node action", () => {
+    const paths = [".github/actions/setup-pinned-node/action.yml"];
+    expect(clientCiChanged(paths)).toBe(true);
+    expect(electronCiChanged(paths)).toBe(true);
+    expect(computerUseCiChanged(paths)).toBe(true);
+    expect(androidCiChanged(paths)).toBe(true);
+  });
+
   it("routes helper changes to native checks without browser or Electron suites", () => {
     const root = "systems/station/computer-use/";
     const inputs = [
@@ -60,6 +68,8 @@ describe("client CI CLI", () => {
       `${root}native/macos/patches/permission-flow-display-name.patch`,
       `${root}scripts/package-computer-use-helper.sh`,
       `${root}scripts/test_packaged_computer_use.py`,
+      "systems/station/vendor/serve-sim/Sources/SimNative/FrameCapture.swift",
+      ".github/actions/host-snapshot/computer-use.sh",
       "clients/apps/electron/e2e/computer-use-permissions.spec.ts",
     ];
     for (const input of inputs) {

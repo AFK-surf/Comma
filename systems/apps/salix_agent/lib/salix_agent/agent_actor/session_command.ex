@@ -124,13 +124,25 @@ defmodule SalixAgent.AgentActor.SessionCommand do
   end
 
   defp external_file_ctx(agent_id, session_id, opts) do
-    record =
+    {record, policies} =
       case SalixAgent.Control.get_record(agent_id) do
-        {:ok, record} -> record
-        _ -> %{}
+        {:ok, record} ->
+          {resolved, _scope} =
+            SalixAgent.PolicyDecoder.resolve_agent_policies(%{
+              agent_id: agent_id,
+              tenant_id: record["tenant_id"],
+              group_id: record["group_id"],
+              purpose: record["purpose"]
+            })
+
+          {record, resolved}
+
+        _ ->
+          {unresolved, _scope} = SalixAgent.PolicyDecoder.resolve_agent_policies(nil)
+          {%{}, unresolved}
       end
 
-    %{
+    Map.merge(policies, %{
       agent_id: agent_id,
       session_id: session_id,
       tenant_id: record["tenant_id"],
@@ -140,7 +152,7 @@ defmodule SalixAgent.AgentActor.SessionCommand do
       source_message_ids: Keyword.get(opts, :source_message_ids, []),
       source_message_ids_truncated: Keyword.get(opts, :source_message_ids_truncated, false),
       billing_context: %{"salix_tenant_id" => record["tenant_id"]}
-    }
+    })
   end
 
   defp inspector_allows(ctx, name, args) do

@@ -477,7 +477,7 @@ defmodule SalixAgent.ExternalToolCallTest do
          "apis" => [
            %{
              "name" => "internal.task.create",
-             "roles" => ["router"],
+             "roles" => ["router", "worker"],
              "safety" => "write",
              "description" => "Create a Task.",
              "required_params" => ["content"],
@@ -600,5 +600,267 @@ defmodule SalixAgent.ExternalToolCallTest do
     assert own_work_args["tool_context"]["person_source_superseded"] == true
     assert own_work_args["tool_context"]["acting"] == %{"kind" => "none"}
     assert List.wrap(own_work_args["tool_context"]["trusted_origins"]) == []
+  end
+
+  defp use_task_provider do
+    prev_im = SystemsRuntime.fetch_env(:salix_agent, :im_provider_mod)
+    prev_pid = SystemsRuntime.fetch_env(:salix_agent, :external_tool_call_test_pid)
+    SystemsRuntime.put_env(:salix_agent, :im_provider_mod, MixedTurnTaskProvider)
+    SystemsRuntime.put_env(:salix_agent, :external_tool_call_test_pid, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      case prev_im do
+        {:ok, v} -> SystemsRuntime.put_env(:salix_agent, :im_provider_mod, v)
+        :error -> SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+      end
+
+      case prev_pid do
+        {:ok, v} -> SystemsRuntime.put_env(:salix_agent, :external_tool_call_test_pid, v)
+        :error -> SystemsRuntime.delete_env(:salix_agent, :external_tool_call_test_pid)
+      end
+    end)
+  end
+
+  defp group_origin(agent_id, source, thread, person \\ nil) do
+    {:ok, agent} = SalixAgent.AgentControl.get_record(agent_id)
+    origin = source |> origin(thread) |> Map.put("agent_group_id", agent["group_id"])
+
+    if person,
+      do: Map.put(origin, "principal_ref", %{"connect_id" => "sl_1", "subject_id" => person}),
+      else: origin
+  end
+
+  defp create_task(agent_id, args, opts) do
+    ExternalToolCall.execute(
+      agent_id,
+      @session,
+      "im_api.internal.task.create",
+      Map.merge(%{"connect_id" => "internal", "content" => "Do it"}, args),
+      opts
+    )
+  end
+
+  # The Router's turn holds a schedule fire and one person's untagged message;
+  # its token signs only the person. A Task that names nobody must not be
+  # created for the person nor post its card in their thread.
+  for {label, order, schedule_origin?} <- [
+        {"schedule without origin first", :schedule_first, false},
+        {"schedule with origin first", :schedule_first, true},
+        {"person first", :person_first, true}
+      ] do
+    test "mixed schedule and person batch refuses an unnamed Task (#{label})",
+         %{agent_id: agent_id} do
+      use_task_provider()
+      schedule_id = "schedule:sch_brief:1700000000"
+      human_id = "slack:C_LATER:1700000001.000100"
+      other_id = "slack:C_OTHER:1700000002.000100"
+      human_origin = group_origin(agent_id, human_id, "T_LATER")
+      other_origin = group_origin(agent_id, other_id, "T_OTHER")
+
+      schedule_origin =
+        if unquote(schedule_origin?),
+          do: %{
+            "provider" => "internal",
+            "source_message_id" => schedule_id,
+            "source_actor_type" => "schedule",
+            "agent_group_id" => human_origin["agent_group_id"]
+          }
+
+      stage(agent_id, schedule_id, nil, origin: schedule_origin)
+      stage(agent_id, human_id, "T_LATER", origin: human_origin)
+      stage(agent_id, other_id, "T_OTHER", origin: other_origin)
+
+      ids =
+        if unquote(order) == :schedule_first,
+          do: [schedule_id, human_id],
+          else: [human_id, schedule_id]
+
+      opts = [
+        role: "router",
+        source_message_ids: ids,
+        requester_source_message_ids: [human_id],
+        origins: %{human_id => human_origin}
+      ]
+
+      assert {:ok, %{error: true, error_class: "acting_source_required", content: guidance}} =
+               create_task(agent_id, %{}, opts)
+
+      refute_received {:mixed_turn_task_create, _}
+      assert guidance =~ human_id
+      assert guidance =~ "own_work: true"
+      refute guidance =~ schedule_id
+
+      # A source the token does not sign, or no person's, is refused.
+      for source <- [schedule_id, other_id] do
+        assert {:ok, %{error: true}} =
+                 create_task(
+                   agent_id,
+                   %{"source_message_id" => source},
+                   Keyword.update!(opts, :source_message_ids, &(&1 ++ [other_id]))
+                 )
+      end
+
+      refute_received {:mixed_turn_task_create, _}
+
+      # Naming the signed person binds the Task to them only.
+      assert {:ok, %{error: false}} =
+               create_task(agent_id, %{"source_message_id" => human_id}, opts)
+
+      assert_received {:mixed_turn_task_create, human_args}
+      assert human_args["tool_context"]["acting"]["kind"] == "person"
+      assert human_args["tool_context"]["source_message_ids"] == [human_id]
+
+      # The Router's own work carries no person.
+      assert {:ok, %{error: false}} = create_task(agent_id, %{"own_work" => true}, opts)
+      assert_received {:mixed_turn_task_create, own_args}
+      assert own_args["tool_context"]["person_source_superseded"] == true
+      assert own_args["tool_context"]["acting"] == %{"kind" => "none"}
+
+      own_origins = List.wrap(own_args["tool_context"]["trusted_origins"])
+      refute Enum.any?(own_origins, &(&1["source_actor_type"] == "provider_user"))
+
+      if schedule_origin do
+        assert schedule_origin in own_origins
+      end
+    end
+  end
+
+  test "an unnamed Task in a two-person batch lists only the signed person",
+       %{agent_id: agent_id} do
+    use_task_provider()
+    unsigned_id = "slack:C_EARLY:1700000000.000100"
+    signed_id = "slack:C_LATER:1700000001.000100"
+    unsigned_origin = group_origin(agent_id, unsigned_id, "T_EARLY")
+    signed_origin = group_origin(agent_id, signed_id, "T_LATER")
+    stage(agent_id, unsigned_id, "T_EARLY", origin: unsigned_origin)
+    stage(agent_id, signed_id, "T_LATER", origin: signed_origin)
+
+    opts = [
+      role: "router",
+      source_message_ids: [unsigned_id, signed_id],
+      requester_source_message_ids: [signed_id],
+      origins: %{signed_id => signed_origin}
+    ]
+
+    assert {:ok, %{error: true, error_class: "acting_source_required", content: guidance}} =
+             create_task(agent_id, %{}, opts)
+
+    refute_received {:mixed_turn_task_create, _}
+    assert guidance =~ signed_id
+    refute guidance =~ unsigned_id
+  end
+
+  test "a delegated schedule fire alone creates its unnamed Task for its creator, mixed with a person it does not",
+       %{agent_id: agent_id} do
+    use_task_provider()
+    {:ok, agent} = SalixAgent.AgentControl.get_record(agent_id)
+    schedule_id = "schedule:sch_daily:1700000000"
+    human_id = "slack:C_LATER:1700000001.000100"
+    human_origin = group_origin(agent_id, human_id, "T_LATER")
+
+    schedule_origin =
+      "sch_daily"
+      |> SalixAgent.Principal.schedule_origin("comma_user|u_owner")
+      |> Map.merge(%{"source_message_id" => schedule_id, "agent_group_id" => agent["group_id"]})
+
+    stage(agent_id, schedule_id, nil, origin: schedule_origin)
+    stage(agent_id, human_id, "T_LATER", origin: human_origin)
+
+    assert {:ok, %{error: false}} =
+             create_task(agent_id, %{},
+               role: "router",
+               source_message_ids: [schedule_id],
+               requester_source_message_ids: [schedule_id],
+               origins: %{schedule_id => schedule_origin}
+             )
+
+    assert_received {:mixed_turn_task_create, args}
+    assert args["tool_context"]["acting"]["kind"] == "person"
+    assert args["tool_context"]["acting"]["origin"]["authority"] == schedule_origin["authority"]
+
+    assert {:ok, %{error: true, error_class: "acting_source_required"}} =
+             create_task(agent_id, %{},
+               role: "router",
+               source_message_ids: [schedule_id, human_id],
+               requester_source_message_ids: [human_id],
+               origins: %{human_id => human_origin}
+             )
+
+    refute_received {:mixed_turn_task_create, _}
+  end
+
+  test "a Worker's unnamed sub-Task is not held to the Router's source rule",
+       %{agent_id: agent_id} do
+    use_task_provider()
+    schedule_id = "schedule:sch_brief:1700000000"
+    human_id = "slack:C_LATER:1700000001.000100"
+    human_origin = group_origin(agent_id, human_id, "T_LATER")
+    stage(agent_id, schedule_id, nil, origin: nil)
+    stage(agent_id, human_id, "T_LATER", origin: human_origin)
+
+    for extra <- [[], [source_message_ids_truncated: true]] do
+      opts =
+        [
+          role: "worker",
+          source_message_ids: [schedule_id, human_id],
+          requester_source_message_ids: [human_id],
+          origins: %{human_id => human_origin}
+        ] ++ extra
+
+      assert {:ok, %{error: false}} = create_task(agent_id, %{}, opts)
+      assert_received {:mixed_turn_task_create, _}
+    end
+  end
+
+  test "a truncated batch refuses an unnamed Task but admits a named or own Task",
+       %{agent_id: agent_id} do
+    use_task_provider()
+    human_id = "slack:C_LATER:1700000001.000100"
+    human_origin = group_origin(agent_id, human_id, "T_LATER")
+    stage(agent_id, human_id, "T_LATER", origin: human_origin)
+
+    opts = [
+      role: "router",
+      source_message_ids: [human_id],
+      requester_source_message_ids: [human_id],
+      origins: %{human_id => human_origin},
+      source_message_ids_truncated: true
+    ]
+
+    assert {:ok, %{error: true, error_class: "acting_source_required"}} =
+             create_task(agent_id, %{}, opts)
+
+    refute_received {:mixed_turn_task_create, _}
+
+    assert {:ok, %{error: false}} =
+             create_task(agent_id, %{"source_message_id" => human_id}, opts)
+
+    assert_received {:mixed_turn_task_create, _}
+    assert {:ok, %{error: false}} = create_task(agent_id, %{"own_work" => true}, opts)
+    assert_received {:mixed_turn_task_create, _}
+  end
+
+  test "one person's turn still creates an unnamed Task for that person",
+       %{agent_id: agent_id} do
+    use_task_provider()
+    first_id = "slack:C_LATER:1700000001.000100"
+    second_id = "slack:C_LATER:1700000002.000100"
+    first_origin = group_origin(agent_id, first_id, "T_LATER", "U_LIN")
+    second_origin = group_origin(agent_id, second_id, "T_LATER", "U_LIN")
+    stage(agent_id, first_id, "T_LATER", origin: first_origin)
+    stage(agent_id, second_id, "T_LATER", origin: second_origin)
+
+    for ids <- [[second_id], [first_id, second_id]] do
+      opts = [
+        role: "router",
+        source_message_ids: ids,
+        requester_source_message_ids: [second_id],
+        origins: %{second_id => second_origin}
+      ]
+
+      assert {:ok, %{error: false}} = create_task(agent_id, %{}, opts)
+      assert_received {:mixed_turn_task_create, args}
+      assert args["tool_context"]["acting"]["kind"] == "person"
+    end
   end
 end

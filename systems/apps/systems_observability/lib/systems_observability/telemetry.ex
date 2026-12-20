@@ -48,7 +48,7 @@ defmodule SystemsObservability.Telemetry do
         unit: {:native, :second},
         reporter_options: [buckets: @buckets]
       )
-    ] ++ runtime_metrics() ++ pipeline_metrics() ++ startup_metrics()
+    ] ++ runtime_metrics() ++ pipeline_metrics() ++ startup_metrics() ++ event_archive_metrics()
   end
 
   defp runtime_metrics do
@@ -99,6 +99,35 @@ defmodule SystemsObservability.Telemetry do
     ]
   end
 
+  defp event_archive_metrics do
+    reason_options = [tags: [:reason], tag_values: &event_archive_reason_tags/1]
+
+    [
+      sum(
+        "salix.analytics.event_archive.lost.total",
+        reason_options ++
+          [event_name: [:salix_analytics, :event_archive, :lost], measurement: :count]
+      ),
+      sum(
+        "salix.analytics.event_archive.write_errors.total",
+        reason_options ++
+          [event_name: [:salix_analytics, :event_archive, :write_error], measurement: :count]
+      ),
+      sum("salix.analytics.event_archive.recipient_rejected.total",
+        event_name: [:salix_analytics, :event_archive, :recipient_rejected],
+        measurement: :count
+      ),
+      sum("salix.analytics.event_archive.dropped.total",
+        event_name: [:salix_analytics, :event_archive, :dropped],
+        measurement: :count
+      ),
+      sum("salix.analytics.event_archive.seal_errors.total",
+        event_name: [:salix_analytics, :event_archive, :seal_error],
+        measurement: :count
+      )
+    ]
+  end
+
   defp http_tags(metadata) do
     conn = metadata[:conn]
     options = metadata[:options] || []
@@ -133,6 +162,16 @@ defmodule SystemsObservability.Telemetry do
        do: %{reason: "invalid_measurement"}
 
   defp reason_tags(_metadata), do: %{reason: "other"}
+
+  defp event_archive_reason_tags(metadata) do
+    %{
+      reason:
+        finite(
+          metadata[:reason],
+          ~w(table_layout_mismatch write_error write_raised write_exited other)
+        )
+    }
+  end
 
   defp db_component(value) do
     finite(value, ~w(bridge_for_teams billing comma_product salix other))

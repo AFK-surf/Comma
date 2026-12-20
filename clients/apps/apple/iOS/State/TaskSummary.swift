@@ -39,6 +39,13 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
     let requestedByName: String?
     /// For a Task created from an incoming Task Request, the requester's `sender-avatar` file descriptor.
     let requestedByAvatar: TaskRequesterAvatar?
+    /// For a Task started from a Router chat thread, that thread's first message.
+    let originThreadPreview: String?
+    let originThreadRootMessageID: String?
+    /// The newest message a member wrote in a Collaborative Task.
+    let latestCollabMessage: CollabLatestMessage?
+    /// What the Task's Worker said last, as one line.
+    let latestAgentText: String?
 
     var isTask: Bool { kind == "agent_task" }
     /// Its Loop still runs it: it never waits for a review to accept.
@@ -61,6 +68,7 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         failed = false; kind = "agent_task"; labels = []; origin = nil; clientPlatform = nil; updatedAt = 0
         archiveVersion = nil; archiveAvailability = nil; reviewVersion = nil; loop = nil; model = nil; host = nil
         unsupported = []; together = []; togetherCount = nil; requestedByName = nil; requestedByAvatar = nil
+        originThreadPreview = nil; originThreadRootMessageID = nil; latestCollabMessage = nil; latestAgentText = nil
     }
 
     init?(_ item: NSDictionary) {
@@ -91,6 +99,10 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         let requestedBy = item.object("requestedBy")
         requestedByName = requestedBy?.string("name")
         requestedByAvatar = TaskRequesterAvatar(requestedBy?.object("avatar"))
+        originThreadPreview = item.trimmed("originThreadPreview") ?? item.trimmed("origin_thread_preview")
+        originThreadRootMessageID = item.trimmed("originThreadRootMessageId") ?? item.trimmed("origin_thread_root_message_id")
+        latestCollabMessage = CollabLatestMessage(item.object("latestCollabMessage") ?? item.object("latest_collab_message"))
+        latestAgentText = item.trimmed("latestAgentText") ?? item.trimmed("latest_agent_text")
         listBucket = bucket
     }
 
@@ -125,6 +137,36 @@ struct TaskSummary: Identifiable, Equatable, Sendable {
         togetherCount = item.int("together_count")
         requestedByName = item.string("requested_by")
         requestedByAvatar = TaskRequesterAvatar(item.object("requested_by_avatar"))
+        originThreadPreview = item.trimmed("origin_thread_preview") ?? item.trimmed("originThreadPreview")
+        originThreadRootMessageID = item.trimmed("origin_thread_root_message_id") ?? item.trimmed("originThreadRootMessageId")
+        latestCollabMessage = CollabLatestMessage(item.object("latest_collab_message") ?? item.object("latestCollabMessage"))
+        latestAgentText = item.trimmed("latest_agent_text") ?? item.trimmed("latestAgentText")
+    }
+}
+
+/// The newest message a member wrote in a Collaborative Task: who wrote it and its words.
+struct CollabLatestMessage: Equatable, Sendable {
+    let userID: String?
+    let userName: String?
+    let text: String
+
+    init(userID: String?, userName: String?, text: String) {
+        self.userID = userID; self.userName = userName; self.text = text
+    }
+
+    /// Reads a message with words, its writer's keys in the core's camelCase or the server's snake_case.
+    init?(_ dict: NSDictionary?) {
+        guard let dict, let text = dict.trimmed("text") else { return nil }
+        self.init(userID: dict.trimmed("userId") ?? dict.trimmed("user_id"),
+                  userName: dict.trimmed("userName") ?? dict.trimmed("user_name"), text: text)
+    }
+}
+
+extension NSDictionary {
+    /// The string at `key` without surrounding whitespace; nil when that leaves nothing.
+    func trimmed(_ key: String) -> String? {
+        let value = (self[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value?.isEmpty == false ? value : nil
     }
 }
 

@@ -53,7 +53,8 @@ defmodule Salix.Bindings.MeetingHistory do
     end
   end
 
-  defp public_channel(%{"provider" => "slack"} = connect, channel_id) do
+  @doc false
+  def public_channel(%{"provider" => "slack"} = connect, channel_id) do
     case API.conversation_info(API.installation(connect), channel_id) do
       %{"id" => ^channel_id, "is_private" => false, "is_member" => true} = channel ->
         if channel["is_im"] != true and channel["is_mpim"] != true,
@@ -65,8 +66,8 @@ defmodule Salix.Bindings.MeetingHistory do
     end
   end
 
-  defp public_channel(%{"provider" => provider, "status" => "connected"} = connect, chat_id)
-       when provider in ~w(feishu lark) do
+  def public_channel(%{"provider" => provider, "status" => "connected"} = connect, chat_id)
+      when provider in ~w(feishu lark) do
     api = lark_api(provider)
     encoded = URI.encode(chat_id, &URI.char_unreserved?/1)
 
@@ -85,7 +86,7 @@ defmodule Salix.Bindings.MeetingHistory do
     end
   end
 
-  defp public_channel(_connect, _channel_id), do: {:error, :meeting_history_scope_unavailable}
+  def public_channel(_connect, _channel_id), do: {:error, :meeting_history_scope_unavailable}
 
   # At most 20 authoritative state reads and one provider channel lookup per
   # requested page. No polling, deployment-wide scan, or per-meeting RPC.

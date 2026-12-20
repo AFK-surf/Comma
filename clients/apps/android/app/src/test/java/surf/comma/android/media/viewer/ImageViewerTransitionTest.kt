@@ -43,10 +43,12 @@ import kotlin.math.roundToInt
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ImageViewerTransitionTest {
     private val frameMs = 16L
-    private val touchAt = 10_000L
+    /** When the touches start: as far past the test's start as on a fresh clock, whatever time the test starts at. */
+    private var touchAt = 0L
 
     @Before
     fun setUp() {
+        touchAt = android.os.SystemClock.uptimeMillis() + 10_000L
         resetSpringFrames()
         ShadowChoreographer.setPaused(false)
         setDurationScale(1f)

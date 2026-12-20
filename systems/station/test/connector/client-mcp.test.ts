@@ -1,6 +1,6 @@
 // A desktop's Main serves the Mac apps MCP server. Salix reaches it through the connector's client_mcp method,
-// which forwards one JSON-RPC message with Main's credential, also while the device is read-only, and not
-// once its owner turned the computer's access off.
+// which forwards one JSON-RPC message with Main's credential — never while the device is read-only (its server can
+// run code on the computer), and not once its owner turned the computer's access off.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect, Exit, Fiber, Layer } from "effect";
@@ -17,24 +17,17 @@ const desktop = {
 
 const listTools = { jsonrpc: "2.0", id: 7, method: "tools/list", params: {} };
 
-test("TestReadOnlyDesktopForwardsClientMcpToMain", async () => {
-  const asked: Array<{ server: string; message: unknown }> = [];
+test("TestReadOnlyDesktopRefusesClientMcp", async () => {
   const control = Layer.succeed(ClientControl)({
     call: () => Effect.fail(new Error("not an invoke")),
-    mcp: (token, server, message) =>
-      Effect.sync(() => {
-        assert.equal(token, "main-test-token", "missing Main credential");
-        asked.push({ server, message });
-        return { jsonrpc: "2.0", id: 7, result: { tools: [] } };
-      }),
+    mcp: () => Effect.fail(new Error("Main must not be asked")),
   });
   const c = makeConnector(desktop, control);
-  assert.deepEqual(c.metadata().capabilities!.client_mcp, ["mac-apps", "blender"]);
+  assert.equal(c.metadata().capabilities!.client_mcp, undefined, "a read-only desktop advertised client_mcp");
   const exit = await Effect.runPromiseExit(c.dispatchForTest("mcp", "client_mcp", { server: "mac-apps", message: listTools }));
-  assert.ok(Exit.isSuccess(exit), "a read-only desktop refused client_mcp");
-  assert.deepEqual(exit.value, { message: { jsonrpc: "2.0", id: 7, result: { tools: [] } } });
-  assert.deepEqual(asked, [{ server: "mac-apps", message: listTools }]);
-  assert.equal(c.currentScope(), SCOPE_LOCAL_FILE_READ, "client_mcp widened the device's access");
+  assert.ok(Exit.isFailure(exit), "a read-only desktop forwarded client_mcp");
+  assert.match(String(Exit.isFailure(exit) && exit.cause), /not permitted/);
+  assert.equal(c.currentScope(), SCOPE_LOCAL_FILE_READ, "client_mcp changed the device's access");
 });
 
 test("TestClientMcpRefusesUnknownServersAndDevicesWithoutMain", async () => {
@@ -48,7 +41,7 @@ test("TestClientMcpRefusesUnknownServersAndDevicesWithoutMain", async () => {
   assert.ok(Exit.isFailure(unknown), "an unknown server was forwarded");
 
   const standalone = makeConnector({ deviceMode: true, scope: SCOPE_LOCAL_FILE_READ, env: {} }, control);
-  assert.deepEqual(standalone.metadata().capabilities!.client_mcp, []);
+  assert.equal(standalone.metadata().capabilities!.client_mcp, undefined, "a read-only device advertised client_mcp");
   const exit = await Effect.runPromiseExit(standalone.clientMcp({ server: "mac-apps", message: listTools }));
   assert.ok(Exit.isFailure(exit), "a device without Main forwarded client_mcp");
 

@@ -26,6 +26,60 @@ export const commaHomeContentMinWidth =
 export const commaHomeRailMinWidth = 240;
 export const commaHomeGreetPreferredMinWidth = 300;
 export const commaHomeTasksPreferredWidth = 300;
+/** What the route keeps beside the trailing rail's surface: the chat's floor, the route inset and the rail's gutter. */
+const commaHomeTasksFoldInset = commaHomeContentMinWidth + commaHomeLayoutGutter;
+/** Home's Router thread sidebar rides the trailing rail at this width when the route can hold it. */
+export const commaHomeThreadSidebarWidth = 380;
+/** The narrowest a reader may drag Home's thread: the right sidebar's, the Inbox's and Drive's floor. */
+export const commaHomeThreadSidebarMinWidth = RIGHT_SIDEBAR_MIN_WIDTH;
+/** The widest a reader may drag Home's thread (`--container-lg`): its text runs as wide as the chat's. */
+export const commaHomeThreadSidebarMaxWidth = 640;
+/** What the drawer leaves of the chat beside it (`--spacing-4xl`, router-threads.css). */
+export const commaHomeThreadDrawerInset = 32;
+
+/**
+ * The widest Home's thread may get beside the chat, as `.comma-home-layout` lays the trailing rail out
+ * (shell-layout.css): the chat keeps its 393px floor and both gutters, and an open Greeting keeps its column.
+ * Every input is a settled value, so a seam grabbed while a fold still moves is bounded as at rest.
+ */
+export function commaHomeThreadDockMaxWidth({
+  routeWidth,
+  greetWidth,
+}: {
+  routeWidth: number;
+  /** Greeting's preferred width, or undefined while it is out of the layout. */
+  greetWidth: number | undefined;
+}) {
+  const greetTrack =
+    greetWidth === undefined
+      ? 0
+      : Math.min(
+          Math.max(commaHomeRailMinWidth, routeWidth - commaHomeTasksFoldInset),
+          greetWidth
+        ) + commaHomeLayoutGutter;
+  return clampHomeThreadWidth(
+    Math.floor(routeWidth - commaHomeTasksFoldInset - greetTrack),
+    commaHomeThreadSidebarMaxWidth
+  );
+}
+
+/**
+ * The widest Home's thread drawer may get: it leaves `commaHomeThreadDrawerInset` of the chat showing.
+ */
+export function commaHomeThreadDrawerMaxWidth(routeWidth: number) {
+  return clampHomeThreadWidth(
+    Math.floor(routeWidth - commaHomeThreadDrawerInset),
+    commaHomeThreadSidebarMaxWidth
+  );
+}
+
+/** A thread width within the reader's bounds and the layout's current room. */
+export function clampHomeThreadWidth(width: number, maxWidth: number) {
+  return Math.min(
+    Math.max(commaHomeThreadSidebarMinWidth, maxWidth),
+    Math.max(commaHomeThreadSidebarMinWidth, Math.round(width))
+  );
+}
 export const commaHomeGreetFoldWidth =
   commaHomeContentMinWidth + commaHomeRailMinWidth + commaHomeLayoutGutter;
 export const commaHomeTasksFoldWidth =
@@ -105,6 +159,7 @@ export function resolveHomeRailFolds({
   greetCollapsed = false,
   tasksCollapsed = false,
   tasksFirst = false,
+  tasksMinWidth = commaHomeRailMinWidth,
 }: {
   greetWidth?: number;
   greetCollapsed?: boolean;
@@ -116,18 +171,32 @@ export function resolveHomeRailFolds({
    * Sidebar is open: a Task opened there sits beside the board it came from.
    */
   tasksFirst?: boolean;
+  /** The trailing rail's preferred width (Home's thread sidebar is wider than a Tasks rail). */
+  tasksWidth?: number;
+  /**
+   * The narrowest the trailing rail may get beside the chat. Home's thread sidebar holds its whole width or
+   * leaves the layout (a drawer over the chat), rather than squeeze its replies and composer.
+   */
+  tasksMinWidth?: number;
 }): CommaHomeRailFolds {
   const noRailFits = routeWidth < commaHomeGreetFoldWidth;
-  const greet = tasksFirst
-    ? routeWidth <
-      commaHomeGreetFoldWidth +
-        (tasksCollapsed ? 0 : commaHomeTasksPreferredWidth + commaHomeLayoutGutter)
-    : noRailFits;
-  const tasks = tasksFirst
-    ? noRailFits
-    : routeWidth <
-      commaHomeGreetFoldWidth +
-        (greetCollapsed ? 0 : greetWidth + commaHomeLayoutGutter);
+  // The trailing rail's floor beside the chat: a Tasks rail narrows to 240px, Home's thread holds its 380px.
+  const tasksTrack =
+    Math.max(commaHomeRailMinWidth, tasksMinWidth) + commaHomeLayoutGutter;
+  // Greeting keeps its preferred width until the route is short of it (styles.css, `.comma-home-layout`).
+  const greetTrack = greetWidth + commaHomeLayoutGutter;
+  const tasks =
+    routeWidth <
+    commaHomeContentMinWidth +
+      tasksTrack +
+      (tasksFirst || greetCollapsed ? 0 : greetTrack);
+  // Beside an open trailing rail Greeting keeps its preferred width (the layout gives the rail what is left), so it
+  // folds first while both do not fit; alone, it narrows to its floor. A trailing rail that has left the layout
+  // itself (Home's thread as a drawer over the chat) takes no room from it.
+  const greet =
+    tasksFirst && !tasksCollapsed && !tasks
+      ? routeWidth < commaHomeContentMinWidth + greetTrack + tasksTrack
+      : noRailFits;
   if (greet === previous.greet && tasks === previous.tasks) return previous;
   return { greet, tasks };
 }

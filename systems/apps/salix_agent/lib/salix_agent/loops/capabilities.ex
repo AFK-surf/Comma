@@ -129,6 +129,68 @@ defmodule SalixAgent.Loops.Capabilities do
 
   def transient_store_error?(_other), do: false
 
+  @transient_builtin_messages [
+    "dependency admission is saturated",
+    "capability deadline exceeded",
+    "the AI colleague's pause cannot be read now"
+  ]
+
+  @transient_builtin_prefixes [
+    "capability crashed: {%DBConnection.ConnectionError{",
+    "capability crashed: %DBConnection.ConnectionError{",
+    "capability crashed: {{:timeout,",
+    "capability crashed: {:timeout,"
+  ]
+
+  @transient_notify_messages [
+    "notification refused: :unavailable",
+    "run not recorded: :unavailable",
+    "delivery failed: :proactive_authorization_unavailable",
+    "delivery failed: :unavailable",
+    "delivery failed: :timeout",
+    "delivery failed: :checkout_timeout",
+    "delivery failed: :queue_timeout",
+    "delivery failed: :mail_operation_pending",
+    "delivery failed: :mail_source_changed"
+  ]
+
+  @transient_notify_prefixes [
+    "delivery failed: {%DBConnection.ConnectionError{",
+    "delivery failed: %DBConnection.ConnectionError{",
+    "delivery failed: {:exit, {:timeout,",
+    "delivery failed: {{:timeout,"
+  ]
+
+  @doc false
+  @spec transient_exit_error?(map() | nil) :: boolean()
+  def transient_exit_error?(%{"capability" => capability, "message" => message} = error)
+      when capability in @builtin and is_binary(message) do
+    transient_store_error?(error) or
+      String.ends_with?(message, "unavailable: :unavailable") or
+      message in @transient_builtin_messages or
+      Enum.any?(@transient_builtin_prefixes, &String.starts_with?(message, &1)) or
+      (capability == @notify and
+         (message in @transient_notify_messages or
+            Enum.any?(@transient_notify_prefixes, &String.starts_with?(message, &1))))
+  end
+
+  def transient_exit_error?(_other), do: false
+
+  @doc false
+  @spec product_adapter_pending?(map() | nil) :: boolean()
+  def product_adapter_pending?(row) when is_map(row) do
+    product_loop?(row) and
+      is_nil(SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter))
+  end
+
+  def product_adapter_pending?(_row), do: false
+
+  defp product_loop?(%{"config" => config}) when is_map(config) do
+    is_map(config["comma_proactive"]) or is_map(config["comma_mail"])
+  end
+
+  defp product_loop?(_row), do: false
+
   @doc "Every registry tool a Loop may call as a read."
   @spec read_tool_names() :: [String.t()]
   def read_tool_names do
@@ -215,9 +277,10 @@ defmodule SalixAgent.Loops.Capabilities do
   defp pinned_tools(row) when is_map(row) do
     module = SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter)
 
-    if not is_nil(module) and function_exported?(module, :pinned_tools, 1),
-      do: module.pinned_tools(row),
-      else: []
+    if is_atom(module) and not is_nil(module) and Code.ensure_loaded?(module) and
+         function_exported?(module, :pinned_tools, 1),
+       do: module.pinned_tools(row),
+       else: []
   end
 
   defp pinned_tools(_row), do: []
@@ -236,8 +299,10 @@ defmodule SalixAgent.Loops.Capabilities do
   defp project_via_adapter(loop, tool_name, content) do
     module = SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter)
 
-    with true <- not is_nil(module) and function_exported?(module, :project_result, 3),
-         {:ok, row} <- SalixStore.Loops.get(loop.loop_id) do
+    with true <-
+           is_atom(module) and not is_nil(module) and Code.ensure_loaded?(module) and
+             function_exported?(module, :project_result, 3),
+         {:ok, row} <- loops_store().get(loop.loop_id) do
       module.project_result(row, tool_name, content)
     else
       _ -> content
@@ -245,7 +310,7 @@ defmodule SalixAgent.Loops.Capabilities do
   end
 
   defp pinned_row_tools(loop_id) do
-    case SalixStore.Loops.get(loop_id) do
+    case loops_store().get(loop_id) do
       {:ok, row} -> pinned_tools(row)
       _ -> []
     end
@@ -295,9 +360,16 @@ defmodule SalixAgent.Loops.Capabilities do
   # sees nothing and changes nothing. Mutations keep their own atomic guard
   # on top of this check.
   defp check_incarnation(loop) do
-    if Loops.current_incarnation?(loop.loop_id, loop.incarnation),
-      do: :ok,
-      else: {:error, "loop incarnation #{loop.incarnation} is no longer current"}
+    case Loops.check_incarnation(loop.loop_id, loop.incarnation) do
+      :ok ->
+        :ok
+
+      {:error, :stale_incarnation} ->
+        {:error, "loop incarnation #{loop.incarnation} is no longer current"}
+
+      {:error, reason} ->
+        {:error, "incarnation check unavailable: #{inspect(reason)}"}
+    end
   end
 
   # A paused AI colleague's Loop starts no outward call of its own (a tool
@@ -342,7 +414,7 @@ defmodule SalixAgent.Loops.Capabilities do
   defp read_only_loop(%{read_only: value}) when is_boolean(value), do: {:ok, value}
 
   defp read_only_loop(%{loop_id: loop_id}) do
-    case SystemsRuntime.get_env(:salix_agent, :loops_store_mod, SalixStore.Loops).get(loop_id) do
+    case loops_store().get(loop_id) do
       {:ok, row} -> {:ok, Loops.read_only?(row)}
       {:error, reason} -> {:error, "loop capability check unavailable: #{inspect(reason)}"}
     end
@@ -597,31 +669,23 @@ defmodule SalixAgent.Loops.Capabilities do
     agent = loop_agent(loop.agent_id)
     role = agent && agent["role"]
 
-    base = %{
-      agent_id: loop.agent_id,
-      session_id: loop.session_id,
-      tenant_id: loop.tenant_id,
-      group_id: loop.group_id,
-      role: role,
-      runtime_kind: :internal,
-      loop_id: loop.loop_id,
-      task_conversation_id: loop[:task_conversation_id],
-      round_id: "loop:" <> loop.loop_id <> ":" <> Integer.to_string(loop.incarnation),
-      defer_tool_observations: true,
-      # A Loop calls tools as its Agent's rounds do, under the same purpose
-      # policy: a Collaborative Task's Worker's Loop reaches no more than the
-      # Worker. An Agent that cannot be read gets no tools at all.
-      collaboration_policy:
-        if(agent,
-          do: SalixAgent.CollaborationPolicy.policy_for_purpose(agent["purpose"]),
-          else: :unresolved
-        ),
-      guest_policy:
-        if(agent,
-          do: SalixAgent.GuestPolicy.policy_for_purpose(agent["purpose"]),
-          else: :unresolved
-        )
-    }
+    base =
+      %{
+        agent_id: loop.agent_id,
+        session_id: loop.session_id,
+        tenant_id: loop.tenant_id,
+        group_id: loop.group_id,
+        role: role,
+        runtime_kind: :internal,
+        loop_id: loop.loop_id,
+        task_conversation_id: loop[:task_conversation_id],
+        round_id: "loop:" <> loop.loop_id <> ":" <> Integer.to_string(loop.incarnation),
+        defer_tool_observations: true
+      }
+      # A Loop calls tools as its Agent's rounds do, under the same purpose and
+      # group policies: a Collaborative Task's or Privacy Group's Loop reaches
+      # no more than its Agent. An unreadable Agent or Group fails closed.
+      |> Map.merge(loop_round_policies(loop, agent))
 
     base
     |> Map.put(
@@ -643,6 +707,24 @@ defmodule SalixAgent.Loops.Capabilities do
           |> SalixAgent.ToolCallProvenance.act_for(origin),
         else: SalixAgent.ToolCallProvenance.act_for(ctx, nil)
     end)
+  end
+
+  @doc false
+  def loop_round_policies(_loop, nil) do
+    {policies, _scope} = SalixAgent.PolicyDecoder.resolve_agent_policies(nil)
+    policies
+  end
+
+  def loop_round_policies(loop, agent) when is_map(agent) do
+    {policies, _scope} =
+      SalixAgent.PolicyDecoder.resolve_agent_policies(%{
+        agent_id: loop.agent_id,
+        tenant_id: loop[:tenant_id],
+        group_id: loop[:group_id],
+        purpose: agent["purpose"]
+      })
+
+    policies
   end
 
   # A pinned MCP read is the one dynamic MCP tool this call may use.
@@ -804,8 +886,10 @@ defmodule SalixAgent.Loops.Capabilities do
   defp product_delivery(loop_id, content, dedup, origin) do
     module = SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter)
 
-    with true <- not is_nil(module) and function_exported?(module, :deliver, 4),
-         {:ok, row} <- SalixStore.Loops.get(loop_id) do
+    with true <-
+           is_atom(module) and not is_nil(module) and Code.ensure_loaded?(module) and
+             function_exported?(module, :deliver, 4),
+         {:ok, row} <- loops_store().get(loop_id) do
       module.deliver(row, content, dedup, origin)
     else
       false -> :default
@@ -814,10 +898,10 @@ defmodule SalixAgent.Loops.Capabilities do
   end
 
   defp authorize_source(loop_id, capability \\ "agent.notify", args \\ %{}) do
-    with {:ok, row} <- SalixStore.Loops.get(loop_id) do
+    with {:ok, row} <- loops_store().get(loop_id) do
       case SystemsRuntime.get_env(:salix_agent, :loop_authorization_adapter) do
         nil ->
-          if is_map(row["config"]["comma_proactive"]) or is_map(row["config"]["comma_mail"]),
+          if product_loop?(row),
             do: {:error, :proactive_authorization_unavailable},
             else: :ok
 
@@ -826,6 +910,8 @@ defmodule SalixAgent.Loops.Capabilities do
       end
     end
   end
+
+  defp loops_store, do: SystemsRuntime.get_env(:salix_agent, :loops_store_mod, SalixStore.Loops)
 
   # The archived-target refusal and a retired session are permanent for
   # this Loop; storage trouble and timeouts are not.

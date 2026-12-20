@@ -427,21 +427,14 @@ defmodule SalixLlm.StreamWatchdogTest do
     assert elapsed < @first_event_ms
   end
 
-  test "a body-bearing redirect neither poisons the accumulator nor spends the first-event allowance",
-       %{base: base} do
-    # Req follows a 307 with the same method and body, and the 307's own body
-    # streams through `into:` first. The final SSE body must be consumed
-    # against the redirected response's state, not the redirect's, and the
-    # redirect body must not flip the clock to the inter-event allowance: the
-    # final response's first event here arrives later than the idle allowance
-    # but well inside the first-event one.
+  test "a redirect answer is not followed and is the stream's answer", %{base: base} do
+    # The platform never follows a provider redirect
+    # (SalixLlm.Http.post): a redirect cannot bounce the request, with its
+    # API key, to wherever the answer points. The redirect's own body
+    # streams through `into:` and misfires no watchdog allowance: the call
+    # ends on the redirect, as an HTTP error, well inside the first-event
+    # one.
     StallServer.redirect("/redirect/chat/completions", base <> "/chat/completions", "moved")
-
-    StallServer.stall_before_first("/chat/completions", @idle_ms + 200, [
-      "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
-      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-      "data: [DONE]\n\n"
-    ])
 
     {rec, on_delta} = recorder()
 
@@ -455,9 +448,14 @@ defmodule SalixLlm.StreamWatchdogTest do
         )
       end)
 
-    assert {:final, "ok"} = result
-    assert deltas(rec) == ["ok"]
-    assert elapsed > @idle_ms
+    assert {:error,
+            %{
+              "type" => "llm_error",
+              "status" => 307,
+              "body" => "moved"
+            }} = result
+
+    assert deltas(rec) == []
     assert elapsed < @first_event_ms
   end
 

@@ -1,13 +1,16 @@
 // Ported from systems/connector/salix-connect/lan_gateway_test.go and lan_udp_test.go (same test names).
 // The LAN gateway reaches any address, caps response bytes, and collects UDP replies up to a count or a timeout.
 // These use real loopback sockets, so their timeouts run on the live clock (README, Determinism).
+// What counts as the gateway's own local network (lanAddress), how a host resolves to one
+// pinned address (lanResolve), and that a lan-only HTTP request connects to the checked
+// address only: DNS rebinding cannot reach an off-network host.
 import assert from "node:assert/strict";
 import { createSocket } from "node:dgram";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, test } from "node:test";
 import { Effect, Exit } from "effect";
-import { LAN_GATEWAY_MAX_BYTES, LAN_UDP_MAX_PAYLOAD_BYTES, lanGatewayCapability, lanHttpRequest, udpRequest } from "../../src/connector/lan-gateway.ts";
+import { LAN_GATEWAY_MAX_BYTES, LAN_UDP_MAX_PAYLOAD_BYTES, lanAddress, lanGatewayCapability, lanHttpRequest, lanResolve, requireAllowedHost, udpRequest } from "../../src/connector/lan-gateway.ts";
 
 const closers: Array<() => void> = [];
 after(() => closers.forEach((close) => close()));
@@ -83,4 +86,67 @@ test("TestUDPRequestRejectsBadParams", async () => {
   ]) {
     assert.ok(Exit.isFailure(await Effect.runPromiseExit(udpRequest(params))), `params ${JSON.stringify(params).slice(0, 80)} were accepted`);
   }
+});
+
+test("TestLANAddressRanges", () => {
+  // The LAN ranges: loopback, RFC 1918, IPv6 loopback, link-local fe80::/10 and
+  // unique-local fc00::/7, and an IPv4-mapped LAN address by its embedded IPv4.
+  for (const address of [
+    "10.0.0.1", "10.255.255.255", "127.0.0.1", "127.1.2.3", "192.168.0.1", "172.16.0.1", "172.31.255.255",
+    "::1", "[::1]", "fe80::1", "fe80::", "fe8f::1", "febf::1", "fc00::1", "fd12:3456:789a::1", "fdff::1",
+    "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:192.168.1.2", "::ffff:172.20.0.1",
+  ]) {
+    assert.equal(lanAddress(address), true, address);
+  }
+  // A shorter prefix must not read as one of them: 0fe8::1 is not fe80::/10,
+  // 0fc0::1 is not fc00::/7, fec0:: is past link-local, and a mapped public
+  // IPv4 address stays public.
+  for (const address of [
+    "8.8.8.8", "172.32.0.1", "172.15.0.1", "192.169.0.1", "11.0.0.1", "0.0.0.0", "999.1.1.1", "1.2.3",
+    "fe8::1", "0fe8::1", "fec0::1", "fc0::1", "0fc0::1", "fe00::1", "2001:db8::1",
+    "::ffff:8.8.8.8", "::ffff:172.32.0.1", "::", "::::", "fe80:1", "not-an-address",
+  ]) {
+    assert.equal(lanAddress(address), false, address);
+  }
+});
+
+test("TestLANResolvePinsLiteralHosts", async () => {
+  assert.equal(await lanResolve("127.0.0.1"), "127.0.0.1");
+  assert.equal(await lanResolve("[::1]"), "::1");
+  await assert.rejects(lanResolve("8.8.8.8"), /local network/);
+  await assert.rejects(lanResolve("[2001:db8::1]"), /local network/);
+});
+
+test("TestLANHTTPRequestKeepsOriginalHostOnPinnedConnection", async () => {
+  const seen: Array<{ host: string; url: string }> = [];
+  const server = createServer((request, response) => {
+    seen.push({ host: request.headers.host ?? "", url: request.url ?? "" });
+    response.end("lan-answer");
+  });
+  closers.push(() => server.close());
+  const url = await new Promise<string>((resolve) => server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}/status`)));
+  const result = await Effect.runPromise(lanHttpRequest({ method: "GET", url }));
+  assert.equal(result.body, "lan-answer");
+  assert.deepEqual(seen, [{ host: new URL(url).host, url: "/status" }]);
+});
+
+test("TestLANHTTPRequestRefusesUserInfoURLs", async () => {
+  // `http://a@b/` reaches b, whatever the string before the @ names: the
+  // gateway refuses the whole shape, so a script arg cannot spell another
+  // host into a URL.
+  await assert.rejects(Effect.runPromise(lanHttpRequest({ method: "GET", url: "http://192.168.5.19:8123@127.0.0.1/api/steal" })), /user info/);
+});
+
+test("TestRequireAllowedHostPinsTheBoundHosts", async () => {
+  assert.equal(await requireAllowedHost("127.0.0.1", ["127.0.0.1"]), "127.0.0.1");
+  // A bound host may be spelled by a name: both spellings resolve to the
+  // address the call may reach (whichever family the host answers on).
+  const local = await lanResolve("localhost");
+  assert.equal(await requireAllowedHost("localhost", ["localhost"]), local);
+  await assert.rejects(requireAllowedHost("127.0.0.1", ["10.0.0.7"]), /reach only/);
+});
+
+test("TestLANHTTPRequestRefusesOffNetworkDestination", async () => {
+  const outcome = await Effect.runPromiseExit(lanHttpRequest({ method: "GET", url: "http://192.0.2.1/" }));
+  assert.ok(Exit.isFailure(outcome), "an off-network address was accepted");
 });

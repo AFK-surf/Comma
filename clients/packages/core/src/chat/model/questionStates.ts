@@ -23,6 +23,7 @@ const OPEN: ChatQuestionState = { status: "open" };
  */
 export function createQuestionStates() {
   let lastInput: ChatMessage[] | undefined;
+  let lastExternalDeciders: readonly ChatMessage[] | undefined;
   let lastOutput: ChatMessage[] = [];
   let lastServer:
     | { server: ChatMessage[]; transcript: ChatMessage[]; output: ChatMessage[] }
@@ -62,9 +63,14 @@ export function createQuestionStates() {
     return lastServer.output;
   }
 
-  function inTranscript(messages: ChatMessage[]): ChatMessage[] {
-    if (messages === lastInput) return lastOutput;
+  function inTranscript(
+    messages: ChatMessage[],
+    externalDeciders?: readonly ChatMessage[]
+  ): ChatMessage[] {
+    if (messages === lastInput && externalDeciders === lastExternalDeciders)
+      return lastOutput;
     lastInput = messages;
+    lastExternalDeciders = externalDeciders;
     if (
       !messages.some(hasQuestion) &&
       !messages.some((message) => isSilentQuestionAnswerMessage(message))
@@ -76,15 +82,25 @@ export function createQuestionStates() {
     const explicitAnswers = new Map<string, ChatMessage>();
     const directReplies = new Map<string, ChatMessage>();
     const independentQuestionIds = new Set<string>();
+    const registerDecider = (message: ChatMessage) => {
+      if (message.role !== "user") return;
+      const answer = anyAnswerOf(message);
+      if (answer) {
+        const existing = explicitAnswers.get(answer.questionMessageId);
+        explicitAnswers.set(answer.questionMessageId, preferDecider(existing, message));
+      } else if (message.replyToMessageId) {
+        const existing = directReplies.get(message.replyToMessageId);
+        directReplies.set(message.replyToMessageId, preferDecider(existing, message));
+      }
+    };
     for (const message of messages) {
       const question = questionOf(message);
       if (question?.independent) independentQuestionIds.add(question.messageId);
-      if (message.role !== "user") continue;
-      const answer = anyAnswerOf(message);
-      if (answer) {
-        explicitAnswers.set(answer.questionMessageId, message);
-      } else if (message.replyToMessageId) {
-        directReplies.set(message.replyToMessageId, message);
+      registerDecider(message);
+    }
+    if (externalDeciders && externalDeciders.length > 0) {
+      for (const message of externalDeciders) {
+        registerDecider(message);
       }
     }
 
@@ -238,6 +254,28 @@ function answerOf(
     (part): part is ChatQuestionAnswerPart =>
       part.kind === "question-answer" && part.questionMessageId === questionMessageId
   );
+}
+
+function deciderRank(m: ChatMessage): number {
+  return (
+    (m.delivery === "failed" ? 1 : m.delivery === "sending" ? 2 : 3) +
+    (anyAnswerOf(m) ? 3 : 0)
+  );
+}
+
+export function questionDeciderTargetId(m: ChatMessage): string | undefined {
+  return anyAnswerOf(m)?.questionMessageId ?? m.replyToMessageId;
+}
+
+export function preferDecider(a: ChatMessage | undefined, b: ChatMessage): ChatMessage {
+  if (!a) return b;
+  const ra = deciderRank(a);
+  const rb = deciderRank(b);
+  if (rb !== ra) return rb > ra ? b : a;
+  if (rb % 3 === 0) {
+    return a.seq !== undefined && b.seq !== undefined && b.seq < a.seq ? b : a;
+  }
+  return (b.createdAt ?? 0) >= (a.createdAt ?? 0) ? b : a;
 }
 
 function stateFor(

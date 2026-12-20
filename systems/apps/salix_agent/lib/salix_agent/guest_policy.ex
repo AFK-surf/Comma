@@ -59,26 +59,7 @@ defmodule SalixAgent.GuestPolicy do
   def allowed_disclosure?(ctx, candidate) when is_map(candidate),
     do: allowed_tool?(ctx, candidate["name"])
 
-  defp policy(ctx) when is_map(ctx) do
-    explicit = value(ctx, :guest_policy)
-    disclosed = nested_value(ctx, :tool_disclosure, :guest_policy)
-
-    case explicit || disclosed do
-      value when value in [:restricted, "restricted"] -> :restricted
-      value when value in [:ordinary, "ordinary"] -> :ordinary
-      nil -> :ordinary
-      _ -> :unresolved
-    end
-  end
-
-  defp policy(_ctx), do: :ordinary
-
-  defp value(map, key), do: Map.get(map, key) || Map.get(map, to_string(key))
-
-  defp nested_value(map, parent_key, child_key) do
-    case value(map, parent_key) do
-      nested when is_map(nested) -> value(nested, child_key)
-      _ -> nil
-    end
+  defp policy(ctx) do
+    SalixAgent.PolicyDecoder.decode(ctx, :guest_policy, [:restricted, :ordinary])
   end
 end

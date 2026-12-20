@@ -102,6 +102,11 @@ defmodule CommaWeb.TelegramCallbackPage do
       {"failed", "Not connected", "#{provider} connection failed",
        "This Linear organization is already connected to another Comma Workspace. Disconnect it there first."}
 
+  defp content(false, :connect_not_started_by_this_browser, provider),
+    do:
+      {"failed", "Not connected", "#{provider} connection failed",
+       "This link was started by someone else's browser. Open Comma and start the #{provider} connection yourself."}
+
   defp content(false, _reason, provider),
     do:
       {"failed", "Not connected", "#{provider} connection failed",

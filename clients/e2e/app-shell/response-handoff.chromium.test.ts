@@ -881,8 +881,9 @@ for (const first of [
     await page.waitForTimeout(350);
     await expect(slot).toBeHidden();
     if (initialCodeFont !== null) {
-      await expect(page.locator('[data-message-id="assistant-1"] pre')).not.toHaveClass(
-        /shiki-fallback/
+      await expect(page.locator('[data-message-id="assistant-1"] pre')).toHaveAttribute(
+        "data-theme",
+        /.+/
       );
       expect(
         await page
@@ -891,8 +892,9 @@ for (const first of [
       ).toBe(initialCodeFont);
     }
     if (initialCodeWeight !== null) {
-      await expect(page.locator('[data-message-id="assistant-1"] pre')).not.toHaveClass(
-        /shiki-fallback/
+      await expect(page.locator('[data-message-id="assistant-1"] pre')).toHaveAttribute(
+        "data-theme",
+        /.+/
       );
       expect(
         await page

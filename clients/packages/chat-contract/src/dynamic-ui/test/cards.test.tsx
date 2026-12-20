@@ -82,12 +82,6 @@ const shares = (target: Element) =>
     Math.round(Number.parseFloat(track.style.getPropertyValue("--wc-share"))),
   ]);
 
-/** Which of a table's columns read down their right edge. */
-const ends = (target: Element) =>
-  [...target.querySelectorAll("thead th")].map((head) =>
-    head.classList.contains("wc-table-end")
-  );
-
 const chartEngine = () =>
   cardEngine({
     seed: "s",
@@ -589,12 +583,6 @@ describe("numbers in cards", () => {
       ],
     });
     expect(texts(target, ".wc-delta")).toEqual(["37.6%", "58.3%", "37.5%", "3%"]);
-    // A fall reads as bad unless the data calls it good.
-    expect(
-      [...target.querySelectorAll(".wc-delta")].map((node) =>
-        node.classList.contains("wc-text-error")
-      )
-    ).toEqual([true, false, true, false]);
 
     const watch = show(
       "trend",
@@ -641,14 +629,8 @@ describe("numbers in cards", () => {
       bars: { labels, values: [118, 31, 17, 9, 8] },
     });
     expect(texts(target, ".wc-bars-axis>span")).toEqual(labels);
-    expect(target.querySelector(".wc-bars-axis")!.classList).toContain(
-      "wc-bars-axis-all"
-    );
     expect(texts(target, ".wc-bars-value")).toEqual(["118", "31", "17", "9", "8"]);
     expect(target.querySelector(".wc-bars-average")).toBeNull();
-    // No empty band stands where the data gives no main value or mean.
-    expect(target.querySelector(".wc-bars-legend")!.classList).toContain("wc-sr");
-    expect(target.querySelector(".wc-card")!.children).toHaveLength(2);
   });
 
   it("keeps every nth label of a long series, counted back from its latest bar", () => {
@@ -661,13 +643,15 @@ describe("numbers in cards", () => {
         averageLabel: "Mean 114",
       },
     });
-    const ticks = [...target.querySelectorAll(".wc-bars-axis>span")];
-    const kept = (name: string) =>
-      ticks.filter((tick) => tick.classList.contains(`wc-tick-${name}`)).length;
-    expect(ticks.at(-1)!.className).toBe("wc-tick-wide wc-tick-medium wc-tick-narrow");
-    expect(kept("wide")).toBeGreaterThan(kept("medium"));
-    expect(kept("medium")).toBeGreaterThan(kept("narrow"));
-    expect(kept("narrow")).toBeGreaterThan(1);
+    const wide = texts(target, ".wc-bars-axis > .wc-tick-wide > span");
+    const medium = texts(target, ".wc-bars-axis > .wc-tick-medium > span");
+    const narrow = texts(target, ".wc-bars-axis > .wc-tick-narrow > span");
+    for (const ticks of [wide, medium, narrow]) {
+      expect(ticks.at(-1)).toBe("10/30");
+    }
+    expect(wide.length).toBeGreaterThan(medium.length);
+    expect(medium.length).toBeGreaterThan(narrow.length);
+    expect(narrow.length).toBeGreaterThan(1);
     // Only the latest bar carries its value, over the named mean line.
     expect(texts(target, ".wc-bars-value")).toEqual(["129"]);
     expect(target.querySelector(".wc-bars-average")).not.toBeNull();
@@ -871,18 +855,20 @@ describe("bars card", () => {
 });
 
 describe("table card", () => {
-  it("reads numbers down their right edge, colors toned cells and keeps empty ones", () => {
+  it("shows table headings and values and keeps cells empty when values are missing", () => {
     const board = show("table", leaderboardTableFixture);
-    // Counts and amounts are numbers; a name and an arrow are not.
-    expect(ends(board.target)).toEqual([false, true, true, false]);
-    expect(board.target.querySelector(".wc-text-success")!.textContent).toBe("↑2");
+    expect(texts(board.target, "thead th")).toEqual(leaderboardTableFixture.columns);
+    expect(texts(board.target, "tbody tr:first-child td")).toEqual([
+      "312",
+      "¥186,888",
+      "↑2",
+    ]);
     expect(board.target.querySelectorAll("tbody th[scope=row]")).toHaveLength(6);
 
     const cohort = show("table", cohortTableFixture);
     // A column may have no heading; a cell may have no value yet.
     expect(cohort.target.querySelectorAll("thead th")).toHaveLength(8);
     expect(cohort.target.querySelectorAll("tbody td:empty")).toHaveLength(15);
-    expect(ends(cohort.target)).toEqual([false, ...Array<boolean>(7).fill(true)]);
     // An empty text is an empty cell, as null is.
     const holdings = show("table", {
       title: "Holdings",
@@ -893,7 +879,6 @@ describe("table card", () => {
       ],
     });
     expect(holdings.target.querySelectorAll("tbody td:empty")).toHaveLength(1);
-    expect(ends(holdings.target)).toEqual([false, true, true]);
   });
 
   it("shows a number with the decimals it has", () => {

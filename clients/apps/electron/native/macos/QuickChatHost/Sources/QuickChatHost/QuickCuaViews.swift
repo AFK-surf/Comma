@@ -104,6 +104,7 @@ final class QuickCuaPill {
     /// Between a scrolling title's end and its next start, and how fast it goes, in points a second.
     static let marqueeGap: CGFloat = 28
     static let marqueeSpeed: CGFloat = 32
+    var controlsWidth: CGFloat = 0
     private static let button: CGFloat = 28
     private static let font = NSFont.systemFont(ofSize: 13, weight: .medium)
     /// The words' room: after this much glass, and this much before the button.
@@ -151,6 +152,7 @@ final class QuickCuaPill {
 
     /// What `show` drew last: drawing the same again changes nothing, so a scroll or a band under way goes on.
     private struct Shown: Equatable {
+        var controlsWidth: CGFloat
         var text: String
         var width: CGFloat
         var origin: CGPoint
@@ -213,7 +215,7 @@ final class QuickCuaPill {
         _ text: String, width: CGFloat, at origin: CGPoint, palette: QuickCuaPalette, scale: CGFloat,
         reduced: Bool, animated: Bool = false
     ) {
-        let next = Shown(text: text, width: width, origin: origin, palette: palette, scale: scale, reduced: reduced)
+        let next = Shown(controlsWidth: controlsWidth, text: text, width: width, origin: origin, palette: palette, scale: scale, reduced: reduced)
         guard next != shown else { return }
         let last = shown
         shown = next
@@ -235,7 +237,7 @@ final class QuickCuaPill {
         halo.backgroundColor = palette.button.withAlphaComponent(0.16).cgColor
         glyph.backgroundColor = palette.buttonGlyph.cgColor
         // Only the colors changed (light or dark): the line keeps its place and goes on scrolling.
-        let recolor = last.map { $0.text == text && $0.width == width && $0.scale == scale && $0.reduced == reduced }
+        let recolor = last.map { $0.text == text && $0.width == width && $0.controlsWidth == controlsWidth && $0.scale == scale && $0.reduced == reduced }
         let fades = animated && last != nil && last?.text != text
         if fades { fadeOut() }
         if recolor == true { color(palette) } else { write(text, palette: palette, scale: scale, reduced: reduced) }
@@ -267,7 +269,7 @@ final class QuickCuaPill {
         shape(size.width)
         viewport.frame = CGRect(
             x: Self.leading, y: ((size.height - Self.roomHeight) / 2).rounded(),
-            width: size.width - Self.leading - Self.trailing - Self.button - 7, height: Self.roomHeight
+            width: size.width - Self.leading - Self.trailing - Self.button - 7 - controlsWidth, height: Self.roomHeight
         )
         for room in [shine, edges] { room.frame = viewport.bounds }
         let side = Self.button
@@ -799,6 +801,20 @@ final class QuickCuaBubble {
     private let spinner = CAShapeLayer()
     private let label = CATextLayer()
     private(set) var step: QuickCuaStep
+    private var copied: String?
+    private var cancelCopy: (() -> Void)?
+
+    func showCopied(_ message: String, schedule: QuickCuaController.Schedule, redraw: @escaping @MainActor () -> Void) {
+        cancelCopy?()
+        copied = message
+        redraw()
+        cancelCopy = schedule(1.2) { [weak self] in
+            guard let self else { return }
+            self.copied = nil
+            self.cancelCopy = nil
+            redraw()
+        }
+    }
 
     init(_ step: QuickCuaStep, palette: QuickCuaPalette, scale: CGFloat) {
         self.step = step
@@ -821,7 +837,7 @@ final class QuickCuaBubble {
         self.step = step
         palette.dress(layer, height: Self.minimumHeight)
         let font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        let string = NSAttributedString(string: step.text, attributes: [
+        let string = NSAttributedString(string: step.state == .failed ? (copied ?? step.text) : step.text, attributes: [
             .font: font,
             .foregroundColor: step.state == .past ? palette.secondary : palette.text,
         ])
@@ -912,6 +928,18 @@ final class QuickCuaConfirmView {
     private let titleLabel = CATextLayer()
     private let timerLabel = CATextLayer()
     private let actionLabel = CATextLayer()
+    private let actionPort = CALayer()
+    private var offset: CGFloat = 0
+
+    func scroll(at point: CGPoint, by delta: CGFloat) -> Bool {
+        guard actionPort.frame.contains(point), actionLabel.bounds.height > actionPort.bounds.height else { return false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        offset = min(max(0, offset - delta), actionLabel.bounds.height - actionPort.bounds.height)
+        actionLabel.frame.origin.y = actionPort.bounds.height - actionLabel.bounds.height + offset
+        CATransaction.commit()
+        return true
+    }
     private let track = CALayer()
     private let fill = CALayer()
     private let cancelBg = CALayer()
@@ -930,7 +958,9 @@ final class QuickCuaConfirmView {
         titleLabel.truncationMode = .end
         timerLabel.alignmentMode = .right
         actionLabel.isWrapped = true
-        actionLabel.truncationMode = .end
+        actionLabel.truncationMode = .none
+        actionPort.masksToBounds = true
+        actionPort.addSublayer(actionLabel)
         track.cornerRadius = 1.5
         fill.cornerRadius = 1.5
         for bg in [cancelBg, continueBg] {
@@ -940,7 +970,7 @@ final class QuickCuaConfirmView {
         }
         cancelLabel.alignmentMode = .center
         continueLabel.alignmentMode = .center
-        for child: CALayer in [dot, titleLabel, timerLabel, actionLabel, track, cancelBg, continueBg] {
+        for child: CALayer in [dot, titleLabel, timerLabel, actionPort, track, cancelBg, continueBg] {
             layer.addSublayer(child)
         }
         track.addSublayer(fill)
@@ -950,6 +980,7 @@ final class QuickCuaConfirmView {
     }
 
     func show(_ confirm: QuickCuaConfirm, strings: QuickCuaStrings, palette: QuickCuaPalette, scale: CGFloat) {
+        if self.confirm.id != confirm.id { offset = 0 }
         self.confirm = confirm
         palette.dress(layer, height: 32)
         CATransaction.begin()
@@ -986,7 +1017,10 @@ final class QuickCuaConfirmView {
             .font: actionFont,
             .foregroundColor: palette.text,
         ])
-        actionLabel.frame = CGRect(x: pad, y: 52, width: innerW, height: 32)
+        actionPort.frame = CGRect(x: pad, y: 52, width: innerW, height: 32)
+        let textHeight = max(32, (actionLabel.string as? NSAttributedString)?.wrappedSize(maxWidth: innerW).height ?? 0)
+        offset = min(offset, textHeight - 32)
+        actionLabel.frame = CGRect(x: 0, y: 32 - textHeight + offset, width: innerW, height: textHeight)
 
         // Thin progress track
         track.backgroundColor = palette.border.cgColor
@@ -1040,7 +1074,12 @@ class QuickCuaPanel: NSPanel {
     var onClick: ((CGPoint) -> Void)?
     var onScroll: ((CGFloat) -> Void)?
     var onEscape: (() -> Void)?
-    private lazy var escape = EscapeKey { [weak self] in self?.onEscape?() }
+    var onEmergencyStop: (() -> Void)?
+    private var skydiveHotKey = false
+    private lazy var escape = EscapeKey { [weak self] in
+        guard let self else { return }
+        if skydiveHotKey { onEmergencyStop?() } else { onEscape?() }
+    }
 
     init() {
         super.init(
@@ -1065,7 +1104,16 @@ class QuickCuaPanel: NSPanel {
         CoreAnimationPrivate.hostLayersInWindowServer(self)
     }
 
-    override var canBecomeKey: Bool { false }
+    var wantsKeys = false
+    var localKey: ((UInt16) -> Bool)?
+    override var canBecomeKey: Bool { wantsKeys }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, isKeyWindow, wantsKeys,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+           (firstResponder as? NSTextView)?.hasMarkedText() != true,
+           localKey?(event.keyCode) == true { return }
+        super.sendEvent(event)
+    }
     override var canBecomeMain: Bool { false }
 
     /// Comma's pointer's own window, over a whole screen: it takes no clicks. Made the first time it shows.
@@ -1124,6 +1172,7 @@ class QuickCuaPanel: NSPanel {
     /// Emergency stop hot key (bare Esc normally, Ctrl+Option+End in Skydive mode), which needs no permission.
     @MainActor
     func watch(skydive: Bool = false) {
+        skydiveHotKey = skydive
         _ = escape.register(skydive: skydive)
     }
 

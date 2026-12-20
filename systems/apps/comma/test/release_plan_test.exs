@@ -34,7 +34,7 @@ defmodule Comma.ReleasePlanTest do
   end
 
   test "plan is deterministic and current audited facts are online" do
-    assert Comma.ReleasePlan.manifest_digest() == Comma.ReleasePlan.manifest_digest()
+    assert Regex.match?(~r/^sha256:[0-9a-f]{64}$/, Comma.ReleasePlan.manifest_digest())
 
     assert {:ok, online} = Comma.ReleasePlan.plan(facts: fn -> facts() end)
     assert online.schemaVersion == 2
@@ -64,9 +64,6 @@ defmodule Comma.ReleasePlanTest do
 
     assert [%{"safety" => %{"destructive" => true, "backupRequired" => false}}] =
              plan.pendingSteps
-
-    assert {:error, :automatic_down_forbidden} =
-             Comma.ReleaseManifestV2.rollback_contract("salix-20261027000101")
   end
 
   test "unknown Ecto versions fail closed" do
@@ -100,9 +97,6 @@ defmodule Comma.ReleasePlanTest do
 
     assert plan.requiredMode == "online"
     assert plan.pendingIDs == ["comma-20260924000000"]
-
-    assert {:error, :automatic_down_forbidden} =
-             Comma.ReleaseManifestV2.rollback_contract("comma-20260924000000")
   end
 
   test "SSH, Telegram, and iMessage identity migrations plan online and remain forward-only after application" do
@@ -132,9 +126,6 @@ defmodule Comma.ReleasePlanTest do
       assert step["phase"] == "expand"
       assert step["execution"]["transactional"]
       refute step["safety"]["destructive"]
-
-      assert {:error, :automatic_down_forbidden} =
-               Comma.ReleaseManifestV2.rollback_contract(step["id"])
     end
 
     applied = Enum.map(versions, &{:up, &1, "product-im-linking"})
@@ -189,7 +180,6 @@ defmodule Comma.ReleasePlanTest do
     refute step["compatibility"]["oldRuntimeRead"]
     refute step["compatibility"]["oldRuntimeWrite"]
     refute step["safety"]["backupRequired"]
-    assert {:error, :automatic_down_forbidden} = Comma.ReleaseManifestV2.rollback_contract(id)
 
     assert {:ok, complete} =
              Comma.ReleasePlan.plan(

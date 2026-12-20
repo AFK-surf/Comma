@@ -13,9 +13,12 @@ defmodule SalixIM.MailInteraction do
   @automatic_overflow_evict_ms 60 * 60 * 1000
   @max_reason_chars 200
 
-  # Proactive reminders have no daily pool caps or spacing budgets. Delivery
-  # throttling is handled by night quiet hours, active meeting deferral, 24h/7d
-  # repeat deduplication, and the owner's proactive switch (`enabled?/2`).
+  # Actionable reminders (`ordinary`, `reserve`, `code`, `prep`, `agent`,
+  # `agent_code`) and direct `link == "named"` signals have no daily pool caps
+  # or spacing budgets. Ambient non-`named` `signal` deliveries are capped at 1
+  # per rolling 24h in `ProactiveCheck.Delivery` against retained entries here.
+  # Delivery throttling is otherwise handled by night quiet hours, active meeting
+  # deferral, 24h/7d repeat deduplication, and the owner's proactive switch (`enabled?/2`).
   #
   # Pool classifications (`ordinary`, `reserve`, `code`, `prep`, `signal`,
   # `agent`, `agent_code`) are retained as semantic priority and piercing
@@ -1014,6 +1017,25 @@ defmodule SalixIM.MailInteraction do
             compact_assessment(command["assessment"], :active)
         end
 
+      fresh_observation? =
+        not due_wakeup? and
+          ((action == "present" and command["automatic"] == true) or
+             (action in ~w(present track) and is_binary(command["message_id"]) and
+                command["message_id"] != "" and command["message_id"] != base["message_id"]))
+
+      next_scope =
+        if fresh_observation? do
+          SalixIM.ProactiveScope.compact(
+            get_in(command, ["direct_home", "metadata", "proactive_scope"]) || command["scope"]
+          )
+        else
+          SalixIM.ProactiveScope.compact(
+            get_in(command, ["direct_home", "metadata", "proactive_scope"]) ||
+              command["scope"] ||
+              base["scope"]
+          )
+        end
+
       next =
         Map.merge(base, %{
           # Linking a Task or recording a notification keeps the generation, so a
@@ -1127,14 +1149,11 @@ defmodule SalixIM.MailInteraction do
           "pending" => %{"command" => command, "old_schedule_id" => old_schedule}
         })
         |> maybe_put_entry_field("channel", command["channel"] || base["channel"])
-        |> maybe_put_entry_field(
-          "scope",
-          SalixIM.ProactiveScope.compact(
-            get_in(command, ["direct_home", "metadata", "proactive_scope"]) ||
-              command["scope"] ||
-              base["scope"]
-          )
-        )
+        |> then(fn map ->
+          if is_map(next_scope),
+            do: Map.put(map, "scope", next_scope),
+            else: Map.delete(map, "scope")
+        end)
         |> then(fn map ->
           if action in ~w(link_task notify), do: map, else: Map.delete(map, "presented_seq")
         end)
@@ -2055,16 +2074,31 @@ defmodule SalixIM.MailInteraction do
       # A ready draft whose evidence changed before delivery is withdrawn: the
       # epoch stays, and a later breakpoint may draft again within the rerun cap.
       action == "tr_withdraw" ->
-        if tr_draft?(tr, "draft_id", command["draft_id"]) or
-             get_in(tr, ["intent", "draft_id"]) == command["draft_id"],
-           do:
-             {:ok,
-              Map.put(
-                current,
-                "tr",
-                Map.drop(tr, ~w(lane draft intent delivered delivered_rev delivered_device))
-              )},
-           else: {:ok, current}
+        cond do
+          command["intent_only"] == true ->
+            if get_in(tr, ["intent", "draft_id"]) == command["draft_id"] and
+                 not tr_draft?(tr, "draft_id", command["draft_id"]),
+               do:
+                 {:ok,
+                  Map.put(
+                    current,
+                    "tr",
+                    Map.drop(tr, ~w(lane intent delivered delivered_rev delivered_device))
+                  )},
+               else: {:ok, current}
+
+          tr_draft?(tr, "draft_id", command["draft_id"]) or
+              get_in(tr, ["intent", "draft_id"]) == command["draft_id"] ->
+            {:ok,
+             Map.put(
+               current,
+               "tr",
+               Map.drop(tr, ~w(lane draft intent delivered delivered_rev delivered_device))
+             )}
+
+          true ->
+            {:ok, current}
+        end
 
       # A draft revision of an epoch is shown proactively once, on one
       # device: no later claim (same device or another, lease or not) shows
@@ -2413,11 +2447,17 @@ defmodule SalixIM.MailInteraction do
 
   def tr_command_changed?(prev_value, next_value, _command), do: prev_value != next_value
 
-  def public(value),
-    do:
+  def public(value) do
+    base =
       value
       |> Map.drop(~w(pending last_command display_names presented_seq))
       |> Map.put("saving", not is_nil(value["pending"]))
+
+    case SalixIM.ProactiveScope.compact(base["scope"]) do
+      %{} = scope -> Map.put(base, "scope", scope)
+      _ -> Map.delete(base, "scope")
+    end
+  end
 
   defp maybe_put_entry_field(map, _key, value) when value in [nil, "", %{}], do: map
   defp maybe_put_entry_field(map, key, value), do: Map.put(map, key, value)

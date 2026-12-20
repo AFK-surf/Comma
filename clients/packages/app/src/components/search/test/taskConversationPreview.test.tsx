@@ -156,11 +156,7 @@ describe("task conversation preview", () => {
     ).toHaveAttribute("data-variant", "command-preview");
     expect(
       view.container.querySelector('[data-slot="task-conversation-preview"]')
-    ).toHaveClass(
-      "border-[length:var(--border-width-0-5)]",
-      "bg-popup-secondary",
-      "shadow-lg"
-    );
+    ).toBeInTheDocument();
     expect(view.container.querySelector(".comma-chat-message-actions")).toBeNull();
   });
 

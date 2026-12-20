@@ -24,25 +24,6 @@ defmodule SalixStore.StandingMemoryPolicy do
   @valid_kinds ~w(preference decision routing_hint correction)
   @valid_origins ~w(owner agent auto)
 
-  @credential_patterns [
-    ~r/\bsk-[A-Za-z0-9_-]{8,}\b/i,
-    ~r/\b(?:xox[bpeao]|xapp)-[A-Za-z0-9-]{6,}\b/i,
-    ~r/\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})\b/,
-    ~r/\bBearer\s+[A-Za-z0-9._~+\/-]{8,}/i,
-    ~r/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
-    ~r/\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|token|password)\s*[:=]\s*\S{4,}/i
-  ]
-
-  @opaque_id_patterns [
-    # Slack opaque user/DM/channel/group IDs (e.g. D01LINEXMPL, U01234567, C01234567, G01234567).
-    # Excludes tokens embedded inside email addresses (e.g. CHRISTINE2@example.com).
-    ~r/(?<![A-Za-z0-9._%+-])[DUGC](?=[A-Z0-9]*[0-9])[A-Z0-9]{8,}(?![A-Za-z0-9._%+-]*@|[A-Za-z0-9_-])/,
-    # Feishu / Lark opaque open_id, chat_id, union_id, message_id, app_id.
-    ~r/\b(?:ou|oc|on|om|cli)_[A-Za-z0-9_-]{8,}\b/,
-    # Explicit opaque target assignments (e.g. chat_id=123456789, user_id: 987654321).
-    ~r/\b(?:chat_id|user_id|open_id|channel_id|target_id)\s*[:=]\s*["']?[A-Za-z0-9_-]{5,}["']?/i
-  ]
-
   def hard_limit_bytes, do: @hard_limit_bytes
   def correction_reserved_bytes, do: @correction_reserved_bytes
   def non_correction_limit_bytes, do: @non_correction_limit_bytes
@@ -54,8 +35,7 @@ defmodule SalixStore.StandingMemoryPolicy do
 
   @doc """
   Validates statement text against G4 content minimization rules:
-  UTF-8, single line, non-empty, <= 384 bytes, no credentials/tokens, and no
-  opaque platform target IDs.
+  UTF-8, single line, non-empty, <= 384 bytes, and no credentials or tokens.
   """
   @spec validate_text(term()) ::
           {:ok, String.t()} | {:error, {:invalid | :g4_rejected, String.t()}}
@@ -73,15 +53,9 @@ defmodule SalixStore.StandingMemoryPolicy do
           {:error,
            {:invalid, "a standing memory statement holds at most #{@max_statement_bytes} bytes"}}
 
-        Enum.any?(@credential_patterns, &Regex.match?(&1, normalized)) or
-            StatementList.contains_credential?(normalized) ->
+        StatementList.contains_credential?(normalized) ->
           {:error,
            {:g4_rejected, "standing memory statements must not contain credentials or tokens"}}
-
-        Enum.any?(@opaque_id_patterns, &Regex.match?(&1, normalized)) ->
-          {:error,
-           {:g4_rejected,
-            "standing memory statements must not contain opaque platform target IDs"}}
 
         true ->
           {:ok, normalized}

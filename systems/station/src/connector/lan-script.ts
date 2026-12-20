@@ -4,16 +4,15 @@
 // gives the same answers on a computer as on a board; each of its LAN calls comes back here and runs as
 // lan_http_request or udp_request, with their limits. The API scripts see: AFK-surf/Hardware docs/lan-script.md.
 import { spawn } from "node:child_process";
-import { lookup } from "node:dns/promises";
-import { connect, isIP } from "node:net";
+import { connect } from "node:net";
 import { createInterface } from "node:readline";
 import { Effect } from "effect";
 import { runnerBinary } from "../platform/processes.ts";
 import { intParam, stringParam } from "./message.ts";
-import { lanHttpRequest, udpRequest } from "./lan-gateway.ts";
+import { lanHttpRequest, lanResolve, requireAllowedHost, udpRequest } from "./lan-gateway.ts";
 
 /** What the runtime reports to scripts (`LAN_SCRIPT_API`); a change to what a script sees raises it. */
-export const LAN_SCRIPT_API = 2;
+export const LAN_SCRIPT_API = 3;
 export const LAN_SCRIPT_MAX_SOURCE_BYTES = 64 * 1024;
 export const LAN_SCRIPT_MAX_RESULT_BYTES = 64 * 1024;
 export const LAN_SCRIPT_DEFAULT_TIMEOUT_MS = 10_000;
@@ -42,6 +41,12 @@ export function lanScriptCapability() {
 
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 
+/** The hosts a script's secrets are bound to, as the request names them. */
+const hostsParam = (value: unknown): string[] | undefined =>
+  Array.isArray(value) && value.length > 0 && value.every((host) => typeof host === "string" && host !== "")
+    ? (value as string[])
+    : undefined;
+
 /** One LAN method a script calls, as the gateway serves it to Salix; it stops when the script does. */
 type LanCall = (method: string, params: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
 
@@ -55,6 +60,31 @@ function lanCall(method: string, params: Record<string, unknown>, signal: AbortS
   return Promise.reject(new Error(`this gateway has no ${method.slice(0, 40)}`));
 }
 
+/** The host a lan.* call names, for the allowed-hosts check: the URL of an
+ * http call, the host of a udp/tcp call, nothing for anything else. */
+function callHost(method: string, params: Record<string, unknown>): string | undefined {
+  if (method === "http_request") {
+    try {
+      return new URL(String(params.url)).hostname;
+    } catch {
+      return undefined;
+    }
+  }
+  if (method === "udp_request" || method === "tcp_request") return typeof params.host === "string" ? params.host : undefined;
+  return undefined;
+}
+
+/** One script's calls, pinned to the hosts its secrets are bound to when the
+ * request names them: a call anywhere else fails before any byte leaves. */
+function pinned(allowed: string[] | undefined, call: LanCall): LanCall {
+  if (!allowed) return call;
+  return (method, params, signal) => {
+    const host = callHost(method, params);
+    if (host === undefined) return call(method, params, signal);
+    return requireAllowedHost(host, allowed).then(() => call(method, params, signal), (error: Error) => Promise.reject(error));
+  };
+}
+
 /** Runs the script; answers `{result, logs}` or `{error, logs}` (a script that throws is still an answer). */
 export function lanScript(params: Record<string, unknown>, call: LanCall = lanCall): Effect.Effect<unknown, Error> {
   return Effect.suspend(() => {
@@ -63,8 +93,9 @@ export function lanScript(params: Record<string, unknown>, call: LanCall = lanCa
     if (Buffer.byteLength(source) > LAN_SCRIPT_MAX_SOURCE_BYTES) return Effect.fail(new Error(`'source' is longer than ${LAN_SCRIPT_MAX_SOURCE_BYTES} bytes`));
     let timeoutMs = intParam(params, "timeout_ms", LAN_SCRIPT_DEFAULT_TIMEOUT_MS);
     timeoutMs = Math.min(Math.max(timeoutMs, LAN_SCRIPT_MIN_TIMEOUT_MS), LAN_SCRIPT_MAX_TIMEOUT_MS);
+    const allowedHosts = hostsParam(params.allowed_hosts);
     const request = { source, args: params.args ?? null, timeout_ms: timeoutMs, heap_bytes: LAN_SCRIPT_HEAP_BYTES, max_result_bytes: LAN_SCRIPT_MAX_RESULT_BYTES };
-    return Effect.tryPromise({ try: (signal) => runScript(request, timeoutMs + GRACE_MS, signal, call), catch: toError });
+    return Effect.tryPromise({ try: (signal) => runScript(request, timeoutMs + GRACE_MS, signal, pinned(allowedHosts, call)), catch: toError });
   });
 }
 
@@ -93,7 +124,8 @@ function runScript(request: Record<string, unknown>, limitMs: number, signal: Ab
     child.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < 2048) stderr += chunk.toString();
     });
-    child.on("exit", (code) => finish(new Error(`the script runner exited (${code})${stderr ? `: ${stderr.trim()}` : ""}`)));
+    // The runner can exit before its final line reaches readline. Only close means both pipes have drained.
+    child.on("close", (code) => finish(new Error(`the script runner exited (${code})${stderr ? `: ${stderr.trim()}` : ""}`)));
     // One call at a time: the script waits for each answer.
     createInterface({ input: child.stdout }).on("line", (line) => {
       let message: Record<string, any>;
@@ -131,7 +163,7 @@ export async function tcpRequest(params: Record<string, unknown>, signal: AbortS
   const timeoutMs = clamp(params.timeout_ms, LAN_TCP_DEFAULT_TIMEOUT_MS, 100, LAN_TCP_MAX_TIMEOUT_MS);
   const idleMs = clamp(params.idle_ms, LAN_TCP_DEFAULT_IDLE_MS, 0, LAN_TCP_MAX_TIMEOUT_MS);
   const maxBytes = clamp(params.max_bytes, LAN_TCP_MAX_BYTES, 0, LAN_TCP_MAX_BYTES);
-  const address = isIP(host) ? host : (await lookup(host)).address;
+  const address = await lanResolve(host);
   return new Promise<{ data_b64: string; closed: boolean; truncated: boolean; timed_out: boolean }>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let got = 0;

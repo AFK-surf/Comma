@@ -321,6 +321,278 @@ defmodule SalixStore.StationStatsIndexTest do
              StationStats.usage(@group, "2026-11-01", "2026-11-03", :task)
   end
 
+  test "evicts excess task rows then oldest usage rows, and never source rows, on cap overflow" do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    max_single = StationStatsIndex.max_rows()
+    assert max_single == 100_000
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_station_stats_index
+        (station_id, key, tenant_id, group_id, device_id, source, kind, day, row, rev, inserted_at, updated_at)
+      SELECT $1, 'stillfail|source|s' || n, $2, $3, 'dev_1', 'stillfail', 'source', NULL, '{}'::jsonb, n, $4, $4
+      FROM generate_series(1, 98995::bigint) AS n
+      """,
+      [id(1), @tenant, @group, now]
+    )
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_station_stats_index
+        (station_id, key, tenant_id, group_id, device_id, source, kind, day, row, rev, inserted_at, updated_at)
+      SELECT $1, 'stillfail|task|t' || n, $2, $3, 'dev_1', 'stillfail', 'task', NULL, '{}'::jsonb, 98995 + n, $4, $4
+      FROM generate_series(1, 1002::bigint) AS n
+      """,
+      [id(1), @tenant, @group, now]
+    )
+
+    SalixStore.Repo.insert_all(StationStatsIndex.Row, [
+      %{
+        station_id: id(1),
+        key: "stillfail|usage|undated",
+        tenant_id: @tenant,
+        group_id: @group,
+        device_id: "dev_1",
+        source: "stillfail",
+        kind: "usage",
+        day: nil,
+        row: %{},
+        rev: 99_998,
+        inserted_at: now,
+        updated_at: now
+      },
+      %{
+        station_id: id(1),
+        key: "stillfail|usage|old_day",
+        tenant_id: @tenant,
+        group_id: @group,
+        device_id: "dev_1",
+        source: "stillfail",
+        kind: "usage",
+        day: "2026-01-01",
+        row: %{},
+        rev: 99_999,
+        inserted_at: now,
+        updated_at: now
+      },
+      %{
+        station_id: id(1),
+        key: "stillfail|usage|new_day",
+        tenant_id: @tenant,
+        group_id: @group,
+        device_id: "dev_1",
+        source: "stillfail",
+        kind: "usage",
+        day: "2026-01-02",
+        row: %{},
+        rev: 100_000,
+        inserted_at: now,
+        updated_at: now
+      }
+    ])
+
+    SalixStore.Repo.update_all(
+      import_query_station(id(1)),
+      set: [stats_epoch: "e1", stats_through: max_single]
+    )
+
+    # First evict oldest task rows beyond the newest 1,000, keeping all usage rows.
+    assert {:ok, %{"epoch" => "e1", "through" => through_1}} =
+             apply_page(
+               1,
+               [
+                 usage("stillfail", "2026-10-28", "new1@x", "m", 1, 0.1, max_single + 1),
+                 usage("stillfail", "2026-10-28", "new2@x", "m", 1, 0.1, max_single + 2)
+               ],
+               since: max_single
+             )
+
+    assert through_1 == max_single + 2
+    assert row_count(id(1)) == max_single
+
+    refute SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|task|t1"
+           )
+
+    refute SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|task|t2"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|task|t3"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|usage|undated"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|usage|old_day"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|usage|new_day"
+           )
+
+    # Once only 1,000 task rows remain, evict undated usage then oldest dated usage.
+    assert {:ok, %{"epoch" => "e1", "through" => through_2}} =
+             apply_page(
+               1,
+               [
+                 usage("stillfail", "2026-10-29", "new3@x", "m", 1, 0.1, max_single + 3),
+                 usage("stillfail", "2026-10-29", "new4@x", "m", 1, 0.1, max_single + 4)
+               ],
+               since: through_1
+             )
+
+    assert through_2 == max_single + 4
+    assert row_count(id(1)) == max_single
+
+    refute SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|usage|undated"
+           )
+
+    refute SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|usage|old_day"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|usage|new_day"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(1),
+             key: "stillfail|task|t3"
+           )
+  end
+
+  test "evicts remaining task rows when no usage exists, rejects source-only overflow, and raises still.fail cap" do
+    now = SystemsClock.timestamp(:utc_datetime_usec)
+    max_single = StationStatsIndex.max_rows()
+    assert max_single == 100_000
+    assert StationStatsIndex.max_stillfail_rows() == 500_000
+
+    seed_sources = fn station_id, device_id, count ->
+      SalixStore.Repo.query!(
+        """
+        INSERT INTO salix_station_stats_index
+          (station_id, key, tenant_id, group_id, device_id, source, kind, row, rev, inserted_at, updated_at)
+        SELECT $1, 'stillfail|source|s' || n, $2, $3, $4, 'stillfail', 'source', '{}'::jsonb, n, $5, $5
+        FROM generate_series(1, $6::bigint) AS n
+        """,
+        [station_id, @tenant, @group, device_id, now, count]
+      )
+    end
+
+    seed_sources.(id(2), "dev_2", max_single - 1)
+
+    SalixStore.Repo.insert_all(StationStatsIndex.Row, [
+      %{
+        station_id: id(2),
+        key: "stillfail|task|last",
+        tenant_id: @tenant,
+        group_id: @group,
+        device_id: "dev_2",
+        source: "stillfail",
+        kind: "task",
+        row: %{},
+        rev: max_single,
+        inserted_at: now,
+        updated_at: now
+      }
+    ])
+
+    SalixStore.Repo.update_all(
+      import_query_station(id(2)),
+      set: [stats_epoch: "e2", stats_through: max_single]
+    )
+
+    new_source = %{
+      "key" => "stillfail|source|new1",
+      "source" => "stillfail",
+      "kind" => "source",
+      "rev" => max_single + 1,
+      "row" => %{"source" => "stillfail", "state" => "granted", "at" => 5, "scopes" => ["usage"]}
+    }
+
+    assert {:ok, %{"epoch" => "e2", "through" => through_1}} =
+             apply_page(2, [new_source], epoch: "e2", since: max_single)
+
+    assert through_1 == max_single + 1
+    assert row_count(id(2)) == max_single
+
+    refute SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(2),
+             key: "stillfail|task|last"
+           )
+
+    assert SalixStore.Repo.get_by(StationStatsIndex.Row,
+             station_id: id(2),
+             key: "stillfail|source|new1"
+           )
+
+    # With only source rows left, exceeding the cap rolls back with :too_many_rows.
+    overflow_source = %{
+      "key" => "stillfail|source|new2",
+      "source" => "stillfail",
+      "kind" => "source",
+      "rev" => max_single + 2,
+      "row" => %{"source" => "stillfail", "state" => "granted", "at" => 6, "scopes" => ["usage"]}
+    }
+
+    assert {:error, :too_many_rows} =
+             apply_page(2, [overflow_source], epoch: "e2", since: through_1)
+
+    {:ok, sf} = StillfailStations.ensure(@tenant, @group, "dev_sf_stats_cap")
+    on_exit(fn -> StillfailStations.remove("dev_sf_stats_cap") end)
+
+    seed_sources.(sf.id, "dev_sf_stats_cap", max_single)
+
+    SalixStore.Repo.update_all(
+      import_query_sf(sf.id),
+      set: [stats_epoch: "sf1", stats_through: max_single]
+    )
+
+    assert {:ok, %{"epoch" => "sf1", "through" => through}} =
+             StationStatsIndex.apply_page(station_now("dev_sf_stats_cap"), "dev_sf_stats_cap", %{
+               "epoch" => "sf1",
+               "reset" => false,
+               "since" => max_single,
+               "through" => max_single + 1,
+               "rows" => [usage("stillfail", "2026-10-28", "new@x", "m", 1, 0.1, max_single + 1)]
+             })
+
+    assert through == max_single + 1
+  end
+
+  defp row_count(station_id) do
+    import Ecto.Query
+
+    SalixStore.Repo.aggregate(
+      from(r in StationStatsIndex.Row, where: r.station_id == ^station_id),
+      :count
+    )
+  end
+
+  defp import_query_station(station_id) do
+    import Ecto.Query
+    from(s in SalixStore.Stations.Station, where: s.id == ^station_id)
+  end
+
+  defp import_query_sf(station_id) do
+    import Ecto.Query
+    from(s in StillfailStations.Station, where: s.id == ^station_id)
+  end
+
   defp station_now(device),
     do: SalixStore.Repo.get(StillfailStations.Station, StillfailStations.id(device))
 end

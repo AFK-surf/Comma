@@ -51,6 +51,8 @@ export interface InboxFilterMenuProps {
   requestCounts: InboxRequestCounts;
   scheduleCounts: InboxScheduleCounts;
   ruleSection?: TaskFilterSection | undefined;
+  /** The trigger's look where the rail draws its own (the Inbox's quiet icon button). */
+  triggerClassName?: string | undefined;
 }
 
 // Every first-level row opens its options panel to the right; the rows share
@@ -71,9 +73,11 @@ export function InboxFilterMenu({
   scheduleCounts,
   ruleSection,
   statusCounts,
+  triggerClassName,
 }: InboxFilterMenuProps) {
   const messages = useCommaMessages();
-  const isFiltered = isInboxFiltered(filters);
+  // Unread only has its own toggle beside this menu: the menu marks what it holds.
+  const isFiltered = isInboxFiltered({ ...filters, unreadOnly: undefined });
   // Requests have a filter of their own, not a platform.
   const platformOptions: TaskFilterOption[] = TASK_ORIGIN_KEYS.filter(
     (key) =>
@@ -166,10 +170,10 @@ export function InboxFilterMenu({
     <MenuTrigger>
       <AriaButton
         aria-label={messages.inbox_filters_actions()}
-        className={cx(
-          taskToolbarIconButtonClassName,
-          isFiltered && "bg-tertiary text-primary"
-        )}
+        className={
+          triggerClassName ??
+          cx(taskToolbarIconButtonClassName, isFiltered && "bg-tertiary text-primary")
+        }
         data-filtered={isFiltered ? "true" : "false"}
         data-testid="inbox-filter-trigger"
       >

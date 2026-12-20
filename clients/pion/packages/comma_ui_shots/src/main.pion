@@ -127,6 +127,8 @@ fn main() -> Int {
   failed += quick_cua_shots(dir, wanted)
   failed += wave_c_shots(dir, wanted)
   failed += reply_thread_shots(dir, wanted)
+  failed += router_threads_shots(dir, wanted)
+  failed += inbox_threads_shots(dir, wanted)
   failed += component_state_matrix_shots(dir, wanted)
   let pages = shot_pages()
   // (two pictures on one page number would render as one another: refused before any is drawn)
@@ -285,6 +287,10 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     b35_dynamic_ui_shot_page(root, w, h)
     return
   }
+  if which == 13502 || which == 13503 {
+    declarative_ui_shot_page(root, w, h, which)
+    return
+  }
   if which == 900 {
     wave42_dock_shot_page(root, w, h)
     return
@@ -321,7 +327,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     p33_screen_shot_page(root, which != 9937, debug=true, screen=if which == 9936 { "android:emulator-5554" } else { "simulator:7F3A9C21" }, tall=if which == 9936 { 240.0 } else { 560.0 })
     return
   }
-  if which == 9967 || which == 9968 || which == 9970 {
+  if which == 9967 || which == 9968 {
     p67_card_shot_page(root, which, w, h)
     return
   }
@@ -2721,11 +2727,10 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     // (P-33 slice 3B, 9938, 9939)
     ("99-p33b-screen-frame-mark", 520.0, 760.0, 9938),
     ("99-p33b-screen-shot-thumb", 520.0, 760.0, 9939),
-    // A personal IM send to confirm in Home's chat: its target checked (9967), unchecked (9968), its digest refused
-    // (9970); Feishu's page with the bound account's identity and the owner's personal IM settings (9969) (#7649)
+    // A personal IM send to confirm in Home's chat: its target checked (9967) or unchecked (9968);
+    // Feishu's page with the bound account's identity and the owner's personal IM settings (9969) (#7649)
     ("99-p67-personal-im-card", 1100.0, 860.0, 9967),
     ("99-p67-personal-im-card-unverified", 1100.0, 760.0, 9968),
-    ("99-p67-personal-im-card-digest-mismatch", 1100.0, 860.0, 9970),
     ("99-p67-personal-im-settings", 1440.0, 1200.0, 9969),
     // Quick Chat on the Mac as the native host draws it, over a made-up desktop: listening with no words (9980), with
     // words as said (9981), the words open for editing (9982) (P-92)
@@ -2952,6 +2957,12 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     // view) with its proposal and Add to chat; one whose place a newer page took, with Reload; one whose page failed)
     ("99-b35-dynamic-ui", 1440.0, 900.0, 13501),
     ("99-b35-dynamic-ui-narrow", 320.0, 900.0, 13501),
+    // (Level-4 view trees drawn natively: a recipe stepper and a run's splits; a draft diff, time-zone overlap and a
+    // sun-path diagram)
+    ("99-declarative-ui", 1440.0, 960.0, 13502),
+    ("99-declarative-ui-narrow", 390.0, 940.0, 13502),
+    ("99-declarative-ui-compose", 1440.0, 1260.0, 13503),
+    ("99-declarative-ui-compose-narrow", 390.0, 1220.0, 13503),
     // (Drive: the list sorted by size from the largest, an empty folder, System Files as a space with a file open, the
     // Transfers panel's Download tab past 12 rows, and a narrow window's selection with the spaces rail folded)
     ("31-drive-sorted-size", 1440.0, 900.0, 90),
@@ -3394,6 +3405,8 @@ fn shot_pages_fault(pages : Array[(String, Double, Double, Int)]) -> String {
     (70, ["30-chat-core-home", "30-chat-core-home-files", "30-chat-core-home-image-copy"]),
     (72, ["30-chat-core-task", "30-chat-core-task-hover"]),
     (13501, ["99-b35-dynamic-ui", "99-b35-dynamic-ui-narrow"]),
+    (13502, ["99-declarative-ui", "99-declarative-ui-narrow"]),
+    (13503, ["99-declarative-ui-compose", "99-declarative-ui-compose-narrow"]),
     (86, ["11-plugins-skill-detail", "11-plugins-skill-menu"]),
     (130, ["34-e19c-inbox-collab", "34-e19c-inbox-collab-narrow"]),
     (241, ["09-chat-sidebar-new-tab", "09-chat-sidebar-new-tab-hover"]),
@@ -4363,5 +4376,62 @@ fn b35_dynamic_ui_shot_page(root : view::View, w : Double, h : Double) -> Unit {
     for n in [0, 1, 2] {
       let _ = comma_app::card_node(col, m, card(n))
     }
+  })
+}
+
+fn declarative_ui_shot_page(root : view::View, w : Double, h : Double, which : Int) -> Unit {
+  // (Intelligent UI compositions: a recipe scaled by a stepper and a run's splits; a draft against its revision, the
+  // hours two cities share and a sun path drawn as a diagram)
+  let payloads : Array[(String, String, String)] = if which == 13502 {
+    [
+      ("Bagel Recipe Scaler", "Bagels for 7", "{\"version\":4,\"state\":{\"servings\":7},\"summary\":\"Bagels for 7: 438 g bread flour, 245 g warm water, 11 g salt, 4 g instant yeast, 2 tbsp barley malt syrup.\",\"view\":{\"type\":\"surface\",\"title\":\"Bagel Recipe Scaler\",\"subtitle\":\"Scaled from the 12-bagel base\",\"source\":\"Base recipe: King Arthur Baking\",\"children\":[{\"type\":\"stepper\",\"bind\":\"servings\",\"label\":\"Bagels\",\"min\":1,\"max\":24},{\"type\":\"divider\"},{\"type\":\"kv\",\"items\":[{\"label\":\"Bread flour\",\"value\":\"{round(servings * 62.5)} g\"},{\"label\":\"Warm water\",\"value\":\"{round(servings * 35)} g\"},{\"label\":\"Salt\",\"value\":\"{round(servings * 1.5)} g\"},{\"label\":\"Instant yeast\",\"value\":\"{round(servings * 0.55, 1)} g\"},{\"label\":\"Barley malt syrup\",\"value\":\"{round(servings / 3.5)} tbsp\"}]},{\"type\":\"row\",\"justify\":\"between\",\"children\":[{\"type\":\"text\",\"role\":\"caption\",\"text\":\"Boil 60 s a side, bake 20 min at 220 °C\"},{\"type\":\"button\",\"label\":\"Add to list\",\"variant\":\"primary\",\"action\":{\"request\":\"Add the ingredients for {servings} bagels to my grocery list\"}}]}]}}"),
+      ("5K Tempo Run", "5K in 24:38", "{\"version\":4,\"summary\":\"5K in 24:38, 4:56 per km at 12.2 km/h, the fastest of the last eight runs.\",\"view\":{\"type\":\"surface\",\"title\":\"5K Tempo Run\",\"subtitle\":\"Saturday, Yoyogi Park loop\",\"children\":[{\"type\":\"grid\",\"cols\":3,\"children\":[{\"type\":\"metric\",\"label\":\"Time\",\"value\":\"24:38\",\"delta\":{\"value\":\"18 s\",\"direction\":\"down\",\"good\":true}},{\"type\":\"metric\",\"label\":\"Avg pace\",\"value\":\"4:56\",\"unit\":\"/km\"},{\"type\":\"metric\",\"label\":\"Avg speed\",\"value\":\"12.2\",\"unit\":\"km/h\"}]},{\"type\":\"divider\"},{\"type\":\"chart\",\"chart\":\"line\",\"title\":\"Avg speed, last 8 runs\",\"unit\":\"km/h\",\"labels\":[\"Oct 31\",\"Nov 7\",\"Nov 14\",\"Nov 21\",\"Nov 28\",\"Dec 5\",\"Dec 12\",\"Dec 19\"],\"values\":[11.2,11.4,11.3,11.7,11.8,11.6,12.0,12.2]}]}}"),
+
+    ]
+  } else {
+    [
+      ("Launch note", "Revised launch note", "{\"version\":4,\"state\":{\"mode\":\"diff\"},\"summary\":\"Revised launch note: shorter, names Monday, points to the two changes.\",\"view\":{\"type\":\"surface\",\"title\":\"Launch note\",\"subtitle\":\"Tightened for tone\",\"children\":[{\"type\":\"segmented\",\"bind\":\"mode\",\"options\":[{\"value\":\"diff\",\"label\":\"Changes\"},{\"value\":\"new\",\"label\":\"Revised\"}]},{\"type\":\"divider\"},{\"type\":\"diff\",\"when\":\"mode=diff\",\"segments\":[{\"kind\":\"same\",\"text\":\"Hi team, \"},{\"kind\":\"del\",\"text\":\"we are super excited to finally announce that we will be launching\"},{\"kind\":\"add\",\"text\":\"we launch\"},{\"kind\":\"same\",\"text\":\" Comma Tasks on Monday. \"},{\"kind\":\"del\",\"text\":\"Please make sure to read everything below as soon as possible.\"},{\"kind\":\"add\",\"text\":\"Two changes affect you; both are below.\"}]},{\"type\":\"text\",\"when\":\"mode=new\",\"text\":\"Hi team, we launch Comma Tasks on Monday. Two changes affect you; both are below.\"}]}}"),
+      ("Meeting Overlap", "Three cities overlap", "{\"version\":4,\"summary\":\"Tokyo, Singapore and San Francisco overlap 10:00 to 11:00 Tokyo time; 10:30 suits all three.\",\"view\":{\"type\":\"surface\",\"title\":\"Meeting Overlap\",\"subtitle\":\"Working hours in Tokyo time\",\"children\":[{\"type\":\"grid\",\"cols\":2,\"children\":[{\"type\":\"metric\",\"label\":\"Tokyo\",\"value\":\"09:30\",\"caption\":\"Thursday, working\"},{\"type\":\"metric\",\"label\":\"San Francisco\",\"value\":\"16:30\",\"caption\":\"Wednesday, working\"}]},{\"type\":\"divider\"},{\"type\":\"range_bar\",\"min\":0,\"max\":24,\"ticks\":[\"00\",\"06\",\"12\",\"18\",\"24\"],\"ranges\":[{\"label\":\"Tokyo\",\"start\":9,\"end\":18},{\"label\":\"Singapore\",\"start\":10,\"end\":19},{\"label\":\"San Francisco\",\"start\":2,\"end\":11},{\"label\":\"Overlap\",\"start\":10,\"end\":11,\"tone\":\"brand\"}]},{\"type\":\"kv\",\"items\":[{\"label\":\"Best slot\",\"value\":\"10:00–11:00\"},{\"label\":\"Singapore\",\"value\":\"09:00–10:00\"},{\"label\":\"San Francisco\",\"value\":\"17:00–18:00\"}]}]}}"),
+
+      ("Sunset Bearing", "Sunset in Shibuya", "{\"version\":4,\"summary\":\"Sunset in Shibuya on Dec 21 at 16:32, bearing 242° (WSW), after 9 h 45 min of daylight.\",\"view\":{\"type\":\"surface\",\"title\":\"Sunset Bearing\",\"subtitle\":\"Shibuya, December 21\",\"children\":[{\"type\":\"svg\",\"viewBox\":\"0 18 320 122\",\"ariaLabel\":\"The sun's path from sunrise to sunset\",\"shapes\":[{\"type\":\"path\",\"d\":\"M 30 112 Q 160 2 290 112 Z\",\"fill\":true,\"tone\":\"brand\",\"opacity\":0.07},{\"type\":\"line\",\"x1\":12,\"y1\":112,\"x2\":308,\"y2\":112,\"tone\":\"muted\",\"strokeWidth\":1},{\"type\":\"line\",\"x1\":30,\"y1\":112,\"x2\":30,\"y2\":117,\"tone\":\"muted\",\"strokeWidth\":1},{\"type\":\"line\",\"x1\":160,\"y1\":112,\"x2\":160,\"y2\":117,\"tone\":\"muted\",\"strokeWidth\":1},{\"type\":\"line\",\"x1\":290,\"y1\":112,\"x2\":290,\"y2\":117,\"tone\":\"muted\",\"strokeWidth\":1},{\"type\":\"path\",\"d\":\"M 30 112 Q 160 2 290 112\",\"tone\":\"muted\",\"dash\":true,\"strokeWidth\":1.25},{\"type\":\"path\",\"d\":\"M 30 112 Q 95 57 160 57\",\"strokeWidth\":2.5},{\"type\":\"circle\",\"cx\":160,\"cy\":57,\"r\":16,\"fill\":true,\"tone\":\"brand\",\"opacity\":0.1},{\"type\":\"circle\",\"cx\":160,\"cy\":57,\"r\":10,\"fill\":true,\"tone\":\"brand\",\"opacity\":0.2},{\"type\":\"circle\",\"cx\":160,\"cy\":57,\"r\":5.5,\"fill\":true,\"tone\":\"brand\"},{\"type\":\"circle\",\"cx\":290,\"cy\":112,\"r\":3,\"fill\":true,\"tone\":\"muted\"},{\"type\":\"text\",\"x\":160,\"y\":32,\"text\":\"11:39\",\"anchor\":\"middle\",\"size\":10},{\"type\":\"text\",\"x\":30,\"y\":132,\"text\":\"06:47\",\"anchor\":\"middle\",\"size\":10,\"tone\":\"muted\"},{\"type\":\"text\",\"x\":160,\"y\":132,\"text\":\"S\",\"anchor\":\"middle\",\"size\":10,\"tone\":\"muted\"},{\"type\":\"text\",\"x\":290,\"y\":132,\"text\":\"16:32\",\"anchor\":\"middle\",\"size\":10,\"tone\":\"muted\"}]},{\"type\":\"divider\"},{\"type\":\"grid\",\"cols\":3,\"children\":[{\"type\":\"metric\",\"label\":\"Sunset\",\"value\":\"16:32\"},{\"type\":\"metric\",\"label\":\"Bearing\",\"value\":\"242°\",\"unit\":\"WSW\"},{\"type\":\"metric\",\"label\":\"Daylight\",\"value\":\"9:45\",\"unit\":\"h\"}]}]}}"),
+
+    ]
+  }
+  let cards : Array[comma_app_state::Card] = []
+  for i, p in payloads {
+    cards.push(comma_app_state::Card::UiWidget(comma_app_state::UiWidget::{
+      id: "ui:m-decl:\{i}",
+      message_id: "m-decl",
+      thread: "t-decl",
+      title: p.0,
+      summary: p.1,
+      content_id: "c-decl-\{which}-\{i}",
+      state_key: "k-decl-\{which}-\{i}",
+      payload_json: p.2,
+      origin_task_id: "",
+    }))
+  }
+  let parts : Array[comma_app_state::Part] = []
+  for c in cards {
+    parts.push(comma_app_state::Part::Card(c))
+  }
+  let msg_ = comma_app_state::Message::{ id: "m-decl", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 30000L, parts }
+  let task = comma_app_state::TaskItem::{ ..comma_app_state::fixture_tasks()[0], id: "t-decl", title: "Generative UI" }
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-decl")), w~, h~, platform=comma_app_state::Platform::MacOS, tasks=[task], threads=[("t-decl", [msg_])])
+  let _ = m.dispatch(comma_app_state::AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let _ = root.box(fn(page : view::View) -> Unit {
+    // (on the chat's own ground, `main-panel-bg`)
+    let _ = page.grow(view::Live::Is(1.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_4xl, comma_tokens::space_lg, comma_tokens::space_4xl))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    page.box(fn(col : view::View) -> Unit {
+      // (a generated card's width in the chat, `max-w-110`)
+      let _ = col.width(view::Live::Is(None)).max_width(view::Live::Is(Some(comma_ui::tw(110.0)))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_2xl))
+      if w > 400.0 {
+        let _ = col.width(view::Live::Is(Some(comma_ui::tw(110.0))))
+      }
+      for c in cards {
+        let _ = comma_app::card_node(col, m, c)
+      }
+    })
   })
 }

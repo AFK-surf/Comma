@@ -262,6 +262,22 @@ private final class Overlay {
 
 @MainActor
 struct QuickCuaControllerTests {
+    @Test func copyFeedbackReplacesOnlyTheFailedTextUntilItsDeadline() throws {
+        let clock = Clock()
+        let step = QuickCuaStep(text: "Could not open file", state: .failed)
+        let palette = QuickCuaPalette.current(try #require(NSAppearance(named: .aqua)))
+        let bubble = QuickCuaBubble(step, palette: palette, scale: 2)
+        let label = try #require(bubble.layer.sublayers?.compactMap { $0 as? CATextLayer }.first)
+        bubble.showCopied("Copied", schedule: clock.schedule) {
+            bubble.show(step, palette: palette, scale: 2)
+        }
+        clock.advance(to: 1.19)
+        #expect((label.string as? NSAttributedString)?.string == "Copied")
+        #expect(bubble.step.text == step.text)
+        clock.advance(to: 1.2)
+        #expect((label.string as? NSAttributedString)?.string == step.text)
+    }
+
     // MARK: Comma's pointer
 
     @Test func summoningBringsCommasPointerToTheMiddleOnceAndClosingTakesItAway() {
@@ -1477,6 +1493,68 @@ struct QuickCuaControllerTests {
         #expect(overlay.pointerEvents() == ["away"])
     }
 
+    @Test func escapePausesDraftRecoveryAcrossLevelUpdates() throws {
+        let overlay = Overlay()
+        let controller = overlay.controller
+        controller.summon(epoch: 1, skydive: true)
+        let content = try #require(overlay.panel.contentView)
+        func field() -> NSTextField? { content.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSTextField }.first }
+        let pair = QuickCuaStatus(steps: [], running: 1, drafts: ["A", "B"], draftSession: 1, draftNonce: 2)
+        controller.receive(pair, epoch: 1)
+        #expect(field()?.stringValue == "A")
+        _ = overlay.panel.localKey?(53)
+        controller.receive(QuickCuaStatus(steps: [], running: 1, level: 0.4, draftSession: 1), epoch: 1)
+        controller.receive(pair, epoch: 1)
+        #expect(field() == nil)
+        controller.receive(QuickCuaStatus(steps: [], running: 1, drafts: ["A", "B", "C"], draftSession: 1, draftNonce: 3), epoch: 1)
+        #expect(field()?.stringValue == "B")
+    }
+
+    @Test func skydiveRestoresOnlyEmptyCurrentDraft() throws {
+        let overlay = Overlay()
+        let controller = overlay.controller
+        controller.summon(epoch: 1, skydive: true)
+        let content = try #require(overlay.panel.contentView)
+        func field() -> NSTextField? { content.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSTextField }.first }
+        func restore(_ nonce: Int, draft: String = "retry") throws {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "type": "cuaStatus", "epoch": 1, "steps": [], "running": 1, "draft": draft, "draftNonce": nonce,
+            ])
+            guard case let .cuaStatus(status, epoch) = try JSONDecoder().decode(HostCommand.self, from: data)
+            else { Issue.record(); return }
+            controller.receive(status, epoch: epoch)
+        }
+        try restore(1, draft: "")
+        #expect(field() == nil)
+        try restore(2)
+        let editor = try #require(field())
+        #expect(editor.stringValue == "retry")
+        editor.stringValue = "new"
+        try restore(3)
+        #expect(editor.stringValue == "new")
+        controller.summon(epoch: 2, skydive: true)
+        try restore(4)
+        #expect(field() == nil)
+    }
+
+    @Test func skydiveShowsOnlyMicAndComposerBesideStopUntilPaused() throws {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, skydive: true)
+        for paused in [false, true, false] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "micOn": true, "paused": paused, "annotationsCount": 2,
+            ])
+            let controls = try JSONDecoder().decode(SkydiveControls.self, from: data)
+            overlay.controller.receive(QuickCuaStatus(steps: [], running: 1, controls: controls), epoch: 1)
+            let content = try #require(overlay.panel.contentView)
+            let buttons = content.subviews.compactMap { $0 as? NSButton }
+            let keys = buttons.compactMap { $0.identifier?.rawValue }
+            #expect(keys == (paused ? ["mute", "type", "resume"] : ["mute", "type"]))
+            let width = buttons.reduce(CGFloat.zero) { $0 + $1.frame.width + 4 }
+            #expect(overlay.pill.controlsWidth == width)
+        }
+    }
+
     @Test func skydiveStacksTheReplyAndWrappedStepsAboveConfirmation() throws {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1, skydive: true)
@@ -1509,6 +1587,26 @@ struct QuickCuaControllerTests {
         #expect(overlay.pill.text == "Calendar")
         #expect(cards[1].superlayer == nil)
         #expect(overlay.panel.frame.height < stack.frame.minY + cards[3].frame.maxY)
+    }
+
+    @Test func focusedEscapeRespectsEngineAndExplicitStop() {
+        for skydive in [true, false] {
+            let overlay = Overlay()
+            overlay.controller.summon(epoch: 1, liveAudio: false, skydive: skydive)
+            overlay.panel.onEscape?()
+            #expect(overlay.stops == (skydive ? 0 : 1))
+            if skydive {
+                overlay.controller.stopPressed()
+                #expect(overlay.stops == 1)
+            }
+        }
+    }
+
+    @Test func skydiveEmergencyShortcutStillStops() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1, skydive: true)
+        overlay.panel.onEmergencyStop?()
+        #expect(overlay.stops == 1)
     }
 
     @Test func skydiveModeSkipsLocalMicAndShowsConfirmCard() {

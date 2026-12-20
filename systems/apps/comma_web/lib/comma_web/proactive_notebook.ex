@@ -75,6 +75,7 @@ defmodule CommaWeb.ProactiveNotebook do
           automatic: MailInteraction.enabled?(conversation, owner),
           matters: matters(conversation, owner),
           monitors: monitors,
+          scope_rules: MailInteraction.active_scope_rules(conversation, owner, now),
           sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
           judged:
             if(profile, do: Comma.MemberSourceItems.judged(profile.id, @judged_limit), else: []),
@@ -578,7 +579,69 @@ defmodule CommaWeb.ProactiveNotebook do
         "- " <> t.source <> t.colon <> (clean(name) || t.untitled) <> " — " <> status
       end)
 
-    watches ++ sources
+    sorted_rules =
+      facts
+      |> Map.get(:scope_rules, %{})
+      |> Enum.sort_by(fn {key, rule} ->
+        updated_at = if is_integer(rule["updated_at"]), do: rule["updated_at"], else: 0
+        {-updated_at, key}
+      end)
+
+    shown_rules =
+      sorted_rules
+      |> Enum.take(@section_limit)
+      |> Enum.map(fn {key, rule} ->
+        label = scope_rule_label(key, rule, t)
+
+        mode =
+          case rule["mode"] do
+            "muted" -> t.scope_rule_muted
+            "brief_only" -> t.scope_rule_brief_only
+            other -> clean(other) || ""
+          end
+
+        "- " <> t.scope_rule <> t.colon <> label <> " — " <> mode
+      end)
+
+    extra_rules = length(sorted_rules) - length(shown_rules)
+
+    rules =
+      if extra_rules > 0,
+        do: shown_rules ++ ["- " <> t.scope_rules_more.(extra_rules)],
+        else: shown_rules
+
+    watches ++ rules ++ sources
+  end
+
+  defp scope_rule_label("slack_channel:" <> channel_id = key, rule, t) do
+    case clean(rule["label"]) do
+      val when is_binary(val) and val != "" and val != key ->
+        normalized =
+          Regex.replace(~r/<#[CDG][A-Z0-9]{7,}\|([^|>]+)>/u, val, fn _, name ->
+            trimmed = String.trim(name)
+            if String.starts_with?(trimmed, "#"), do: trimmed, else: "#" <> trimmed
+          end)
+          |> String.trim()
+
+        if normalized == "" or normalized == key or
+             String.contains?(normalized, channel_id) or
+             Regex.match?(
+               ~r/(?:^|[^A-Za-z0-9])(?:slack_channel:|#?[CDGUW](?=[A-Z0-9]*\d)[A-Z0-9]{7,}|<[#@][^>]+>)/u,
+               normalized
+             ),
+           do: t.scope_slack_channel,
+           else: normalized
+
+      _ ->
+        t.scope_slack_channel
+    end
+  end
+
+  defp scope_rule_label(key, rule, _t) do
+    case clean(rule["label"]) do
+      val when is_binary(val) and val != "" -> val
+      _ -> clean(key) || ""
+    end
   end
 
   defp reconnect_failure?(%{failure: %{"class" => "reconnect"}}), do: true
@@ -723,15 +786,39 @@ defmodule CommaWeb.ProactiveNotebook do
   end
 
   defp judged_reason(item, t) do
-    case item.attention do
-      %{"outcome" => "off"} -> t.judged_off
-      %{"outcome" => "invalid"} -> t.judged_invalid
-      %{"outcome" => "duplicate"} -> t.judged_duplicate
-      %{"isolated" => true} -> t.judged_isolated
-      %{"outcome" => "resolved"} -> t.judged_resolved
-      %{"role" => "reference"} -> t.judged_reference
-      %{"urgency" => urgency} when is_binary(urgency) -> t.judged_below.(urgency)
-      _ -> t.judged_quiet
+    assessment =
+      if is_map(item.attention["assessment"]), do: item.attention["assessment"], else: %{}
+
+    cond do
+      item.attention["outcome"] == "off" ->
+        t.judged_off
+
+      item.attention["outcome"] == "invalid" ->
+        t.judged_invalid
+
+      item.attention["outcome"] == "duplicate" ->
+        t.judged_duplicate
+
+      item.attention["isolated"] == true ->
+        t.judged_isolated
+
+      assessment["scope_muted"] == true or assessment["quietReason"] == "scope_muted" ->
+        t.judged_scope_muted
+
+      assessment["scope_brief_only"] == true or assessment["quietReason"] == "scope_brief_only" ->
+        t.judged_scope_brief_only
+
+      item.attention["outcome"] == "resolved" ->
+        t.judged_resolved
+
+      item.attention["role"] == "reference" ->
+        t.judged_reference
+
+      is_binary(item.attention["urgency"]) ->
+        t.judged_below.(item.attention["urgency"])
+
+      true ->
+        t.judged_quiet
     end
   end
 
@@ -803,6 +890,11 @@ defmodule CommaWeb.ProactiveNotebook do
       watch_active: "进行中",
       watch_paused: "已暂停",
       watch_stopped: "已停止",
+      scope_rule: "规则",
+      scope_rule_muted: "已静音（不再主动提醒）",
+      scope_rule_brief_only: "仅放每日晨报",
+      scope_rules_more: &"另有 #{&1} 条规则未展开",
+      scope_slack_channel: "Slack 频道",
       untitled: "未命名",
       source: "来源",
       source_read: &"上次读取约 #{&1}",
@@ -811,6 +903,8 @@ defmodule CommaWeb.ProactiveNotebook do
       source_failed: "上次读取失败",
       source_waiting: "等待第一次读取",
       judged_off: "当时自动提醒已关闭",
+      judged_scope_muted: "按你的静音规则已忽略",
+      judged_scope_brief_only: "按你的规则收入每日晨报",
       judged_below:
         &"判断为#{%{"critical" => "紧急", "high" => "重要", "normal" => "一般", "low" => "低"}[&1] || &1}，未打扰",
       judged_quiet: "不需要你处理，未打扰",
@@ -888,6 +982,11 @@ defmodule CommaWeb.ProactiveNotebook do
       watch_active: "active",
       watch_paused: "paused",
       watch_stopped: "stopped",
+      scope_rule: "Rule",
+      scope_rule_muted: "muted (no interruptions)",
+      scope_rule_brief_only: "daily brief only",
+      scope_rules_more: &"#{&1} more scope rules not shown",
+      scope_slack_channel: "Slack channel",
       untitled: "untitled",
       source: "Source",
       source_read: &"last read around #{&1}",
@@ -896,6 +995,8 @@ defmodule CommaWeb.ProactiveNotebook do
       source_failed: "the last read failed",
       source_waiting: "waiting for its first read",
       judged_off: "automatic messages were off",
+      judged_scope_muted: "muted by your scope rule",
+      judged_scope_brief_only: "routed to your daily brief by your scope rule",
       judged_below: &"rated #{&1}, stayed quiet",
       judged_quiet: "nothing for you to do, stayed quiet",
       judged_resolved: "the source shows it resolved or answered",

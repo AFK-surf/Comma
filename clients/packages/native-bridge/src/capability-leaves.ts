@@ -1462,6 +1462,7 @@ export const commaClientSettingsSchema = z
     quickControlComputerEngine:
       quickControlComputerEngineSchema.default("live_control"),
     // Debug: Skydive only watches and says what it would do; it never clicks or types.
+    quickControlComputerReasoning: z.enum(["low", "medium", "high"]).default("medium"),
     quickControlComputerDryRun: z.boolean().default(false),
     // Reaches this person's own computers over the mesh, which their screens' cards and views need: on by default, off
     // or through Salix alone (`salix`, to test that path) in Settings › Debug. Read when the app starts.
@@ -1492,6 +1493,8 @@ export const commaClientSettingsSchema = z
     // The reader continued past the warning that the Router may use a profile
     // they turn on; later profiles turn on without it.
     routerProfileNoticeSeen: z.boolean().default(false),
+    // Debug: enables Router Chat threads (folding, thread notifications, and thread UI).
+    routerThreadsEnabled: z.boolean().default(false),
     // Shows Router Chat thread replies inline in the main timeline instead of folded behind thread bars.
     showThreadRepliesInMain: z.boolean().default(false),
     // Sends this device's product analytics and error reports (PostHog). Read
@@ -1525,6 +1528,7 @@ export const commaClientSettingsPatchSchema = z
     personalMeetingBotEnabled: z.boolean().optional(),
     quickControlComputerEnabled: z.boolean().optional(),
     quickControlComputerEngine: quickControlComputerEngineSchema.optional(),
+    quickControlComputerReasoning: z.enum(["low", "medium", "high"]).optional(),
     quickControlComputerDryRun: z.boolean().optional(),
     computerMesh: z.enum(["off", "on", "salix"]).optional(),
     meetingStartRecording: z.enum(["reminder", "auto"]).optional(),
@@ -1539,6 +1543,7 @@ export const commaClientSettingsPatchSchema = z
     sidebarNavOrder: z.array(z.string()).optional(),
     onboardingCompletedUserIds: z.array(z.string()).optional(),
     routerProfileNoticeSeen: z.boolean().optional(),
+    routerThreadsEnabled: z.boolean().optional(),
     showThreadRepliesInMain: z.boolean().optional(),
     usageAnalyticsEnabled: z.boolean().optional(),
     proactivity: proactivitySettingsPatchSchema.optional(),
@@ -5406,6 +5411,8 @@ export const messageNotificationTargetSchema = z
   .object({
     conversationId: z.string().min(1),
     groupId: z.string().min(1),
+    messageId: z.string().min(1).optional(),
+    threadRootMessageId: z.string().min(1).optional(),
     workspaceId: z.string().min(1),
   })
   .strict();

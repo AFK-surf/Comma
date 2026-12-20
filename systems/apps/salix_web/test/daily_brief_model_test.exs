@@ -55,7 +55,15 @@ defmodule Salix.Bindings.DailyBriefModelTest do
       "closed" => [],
       "issues" => [%{"ref" => "#42", "state" => "merged"}],
       "my_prs" => [],
-      "team_brief" => "团队简报"
+      "team_brief" => "团队简报",
+      "team_knowledge" => [
+        %{
+          "kind" => "decision",
+          "subject" => "发布窗口",
+          "value" => "每周二发布",
+          "updated_at" => "2026-11-10T08:00:00Z"
+        }
+      ]
     }
 
     mine_input = Map.put(base, "followups", [%{"what" => "旧待办", "status" => "open"}])
@@ -78,6 +86,7 @@ defmodule Salix.Bindings.DailyBriefModelTest do
     assert sys_2 == sys_3
     assert shared_1 == shared_2
     assert shared_2 == shared_3
+    assert shared_1["content"] =~ ~s("team_knowledge")
     assert step_1 != step_2
     assert step_2 != step_3
     assert step_1["content"] =~ ~s("followups")

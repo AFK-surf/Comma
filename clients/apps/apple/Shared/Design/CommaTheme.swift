@@ -15,6 +15,8 @@ enum CommaTheme {
     /// An inline Task's pill: one step from the assistant bubble, as the desktop's bg-tertiary is from its page.
     static let inlineTaskPill = dynamic(light: 0xE4E5E7, dark: 0x44464A)
     static let textPrimary = dynamic(light: 0x1A1B1E, dark: 0xF6F6F6)
+    /// The strongest foreground fill (`fg-primary`): Comma's own mark's disc in the Inbox.
+    static let fgPrimary = dynamic(light: 0x1A1B1E, dark: 0xFFFFFF)
     static let textSecondary = dynamic(light: 0x4A4C50, dark: 0xD1D1D1)
     static let textTertiary = dynamic(light: 0x5B5E63, dark: 0xA4A5A9)
     /// Section headers and captions. Light is darker than the desktop's gray-500 (#7F8286, 3.9:1 on white), so
@@ -45,6 +47,14 @@ enum CommaTheme {
     static let errorBorder = dynamic(light: 0xFDA29B, dark: 0xF97066)
     static let successPrimary = dynamic(light: 0x079455, dark: 0x47CD89)
     static let attention = Color(hex: 0xEAAA08)
+    /// A Router chat thread's unread mark under its root (the desktop's orange-600 / orange-400).
+    /// A face without a photo in the Inbox (`utility-gray-300`).
+    static let avatarQuiet = dynamic(light: 0xDFE0E2, dark: 0x54565A)
+    /// An unread Inbox row's surface (`bg-tertiary` light, `bg-secondary` dark, as the desktop's).
+    static let inboxUnreadBg = dynamic(light: 0xF5F5F5, dark: 0x18191B)
+    /// What waits on the member, in words (`text-warning-primary`).
+    static let textWarning = dynamic(light: 0xF79009, dark: 0xFDB022)
+    static let threadUnread = dynamic(light: 0xE04F16, dark: 0xF38744)
     /// A neutral action behind white text, such as the Inbox's Clear swipe: gray-700 in both appearances, 8.6:1
     /// with white, where the muted text colours would not hold the label.
     static let neutralAction = Color(hex: 0x4A4C50)

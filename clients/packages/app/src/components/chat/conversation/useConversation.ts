@@ -16,7 +16,11 @@ import type {
   ChatSendOptions,
   QuestionCardAnswer,
 } from "../channel/ChatChannel";
-import { isStaleChatSessionError, useChatRegistry } from "../ChatProvider";
+import {
+  isStaleChatSessionError,
+  useChatRegistry,
+  type ChatRetainOptions,
+} from "../ChatProvider";
 import {
   idleConversationChannelState,
   type ChatImagePreviewRef,
@@ -37,8 +41,10 @@ type PendingDraft = {
 export function useConversation(
   workspaceId: string | undefined,
   groupId: string | undefined,
-  conversationId: string | undefined
+  conversationId: string | undefined,
+  retainOptions?: ChatRetainOptions
 ) {
+  const routerChat = retainOptions?.routerChat === true;
   const registry = useChatRegistry();
   const [retained, setRetained] = useState<{
     registry: typeof registry;
@@ -76,7 +82,12 @@ export function useConversation(
 
     let lease;
     try {
-      lease = registry.retain(workspaceId, groupId, conversationId);
+      lease = registry.retain(
+        workspaceId,
+        groupId,
+        conversationId,
+        routerChat ? { routerChat } : undefined
+      );
     } catch (error) {
       if (isStaleChatSessionError(error)) {
         pendingDraftRef.current = null;
@@ -128,7 +139,7 @@ export function useConversation(
       setRetained(null);
       lease.release();
     };
-  }, [conversationId, groupId, registry, workspaceId]);
+  }, [conversationId, groupId, registry, routerChat, workspaceId]);
 
   const subscribe = useCallback(
     (listener: () => void) => channel?.subscribe(listener) ?? (() => {}),

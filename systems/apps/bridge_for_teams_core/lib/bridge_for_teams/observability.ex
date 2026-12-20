@@ -2229,10 +2229,7 @@ defmodule BridgeForTeams.Observability do
 
   defp redact_string(value) do
     cond do
-      Regex.match?(
-        ~r/(bearer\s+[a-z0-9._-]+|authorization\s*[:=]|(?:app|client)?_?secret\s*[:=]|verification_?token\s*[:=]|encrypt_?key\s*[:=]|api_?key\s*[:=]|access_?token\s*[:=]|password\s*[:=]|private[_ -]?key|-----BEGIN [A-Z ]*PRIVATE KEY-----|sk-[a-z0-9_-]{16,}|xox[abprs]-[a-z0-9-]{16,}|gh[opsu]_[a-z0-9_]{16,}|glpat-[a-z0-9_-]{16,})/i,
-        value
-      ) ->
+      SalixStore.CredentialRedaction.contains_credential?(value) ->
         "[REDACTED]"
 
       Regex.match?(~r/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i, value) ->
@@ -2260,6 +2257,8 @@ defmodule BridgeForTeams.Observability do
         "secret",
         "token",
         "api_key",
+        "private_key",
+        "cookie",
         "key_hash",
         "encrypt_key",
         "authorization",

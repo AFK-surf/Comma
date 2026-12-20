@@ -1,17 +1,10 @@
 defmodule SalixVerifiedKernel.ProviderTransportTest do
   use ExUnit.Case, async: true
 
-  defp call(op, payload) do
-    assert {:ok, {:value, value}} = SalixVerifiedKernel.invoke(:provider, op, payload)
-    value
-  end
+  defp call(op, payload), do: SalixVerifiedKernel.Provider.call(op, payload)
 
-  defp stream(resident, op, payload) do
-    assert {next, {:ok, {:value, value}}} =
-             SalixVerifiedKernel.invoke_provider_stream(resident, op, payload)
-
-    {next, value}
-  end
+  defp stream(resident, op, payload),
+    do: SalixVerifiedKernel.Provider.stream(resident, op, payload)
 
   test "HTTP-200 error bodies and SSE error events are not successful empty responses" do
     error = %{"error" => %{"code" => "context_length_exceeded", "message" => "input too large"}}
@@ -240,6 +233,50 @@ defmodule SalixVerifiedKernel.ProviderTransportTest do
 
     assert {:error, %{"reason" => "invalid_tool_arguments", "retryable" => false}} =
              call(:complete, {"responses", response, "test", false})
+  end
+
+  test "JSON decode rejects trailing data and invalid UTF-8 and watchdog_phase requires integer status" do
+    assert call(:normalize, ~s({"a":1}{"b":2})) == ~s({"a":1}{"b":2})
+    assert call(:normalize, ~s({"a":1} x)) == ~s({"a":1} x)
+
+    invalid_utf8 = <<"{\"a\":\"ok\"}", 0xFF>>
+    assert call(:normalize, invalid_utf8) == invalid_utf8
+
+    assert call(:normalize, ~s({"a":1}\n\t )) == %{"a" => 1}
+
+    concat_args = ~s({"path":"a"}{"path":"b"})
+
+    responses_payload = %{
+      "output" => [
+        %{
+          "type" => "function_call",
+          "call_id" => "one",
+          "name" => "call",
+          "arguments" => concat_args
+        }
+      ]
+    }
+
+    assert {:error, %{"reason" => "invalid_tool_arguments", "retryable" => false}} =
+             call(:complete, {"responses", responses_payload, "test", false})
+
+    chat_payload = %{
+      "choices" => [
+        %{
+          "finish_reason" => "tool_calls",
+          "message" => %{
+            "tool_calls" => [
+              %{"id" => "call-0", "function" => %{"name" => "call", "arguments" => concat_args}}
+            ]
+          }
+        }
+      ]
+    }
+
+    assert {:error, %{"reason" => "invalid_tool_arguments", "retryable" => false}} =
+             call(:complete, {"chat", chat_payload, "test", false})
+
+    assert_raise ArgumentError, fn -> call(:watchdog_phase, {"200", false, false}) end
   end
 
   test "Chat completion rejects malformed argument batches but preserves valid empty objects" do

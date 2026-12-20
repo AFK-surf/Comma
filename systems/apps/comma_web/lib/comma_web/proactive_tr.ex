@@ -176,10 +176,11 @@ defmodule CommaWeb.ProactiveTr do
            ),
          {:ok, scope} <- Drafts.scope(c, ports),
          {:ok, root} <- resolve_root(scope, anchor) do
-      if Home.scope_suppressed?(scope, anchor) do
+      entry = Home.entry(scope, root.mail_key)
+
+      if Home.scope_suppressed?(scope, anchor, entry) do
         skipped(:scope_muted, root)
       else
-        entry = Home.entry(scope, root.mail_key)
         view = MailInteraction.tr_view(entry)
         ready = view && ready_draft(scope, view, ports)
 
@@ -241,6 +242,18 @@ defmodule CommaWeb.ProactiveTr do
     case ProactiveScope.site_host_from_origin(origin) do
       host when is_binary(host) -> Map.put(anchor, "site_host", host)
       _ -> anchor
+    end
+  end
+
+  defp attach_site_host(%{"type" => "drive"} = anchor, %{
+         "local_writing" => %{"page_origin" => origin}
+       }) do
+    case ProactiveScope.site_host_from_origin(origin) do
+      host when host in ["docs.google.com", "drive.google.com"] ->
+        Map.put(anchor, "site_host", host)
+
+      _ ->
+        anchor
     end
   end
 
@@ -628,6 +641,13 @@ defmodule CommaWeb.ProactiveTr do
     end
   end
 
+  defp observe_scope(%{anchor: %{"type" => type} = anchor}) when type in ["notion", "drive"] do
+    case ProactiveScope.key_from_anchor(anchor) do
+      "site_host:" <> clean = key -> %{"key" => key, "label" => clean}
+      _ -> nil
+    end
+  end
+
   defp observe_scope(_root), do: nil
 
   # Claim once, then compare the live evidence before issuing the Home command.
@@ -802,6 +822,7 @@ defmodule CommaWeb.ProactiveTr do
   defp proposal(value, lane, row, evidence_rev, expires_ms, ports) do
     kind = Drafts.anchor_type_of(get_in(value, ["tr", "anchor"]))
     fmt = Drafts.deliverable_format(row, value)
+    site_host = proposal_site_host(value)
 
     %{
       key: value["key"],
@@ -824,11 +845,27 @@ defmodule CommaWeb.ProactiveTr do
       if is_binary(fmt), do: Map.put(map, :deliverable_format, fmt), else: map
     end)
     |> then(fn map ->
+      if is_binary(site_host), do: Map.put(map, :site_host, site_host), else: map
+    end)
+    |> then(fn map ->
       if is_map(row) and Map.get(row, :intent_only) == true,
         do: Map.put(map, :intent_only, true),
         else: map
     end)
   end
+
+  defp proposal_site_host(%{"scope" => %{"key" => "site_host:" <> host}})
+       when is_binary(host) and host != "",
+       do: host
+
+  defp proposal_site_host(value) when is_map(value) do
+    case ProactiveScope.key_from_entry(value) do
+      "site_host:" <> host when host != "" -> host
+      _ -> nil
+    end
+  end
+
+  defp proposal_site_host(_value), do: nil
 
   defp mail_skip(:tr_already_accepted), do: :already_accepted
   defp mail_skip(:mail_source_handled), do: :already_handled

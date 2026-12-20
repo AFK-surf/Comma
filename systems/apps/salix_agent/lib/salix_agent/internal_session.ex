@@ -1,18 +1,17 @@
 defmodule SalixAgent.InternalSession do
   @moduledoc """
-  The internal runtime session, owned by the Lean kernel.
+  The internal runtime session, implemented by the pure-Elixir verified kernel.
 
-  A session is an opaque handle to an immutable kernel value.
-  The Actor and storage CAS select the current committed revision.
-  Elixir cannot read or mutate resident memory directly. Every
-  transition is an event applied through `apply_events/2`, and every derived
-  value is a kernel query. The state crosses the boundary as data only at the
-  storage boundary (`load/1`, `persist/1`) and through `export/1`, which exists
-  for tests and one-off tools.
+  A session is an opaque handle wrapping an immutable Erlang term managed by
+  `SalixVerifiedKernel.Session`. The Actor and storage CAS select the current
+  committed revision. Callers transition state through `apply_events/2` and read
+  derived values through kernel queries rather than reaching into the handle
+  directly. The state crosses the boundary as data at the storage boundary
+  (`load/1`, `persist/1`) and through `export/1`, which exists for tests and
+  one-off tools.
 
   Handles are immutable: each transition returns a new handle and older
-  handles stay valid. Handles can travel between processes. They cannot be
-  serialized; persist the session instead.
+  handles stay valid. Persist the session rather than serializing handles.
   """
 
   alias SalixVerifiedKernel.Session, as: Kernel
@@ -50,9 +49,8 @@ defmodule SalixAgent.InternalSession do
   def open_envelope(map) when is_map(map), do: open(Map.take(map, @envelope_keys))
 
   @doc """
-  Drops the state behind the handle now instead of at the next collection of
-  the holding process. Only for a handle this process created and did not
-  share; every later call with it raises `ArgumentError`.
+  No-op kept for handle lifecycle compatibility now that Session states are
+  immutable Erlang terms managed directly by BEAM GC.
   """
   @spec release(t() | Kernel.revision()) :: :ok
   def release({:verified_kernel, 1, kind, _resident} = handle)

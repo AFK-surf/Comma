@@ -307,7 +307,9 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         val compute = link(R.drawable.ic_settings_devices, R.string.ds_compute, open { surf.comma.android.settings.desktop.ComputePage(ctx) })
             .opens(surf.comma.android.settings.desktop.ComputePage.KEY)
         workspaceRows += compute
-        layout.section(SettingsSection(activity, activity.getString(R.string.ds_group_advanced)).add(routerKeys).add(devices).add(compute))
+        val debug = link(R.drawable.ic_settings_build, R.string.ds_debug, open { DebugPage(ctx) }).opens(DebugPage.KEY)
+        debug.id = R.id.settings_debug
+        layout.section(SettingsSection(activity, activity.getString(R.string.ds_group_advanced)).add(routerKeys).add(devices).add(compute).add(debug))
 
         developer = DeveloperSettings.section(ctx)?.also { layout.section(it.first) }?.second
 
@@ -869,4 +871,31 @@ internal class NotificationsPage(private val ctx: SettingsContext) : SettingsPag
     }
 
     companion object { const val KEY = "notifications" }
+}
+
+/** Debug feature flags kept on this device, matching desktop Settings › Advanced › Debug. Off by default. */
+internal class DebugPage(private val ctx: SettingsContext) : SettingsPage {
+    override val key = KEY
+    private val activity = ctx.activity
+    private val layout = SettingsPageLayout(activity, activity.getString(R.string.ds_debug)) { ctx.back() }
+    override val view: View = layout
+    private val routerThreadsSwitch = SettingsSwitch(activity)
+    private val routerThreadsRow = SettingsRow(activity, null, activity.getString(R.string.ds_debug_router_threads))
+        .trailing(routerThreadsSwitch)
+    private val routerThreadsSection = SettingsSection(activity, activity.getString(R.string.ds_debug_router_threads_title))
+        .add(routerThreadsRow)
+        .footer(activity.getString(R.string.ds_debug_router_threads_footer))
+
+    init {
+        routerThreadsRow.id = R.id.settings_debug_router_threads
+        routerThreadsRow.onClick { ctx.local.setRouterThreads(!routerThreadsSwitch.checked) }
+        layout.section(routerThreadsSection, top = 0)
+        var first = true
+        ctx.onRender(this) {
+            routerThreadsSwitch.set(ctx.local.state.value.routerThreads, animate = !first)
+            first = false
+        }
+    }
+
+    companion object { const val KEY = "debug" }
 }

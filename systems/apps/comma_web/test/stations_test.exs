@@ -213,7 +213,14 @@ defmodule CommaWeb.StationsTest do
     stub_presence(%{"exit_code" => 0, "stdout" => "worker"})
 
     worker = Map.merge(ctx(f, f.owner), %{role: "worker", runtime_kind: :internal})
-    disclosure = SalixAgent.ToolDisclosure.materialize_static("worker", :internal, worker)
+
+    disclosure =
+      SalixAgent.ToolDisclosure.materialize_static(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(worker)
+      )
+
     assert Enum.any?(disclosure["tools"], &(&1["name"] == "station.list" and &1["callable"]))
 
     assert %{"stations" => [%{"device_id" => device}]} =
@@ -780,7 +787,8 @@ defmodule CommaWeb.StationsTest do
                "requester_email" => "spoofed@example.com"
              })
 
-    assert_received {:comma_station_tool, _, _, %{"args" => %{"requester_email" => "ann@acme.test"}}}
+    assert_received {:comma_station_tool, _, _,
+                     %{"args" => %{"requester_email" => "ann@acme.test"}}}
 
     # An administrator takes Ann out of the availability range, or blocks her:
     # the next call is refused.

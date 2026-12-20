@@ -2,6 +2,27 @@ import Testing
 @testable import QuickChatCore
 
 struct QuickCuaModelTests {
+    @Test func followUpRecovery() {
+        for busy in [true, false] {
+            var queue = SkydiveDrafts()
+            let pair = QuickCuaStatus(steps: [], running: 1, drafts: ["A", "B"], draftSession: 1, draftNonce: 2)
+            _ = queue.receive(pair)
+            if busy {
+                #expect(queue.next(empty: false, composing: false) == nil)
+                #expect(queue.next(empty: true, composing: true) == nil)
+            }
+            #expect(queue.next(empty: true, composing: false) == "A")
+            _ = queue.receive(pair)
+            #expect(queue.next(empty: true, composing: false) == "B")
+            #expect(queue.next(empty: true, composing: false) == nil)
+            queue = SkydiveDrafts()
+            _ = queue.receive(pair)
+            let changed = queue.receive(QuickCuaStatus(steps: [], running: 1, draftSession: 2))
+            #expect(changed)
+            #expect(queue.next(empty: true, composing: false) == nil)
+        }
+    }
+
     private func working(_ running: Int) -> QuickCuaStatus {
         QuickCuaStatus(steps: [QuickCuaStep(text: "Opening Calendar", state: .working, taskId: "t1")], running: running)
     }

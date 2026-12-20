@@ -55,6 +55,8 @@ defmodule SalixAgent.WorkerTaskFailureReport do
               text(reason, detail, loop_state(origin, conversation_id))
             )
 
+          log_model_stop(reason, detail, session, origin, conversation_id, sent)
+
           # Counted when the Task was told, as a station's and a sandbox's are.
           if sent == :sent do
             SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
@@ -114,6 +116,110 @@ defmodule SalixAgent.WorkerTaskFailureReport do
         )
 
         :failed
+    end
+  end
+
+  # One line per Worker stopped by a model failure: the Worker's session is
+  # deleted with its Task, and the report holds only its message. The model's
+  # error class is `model_error_class`: the production formatter keeps
+  # `error_class` for its own closed list. The provider's answer is logged as
+  # its structured error fields when it has them, else as its first 300
+  # characters, with credentials and payload fields redacted (`CommaLog.Crash`).
+  # A log that cannot be written changes nothing else.
+  defp log_model_stop(:model, detail, session, origin, conversation_id, sent) do
+    detail = if is_map(detail), do: detail, else: %{}
+    funding = field(detail, :funding)
+    category = text_field(detail, :category)
+    status = integer_field(detail, :status)
+    error_class = text_field(detail, :error_class)
+    reason = text_field(detail, :reason)
+    answer = answer(detail)
+
+    Logger.warning(
+      "worker_task_model_stop category=#{category} status=#{status} " <>
+        "model_error_class=#{error_class} reason=#{reason}",
+      [
+        event: "worker_task_model_stop",
+        component: "salix_agent",
+        session_id: InternalSession.session_id(session),
+        conversation_id: conversation_id,
+        group_id: origin["agent_group_id"],
+        provider: text_field(detail, :provider),
+        category: category,
+        http_status: status,
+        provider_status: text_field(detail, :provider_status),
+        model_error_class: error_class,
+        reason: reason,
+        message: redacted(field(detail, :message), 200),
+        funding_source: if(is_map(funding), do: text_field(funding, :source)),
+        report: sent
+      ] ++ answer
+    )
+  rescue
+    _ -> :ok
+  end
+
+  defp log_model_stop(_reason, _detail, _session, _origin, _conversation_id, _sent), do: :ok
+
+  defp answer(detail) do
+    body =
+      Enum.find([field(detail, :body), field(detail, :details)], fn value ->
+        value not in [nil, ""]
+      end)
+
+    case provider_error(body) do
+      %{} = error ->
+        [
+          provider_error_type: redacted(error["type"], 100),
+          provider_error_code: redacted(error["code"], 100),
+          provider_error_message: redacted(error["message"], 300)
+        ]
+
+      nil ->
+        [body_bytes: if(is_binary(body), do: byte_size(body)), body_preview: redacted(body, 300)]
+    end
+  end
+
+  # `{"error": {...}}` or `{"type": "error", "error": {...}}`, as a provider
+  # sends it, from the body text or from its decoded map.
+  defp provider_error(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, decoded} -> provider_error(decoded)
+      _ -> nil
+    end
+  end
+
+  defp provider_error(%{"error" => %{} = error}), do: error
+  defp provider_error(%{"error" => error}) when is_binary(error), do: %{"message" => error}
+  defp provider_error(_body), do: nil
+
+  defp redacted(nil, _limit), do: nil
+
+  defp redacted(value, limit) when is_binary(value) do
+    value
+    |> String.replace_invalid()
+    |> String.slice(0, limit)
+    |> CommaLog.Crash.reason()
+  end
+
+  defp redacted(value, limit) when is_number(value) or is_atom(value),
+    do: value |> to_string() |> redacted(limit)
+
+  defp redacted(value, limit),
+    do: value |> inspect(limit: 20, printable_limit: limit) |> redacted(limit)
+
+  defp text_field(map, key) do
+    case field(map, key) do
+      value when is_binary(value) -> String.slice(value, 0, 100)
+      value when is_atom(value) and not is_nil(value) -> Atom.to_string(value)
+      _ -> nil
+    end
+  end
+
+  defp integer_field(map, key) do
+    case field(map, key) do
+      value when is_integer(value) -> value
+      _ -> nil
     end
   end
 

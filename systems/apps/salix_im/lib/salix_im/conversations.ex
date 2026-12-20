@@ -13,6 +13,7 @@ defmodule SalixIM.Conversations do
     ConversationPGStore,
     ConversationParticipantPGStore,
     ConversationParticipantActivity,
+    ConversationQuestion,
     GroupDirectory
   }
 
@@ -304,13 +305,30 @@ defmodule SalixIM.Conversations do
          projected = project_conversation(conversation),
          {:ok, messages} <- list_messages(conversation, opts),
          presented = present_for_transcript(conversation, messages, opts),
-         {:ok, final_id} <- resolve_final_message_id(conversation, presented, opts) do
-      {:ok,
-       %{
-         "conversation" => projected,
-         "messages" => presented,
-         "final_message_id" => final_id
-       }}
+         {:ok, final_id} <- resolve_final_message_id(conversation, presented, opts),
+         {:ok, question_answers} <-
+           maybe_question_deciders_for_main_scope(conversation, messages, opts) do
+      result = %{
+        "conversation" => projected,
+        "messages" => presented,
+        "final_message_id" => final_id
+      }
+
+      result =
+        if conversation["kind"] == "user_chat" and opts[:scope] in ["main", "all"] do
+          ready? = main_scope_ready?(conversation)
+
+          result
+          |> Map.put("threads_indexed", ready?)
+          |> Map.put(
+            "applied_scope",
+            if(opts[:scope] == "main" and ready?, do: "main", else: "all")
+          )
+        else
+          result
+        end
+
+      {:ok, maybe_put_question_answers(result, question_answers)}
     end
   end
 
@@ -621,10 +639,8 @@ defmodule SalixIM.Conversations do
          {:ok, limit} <- message_page_limit(opts[:limit]) do
       user_chat? = conversation["kind"] == "user_chat"
       scope_requested? = opts[:scope] in ["main", "all"]
-
-      main_used? =
-        scope == "main" and user_chat? and
-          conversation["threads_indexed"] == true
+      ready? = main_scope_ready?(conversation)
+      main_used? = scope == "main" and ready?
 
       result =
         if main_used? do
@@ -637,7 +653,7 @@ defmodule SalixIM.Conversations do
         {:ok, page} when user_chat? and scope_requested? ->
           {:ok,
            page
-           |> Map.put("threads_indexed", conversation["threads_indexed"] == true)
+           |> Map.put("threads_indexed", ready?)
            |> Map.put("applied_scope", if(main_used?, do: "main", else: "all"))}
 
         other ->
@@ -670,21 +686,105 @@ defmodule SalixIM.Conversations do
           ConversationPGStore.new(conversation["agent_group_id"], conversation["conversation_id"])
 
         with {:ok, %{messages: messages, has_older: has_older, has_newer: has_newer}} <-
-               ConversationPGStore.main_timeline_page(pg_scope, position, limit) do
+               ConversationPGStore.main_timeline_page(pg_scope, position, limit),
+             {:ok, question_answers} <-
+               load_presented_main_question_deciders(
+                 conversation,
+                 pg_scope,
+                 messages,
+                 opts[:open_question_ids]
+               ) do
+          covered = covered_span(messages)
           presented = present_for_transcript(conversation, messages, opts)
 
           {:ok,
            %{
              "messages" => presented,
-             "covered" => covered_span(presented),
+             "covered" => covered,
              "has_older" => has_older,
              "has_newer" => has_newer,
              "bounds" => bounds
-           }}
+           }
+           |> maybe_put_question_answers(question_answers)}
         end
       end
+    else
+      {:error, :range_gap} -> {:error, {:range_gap, bounds}}
+      {:error, _reason} = error -> error
     end
   end
+
+  defp main_scope_ready?(conversation) when is_map(conversation) do
+    conversation["kind"] == "user_chat" and
+      ConversationPGStore.question_state_complete?(conversation)
+  end
+
+  defp maybe_question_deciders_for_main_scope(conversation, messages, opts) do
+    if opts[:scope] == "main" and main_scope_ready?(conversation) do
+      pg_scope =
+        ConversationPGStore.new(conversation["agent_group_id"], conversation["conversation_id"])
+
+      load_presented_main_question_deciders(
+        conversation,
+        pg_scope,
+        messages,
+        opts[:open_question_ids]
+      )
+    else
+      {:ok, []}
+    end
+  end
+
+  defp load_presented_main_question_deciders(conversation, pg_scope, messages, open_question_ids) do
+    ids =
+      (question_root_ids(messages) ++ List.wrap(open_question_ids))
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> Enum.uniq()
+      |> Enum.take(1_200)
+
+    case ids do
+      [] ->
+        {:ok, []}
+
+      _ ->
+        with {:ok, deciders} <- ConversationPGStore.question_deciders_for_roots(pg_scope, ids) do
+          {:ok, present(conversation, deciders)}
+        end
+    end
+  end
+
+  defp question_root_ids(messages) when is_list(messages) do
+    messages
+    |> Enum.filter(
+      &(is_map(&1) and &1["actor_type"] == "agent" and
+          ConversationQuestion.question_block(&1["content"]) != nil)
+    )
+    |> Enum.map(& &1["message_id"])
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  defp load_thread_root_question_deciders(conversation, pg_scope, root, messages) do
+    if ConversationPGStore.question_state_complete?(conversation) do
+      page_msg_ids = MapSet.new(messages, & &1["message_id"])
+
+      with {:ok, deciders} <-
+             ConversationPGStore.winning_question_decider_for_root(
+               pg_scope,
+               root["message_id"],
+               page_msg_ids
+             ) do
+        {:ok, present(conversation, deciders)}
+      end
+    else
+      {:error, :question_state_indexing}
+    end
+  end
+
+  defp maybe_put_question_answers(map, []), do: map
+
+  defp maybe_put_question_answers(map, deciders) when is_list(deciders),
+    do: Map.put(map, "question_answers", deciders)
 
   defp validate_indexed_position(_head_seq, _tail_seq, :tail), do: :ok
 
@@ -710,18 +810,28 @@ defmodule SalixIM.Conversations do
          {:ok, limit} <- message_page_limit(opts[:limit]),
          {:ok, cursor} <- SalixIM.ConversationThreads.decode_cursor(opts[:cursor]),
          {:ok, platform} <- validate_thread_platform(opts[:platform]) do
-      pg_scope = ConversationPGStore.new(group_id, conversation_id)
+      if ConversationPGStore.question_state_complete?(conversation) do
+        pg_scope = ConversationPGStore.new(group_id, conversation_id)
 
-      with {:ok, page} <-
-             ConversationPGStore.list_threads(
-               pg_scope,
-               limit: limit,
-               cursor: cursor,
-               platform: platform,
-               exclude_root_ids: opts[:exclude_root_ids] || [],
-               unread_filter: opts[:unread_filter]
-             ) do
-        {:ok, Map.put(page, "threads_indexed", conversation["threads_indexed"] == true)}
+        with {:ok, page} <-
+               ConversationPGStore.list_threads(
+                 pg_scope,
+                 limit: limit,
+                 cursor: cursor,
+                 platform: platform,
+                 exclude_root_ids: opts[:exclude_root_ids] || [],
+                 unread_filter: opts[:unread_filter]
+               ) do
+          {:ok, Map.put(page, "threads_indexed", true)}
+        end
+      else
+        {:ok,
+         %{
+           "data" => [],
+           "has_more" => false,
+           "next_cursor" => nil,
+           "threads_indexed" => false
+         }}
       end
     end
   end
@@ -765,7 +875,11 @@ defmodule SalixIM.Conversations do
            {:ok, root, col_thread_root_id} <-
              ConversationPGStore.message_with_thread_col_by_id(pg_scope, root_message_id),
            :ok <- require_visible_thread_root(root),
-           {:ok, summary} <- ConversationPGStore.thread_summary(pg_scope, root_message_id),
+           {:ok, summary} <-
+             if(ConversationPGStore.question_state_complete?(conversation),
+               do: ConversationPGStore.thread_summary(pg_scope, root_message_id),
+               else: {:ok, nil}
+             ),
            {:ok, %{messages: messages, has_older: has_older, has_newer: has_newer}} <-
              ConversationPGStore.thread_message_page(pg_scope, root_message_id, position, limit) do
         # Legacy fallback: pre-migration root with NULL DB column
@@ -778,24 +892,38 @@ defmodule SalixIM.Conversations do
             messages
           end
 
-        case present_for_transcript(conversation, [root], opts) do
-          [presented_root] ->
-            presented_messages = present_for_transcript(conversation, messages, opts)
+        covered = covered_span(messages)
 
-            {:ok,
-             %{
-               "root" => presented_root,
-               "thread_summary" => summary && Map.delete(summary, "_last_reply_at_us"),
-               "messages" => presented_messages,
-               "covered" => covered_span(presented_messages),
-               "has_older" => has_older,
-               "has_newer" => has_newer,
-               "bounds" => bounds
-             }}
+        with {:ok, question_answers} <-
+               if(
+                 has_older and root["actor_type"] == "agent" and
+                   ConversationQuestion.question_block(root["content"]) != nil,
+                 do: load_thread_root_question_deciders(conversation, pg_scope, root, messages),
+                 else: {:ok, []}
+               ) do
+          case present_for_transcript(conversation, [root], opts) do
+            [presented_root] ->
+              presented_messages = present_for_transcript(conversation, messages, opts)
 
-          _ ->
-            {:error, :not_found}
+              {:ok,
+               %{
+                 "root" => presented_root,
+                 "thread_summary" => summary && Map.delete(summary, "_last_reply_at_us"),
+                 "messages" => presented_messages,
+                 "covered" => covered,
+                 "has_older" => has_older,
+                 "has_newer" => has_newer,
+                 "bounds" => bounds
+               }
+               |> maybe_put_question_answers(question_answers)}
+
+            _ ->
+              {:error, :not_found}
+          end
         end
+      else
+        {:error, :range_gap} -> {:error, {:range_gap, bounds}}
+        {:error, _reason} = error -> error
       end
     end
   end
@@ -823,15 +951,23 @@ defmodule SalixIM.Conversations do
 
   defp legacy_root_matches_position?(_seq, {:around, _cursor}), do: true
 
-  def get_group_conversation_thread_summaries(group_id, conversation_id, root_message_ids) do
-    pg_scope = ConversationPGStore.new(group_id, conversation_id)
+  def get_group_conversation_thread_summaries(_group_id, _conversation_id, []), do: {:ok, %{}}
 
-    with {:ok, summaries} <-
-           ConversationPGStore.thread_summaries_by_roots(pg_scope, root_message_ids) do
-      {:ok,
-       Map.new(summaries, fn {root_id, summary} ->
-         {root_id, Map.delete(summary, "_last_reply_at_us")}
-       end)}
+  def get_group_conversation_thread_summaries(group_id, conversation_id, root_message_ids) do
+    with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id) do
+      if ConversationPGStore.question_state_complete?(conversation) do
+        pg_scope = ConversationPGStore.new(group_id, conversation_id)
+
+        with {:ok, summaries} <-
+               ConversationPGStore.thread_summaries_by_roots(pg_scope, root_message_ids) do
+          {:ok,
+           Map.new(summaries, fn {root_id, summary} ->
+             {root_id, Map.delete(summary, "_last_reply_at_us")}
+           end)}
+        end
+      else
+        {:ok, %{}}
+      end
     end
   end
 
@@ -848,15 +984,21 @@ defmodule SalixIM.Conversations do
         marked_unread_ids \\ [],
         read_overrides \\ []
       ) do
-    pg_scope = ConversationPGStore.new(group_id, conversation_id)
+    with {:ok, conversation} <- get_group_conversation_record(group_id, conversation_id) do
+      if ConversationPGStore.question_state_complete?(conversation) do
+        pg_scope = ConversationPGStore.new(group_id, conversation_id)
 
-    ConversationPGStore.count_unread_threads(
-      pg_scope,
-      baseline_seq,
-      muted_ids,
-      marked_unread_ids,
-      read_overrides
-    )
+        ConversationPGStore.count_unread_threads(
+          pg_scope,
+          baseline_seq,
+          muted_ids,
+          marked_unread_ids,
+          read_overrides
+        )
+      else
+        {:ok, 0}
+      end
+    end
   end
 
   defp require_user_chat_for_threads(%{"kind" => "user_chat"}), do: :ok
@@ -1613,8 +1755,7 @@ defmodule SalixIM.Conversations do
             collect_messages(conversation, start_seq, pointer["seq"] - start_seq + 1)
           end
 
-        opts[:scope] == "main" and conversation["kind"] == "user_chat" and
-            conversation["threads_indexed"] == true ->
+        opts[:scope] == "main" and main_scope_ready?(conversation) ->
           pg_scope = ConversationPGStore.new(group_id, conversation_id)
 
           cond do

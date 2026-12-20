@@ -51,7 +51,10 @@ function readConfig(env = process.env) {
 }
 
 function elixirString(value) {
-  return JSON.stringify(String(value));
+  // JSON escaping covers quotes and backslashes; every "#" is then escaped so
+  // a workflow input can never open an interpolation ("#{...}") in the RPC
+  // expression that runs on the staging pod.
+  return JSON.stringify(String(value)).replace(/#/g, "\\#");
 }
 
 function buildExpression(config) {

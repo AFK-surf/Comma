@@ -672,7 +672,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
 
     # The user signs in with Telegram: the binding completes as from Settings,
     # and the Router's call returns linked.
-    assert login_callback(state).status == 200
+    assert login_callback(state, "telegram-code", c.session).status == 200
     settle_receive({:telegram_message, "42001", _confirmation})
 
     {:ok, ended} = SalixAgent.CapabilityRequests.get(group, request["request_id"], tenant)
@@ -1041,9 +1041,19 @@ defmodule CommaWeb.TelegramIntegrationTest do
     session: session,
     workspace: workspace
   } do
-    attempt =
-      api_request(session, :post, telegram_path(workspace) <> "/connect", %{})
-      |> expect_json(201)
+    start_conn = api_request(session, :post, telegram_path(workspace) <> "/connect", %{})
+
+    binding =
+      start_conn
+      |> get_resp_header("set-cookie")
+      |> Enum.find_value(nil, fn raw ->
+        case Regex.run(~r{^_comma_telegram_connect=([^;]+)}, raw) do
+          [_, value] -> value
+          _ -> nil
+        end
+      end)
+
+    attempt = expect_json(start_conn, 201)
 
     uri = URI.parse(attempt["authorization_url"])
     params = URI.decode_query(uri.query)
@@ -1060,6 +1070,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
         "/v1/comma/integrations/telegram/connect/callback?" <>
           URI.encode_query(%{"code" => "telegram-code", "state" => params["state"]})
       )
+      |> put_req_cookie("_comma_telegram_connect", binding)
       |> call()
 
     assert response.status == 200
@@ -1085,11 +1096,27 @@ defmodule CommaWeb.TelegramIntegrationTest do
         "/v1/comma/integrations/telegram/connect/callback?" <>
           URI.encode_query(%{"code" => "telegram-code", "state" => params["state"]})
       )
+      |> put_req_cookie("_comma_telegram_connect", binding)
       |> call()
 
     assert replay.status == 400
     assert replay.resp_body =~ "Telegram connection failed"
     assert replay.resp_body =~ "expired or is no longer active"
+  end
+
+  test "a callback from a browser that did not start the connect is refused", %{
+    session: session,
+    workspace: workspace
+  } do
+    {state, _binding} = start_login(session, workspace)
+
+    # Another browser follows the authorization URL: no binding cookie, no
+    # Comma session. The link is refused and nothing is bound.
+    response = login_callback(state)
+
+    assert response.status == 400
+    assert response.resp_body =~ "started by someone else's browser"
+    assert Comma.TelegramLinks.get_link(workspace["id"]) == nil
   end
 
   test "a failed callback logs its reason class, step and owner", %{
@@ -1104,7 +1131,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
     )
 
     on_exit(fn -> SystemsRuntime.delete_env(:comma_web, :telegram_access_result) end)
-    state = start_login(session, workspace)
+    {state, binding} = start_login(session, workspace)
 
     log =
       ExUnit.CaptureLog.capture_log(
@@ -1112,7 +1139,7 @@ defmodule CommaWeb.TelegramIntegrationTest do
           format: "$message $metadata",
           metadata: [:event, :reason_class, :connect_step, :user_id, :workspace_id]
         ],
-        fn -> assert login_callback(state).status == 400 end
+        fn -> assert login_callback({state, binding}).status == 400 end
       )
 
     assert log =~ "event=telegram_connect_failed"
@@ -1727,23 +1754,52 @@ defmodule CommaWeb.TelegramIntegrationTest do
   end
 
   defp start_login(session, workspace) do
-    attempt =
-      api_request(session, :post, telegram_path(workspace) <> "/connect", %{}) |> expect_json(201)
+    conn = api_request(session, :post, telegram_path(workspace) <> "/connect", %{})
 
-    attempt["authorization_url"]
-    |> URI.parse()
-    |> Map.fetch!(:query)
-    |> URI.decode_query()
-    |> Map.fetch!("state")
+    binding =
+      conn
+      |> get_resp_header("set-cookie")
+      |> Enum.find_value(nil, fn raw ->
+        case Regex.run(~r{^_comma_telegram_connect=([^;]+)}, raw) do
+          [_, value] -> value
+          _ -> nil
+        end
+      end)
+
+    attempt = expect_json(conn, 201)
+
+    state =
+      attempt["authorization_url"]
+      |> URI.parse()
+      |> Map.fetch!(:query)
+      |> URI.decode_query()
+      |> Map.fetch!("state")
+
+    {state, binding}
   end
 
-  defp login_callback(state, code \\ "telegram-code") do
+  defp login_callback(started, code \\ "telegram-code", session \\ nil)
+
+  defp login_callback(state, code, session) when is_binary(state),
+    do: telegram_callback_conn(state, code, nil, session) |> call()
+
+  defp login_callback({state, binding}, code, session),
+    do: telegram_callback_conn(state, code, binding, session) |> call()
+
+  defp telegram_callback_conn(state, code, binding, session) do
     :get
     |> conn(
       "/v1/comma/integrations/telegram/connect/callback?" <>
         URI.encode_query(%{"code" => code, "state" => state})
     )
-    |> call()
+    |> then(fn c ->
+      if is_binary(binding), do: put_req_cookie(c, "_comma_telegram_connect", binding), else: c
+    end)
+    |> then(fn c ->
+      if session,
+        do: put_req_cookie(c, CommaWeb.SessionCookie.cookie_name(), session["token"]),
+        else: c
+    end)
   end
 
   defp complete_login(session, workspace, code \\ "telegram-code"),
@@ -1753,20 +1809,10 @@ defmodule CommaWeb.TelegramIntegrationTest do
     do: "/v1/comma/workspaces/#{workspace["id"]}/integrations/telegram"
 
   defp paused_callback(%{session: session, workspace: workspace}) do
-    attempt =
-      api_request(session, :post, telegram_path(workspace) <> "/connect", %{})
-      |> expect_json(201)
-
-    params =
-      attempt["authorization_url"] |> URI.parse() |> Map.fetch!(:query) |> URI.decode_query()
+    {state, binding} = start_login(session, workspace)
 
     SystemsRuntime.Task.async(fn ->
-      :get
-      |> conn(
-        "/v1/comma/integrations/telegram/connect/callback?" <>
-          URI.encode_query(%{"code" => "paused-code", "state" => params["state"]})
-      )
-      |> call()
+      telegram_callback_conn(state, "paused-code", binding, nil) |> call()
     end)
   end
 

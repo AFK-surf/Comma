@@ -1,0 +1,191 @@
+// Settings › Voice's samples played by the system's player (voice_sample_host.pion's `VoiceSampleHost::native`, as
+// Windows plays them): under a Tester's host, its native view the player Media Foundation would be, what the page is
+// told as a sample plays, ends, fails, is stopped or is played over by the next, and its view let go of each time.
+
+import "base64"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "signals"
+import "ui"
+import "view"
+
+// (a signed-in bridge, a Tester with nothing in its tree, and the host playing with the system's player)
+fn vs_rig() -> (comma_bridge::Bridge, ui::Tester, VoiceSampleHost) {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  t.frame(ms=16.0)
+  (bridge, t, VoiceSampleHost::native(bridge))
+}
+
+fn vs_said(b : comma_bridge::Bridge) -> comma_app_state::VoiceSample {
+  signals::untracked(fn() { b.model.more.voice_sample.get() })
+}
+
+// (the native views the host opened (`open <id> 1 …`: a player) and closed, by their ids)
+fn vs_opened(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for l in t.views() {
+    let parts = l.split(" ")
+    if parts.length() > 2 && parts[0] == "open" && parts[2] == "1" {
+      match parts[1].to_string().to_int() {
+        Some(n) => out.push(n)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+fn vs_closed(t : ui::Tester, id : Int) -> Bool {
+  t.views().contains("close \{id}")
+}
+
+// (an MPEG sample's bytes, as the server's base64 brings them)
+fn vs_audio() -> Bytes {
+  "ID3 an MPEG voice sample".to_bytes()
+}
+
+test "voice sample (Windows): played by the system's player from memory, told Playing, its end told Idle and its view let go of" {
+  let (b, t, h) = vs_rig()
+  h.play("audio/mpeg; charset=binary", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let ids = vs_opened(t)
+  debug_assert(ids.length() == 1, "one player opened: " + t.views().join(" | "))
+  let id = ids[0]
+  debug_assert(t.views().contains("control \{id} 1 0"), "asked to play at once: " + t.views().join(" | "))
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "the page told it plays")
+  // (the player reads its bytes from the app: all of them, from memory, nothing written to the disk)
+  let req = t.view_reads(id, 0.0, 65536)
+  t.frame(ms=16.0)
+  let (given, done) = t.view_given(id, req)
+  debug_assert(given == vs_audio().length() && done, "the whole sample handed to the player: \{given} of \{vs_audio().length()}")
+  t.set_player(id, playing=true)
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "still playing as it plays")
+  t.set_player(id, playing=false, ended=true)
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "played through: Idle")
+  t.frame(ms=16.0)
+  debug_assert(vs_closed(t, id), "its player let go of once it ended: " + t.views().join(" | "))
+  t.dispose()
+}
+
+test "voice sample (Windows): the next sample stops the one playing; what the old one says changes nothing" {
+  let (b, t, h) = vs_rig()
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let first = vs_opened(t)[0]
+  h.play("audio/wav", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let ids = vs_opened(t)
+  debug_assert(ids.length() == 2 && vs_closed(t, first) && !vs_closed(t, ids[1]), "the first let go of, the second open: " + t.views().join(" | "))
+  debug_assert(t.views().contains("open \{ids[1]} 1 9"), "the second as audio/wav: " + t.views().join(" | "))
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "the second plays")
+  t.set_player(first, playing=false, ended=true)
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "the first's end is not the second's")
+  t.set_player(ids[1], playing=false, ended=true)
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "the second's end: Idle")
+  t.dispose()
+}
+
+test "voice sample (Windows): Stop ends the one playing at once, Idle told and its player let go of; a Stop with none playing says nothing" {
+  let (b, t, h) = vs_rig()
+  h.stop()
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle && vs_opened(t).length() == 0, "nothing to stop")
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let id = vs_opened(t)[0]
+  h.stop()
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "stopped: Idle")
+  debug_assert(vs_closed(t, id), "its player let go of: " + t.views().join(" | "))
+  // (what the closed player says after the stop is no failure)
+  t.set_player(id, playing=false, ended=true)
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "still Idle")
+  t.dispose()
+}
+
+test "voice sample (Windows): audio that is no base64 fails with no player; one the system's player cannot decode fails, and the next plays" {
+  let (b, t, h) = vs_rig()
+  h.play("audio/mpeg", "not base64 !!")
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleFailed, "unreadable audio: Failed")
+  debug_assert(vs_opened(t).length() == 0, "no player opened for it")
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let id = vs_opened(t)[0]
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "a good one plays after a failure")
+  // (Media Foundation's decoder refused it: the view's state -4, as win_player.h says a damaged or unsupported file)
+  debug_assert(t.view_said("{\"info\":{\"view\":\{id},\"state\":-4,\"at\":[-1,0,0,0,0,0,0,0,0,0]}}"), "the host's failure said")
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleFailed, "the decoder's failure: Failed")
+  t.frame(ms=16.0)
+  debug_assert(vs_closed(t, id), "the failed player let go of: " + t.views().join(" | "))
+  t.dispose()
+}
+
+test "voice sample (Windows): each read the player asks is answered once and done, in parts as asked and empty at the end" {
+  let (_b, t, h) = vs_rig()
+  let audio = vs_audio()
+  h.play("audio/mpeg", base64::encode(audio))
+  t.frame(ms=16.0)
+  let id = vs_opened(t)[0]
+  // (Media Foundation reads a part at a time: each read settled by its answer, or it holds one of the player's reads)
+  let first = t.view_reads(id, 0.0, 8)
+  t.frame(ms=16.0)
+  let (n1, done1) = t.view_given(id, first)
+  debug_assert(n1 == 8 && done1, "the first 8 bytes, the read done: \{n1} \{done1}")
+  let rest = t.view_reads(id, 8.0, 65536)
+  t.frame(ms=16.0)
+  let (n2, done2) = t.view_given(id, rest)
+  debug_assert(n2 == audio.length() - 8 && done2, "the rest, the read done: \{n2} \{done2}")
+  debug_assert(t.view_read_to(id) == audio.length().to_double(), "the player has the whole sample")
+  let past = t.view_reads(id, audio.length().to_double(), 4096)
+  let far = t.view_reads(id, 1000000000000000.0, 4096)
+  t.frame(ms=16.0)
+  let (n3, done3) = t.view_given(id, past)
+  let (n4, done4) = t.view_given(id, far)
+  debug_assert(n3 == 0 && done3 && n4 == 0 && done4, "at and far past the end: nothing, done: \{n3} \{done3} \{n4} \{done4}")
+  t.dispose()
+}
+
+test "voice sample (Windows): a sample played again at once after one ended or failed plays, its player not let go of by the one before's" {
+  let (b, t, h) = vs_rig()
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  t.frame(ms=16.0)
+  let first = vs_opened(t)[0]
+  t.set_player(first, playing=false, ended=true)
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleIdle, "the first ended")
+  // (before the next frame lets the ended one go)
+  h.play("audio/mpeg", base64::encode(vs_audio()))
+  let second = vs_opened(t)[1]
+  debug_assert(vs_closed(t, first) && vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "the ended one let go of, the next plays")
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(!vs_closed(t, second) && vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "the next still plays after the frames: " + t.views().join(" | "))
+  debug_assert(t.view_said("{\"info\":{\"view\":\{second},\"state\":-4,\"at\":[-1,0,0,0,0,0,0,0,0,0]}}"), "the host's failure said")
+  t.frame(ms=16.0)
+  debug_assert(vs_said(b) == comma_app_state::VoiceSample::SampleFailed, "the second failed")
+  h.play("audio/wav", base64::encode(vs_audio()))
+  let third = vs_opened(t)[2]
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(vs_closed(t, second) && !vs_closed(t, third) && vs_said(b) == comma_app_state::VoiceSample::SamplePlaying, "after a failure the next plays and is kept: " + t.views().join(" | "))
+  t.dispose()
+}
+
+test "voice sample: the system's player is named the sample's media type, its parameters dropped" {
+  debug_assert(sample_mime("audio/mpeg") == "audio/mpeg" && sample_mime("Audio/MPEG; charset=binary") == "audio/mpeg" && sample_mime("audio/mp3") == "audio/mpeg", "MPEG")
+  debug_assert(sample_mime("audio/x-wav") == "audio/wav" && sample_mime("audio/aac") == "audio/aac" && sample_mime("audio/x-m4a") == "audio/mp4" && sample_mime("audio/mp4") == "audio/mp4" && sample_mime("audio/opus") == "audio/ogg", "the others")
+  debug_assert(sample_mime("audio/flac") == "audio/flac", "one it does not know kept")
+}

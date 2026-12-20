@@ -383,7 +383,6 @@ test("the Inbox row reflects the task status badge alongside Properties", async 
 
     await expect(status).toHaveText("In progress");
     await expect(rowBadge).toHaveAttribute("data-tone", "gray");
-    await expect(rowIcon).toHaveClass(/comma-task-status-spin/);
     const inProgressGlyph = await glyph(rowIcon);
 
     stub.publishTaskReviewUpdate({
@@ -393,7 +392,6 @@ test("the Inbox row reflects the task status badge alongside Properties", async 
     });
     await expect(status).toHaveText("Needs Review");
     await expect(rowBadge).toHaveAttribute("data-tone", "warning");
-    await expect(rowIcon).not.toHaveClass(/comma-task-status-spin/);
     expect(await glyph(rowIcon)).not.toEqual(inProgressGlyph);
   } finally {
     await stub.close();

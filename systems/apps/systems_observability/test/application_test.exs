@@ -37,6 +37,7 @@ defmodule SystemsObservability.ApplicationTest do
           ~s(salix_sandbox_start_duration_seconds_count{kind="wake",outcome="failed"} 0),
           ~s(salix_sandbox_start_duration_seconds_bucket{kind="wake",outcome="ok",le="120"} 0),
           ~s(salix_sandbox_ends_total{state="lost"} 0),
+          ~s(salix_sandbox_start_timeouts_total{reason="station_not_connected"} 0),
           ~s(salix_station_tasks_stalled_total{kind="sandbox",phase="vm_not_ready"} 0),
           ~s(salix_station_tasks_first_reply_seconds_count{kind="sandbox"} 0),
           ~s(salix_station_tasks_lost_thread_total{kind="sandbox"} 0),

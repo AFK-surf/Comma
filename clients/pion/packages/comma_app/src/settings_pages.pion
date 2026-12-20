@@ -4446,6 +4446,8 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
     ("session_history_title", "settings_debug_session_history", "settings_debug_session_history_description", "sessionHistoryEnabled", false),
     ("settings_debug_computer_use_screen_title", "settings_debug_computer_use_screen", "settings_debug_computer_use_screen_description", "computerUseScreenEnabled", false),
     ("settings_condensed_workspace", "settings_debug_condensed_workspace", "settings_debug_condensed_workspace_description", "condensedWorkspaceSettingsVisible", false),
+    // (`debug.router-threads`: Router chat threads, off by default)
+    ("settings_debug_router_threads_title", "settings_debug_router_threads", "settings_debug_router_threads_description", comma_app_state::router_threads_pref, false),
     ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
   ]
   for sw in switches {
@@ -4458,11 +4460,7 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
   let qcc_desktop = (m.platform == comma_app_state::Platform::MacOS || m.platform == comma_app_state::Platform::Windows) && signals::untracked(fn() { m.can("quick_chat") })
   if qcc_desktop {
     let is_win = m.platform == comma_app_state::Platform::Windows
-    let engine = fn() {
-      let fallback = if is_win { "skydive" } else { "live_control" }
-      let v = m.pref(comma_app_state::quick_cua_engine_pref, fallback)
-      if v == "skydive" || v == "live_control" { v } else { fallback }
-    }
+    let engine = fn() { m.quick_cua_engine() }
     section(c, msg("settings_debug_quick_control_computer_title"), fn(card : view::View) {
       row(card, msg("settings_debug_quick_control_computer"), msg("settings_debug_quick_control_computer_description"), fn(x : view::View) {
         pref_toggle(x, m, comma_app_state::quick_cua_pref, false, msg("settings_debug_quick_control_computer"))
@@ -4539,6 +4537,13 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
           } else {
             ""
           }
+        })
+        row(slot, msg("skydive_reasoning"), "", fn(x : view::View) {
+          let _ = choice(x, f.layer, msg("skydive_reasoning"), fn() {
+            [("low", msg("skydive_low")), ("medium", msg("skydive_medium")), ("high", msg("skydive_high"))]
+          }, fn() { m.quick_cua_reasoning() }, fn(id : String) {
+            act_do(m, comma_app_state::SettingsCmd::SetPref(comma_app_state::quick_cua_reasoning_pref, id))
+          }, placeholder=msg("skydive_reasoning"))
         })
         row(slot, msg("settings_debug_skydive_dry_run"), msg("settings_debug_skydive_dry_run_description"), fn(x : view::View) {
           pref_toggle(x, m, comma_app_state::quick_cua_dry_run_pref, false, msg("settings_debug_skydive_dry_run"))

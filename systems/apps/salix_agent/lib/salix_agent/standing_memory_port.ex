@@ -15,7 +15,8 @@ defmodule SalixAgent.StandingMemoryPort do
           privacy_group?: boolean(),
           enabled?: boolean(),
           org_disabled?: boolean(),
-          binding_version: integer() | nil
+          binding_version: integer() | nil,
+          workspace_kind: String.t() | nil
         }
 
   @callback eligibility(tenant_id :: String.t(), group_id :: String.t()) ::
@@ -27,7 +28,14 @@ defmodule SalixAgent.StandingMemoryPort do
               agent_id :: String.t()
             ) :: {:ok, eligibility(), map() | nil} | {:error, term()}
 
-  @optional_callbacks eligibility_with_memory: 3
+  @callback personal_provider_user_owner?(
+              group_id :: String.t(),
+              connect_id :: String.t(),
+              subject_id :: String.t(),
+              owner_user_id :: String.t()
+            ) :: boolean()
+
+  @optional_callbacks eligibility_with_memory: 3, personal_provider_user_owner?: 4
 
   @doc "Whether a `StandingMemoryPort` adapter is currently registered."
   @spec configured?() :: boolean()
@@ -105,6 +113,41 @@ defmodule SalixAgent.StandingMemoryPort do
 
   def eligibility_with_memory(_tenant_id, _group_id, _agent_id), do: {:error, :invalid_scope}
 
+  @doc """
+  Verifies that a provider user `(connect_id, subject_id)` is bound to the
+  personal Workspace's sole owner. Fails closed (`false`) when unconfigured,
+  not exported, or unavailable.
+  """
+  @spec personal_provider_user_owner?(String.t(), String.t(), String.t(), String.t()) ::
+          boolean()
+  def personal_provider_user_owner?(group_id, connect_id, subject_id, owner_user_id)
+      when is_binary(group_id) and group_id != "" and is_binary(connect_id) and connect_id != "" and
+             is_binary(subject_id) and subject_id != "" and is_binary(owner_user_id) and
+             owner_user_id != "" do
+    case SystemsRuntime.get_env(:salix_agent, :standing_memory_port_mod) do
+      mod when is_atom(mod) and not is_nil(mod) ->
+        if Code.ensure_loaded?(mod) and
+             function_exported?(mod, :personal_provider_user_owner?, 4) do
+          try do
+            mod.personal_provider_user_owner?(group_id, connect_id, subject_id, owner_user_id) ==
+              true
+          rescue
+            _ -> false
+          catch
+            :exit, _ -> false
+          end
+        else
+          false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  def personal_provider_user_owner?(_group_id, _connect_id, _subject_id, _owner_user_id),
+    do: false
+
   @doc "Default fail-closed ineligible payload."
   @spec ineligible(keyword()) :: eligibility()
   def ineligible(overrides \\ []) do
@@ -115,7 +158,8 @@ defmodule SalixAgent.StandingMemoryPort do
         privacy_group?: false,
         enabled?: false,
         org_disabled?: false,
-        binding_version: nil
+        binding_version: nil,
+        workspace_kind: nil
       },
       Map.new(overrides)
     )

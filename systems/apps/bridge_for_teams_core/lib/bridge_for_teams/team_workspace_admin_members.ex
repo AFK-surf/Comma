@@ -277,8 +277,7 @@ defmodule BridgeForTeams.TeamWorkspaceAdminMembers do
 
     case RateLimit.hit({:team_ws_admin_invite, ctx.org.id, ctx.bft_user.id}, 1,
            burst: burst,
-           rate: rate,
-           policy: :team_workspace_admin_invite
+           rate: rate
          ) do
       {:ok, _remaining} -> :ok
       {:error, reason} -> {:error, reason}

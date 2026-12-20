@@ -2,6 +2,8 @@
 // (system/init, status, stream_event partial messages, assistant/user messages, result), driven by what the prompt says:
 //   say:<text>    a reply                       fail:auth|rate|model   a result with is_error (also as a line of its
 //                                                                      own in a message the station hands it)
+//   fail:execution  an error_during_execution result with no `result`, its reason in `errors`
+//   fail:execution-api  the same, its reasons an API error with its JSON body and a blank one, padded
 //   slow:<n>      n deltas, 50 ms apart          retry401               two api_retry 401 frames, then waits until interrupted
 //   hold:<k>      k deltas, then waits until steered (the steers its deltas) or interrupted
 //   gate:<n>:<k>:<name>   k of n deltas; the rest once FAKE_DUMP.<name>.a (a fifo) is written, then FAKE_DUMP.<name>.said
@@ -97,6 +99,14 @@ async function turn(text) {
   if (asks("fail:auth")) result({ is_error: true, result: "API Error: 401 invalid x-api-key" });
   else if (asks("fail:rate")) result({ is_error: true, result: "You've hit your weekly limit · resets Oct 8" });
   else if (asks("fail:model")) result({ is_error: true, result: "prompt is too long" });
+  else if (asks("fail:execution")) result({ subtype: "error_during_execution", is_error: true, errors: ["No conversation found with session ID: s1"] });
+  else if (asks("fail:execution-api"))
+    result({
+      subtype: "error_during_execution",
+      is_error: true,
+      result: "\n",
+      errors: ['  API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n', "  "],
+    });
   else if (text === "retry401") {
     for (const attempt of [1, 2]) say({ type: "system", subtype: "api_retry", attempt, retry_delay_ms: 100, error_status: 401, error: "invalid token", session_id: sessionId });
     while (!interrupted) await pause();

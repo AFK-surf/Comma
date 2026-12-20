@@ -451,7 +451,18 @@ defmodule CommaWeb.ProactiveStandingMemoryTest do
           {:ok,
            %{
              "answers" => %{
-               "gate" => %{"choice" => "escalate", "probabilities_bp" => %{"escalate" => 9500}}
+               "gate" => %{"choice" => "escalate", "probabilities_bp" => %{"escalate" => 9_500}},
+               "decision" => %{
+                 "choice" => "interrupt",
+                 "probabilities_bp" => %{
+                   "interrupt" => 9_200,
+                   "ask" => 400,
+                   "signal" => 200,
+                   "briefing" => 100,
+                   "resolved" => 50,
+                   "unclear" => 50
+                 }
+               }
              }
            }}
         end,

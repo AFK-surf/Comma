@@ -19,4 +19,6 @@ defmodule Comma.Analytics.Worker do
   end
 
   def enqueue(entry), do: ProductAnalytics.Queue.enqueue(__MODULE__, entry)
+
+  def pending_count, do: ProductAnalytics.Queue.pending_count(__MODULE__)
 end

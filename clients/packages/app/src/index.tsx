@@ -23,6 +23,7 @@ import { CommaAppShortcutsProvider } from "./components/shortcuts/commaAppShortc
 import { ConversationRoute } from "./components/chat/conversation/ConversationRoute";
 import { DriveRoute } from "./components/drive/DriveRoute";
 import { InboxNoSelection, InboxWorkspace } from "./components/inbox/InboxRoute";
+import { InboxThreadRoute } from "./components/inbox/threads/InboxThreads";
 import { InboxRequestPane } from "./components/inbox/TaskRequestInbox";
 import { InboxInvitationPane } from "./components/people/Invitations";
 import { PluginsRoute } from "./components/plugins/PluginsRoute";
@@ -155,7 +156,10 @@ const indexRoute = createRoute({
     search: Record<string, unknown>
   ): {
     draft?: string | undefined;
+    focus?: "reply" | undefined;
+    message?: string | undefined;
     router?: "expanded" | "open" | undefined;
+    thread?: string | undefined;
     workspace?: string | undefined;
   } => ({
     // Text another page hands to Home's composer, such as "Try in Chat".
@@ -166,6 +170,10 @@ const indexRoute = createRoute({
         ? search.router
         : undefined,
     workspace: typeof search.workspace === "string" ? search.workspace : undefined,
+    // A Router thread to open beside Home's chat (its root), and a message in it to show.
+    thread: typeof search.thread === "string" ? search.thread : undefined,
+    message: typeof search.message === "string" ? search.message : undefined,
+    focus: search.focus === "reply" ? "reply" : undefined,
   }),
   staticData: {
     commaPrimaryContentMinWidth: commaHomeContentMinWidth,
@@ -217,10 +225,21 @@ const inboxInvitationRoute = createRoute({
   },
 });
 
+const inboxThreadRoute = createRoute({
+  getParentRoute: () => inboxRoute,
+  path: "thread/$rootMessageId",
+  component: InboxThreadRoute,
+  staticData: {
+    commaPrimaryContentMinWidth:
+      commaInboxConversationRailWidth + commaDefaultPrimaryContentMinWidth,
+  },
+});
+
 const inboxRouteTree = inboxRoute.addChildren({
   inboxIndexRoute,
   inboxRequestRoute,
   inboxInvitationRoute,
+  inboxThreadRoute,
   conversationRoute,
 });
 

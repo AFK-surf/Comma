@@ -34,6 +34,7 @@ const routerUnreadSchema = lazySchema(() =>
     unread_count: z.number().int().nonnegative(),
     latest_message_id: z.string().max(256).nullable(),
     latest_seq: z.number().int().nonnegative(),
+    latest_thread_root_message_id: z.string().max(256).nullable().optional(),
   })
 );
 const activitySchema = lazySchema(() =>
@@ -121,12 +122,19 @@ function target(p: unknown) {
   };
 }
 
-const unread = (answer: z.output<typeof routerUnreadSchema>): RouterUnread => ({
-  conversationId: answer.conversation_id,
-  unreadCount: answer.unread_count,
-  latestMessageId: answer.latest_message_id,
-  latestSeq: answer.latest_seq,
-});
+const unread = (answer: z.output<typeof routerUnreadSchema>): RouterUnread => {
+  const latestThreadRootMessageId = answer.latest_thread_root_message_id?.trim();
+  return {
+    conversationId: answer.conversation_id,
+    unreadCount: answer.unread_count,
+    latestMessageId: answer.latest_message_id,
+    latestSeq: answer.latest_seq,
+    ...(latestThreadRootMessageId &&
+    latestThreadRootMessageId !== answer.latest_message_id
+      ? { latestThreadRootMessageId }
+      : {}),
+  };
+};
 
 export class Notifications {
   readonly #ctx: Ctx;

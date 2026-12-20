@@ -500,11 +500,15 @@ defmodule SalixAgent.ComputeToolsTest do
     assert tail_res["args"]["wait_ms"] == 2500
 
     disclosure =
-      SalixAgent.ToolDisclosure.materialize_static("worker", :internal, %{
-        tenant_id: "tenant",
-        agent_id: "agent",
-        runtime_kind: :internal
-      })
+      SalixAgent.ToolDisclosure.materialize_static(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          tenant_id: "tenant",
+          agent_id: "agent",
+          runtime_kind: :internal
+        })
+      )
 
     exec_schema =
       disclosure["tools"]

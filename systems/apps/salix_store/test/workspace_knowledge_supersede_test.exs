@@ -162,19 +162,20 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
     assert row_state(legacy_id) == {"superseded", replaced_id}
   end
 
-  test "isolates cross-project, non-project scope, follow_up, and missing or already-superseded targets" do
+  test "isolates cross-project, non-project scope, and missing or already-superseded targets while allowing project follow_up supersede" do
     {:ok, %{"entries" => [%{"entry_id" => other_proj_id}]}} =
       record("proj-other", [
         candidate("project_fact", "Other secret", "Original", "ref-other", 1_760_000_000_000)
       ])
 
     person_id = insert_raw_active!("proj-1", "project_fact", "person", "Person note", "Keep")
+    person_fu_id = insert_raw_active!("proj-1", "follow_up", "person", "Person follow up", "Keep")
     follow_up_id = insert_raw_active!("proj-1", "follow_up", "project", "Follow up", "Keep")
 
     for {label, target_id} <- [
           {"other_project", other_proj_id},
           {"person_scope", person_id},
-          {"follow_up_kind", follow_up_id},
+          {"person_follow_up", person_fu_id},
           {"missing", "triage-context-does-not-exist"}
         ] do
       assert {:ok,
@@ -201,7 +202,33 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
 
     assert row_state(other_proj_id) == {"active", nil}
     assert row_state(person_id) == {"active", nil}
-    assert row_state(follow_up_id) == {"active", nil}
+    assert row_state(person_fu_id) == {"active", nil}
+
+    # Project-scoped follow_up is eligible for cross-kind supersede.
+    assert {:ok,
+            %{
+              "active_count" => 1,
+              "entries" => [
+                %{
+                  "entry_id" => fu_replacement_id,
+                  "state" => "active",
+                  "disposition" => "superseded",
+                  "superseded_entry_id" => ^follow_up_id
+                }
+              ]
+            }} =
+             record("proj-1", [
+               candidate(
+                 "decision",
+                 "Target follow_up_kind",
+                 "Resolved into decision",
+                 "ref-follow-up",
+                 1_760_000_050_000,
+                 supersedes_entry_id: follow_up_id
+               )
+             ])
+
+    assert row_state(follow_up_id) == {"superseded", fu_replacement_id}
 
     # Already-superseded target returns stale_ignored when new slot is empty (no split-brain)
     {:ok, %{"entries" => [%{"entry_id" => first_id}]}} =
@@ -227,11 +254,14 @@ defmodule SalixStore.WorkspaceKnowledgeSupersedeTest do
                )
              ])
 
-    assert {:ok, [%{entry_id: ^winner_id}]} =
+    assert {:ok, active} =
              TriageProductRuntime.list_active_context("proj-1",
                kinds: ["project_fact", "decision"],
                knowledge_scopes: ["project"]
              )
+
+    assert MapSet.new(Enum.map(active, & &1.entry_id)) ==
+             MapSet.new([winner_id, fu_replacement_id])
   end
 
   test "superseding into an occupied target slot handles same-value merge, dual supersede, and newer-active protection" do

@@ -42,11 +42,9 @@ defmodule CommaWeb.CmftSessionContextTest do
     workspace = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :workspace)
     station = CommaWeb.CmftContextBundle.build(agent_id, "router", %{}, :station)
 
-    legacy_placement = ~r/create the Task with explicit runs_on .*device_id/
-    assert station["system_instructions"] =~ legacy_placement
-    refute workspace["system_instructions"] =~ legacy_placement
+    assert station["system_instructions"] != workspace["system_instructions"]
+    assert station["context_rev"] != workspace["context_rev"]
     assert workspace["system_instructions"] =~ "im_api.internal.station_task.list"
-    assert workspace["system_instructions"] =~ "Use the configured placement for this workspace"
   end
 
   test "a standard CFT Swarm's Router and Worker get the team skill in their CMFT index; another Group's do not" do

@@ -3106,13 +3106,17 @@ defmodule SalixWeb.Router do
     end
   end
 
-  # Public path-addressed website serving for VFS website roots.
+  # Path-addressed website serving is closed: this origin also serves the
+  # admin dashboard, so tenant-published HTML and JS must never run here
+  # same-origin with it. A configured sites domain is the only surface, and
+  # an empty one disables site serving altogether (DEPLOYMENT.md
+  # web.sites_domain) — either way this route answers nothing.
   get "/site/:id/:site" do
-    SalixWeb.Site.serve(conn, id, site, [])
+    send_json(conn, 404, %{error: "not found"})
   end
 
   get "/site/:id/:site/*path" do
-    SalixWeb.Site.serve(conn, id, site, path)
+    send_json(conn, 404, %{error: "not found"})
   end
 
   match _ do

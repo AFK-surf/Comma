@@ -1,0 +1,349 @@
+// Router Chat threads in the model (bc46b027b2 `routerThreadHost.tsx`, `useRouterThreads.ts`, `HomeThreadDeepLink.tsx`,
+// `AppSettingsRoute.tsx`; 0839504e96 `message-notifications.ts`, `conversationChannel.ts` `mutedThreadRoots`).
+
+fn rtt_model() -> AppModel {
+  let m = AppModel::new(route=Route::Home)
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "true"))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  m
+}
+
+fn rtt_bar(root : String, seq : Int64, unread~ : Bool = false, muted~ : Bool = false, last~ : String = "") -> ThreadBar {
+  ThreadBar::{ root, replies: 2, last_reply_at_ms: fixture_now_ms, last_reply: if last == "" { root + "-last" } else { last }, last_reply_seq: seq, read_seq: if unread { 0L } else { seq }, unread, muted, pending_card: false, faces: [] }
+}
+
+fn rtt_pane(root : String, bar : ThreadBar) -> ThreadPane {
+  ThreadPane::{ root_id: root, status: "ready", root: Some(Message::{ id: root, from: "", at_ms: fixture_now_ms, parts: [Part::Said("Root")] }), replies: [], sending: [], streaming: None, has_older: false, loading_older: false, draft: "", bar: Some(bar) }
+}
+
+fn rtt_fx(m : AppModel, a : RtAct) -> Array[RtFx] {
+  let out : Array[RtFx] = []
+  for e in m.dispatch(AppAction::RouterThreads(a)) {
+    match e {
+      Effect::RouterThreads(f) => out.push(f)
+      _ => ()
+    }
+  }
+  out
+}
+
+test "router threads settings: off by default, never for a guest; the scope follows the two switches" {
+  let m = AppModel::new(route=Route::Home)
+  debug_assert(!m.rt_enabled() && !m.rt_folded() && m.rt_scope() == "", "off by default: the flat chat, no scope asked")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "true"))))
+  debug_assert(m.rt_enabled() && m.rt_folded() && m.rt_scope() == "main", "on: replies folded behind their roots")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(thread_replies_in_main_pref, "true"))))
+  debug_assert(m.rt_enabled() && !m.rt_folded() && m.rt_scope() == "all", "replies shown in the chat: scope all, no bars")
+  m.more.guest_session.set(true)
+  debug_assert(!m.rt_enabled() && m.rt_scope() == "", "a guest never has threads")
+}
+
+test "router threads: turning them off closes the open thread at once; another Router chat starts with none open" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  debug_assert(m.rt_open_root() == "r-1", "opened")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(m.rt_open_root() == "" && m.rt.leaving.get() == None, "another workspace's chat: none open, nothing leaving")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-2", ThreadIntent::ThreadBrowse, "")))
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(router_threads_pref, "false"))))
+  debug_assert(m.rt_open_root() == "" && m.rt_shown() == None, "threads off: closed at once")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-3", ThreadIntent::ThreadBrowse, "")))
+  debug_assert(m.rt_open_root() == "", "nothing opens without threads")
+}
+
+test "router threads: a closed thread stays shown while its sidebar leaves, then goes" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  let seq = match m.rt.open.get() { Some(o) => o.seq; None => -1 }
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Close))
+  debug_assert(m.rt_open_root() == "" && (match m.rt_shown() { Some(o) => o.root == "r-1"; None => false }), "leaving: still shown")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Left(seq + 5)))
+  debug_assert(m.rt_shown() != None, "another close's end lets nothing go")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Left(seq)))
+  debug_assert(m.rt_shown() == None, "gone once its sidebar left")
+}
+
+test "router threads: the open thread is read once the reader looks, each read position once" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 7L, unread=true))))))
+  debug_assert(rtt_fx(m, RtAct::Seen) == [RtFx::RtMarkRead("r-1", 7L)], "read up to its latest reply")
+  debug_assert(rtt_fx(m, RtAct::Seen) == [], "the same position is sent once")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 9L, unread=true))))))
+  debug_assert(rtt_fx(m, RtAct::Seen) == [RtFx::RtMarkRead("r-1", 9L)], "a newer reply: read again")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 9L))))))
+  debug_assert(rtt_fx(m, RtAct::Seen) == [], "read already: nothing")
+}
+
+test "router threads: kept_unread_while_open: marked unread by hand it stays unread while it shows, till a newer reply or it opens again" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 7L))))))
+  debug_assert(rtt_fx(m, RtAct::MarkUnread) == [RtFx::RtMarkUnread("r-1")], "the menu's Mark as unread")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 7L, unread=true))))))
+  debug_assert(m.rt_kept_unread(), "kept unread")
+  debug_assert(rtt_fx(m, RtAct::Seen) == [], "looking at it reads nothing while kept")
+  // (a newer reply: read as it shows)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 8L, unread=true))))))
+  debug_assert(!m.rt_kept_unread() && rtt_fx(m, RtAct::Seen) == [RtFx::RtMarkRead("r-1", 8L)], "a newer reply ends the keep")
+  // (marked unread again, then opened again: the keep lets go)
+  let _ = rtt_fx(m, RtAct::MarkUnread)
+  debug_assert(m.rt_kept_unread(), "kept again")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  debug_assert(m.rt.kept_unread.get() == None, "opened again: read as any")
+  // (the menu's Mark as read clears it too)
+  let _ = rtt_fx(m, RtAct::MarkUnread)
+  debug_assert(rtt_fx(m, RtAct::MarkRead) == [RtFx::RtMarkRead("r-1", 8L)] && m.rt.kept_unread.get() == None, "Mark as read sends and lets go")
+}
+
+test "router threads: M and K step through the threads in the Inbox's order, R the composer, Escape closes" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Order([rtt_bar("r-a", 3L), rtt_bar("r-b", 2L), rtt_bar("r-c", 1L)])))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-b", ThreadIntent::ThreadBrowse, "")))
+  debug_assert(m.rt_position() == (1, 3), "the second of three")
+  let press = fn(code : String) { let _ = m.dispatch(AppAction::Key(key(code), 0.0, false)) }
+  press("KeyM")
+  debug_assert(m.rt_open_root() == "r-c", "M: the next")
+  press("KeyM")
+  debug_assert(m.rt_open_root() == "r-c", "M past the end: stays")
+  press("KeyK")
+  press("KeyK")
+  debug_assert(m.rt_open_root() == "r-a", "K twice: the first")
+  let before = m.rt.compose.get()
+  press("KeyR")
+  debug_assert(m.rt.compose.get() == before + 1, "R: the composer asked for")
+  press("Escape")
+  debug_assert(m.rt_open_root() == "", "Escape closes")
+}
+
+test "router threads: a message's Reply in the Router chat opens its thread to reply in; elsewhere the reply thread as before" {
+  let m = rtt_model()
+  m.more.chat_replies.set([ReplyLink::{ message: "a-2", reply_to: "u-1", thread_root: "u-1" }])
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ thread: "home", message_id: "a-2", from: "Comma", excerpt: "Done" }))
+  match m.rt.open.get() {
+    Some(o) => debug_assert(o.root == "u-1" && o.intent == ThreadIntent::ThreadReply && o.message == "a-2", "its root, to reply in, marking the message")
+    None => debug_assert(false, "opened")
+  }
+  debug_assert(m.reply_thread.get() == None, "no reply thread over the chat")
+  let off = AppModel::new(route=Route::Home)
+  let _ = off.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ thread: "home", message_id: "a-2", from: "Comma", excerpt: "Done" }))
+  debug_assert(off.reply_thread.get() != None && off.rt.open.get() == None, "without threads: the reply thread over the chat")
+}
+
+test "router threads: a thread opened from the floating Router opens in Home and the window gives way" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  m.ui.router_open.set(true)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadReply, "")))
+  debug_assert(m.route.get() == Route::Home && !m.ui.router_open.get() && m.rt_open_root() == "r-1", "Home with the thread, the floating window closed")
+}
+
+test "router thread links: built and read as Home's address carries them" {
+  let l = ThreadLink::{ root: "msg 1/a", workspace: "ws_1", message: "m-2", reply: false }
+  let p = router_thread_link_path(l)
+  debug_assert(p == "/?thread=msg%201%2Fa&workspace=ws_1&message=m-2", "encoded: \{p}")
+  debug_assert(parse_router_thread_link(p) == Some(l), "read back")
+  debug_assert(router_thread_link_path(ThreadLink::{ ..l, message: "msg 1/a" }) == "/?thread=msg%201%2Fa&workspace=ws_1", "a message that is its root is not named")
+  debug_assert(parse_router_thread_link("/?thread=r&workspace=w&focus=reply") == Some(ThreadLink::{ root: "r", workspace: "w", message: "", reply: true }), "focus=reply")
+  debug_assert(parse_router_thread_link("/?workspace=w") == None && parse_router_thread_link("/inbox?thread=r") == None && parse_router_thread_link("/?router=expanded") == None, "no thread, or another page: none")
+  debug_assert(router_notice_opens_thread("ws_1", "r", "m", true) == "/?thread=r&workspace=ws_1&message=m", "a thread's notification opens the thread")
+  debug_assert(router_notice_opens_thread("ws_1", "r", "m", false) == router_notice_opens("ws_1") && router_notice_opens_thread("ws_1", "", "m", true) == router_notice_opens("ws_1"), "else the Router's chat")
+}
+
+test "router thread notifications: hot (Home shown) opens at once; cold waits for the settings and Home's chat; off opens the chat" {
+  // (hot: the app running, Home's chat known)
+  let hot = rtt_model()
+  let _ = hot.dispatch(AppAction::PrefsReady)
+  let _ = hot.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
+  let _ = hot.dispatch(AppAction::NoticeOpened("/?thread=r-1&workspace=ws-1&message=m-3"))
+  debug_assert(hot.route.get() == Route::Home && hot.rt_open_root() == "r-1" && (match hot.rt.open.get() { Some(o) => o.message == "m-3"; None => false }), "opened with its message")
+  // (cold: the click launched the app; its settings and Home's chat come after)
+  let cold = AppModel::new(route=Route::Home)
+  let _ = cold.dispatch(AppAction::NoticeOpened("/?thread=r-1&workspace=ws-1&message=m-3"))
+  debug_assert(cold.rt_open_root() == "" && cold.rt.link.get() != None, "held")
+  let _ = cold.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(router_threads_pref, "true")])))
+  let _ = cold.dispatch(AppAction::PrefsReady)
+  debug_assert(cold.rt_open_root() == "", "Home's chat not known yet")
+  let _ = cold.dispatch(AppAction::RouterThreads(RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  debug_assert(cold.rt_open_root() == "r-1" && cold.rt.link.get() == None, "opened once Home shows its workspace's chat")
+  // (another workspace's: the workspace asked for, the thread waits)
+  let other = rtt_model()
+  let _ = other.dispatch(AppAction::PrefsReady)
+  let fx = other.dispatch(AppAction::NoticeOpened("/?thread=r-9&workspace=ws-2"))
+  debug_assert(fx.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws-2"))) && other.rt_open_root() == "", "its workspace selected first")
+  let _ = other.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(other.rt_open_root() == "r-9", "then the thread")
+  // (threads off: the Router's chat, as any notification's)
+  let off = AppModel::new(route=Route::Place(Nav::Drive))
+  let _ = off.dispatch(AppAction::PrefsReady)
+  let _ = off.dispatch(AppAction::NoticeOpened("/?thread=r-1&workspace=ws-1"))
+  debug_assert(off.rt.open.get() == None && off.rt.link.get() == None, "no thread")
+}
+
+
+test "router threads: a card a folded thread holds opens that thread, by the thread the host told for its message; one the chat holds alone does not" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::ChatLoaded("home", [Message::{ id: "u-1", from: "", at_ms: fixture_now_ms, parts: [Part::Said("Root")] }]))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Bars([rtt_bar("u-1", 4L, last="a-9")])))
+  // (a request on an older reply of the thread (not its latest), and one on its root)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::FoldedCards([], [("a-3", "u-1"), ("u-1", "u-1")])))
+  debug_assert(!m.rt_reveal_card("a-elsewhere"), "a message no thread holds: the chat's")
+  debug_assert(m.rt_reveal_card("a-3") && m.rt_open_root() == "u-1", "an older reply's card: its thread")
+  match m.rt.open.get() {
+    Some(o) => debug_assert(o.message == "a-3" && o.intent == ThreadIntent::ThreadBrowse, "browsing, marking the card's message")
+    None => ()
+  }
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Close))
+  debug_assert(m.rt_reveal_card("u-1") && m.rt_open_root() == "u-1", "a card on the root the chat holds, its thread's: the thread opens")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::FoldedCards([], [])))
+  debug_assert(!m.rt_reveal_card("a-3"), "told no more: the chat's")
+}
+
+test "router threads: Home's thread rides the trailing rail at 380 or leaves the layout as a drawer; off, Home folds as before" {
+  debug_assert(resolve_thread_rail_folds(rail_folds_open, 1300.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: false, tasks: false }, "1300: Greeting, the chat and the thread")
+  debug_assert(resolve_thread_rail_folds(rail_folds_open, 1100.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: true, tasks: false }, "1100: Greeting yields first")
+  debug_assert(resolve_thread_rail_folds(rail_folds_open, 820.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width) == RailFolds::{ greet: false, tasks: true }, "820: the thread a drawer")
+  debug_assert(resolve_thread_rail_folds(rail_folds_open, 821.0, tasks_first=true, tasks_min_width=home_thread_sidebar_width).tasks == false, "821: the chat's floor and the thread fit")
+  // (off: the folds Home had before threads, at 1050 with the Chat Sidebar open and a 420 Greeting)
+  let off = AppModel::new(route=Route::Home, w=1440.0)
+  let _ = off.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("homeGreetWidth", "420"))))
+  for w in [1000.0, 1050.0, 1100.0, 1300.0] {
+    let _ = off.dispatch(AppAction::Resized(w, 900.0, 1.0))
+    let rw = off.route_width()
+    let before = resolve_rail_folds(rail_folds_open, rw, greet_width=420.0, tasks_first=off.right_sidebar_open.get())
+    debug_assert(off.folds.get() == before, "off at \{w}: as before threads")
+  }
+  // (the narrow picture's window: the thread a drawer)
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::Resized(860.0, 760.0, 1.0))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  debug_assert(m.route_width() < 821.0 && m.folds.get().tasks, "860: route \{m.route_width()}, a drawer")
+  let _ = m.dispatch(AppAction::Resized(1440.0, 900.0, 1.0))
+  debug_assert(!m.folds.get().tasks, "1440: the rail")
+}
+
+test "router threads: a send goes once, only while its thread's root is read and none of its sends is under way; settled, free again; refused, its words back" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadReply, "")))
+  debug_assert(!m.rt_can_send("hi") && rtt_fx(m, RtAct::Send("hi")) == [], "nothing before its root is read")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 2L))))))
+  debug_assert(!m.rt_can_send("   "), "no words: nothing")
+  debug_assert(rtt_fx(m, RtAct::Send("  hi  ")) == [RtFx::RtSend("r-1", "hi")], "trimmed, the host giving its request id")
+  debug_assert(m.rt_sending() && !m.rt_can_send("again") && rtt_fx(m, RtAct::Send("again")) == [], "one at a time")
+  let _ = rtt_fx(m, RtAct::Sent("r-other"))
+  debug_assert(m.rt_sending(), "another thread's send settling frees nothing here")
+  let _ = rtt_fx(m, RtAct::Sent("r-1"))
+  debug_assert(!m.rt_sending() && m.rt_can_send("again"), "free again")
+  let _ = rtt_fx(m, RtAct::Send("lost"))
+  let back = rtt_fx(m, RtAct::SendFailed("r-1", "lost"))
+  debug_assert(back == [RtFx::RtSetDraft("r-1", "lost")] && !m.rt_sending() && (match m.rt.pane.get() { Some(p) => p.draft == "lost"; None => false }), "its words back as the draft")
+  // (refused after the reader began another reply there: that one stays)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::SetDraft("newer")))
+  debug_assert(rtt_fx(m, RtAct::SendFailed("r-1", "older")) == [], "a reply begun is kept")
+}
+
+test "router threads: a read whose write failed is written again as the reader next looks" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 7L, unread=true))))))
+  debug_assert(rtt_fx(m, RtAct::Seen) == [RtFx::RtMarkRead("r-1", 7L)], "written")
+  debug_assert(rtt_fx(m, RtAct::Seen) == [], "once")
+  let _ = rtt_fx(m, RtAct::ReadFailed("r-1", 6L))
+  debug_assert(rtt_fx(m, RtAct::Seen) == [], "another position's failure frees nothing")
+  let _ = rtt_fx(m, RtAct::ReadFailed("r-1", 7L))
+  debug_assert(rtt_fx(m, RtAct::Seen) == [RtFx::RtMarkRead("r-1", 7L)], "failed: written again")
+}
+
+test "router threads: signing out lets go of every thread state and link; another chat lets go of its bars, order and cards, a link for it kept" {
+  let m = rtt_model()
+  let _ = m.dispatch(AppAction::AccountSwitched("u-lin"))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Bars([rtt_bar("r-1", 3L)])))
+  debug_assert(m.rt_bar("r-1") is Some(_), "a bar")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Order([rtt_bar("r-1", 3L)])))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::FoldedCards([Message::{ id: "a-1", from: "Comma", at_ms: 0L, parts: [] }], [("a-1", "r-1")])))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Open("r-1", ThreadIntent::ThreadBrowse, "")))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Pane(Some(rtt_pane("r-1", rtt_bar("r-1", 3L))))))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Send("hi")))
+  // (a link to another workspace's thread held, then that workspace's chat shown)
+  let _ = m.dispatch(AppAction::PrefsReady)
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Link(ThreadLink::{ root: "r-9", workspace: "ws-2", message: "", reply: false })))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(m.rt_bar("r-1") is None && m.rt.order.get().length() == 0 && m.rt.folded_cards.get().length() == 0 && !m.rt_reveal_card("a-1") && m.rt.sending.get().length() == 0, "the last chat's state gone")
+  debug_assert(m.rt_open_root() == "r-9", "the link for the new chat opened")
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Bars([rtt_bar("r-9", 3L)])))
+  let _ = m.dispatch(AppAction::RouterThreads(RtAct::Link(ThreadLink::{ root: "r-7", workspace: "ws-3", message: "", reply: false })))
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(m.rt_open_root() == "" && m.rt_bar("r-9") is None && m.rt.link.get() == None && m.rt.target.get() == "", "signed out: nothing kept")
+}
+
+test "router thread links: cold, another workspace's link selects that workspace once as Home's first chat comes; with threads off it opens the Router's chat" {
+  let cold = AppModel::new(route=Route::Login)
+  let _ = cold.dispatch(AppAction::NoticeOpened("/?thread=r-9&workspace=ws-2&message=m-3"))
+  let _ = cold.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(router_threads_pref, "true")])))
+  let _ = cold.dispatch(AppAction::PrefsReady)
+  let first = cold.dispatch(AppAction::RouterThreads(RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  debug_assert(first.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws-2"))) && cold.rt_open_root() == "", "the link's workspace selected")
+  // (the shown workspace's Home chat not read (failed, or not yet): known only as the shown one, the link's selected)
+  let unread_home = AppModel::new(route=Route::Login)
+  let _ = unread_home.dispatch(AppAction::NoticeOpened("/?thread=r-9&workspace=ws-2"))
+  let _ = unread_home.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([(router_threads_pref, "true")])))
+  let _ = unread_home.dispatch(AppAction::PrefsReady)
+  let fx_unread = unread_home.dispatch(AppAction::RouterThreads(RtAct::Target("", "ws-1")))
+  debug_assert(fx_unread.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws-2"))) && unread_home.rt_open_root() == "", "selected without Home's chat of ws-1")
+  let _ = unread_home.dispatch(AppAction::RouterThreads(RtAct::Target("", "ws-2")))
+  debug_assert(unread_home.rt_open_root() == "" && unread_home.rt.link.get() != None, "in ws-2, its Home chat not there yet: held")
+  let _ = unread_home.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(unread_home.rt_open_root() == "r-9", "then opened")
+  let again = cold.dispatch(AppAction::RouterThreads(RtAct::Target("ws-1/g-1/c-1", "ws-1")))
+  debug_assert(!again.contains(Effect::Surface(SurfaceFx::SelectWorkspace("ws-2"))), "once")
+  let _ = cold.dispatch(AppAction::RouterThreads(RtAct::Target("ws-2/g-2/c-2", "ws-2")))
+  debug_assert(cold.rt_open_root() == "r-9", "opened in its workspace")
+  // (threads off by the settings that come: the Router's chat, not nothing)
+  let off = AppModel::new(route=Route::Place(Nav::Drive))
+  let _ = off.dispatch(AppAction::NoticeOpened("/?thread=r-1&workspace=ws-1"))
+  let _ = off.dispatch(AppAction::Settings(SettingsAction::PrefsLoaded([])))
+  let _ = off.dispatch(AppAction::PrefsReady)
+  debug_assert(off.rt.link.get() == None && off.rt.open.get() == None && off.route.get() == Route::Home, "the Router's chat in Home")
+}
+
+test "router threads: Home's thread width — clamped to 320..640 and to the room beside the chat's 393, the drawer leaving 32 of the chat" {
+  // (clampHomeThreadWidth: rounded, never under 320, never past the room)
+  debug_assert(clamp_home_thread_width(300.0, 640.0) == 320.0 && clamp_home_thread_width(700.0, 640.0) == 640.0, "320..640")
+  debug_assert(clamp_home_thread_width(500.4, 640.0) == 500.0 && clamp_home_thread_width(500.0, 400.0) == 400.0, "rounded, within the room")
+  debug_assert(clamp_home_thread_width(500.0, 200.0) == 320.0, "a room under the floor: the floor")
+  // (commaHomeThreadDockMaxWidth: the route less the chat's 425, its gutter and an open Greeting's track)
+  debug_assert(home_thread_dock_max_width(1440.0, None) == 640.0, "a wide route: the most")
+  debug_assert(home_thread_dock_max_width(900.0, None) == 459.0, "900, no Greeting: 900 - 425 - 16")
+  debug_assert(home_thread_dock_max_width(1200.0, Some(300.0)) == 443.0, "1200 with a 300 Greeting: 1200 - 441 - 316")
+  debug_assert(home_thread_dock_max_width(1000.0, Some(900.0)) == 320.0, "a Greeting wider than the room: the thread's floor")
+  debug_assert(home_thread_dock_max_width(821.0, None) == 380.0, "the narrowest route a docked thread has: its 380")
+  // (commaHomeThreadDrawerMaxWidth: 32 of the chat beside it, at most 640, a reader's width never under 320)
+  debug_assert(home_thread_drawer_max_width(812.0) == 640.0 && home_thread_drawer_max_width(500.0) == 468.0, "the route less 32, at most 640")
+  debug_assert(home_thread_drawer_max_width(340.0) == 320.0 && home_thread_drawer_max_width(20.0) == 320.0, "under 352: the reader's floor, 320")
+  // (as the drawer is drawn (`min(width, 100% - 4xl)`): an ultra-narrow route still leaves 32 of the chat, never below 0)
+  debug_assert(home_thread_drawer_drawn_max(812.0) == 640.0 && home_thread_drawer_drawn_max(500.0) == 468.0, "drawn: the route less 32, at most 640")
+  debug_assert(home_thread_drawer_drawn_max(340.0) == 308.0 && home_thread_drawer_drawn_max(20.0) == 0.0, "drawn under 352: the route less 32, never below 0")
+}
+
+test "router threads: Home's thread width is kept on this device as homeThreadWidth, 380 until dragged, anything unreadable 380" {
+  let m = rtt_model()
+  debug_assert(m.home_thread_width() == home_thread_sidebar_width, "380 at first")
+  let set = fn(v : String) { let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref(home_thread_width_pref, v)))) }
+  set("520")
+  debug_assert(m.home_thread_width() == 520.0 && m.pref("homeThreadWidth", "") == "520", "kept: 520")
+  set("900")
+  debug_assert(m.home_thread_width() == 640.0, "past the most: 640")
+  set("100")
+  debug_assert(m.home_thread_width() == 320.0, "under the least: 320")
+  set(" 412.6")
+  debug_assert(m.home_thread_width() == 413.0, "rounded")
+  set("wide")
+  debug_assert(m.home_thread_width() == 380.0, "unreadable: 380")
+  set("")
+  debug_assert(m.home_thread_width() == 380.0, "gone: 380")
+  // (the thread's width never moves Home's folds: the docked thread still holds its 380 floor beside the chat's 393)
+  let _ = m.dispatch(AppAction::Resized(1440.0, 900.0, 1.0))
+  let before = m.folds.get()
+  set("640")
+  debug_assert(m.folds.get() == before, "folds as they were")
+}

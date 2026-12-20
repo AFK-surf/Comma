@@ -197,6 +197,13 @@ pub struct PointAskHost {
   mut messages : Int
   mut before_submit : Option[comma_app::PointAskUiState]
   icon_tried : Map[String, Bool]
+  // The Router thread the answers come in while Home's Router chat folds thread replies (point-to-ask.ts
+  // `subscribeThread`): its root, followed in the core ("" none).
+  mut thread_root : String
+  mut thread_group : String
+  // The round's first question as the server took it, kept whether Router threads are on or not: the thread its
+  // answers and follow-ups are in ("" none yet), let go as the round ends.
+  mut round_root : String
 }
 
 pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit,
@@ -216,7 +223,7 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
     picking: false, selecting_region: false, hit: (0,0), fill_target: None, fill: comma_core::PointFillState::new(), answer_id: "",
     notice_until_ms: 0L, prev_region_bundle_id: "", context: None, region_png: None, region_file: None, region_preparing: false, region_required: false, region_gen: 0,
     account: "", ws: "", home: "", request: "", turn: None,
-    ids: [], parent: None, seen: (-1,-1,-1), endpoint:None, driving:None, last_point:None, driven_work:None, messages:0, before_submit:None, icon_tried: Map::new() }
+    ids: [], parent: None, seen: (-1,-1,-1), endpoint:None, driving:None, last_point:None, driven_work:None, messages:0, before_submit:None, icon_tried: Map::new(), thread_root: "", thread_group: "", round_root: "" }
   // (read by the overlay's and the panel's trees, each a window of its own)
   host.state.set_broadcast(true); host.ended.set_broadcast(true)
   comma_host::window_kind("point-ask-overlay", fn(root, _, _) {
@@ -684,6 +691,8 @@ pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
   self.panel = 0; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.answer_id = ""; self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
   if self.request != "" { self.core.drop_point_request(self.request) }
   self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false; self.region_gen = 0
+  self.unfollow_thread()
+  self.round_root = ""
   self.account = ""; self.ws = ""; self.home = ""; self.request = ""
   self.seen = (-1,-1,-1); self.turn = None; self.ids.clear(); self.parent = None; self.state.set(comma_app::point_ask_closed_ui)
   self.ended.set(self.ended.untracked() + 1)
@@ -771,7 +780,7 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
   if self.home == "" { self.home = self.core.point_home() }
   if !st.awaiting || self.picking || self.region_preparing { return }
   let c = self.core
-  let rev = (c.version_home(), c.version_chats(), c.version_quick_chat())
+  let rev = (c.version_home(), c.version_chats() + c.version_router_threads(), c.version_quick_chat())
   if self.seen == rev { return }
   self.seen = rev
   if (self.locked)() { self.cancel(); return }
@@ -811,14 +820,17 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
   if self.request != "" {
     match c.quick_chat_send_status(self.request) {
       Some(comma_core::QuickChatSendStatus::QuickChatSent(ws, _, conv, id)) if ws == self.ws && conv == self.home => {
-        turn.current_turn_msg_id = id; self.ids.push(id); self.parent = Some(id)
+        // (the first question roots the thread the answers come in: followed while Home's chat folds them away)
+        // (a follow-up asked before any was followed: the thread the Router last answered in)
+        self.question_taken(id, cv.group_id)
+        turn.current_turn_msg_id = id
         c.drop_point_request(self.request); self.request = ""
       }
       Some(comma_core::QuickChatSendStatus::QuickChatSending(_, _)) => return
       _ => { self.fail(); return }
     }
   }
-  let next = match turn.answer(cv.rows, self.ids, activity=cv.activity) {
+  let next = match turn.answer(self.answer_rows(cv.rows), self.ids, activity=cv.activity) {
     comma_core::PointAnswer::Waiting => comma_app::PointAskUiState::{ ..st, mixed_pending: false, answer: "", draft_text: "", activity_summary: None }
     comma_core::PointAnswer::MixedPending => comma_app::PointAskUiState::{ ..st, mixed_pending: true, answer: "", draft_text: "", activity_summary: None }
     comma_core::PointAnswer::Streaming(draft, act) => comma_app::PointAskUiState::{ ..st, mixed_pending: false, answer: "", draft_text: draft, activity_summary: act }
@@ -828,6 +840,100 @@ fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
   }
   if !next.awaiting { self.turn = None; if next.answer_id != "" { self.messages = self.messages + 1 } }
   if next != st { self.state.set(next) }
+}
+
+///|
+/// The Router thread a Point-to-Ask question's answers come in while Home's chat folds them (point-to-ask.ts
+/// `ensureThreadSubscription`): the first question confirmed roots it; a follow-up asked before any was followed, the
+/// thread its parent (the answer it follows up) is in, as the core holds it (`parent_root`); "" none, never guessed.
+pub fn point_thread_root(question : String, follow_up : Bool, parent_root : Option[String]) -> String {
+  if !follow_up && question != "" {
+    question
+  } else {
+    parent_root.unwrap_or("")
+  }
+}
+
+///|
+/// Home's rows with the followed thread's replies (those Home does not hold) and the reply being written in it after
+/// them: a folded answer is found there (point-to-ask.ts `project` over `threadView`).
+pub fn point_answer_rows(rows : Array[comma_core::ChatRow], thread : comma_core::RouterThreadMessagesView) -> Array[comma_core::ChatRow] {
+  if thread.messages.length() == 0 && thread.assistant_draft is None {
+    return rows
+  }
+  let out = rows.copy()
+  let held : Map[String, Bool] = Map::new()
+  for r in rows {
+    match r {
+      comma_core::ChatRow::Message(m) => held.set(m.message_id, true)
+      _ => ()
+    }
+  }
+  for m in thread.messages {
+    if !held.contains(m.message_id) {
+      out.push(comma_core::ChatRow::Message(m))
+    }
+  }
+  match thread.assistant_draft {
+    Some(d) => out.push(comma_core::ChatRow::Draft(d))
+    None => ()
+  }
+  out
+}
+
+///|
+/// A question of the round the server took (`id`, in Home's chat of `group`): the round's first roots its thread,
+/// kept whether Router threads are on or not; the thread its answers come in followed (threads on), it the parent of
+/// what follows.
+pub fn PointAskHost::question_taken(self : PointAskHost, id : String, group : String) -> Unit {
+  if self.parent is None && self.round_root == "" {
+    self.round_root = id
+  }
+  if self.thread_root == "" {
+    self.follow_thread(id, self.parent is Some(_), group)
+  }
+  self.ids.push(id)
+  self.parent = Some(id)
+}
+
+// (the thread followed for the answers, Router threads on)
+fn PointAskHost::follow_thread(self : PointAskHost, question : String, follow_up : Bool, group : String) -> Unit {
+  if !signals::untracked(fn() { self.bridge.model.rt_enabled() }) || group == "" || self.home == "" {
+    return
+  }
+  // (a follow-up: the round's first question roots its thread; else, where the core holds it, its parent's thread)
+  let parent_root = match self.parent {
+    Some(_) if follow_up && self.round_root != "" => Some(self.round_root)
+    Some(p) if follow_up => self.core.router_thread_root_of(self.home, p)
+    _ => None
+  }
+  let root = point_thread_root(question, follow_up, parent_root)
+  if root == "" {
+    return
+  }
+  self.unfollow_thread()
+  self.thread_root = root
+  self.thread_group = group
+  (self.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::OpenThread(self.thread_target())))
+}
+
+fn PointAskHost::thread_target(self : PointAskHost) -> comma_core::RouterThreadTarget {
+  comma_core::RouterThreadTarget::{ workspace: self.ws, group: self.thread_group, conversation: self.home, root_message_id: self.thread_root }
+}
+
+fn PointAskHost::unfollow_thread(self : PointAskHost) -> Unit {
+  if self.thread_root != "" {
+    (self.dispatch)(comma_core::CoreCmd::RouterThreads(comma_core::RouterThreadsCmd::CloseThread(self.thread_target())))
+  }
+  self.thread_root = ""
+  self.thread_group = ""
+}
+
+fn PointAskHost::answer_rows(self : PointAskHost, rows : Array[comma_core::ChatRow]) -> Array[comma_core::ChatRow] {
+  if self.thread_root == "" {
+    return rows
+  }
+  point_answer_rows(rows, self.core.router_thread_messages(self.thread_target()))
 }
 
 // PointToAskBridgeClient consumes only this projection, never the capture or message text.

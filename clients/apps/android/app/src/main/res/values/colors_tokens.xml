@@ -50,6 +50,8 @@
     <color name="token_fg_error">#D92D20</color>
     <!-- No semantic attention token exists; use the Yellow/500 palette entry. -->
     <color name="token_fg_attention">#EAAA08</color>
+    <!-- A thread's unread mark: the Orange/600 palette entry, as on the desktop. -->
+    <color name="token_fg_orange">#E04F16</color>
 
     <!-- Task labels use the same palette in light and dark themes. -->
     <color name="token_label_gray">#B6B8BB</color>
@@ -101,4 +103,23 @@
     <color name="token_cancelled">#F04438</color>
     <!-- Ink over a grouped surface: a pressed row, chips and the search capsule (6% of the text colour). -->
     <color name="token_surface_ink">#0F1A1B1E</color>
+
+    <!-- The Inbox's rows, as the desktop draws them: a badge's fill and glyph per tone (the utility 50 and 700 steps),
+         a face's initials ground (utility gray 300), Comma's own disc, and what waits for the member. -->
+    <color name="token_inbox_badge_gray_bg">#FAFAFA</color>
+    <color name="token_inbox_badge_gray_fg">#4A4C50</color>
+    <color name="token_inbox_badge_brand_bg">#B8DDFF</color>
+    <color name="token_inbox_badge_brand_fg">#062389</color>
+    <color name="token_inbox_badge_warning_bg">#FFFAEB</color>
+    <color name="token_inbox_badge_warning_fg">#B54708</color>
+    <color name="token_inbox_badge_success_bg">#ECFDF3</color>
+    <color name="token_inbox_badge_success_fg">#067647</color>
+    <color name="token_inbox_badge_error_bg">#FEF3F2</color>
+    <color name="token_inbox_badge_error_fg">#B42318</color>
+    <color name="token_inbox_badge_orange_bg">#FEF6EE</color>
+    <color name="token_inbox_badge_orange_fg">#B93815</color>
+    <color name="token_inbox_initials_bg">#DFE0E2</color>
+    <!-- An unread Inbox row's ground: the desktop's bg-tertiary in light, bg-secondary in dark. -->
+    <color name="token_inbox_unread_bg">#F5F5F5</color>
+    <color name="token_text_warning_primary">#F79009</color>
 </resources>

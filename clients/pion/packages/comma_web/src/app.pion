@@ -122,6 +122,8 @@ pub fn start_app(page : String, dark : Option[Bool], palette : Bool) -> comma_br
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now(), false))
   // (sign-in is the browser's here: comma_app's page is LegacyLoginScreen's; channel comes from HostInfo via Bridge)
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([comma_app_state::web_sign_in]))))
+  // (a Router thread's link waits for this device's settings: the browser is told as they are read)
+  b.tell_prefs_ready()
   app.on_step(fn() { b.sync() })
   app.start()
   match dark {
@@ -198,12 +200,17 @@ pub fn resolve_web_route(pathname : String, hash : String, query_route~ : String
 pub enum ShellHash {
   Home
   HomeQuery(String, String)
+  // Home with a Router thread open (`/?thread=<root>&workspace=<ws>&message=<msg>&focus=reply`, HomeThreadDeepLink.tsx),
+  // and the link's `draft` ("" none) for Home without threads.
+  HomeThread(comma_app_state::ThreadLink, String)
   Tasks(Option[comma_app_state::TasksView], Option[comma_app_state::TaskState])
   TaskDetail(String, String, String)
   Inbox
   InboxDetail(String, String, String)
   InboxRequest(String)
   InboxInvitation(String)
+  // A Router thread open beside the Inbox's list (`/inbox/thread/$rootMessageId`): its root.
+  InboxThread(String)
   Drive
   // Drive with a locate request (`/drive?space=&path=`, useDriveFileReveal): the space and the file's path in it.
   DriveLocate(String, String)
@@ -290,6 +297,11 @@ pub fn parse_shell_hash(hash : String) -> Option[ShellHash] {
     }
   }
   if segs.length() == 0 {
+    // (a link to a Router thread: the one way its notifications, the floating Router and Point to Ask open it)
+    match comma_app_state::parse_router_thread_link("/?" + query) {
+      Some(l) => return Some(ShellHash::HomeThread(l, web_query_param(query, "draft")))
+      None => ()
+    }
     let ws = web_query_param(query, "workspace")
     let draft = web_query_param(query, "draft")
     return Some(if ws != "" || draft != "" { ShellHash::HomeQuery(ws, draft) } else { ShellHash::Home })
@@ -320,6 +332,9 @@ pub fn parse_shell_hash(hash : String) -> Option[ShellHash] {
     }
     if segs.length() == 3 && segs[1] == "invitation" && web_seg_ok(segs[2]) {
       return Some(ShellHash::InboxInvitation(segs[2]))
+    }
+    if segs.length() == 3 && segs[1] == "thread" && web_seg_ok(segs[2]) {
+      return Some(ShellHash::InboxThread(segs[2]))
     }
     return None
   }
@@ -478,6 +493,11 @@ pub fn format_web_hash(b : comma_bridge::Bridge) -> Option[String] {
           None =>
             match comma_app_state::inbox_collab_of(id) {
               Some(cid) => Some("#/inbox/invitation/" + comma_protocol::enc(cid))
+              None if comma_app_state::inbox_thread_of(id) is Some(_) =>
+                match comma_app_state::inbox_thread_of(id) {
+                  Some(root) => Some("#/inbox/thread/" + comma_protocol::enc(root))
+                  None => None
+                }
               None => {
                 let (ws, group) = b.task_location(id)
                 if ws != "" && group != "" {
@@ -550,6 +570,19 @@ fn apply_shell_hash(b : comma_bridge::Bridge, target : ShellHash) -> Unit {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
     }
+    ShellHash::HomeThread(l, _) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Link(l)))
+    }
+    ShellHash::InboxThread(root) => {
+      b.act(comma_app_state::AppAction::CloseSettings)
+      // (without Router threads a thread's place in the Inbox leads nowhere: the list alone)
+      if signals::untracked(fn() { b.model.rt_enabled() }) {
+        b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen(root)))
+      } else {
+        b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+      }
+    }
     ShellHash::HomeQuery(ws, draft) => {
       b.act(comma_app_state::AppAction::CloseSettings)
       b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
@@ -621,6 +654,10 @@ pub struct WebRouter {
   // A Drive locate request waiting for the core's Drive (space, path, whether its listing was seen loading, the ticks
   // waited); one at a time, a newer one in its place.
   pub mut pending_locate : Option[(String, String, Bool, Int)]
+  // A Router thread's link taken: the address it came at and the address it leaves (its `thread`, `message` and
+  // `focus` gone, its `workspace` kept). Whether it still waits is the model's alone (`rt.link`): written over the
+  // address once (`replace`) as it is taken on Home; let go, the model's link with it, if the address moved meanwhile.
+  pub mut pending_link_hash : Option[(String, String)]
 }
 
 ///|
@@ -629,6 +666,27 @@ pub let drive_locate_wait_ticks : Int = 600
 
 // (a shell hash carried out: a Drive locate request kept till the core's Drive can answer it)
 fn WebRouter::apply(self : WebRouter, b : comma_bridge::Bridge, sh : ShellHash) -> Unit {
+  match sh {
+    // (a Router thread's link waits for this device's settings: whether threads are on decides what it opens)
+    ShellHash::HomeThread(_, _) | ShellHash::InboxThread(_) if !signals::untracked(fn() { b.model.prefs_ready.get() }) => {
+      self.pending_shell = Some(sh)
+      return
+    }
+    ShellHash::HomeThread(l, draft) => {
+      // (without threads, Home of its workspace as any Home link (`workspace`, `draft`); either way the link's own
+      // parameters leave the address once taken)
+      let on = signals::untracked(fn() { b.model.rt_enabled() })
+      if on {
+        apply_shell_hash(b, sh)
+      } else {
+        apply_shell_hash(b, ShellHash::HomeQuery(l.workspace, draft))
+      }
+      let left = if l.workspace == "" { "#/" } else { "#/?workspace=" + comma_protocol::enc(l.workspace) }
+      self.pending_link_hash = Some((self.last_hash, left))
+      return
+    }
+    _ => ()
+  }
   apply_shell_hash(b, sh)
   match sh {
     ShellHash::DriveLocate(space, file) => self.pending_locate = Some((space, file, false, 0))
@@ -685,6 +743,7 @@ pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String
     was_signed_in: signed_in,
     pending_shell: None,
     pending_locate: None,
+    pending_link_hash: None,
   }
   match resolve_web_route(pathname, hash, query_route~) {
     Some(path) => {
@@ -714,6 +773,34 @@ pub fn WebRouter::new(b : comma_bridge::Bridge, pathname : String, hash : String
 /// `replace` is true (initial post-login landing) and `history.pushState` when false (in-app navigation).
 pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : String, now_hash : String, set_hash : (String, Bool) -> Unit) -> Unit {
   self.follow_locate(b)
+  match self.pending_link_hash {
+    // (the address moved meanwhile: the reader's; the link lets go, and the new address is handled as any)
+    Some((at, _)) if now_hash != at => {
+      self.pending_link_hash = None
+      b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::CancelLink))
+    }
+    Some((_, left)) =>
+      if signals::untracked(fn() { b.model.rt.link.get() }) != None {
+        // (still waiting for its workspace's Home chat: nothing written)
+        self.last_model_hash = format_web_hash(b)
+        self.last_rev = signals::untracked(fn() { b.model.rev.get() })
+        self.was_signed_in = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
+        return
+      } else {
+        self.pending_link_hash = None
+        // (taken on Home: its address written over once; the reader gone elsewhere in the app meanwhile: their route's
+        // address written as any)
+        if signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Home {
+          set_hash(left, true)
+          self.last_hash = left
+          self.last_model_hash = format_web_hash(b)
+          self.last_rev = signals::untracked(fn() { b.model.rev.get() })
+          self.was_signed_in = true
+          return
+        }
+      }
+    None => ()
+  }
   if now_hash != self.last_hash {
     self.last_hash = now_hash
     let signed_now = signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login
@@ -753,6 +840,14 @@ pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : St
       None => ()
     }
   }
+  // (a Router thread's link waiting for this device's settings, or just taken: its address is not written over yet)
+  match self.pending_shell {
+    Some(ShellHash::HomeThread(_, _)) | Some(ShellHash::InboxThread(_)) => return
+    _ => ()
+  }
+  if self.pending_link_hash is Some(_) {
+    return
+  }
   let cur_rev = signals::untracked(fn() { b.model.rev.get() })
   if cur_rev == self.last_rev && signed_in == self.was_signed_in {
     return
@@ -777,7 +872,9 @@ pub fn WebRouter::tick(self : WebRouter, b : comma_bridge::Bridge, pathname : St
           // Replacing `?view=` on `#/tasks` (e.g. `#/tasks?view=board` -> `#/tasks?view=list`) replaces history
           // instead of pushing a duplicate Tasks entry (TasksRoute.tsx:209 `replace: true`).
           let is_tasks_root = fn(x : String) -> Bool { x == "#/tasks" || x.starts_with("#/tasks?") }
-          let replace = is_tasks_root(self.last_hash) && is_tasks_root(h)
+          // (the Inbox's thread stepped to another, or closed: `navigate({ replace: true })`, InboxThreads.tsx)
+          let is_thread = fn(x : String) -> Bool { x.starts_with("#/inbox/thread/") }
+          let replace = (is_tasks_root(self.last_hash) && is_tasks_root(h)) || (is_thread(self.last_hash) && (is_thread(h) || h == "#/inbox"))
           self.last_hash = h
           set_hash(h, replace)
         }

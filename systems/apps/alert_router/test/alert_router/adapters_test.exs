@@ -273,6 +273,35 @@ defmodule AlertRouter.AdaptersTest do
     end
   end
 
+  test "Grafana DatasourceNoData and missing-values payloads normalize cleanly" do
+    no_data_payload =
+      grafana_payload()
+      |> put_in(
+        ["alerts", Access.at(0), "annotations", "policy_id"],
+        "comma_grafana:stg_telemetry_scrape_liveness"
+      )
+      |> put_in(["alerts", Access.at(0), "labels", "alertname"], "DatasourceNoData")
+      |> put_in(["alerts", Access.at(0), "values"], %{})
+
+    assert {:ok, [event]} = Grafana.normalize(no_data_payload, ~U[2026-04-25 14:13:20Z])
+    assert event.policy_identity == ["grafana", "comma_grafana:stg_telemetry_scrape_liveness"]
+    assert event.service == "telemetry"
+    assert event.evidence_values["observed"] == "无数据（DatasourceNoData）"
+
+    empty_values_payload =
+      grafana_payload()
+      |> put_in(
+        ["alerts", Access.at(0), "annotations", "policy_id"],
+        "comma_grafana:stg_event_archive_lost"
+      )
+      |> put_in(["alerts", Access.at(0), "values"], nil)
+
+    assert {:ok, [event2]} = Grafana.normalize(empty_values_payload, ~U[2026-04-25 14:13:20Z])
+    assert event2.policy_identity == ["grafana", "comma_grafana:stg_event_archive_lost"]
+    assert event2.service == "event_archive"
+    refute Map.has_key?(event2.evidence_values, "observed")
+  end
+
   test "provider-authored copy and unknown policy labels cannot enter the event" do
     payload =
       gcp_payload()

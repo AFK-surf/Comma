@@ -1,0 +1,223 @@
+// A Router thread's link in the browser's address (bc46b027b2 HomeThreadDeepLink.tsx, index.tsx `validateSearch`,
+// `/inbox/thread/$rootMessageId`, InboxThreads.tsx's `replace: true`): `#/?thread=<root>&workspace=<ws>&message=<msg>`
+// opens Home with that thread beside its chat, whether the page was open (hot) or opened at it before signing in
+// (cold), and leaves the address without its one-time parameters (replaced, its workspace kept); without threads it is
+// Home of its workspace as any Home link. `#/inbox/thread/<root>` opens it beside the Inbox's list, waiting for this
+// device's settings; the address follows it, stepping and closing replacing.
+
+import "comma_app_state"
+import "comma_bridge"
+
+// (the browser as the router sees it: its address, and each write of it with whether it replaced)
+struct RtlBrowser {
+  mut hash : String
+  writes : Array[(String, Bool)]
+}
+
+fn rtl_tick(r : WebRouter, b : comma_bridge::Bridge, br : RtlBrowser) -> Unit {
+  for _i in 0..<8 {
+    b.sync()
+    r.tick(b, "/", br.hash, fn(h : String, replace : Bool) {
+      br.writes.push((h, replace))
+      br.hash = h
+    })
+  }
+}
+
+fn rtl_after(br : RtlBrowser, n : Int) -> Array[(String, Bool)] {
+  let out : Array[(String, Bool)] = []
+  for i in n..<br.writes.length() {
+    out.push(br.writes[i])
+  }
+  out
+}
+
+fn rtl_go(r : WebRouter, b : comma_bridge::Bridge, br : RtlBrowser, hash : String) -> Unit {
+  br.hash = hash
+  rtl_tick(r, b, br)
+}
+
+fn rtl_threads(b : comma_bridge::Bridge, on : Bool) -> Unit {
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::router_threads_pref, if on { "true" } else { "false" }))))
+}
+
+// (the link taken: Home, the thread open beside its chat with its message and focus, or held for Home's chat of its
+// workspace)
+fn rtl_taken(b : comma_bridge::Bridge, root : String, ws : String, message : String, reply : Bool) -> Bool {
+  let m = b.model
+  if m.route.get() != comma_app_state::Route::Home {
+    return false
+  }
+  match (m.rt.open.get(), m.rt.link.get()) {
+    (Some(o), _) => o.root == root && o.message == message && (o.intent == comma_app_state::ThreadIntent::ThreadReply) == reply
+    (None, Some(l)) => l.root == root && l.workspace == ws && l.message == message && l.reply == reply
+    _ => false
+  }
+}
+
+test "router thread link web: the hash parses to the thread, its workspace, a message, the reply focus and a draft; other Home links as before" {
+  debug_assert(parse_shell_hash("#/?thread=m-1&workspace=ws-2&message=m-3") == Some(ShellHash::HomeThread(comma_app_state::ThreadLink::{ root: "m-1", workspace: "ws-2", message: "m-3", reply: false }, "")), "thread, workspace, message")
+  debug_assert(parse_shell_hash("#/?thread=m%201&workspace=ws&focus=reply&draft=hi") == Some(ShellHash::HomeThread(comma_app_state::ThreadLink::{ root: "m 1", workspace: "ws", message: "", reply: true }, "hi")), "decoded, the composer's focus, the draft")
+  debug_assert(parse_shell_hash("#/?thread=&workspace=ws") == Some(ShellHash::HomeQuery("ws", "")), "no thread: Home of the workspace")
+  debug_assert(parse_shell_hash("#/?workspace=ws&draft=hi") == Some(ShellHash::HomeQuery("ws", "hi")), "a draft link as before")
+  debug_assert(parse_shell_hash("#/inbox/thread/m-1") == Some(ShellHash::InboxThread("m-1")), "the Inbox's thread")
+  debug_assert(parse_shell_hash("#/inbox/thread/..") == None, "never a path step")
+}
+
+// (another workspace's link waiting: the browser at the link's address, the link held in the model, nothing written)
+fn rtl_waiting(r : WebRouter, b : comma_bridge::Bridge, br : RtlBrowser) -> (String, Int) {
+  let ws = b.model.rt.workspace.get()
+  let other = if ws == "ws-other" { "ws-else" } else { "ws-other" }
+  let n = br.writes.length()
+  rtl_go(r, b, br, "#/?thread=m-1&workspace=" + other + "&message=m-3&focus=reply")
+  debug_assert(rtl_taken(b, "m-1", other, "m-3", true) && b.model.rt.open.get() == None, "held for its workspace")
+  debug_assert(br.writes.length() == n, "nothing written while it waits: \{br.writes.length() - n}")
+  (other, n)
+}
+
+// (the Router chat of `ws` told the model, as the bridge tells it once that workspace's Home chat comes)
+fn rtl_arrives(b : comma_bridge::Bridge, ws : String) -> Unit {
+  b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Target(ws + "/g_demo/r-demo", ws)))
+}
+
+test "router thread link web (hot): waiting for another workspace, the reader goes to the Inbox by the address: the link lets go, the late workspace pulls nothing back" {
+  let b = start_app("inbox", Some(false), false)
+  rtl_threads(b, true)
+  let br = RtlBrowser::{ hash: "#/inbox", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  rtl_tick(r, b, br)
+  let (other, n) = rtl_waiting(r, b, br)
+  rtl_go(r, b, br, "#/inbox")
+  debug_assert(b.model.rt.link.get() == None, "the link let go")
+  rtl_arrives(b, other)
+  r.tick(b, "/", br.hash, fn(h : String, replace : Bool) { br.writes.push((h, replace)); br.hash = h })
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && b.model.rt.open.get() == None, "still the Inbox, no thread")
+  debug_assert(br.hash == "#/inbox" && br.writes.length() == n, "nothing written: \{br.writes.length() - n}")
+}
+
+test "router thread link web (hot): waiting for another workspace, the reader goes to the Inbox in the app: its address written, the link's never" {
+  let b = start_app("inbox", Some(false), false)
+  rtl_threads(b, true)
+  let br = RtlBrowser::{ hash: "#/inbox", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  rtl_tick(r, b, br)
+  let (other, n) = rtl_waiting(r, b, br)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  debug_assert(b.model.rt.link.get() == None, "the link let go as the reader left Home")
+  rtl_tick(r, b, br)
+  rtl_arrives(b, other)
+  r.tick(b, "/", br.hash, fn(h : String, replace : Bool) { br.writes.push((h, replace)); br.hash = h })
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox) && b.model.rt.open.get() == None, "still the Inbox, no thread")
+  let after = rtl_after(br, n)
+  debug_assert(after == [("#/inbox", false)], "the Inbox's address alone: \{after.length()}")
+}
+
+test "router thread link web (hot): another workspace's thread opens as its workspace's Router chat comes: its message, its focus, the link let go, one replace" {
+  let b = start_app("inbox", Some(false), false)
+  rtl_threads(b, true)
+  let br = RtlBrowser::{ hash: "#/inbox", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  rtl_tick(r, b, br)
+  let (other, n) = rtl_waiting(r, b, br)
+  rtl_arrives(b, other)
+  r.tick(b, "/", br.hash, fn(h : String, replace : Bool) { br.writes.push((h, replace)); br.hash = h })
+  match b.model.rt.open.get() {
+    Some(o) => debug_assert(o.root == "m-1" && o.message == "m-3" && o.intent == comma_app_state::ThreadIntent::ThreadReply, "open with its message and focus")
+    None => debug_assert(false, "the thread open")
+  }
+  debug_assert(b.model.rt.workspace.get() == other && b.model.rt.link.get() == None && b.model.route.get() == comma_app_state::Route::Home, "its workspace, the link let go, Home")
+  let after = rtl_after(br, n)
+  debug_assert(after == [("#/?workspace=" + other, true)], "one replace: \{after.length()}")
+}
+
+test "router thread link web (hot): this workspace's thread opens at once; the address loses thread, message and focus in one replace; a reload opens nothing" {
+  let b = start_app("inbox", Some(false), false)
+  rtl_threads(b, true)
+  let br = RtlBrowser::{ hash: "#/inbox", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  rtl_tick(r, b, br)
+  let ws = b.model.rt.workspace.get()
+  debug_assert(ws != "" && b.model.rt.target.get() != "", "Home's chat known: \{ws}")
+  let n = br.writes.length()
+  rtl_go(r, b, br, "#/?thread=m-1&workspace=" + ws + "&message=m-3&focus=reply")
+  match b.model.rt.open.get() {
+    Some(o) => debug_assert(o.root == "m-1" && o.message == "m-3" && o.intent == comma_app_state::ThreadIntent::ThreadReply, "open with its message and focus")
+    None => debug_assert(false, "the thread open")
+  }
+  debug_assert(b.model.rt.link.get() == None, "no link left held")
+  let after = rtl_after(br, n)
+  debug_assert(after == [("#/?workspace=" + ws, true)], "one replace: \{after.length()}")
+  let b2 = start_app("home", Some(false), false)
+  rtl_threads(b2, true)
+  let br2 = RtlBrowser::{ hash: br.hash, writes: [] }
+  let r2 = WebRouter::new(b2, "/", br2.hash)
+  rtl_tick(r2, b2, br2)
+  debug_assert(b2.model.rt.open.get() == None && b2.model.rt.link.get() == None, "nothing of the thread left to open")
+}
+
+test "router thread link web (cold): opened at the link before signing in, it is taken once signed in and this device's settings are read" {
+  let b = start_app("", Some(false), false)
+  let br = RtlBrowser::{ hash: "#/?thread=m-1&workspace=&message=m-3", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  debug_assert(b.model.route.get() == comma_app_state::Route::Login, "signed out")
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  rtl_threads(b, true)
+  rtl_tick(r, b, br)
+  debug_assert(b.model.prefs_ready.get(), "this device's settings read")
+  debug_assert(rtl_taken(b, "m-1", "", "m-3", false), "taken: Home, the thread there")
+  debug_assert(br.writes.length() == 1 && br.writes[0] == ("#/", true), "one replace, nothing pushed before it")
+}
+
+test "router thread link web: without threads, the link is Home of its workspace (another one) with its draft, in one replace" {
+  let b = start_app("inbox", Some(false), false)
+  rtl_threads(b, false)
+  let br = RtlBrowser::{ hash: "#/inbox", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  rtl_tick(r, b, br)
+  let ws = b.model.ui.workspace_id.get()
+  let other = if ws == "ws-other" { "ws-else" } else { "ws-other" }
+  let n = br.writes.length()
+  rtl_go(r, b, br, "#/?thread=m-1&message=m-3&workspace=" + other + "&draft=Hello")
+  debug_assert(b.model.route.get() == comma_app_state::Route::Home && b.model.rt.open.get() == None && b.model.rt.link.get() == None, "Home, no thread")
+  debug_assert(b.model.ui.workspace_id.get() == other || b.model.rt.workspace.get() == other, "its workspace selected: \{b.model.ui.workspace_id.get()} \{b.model.rt.workspace.get()}")
+  debug_assert(b.model.ui.draft.get().1 == "Hello", "its draft taken in")
+  let after = rtl_after(br, n)
+  debug_assert(after == [("#/?workspace=" + other, true)], "one replace: \{after.length()}")
+}
+
+test "router thread link web: #/inbox/thread/<root> opens the thread beside the Inbox's list; stepping and closing replace the address" {
+  let b = start_app("inbox", Some(false), false)
+  rtl_threads(b, true)
+  let br = RtlBrowser::{ hash: "#/inbox", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  rtl_tick(r, b, br)
+  rtl_go(r, b, br, "#/inbox/thread/m-1")
+  debug_assert(b.model.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_thread_id("m-1")), "beside the list")
+  debug_assert(format_web_hash(b) == Some("#/inbox/thread/m-1"), "the address")
+  let n = br.writes.length()
+  b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxOpen("m-2")))
+  rtl_tick(r, b, br)
+  debug_assert(br.writes.length() == n + 1 && br.writes[n] == ("#/inbox/thread/m-2", true), "a step replaced")
+  b.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Close))
+  rtl_tick(r, b, br)
+  debug_assert(br.writes.length() == n + 2 && br.writes[n + 1] == ("#/inbox", true), "closing replaced")
+  // (without threads the link leads to the list alone)
+  rtl_threads(b, false)
+  rtl_go(r, b, br, "#/inbox/thread/m-1")
+  debug_assert(b.model.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the list alone")
+}
+
+test "router thread link web: a cold #/inbox/thread/<root> waits for this device's settings rather than falling back to the list" {
+  let b = start_app("", Some(false), false)
+  let br = RtlBrowser::{ hash: "#/inbox/thread/m-1", writes: [] }
+  let r = WebRouter::new(b, "/", br.hash)
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  // (the settings say threads on as they are read: Router threads on before the link is taken)
+  rtl_threads(b, true)
+  rtl_tick(r, b, br)
+  debug_assert(b.model.route.get() == comma_app_state::Route::InboxOpen(comma_app_state::inbox_thread_id("m-1")), "the thread beside the list")
+}

@@ -138,3 +138,31 @@ public struct QuickCuaModel: Sendable {
         return told
     }
 }
+
+/// The nonce counts failures, including messages evicted from the bounded history.
+public struct SkydiveDrafts {
+    private var session: Int?
+    public var paused = false
+    private var seen = 0
+    private var pending: [String] = []
+
+    public init() {}
+
+    public mutating func receive(_ status: QuickCuaStatus) -> Bool {
+        let changed = session != nil && status.draftSession != session
+        if changed { self = Self() }
+        session = status.draftSession
+        if let end = status.draftNonce, end > seen {
+            let batch = status.drafts ?? status.draft.map { [$0] } ?? []
+            pending = Array((pending + batch.suffix(end - seen).filter { !$0.isEmpty }).suffix(32))
+            paused = false
+            seen = end
+        }
+        return changed
+    }
+
+    public mutating func next(empty: Bool, composing: Bool) -> String? {
+        guard !paused, empty, !composing, !pending.isEmpty else { return nil }
+        return pending.removeFirst()
+    }
+}

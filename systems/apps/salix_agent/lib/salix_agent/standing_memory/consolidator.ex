@@ -17,7 +17,8 @@ defmodule SalixAgent.StandingMemory.Consolidator do
       returns `{:ok, {:continue, memory, target_seq}}` (including after
       overflow cursor advances) so the scheduler resumes remaining backlog.
     * Strict G1 whitelist:
-      1. Only human user messages passing `OwnerOrigin.direct_owner_origin?/3`.
+      1. Only human user messages passing `OwnerOrigin.standing_memory_owner_origin?/5`
+         (internal Home-chat owner always; verified owner 1:1 provider DM in personal Workspaces).
       2. Only explicitly positive terminal-succeeded action summaries
          aggregated by `tool_call_id` (excluding `"running"` / `"async_running"`,
          failures, unknown/missing statuses, empty objects, and plain-text bodies).
@@ -65,7 +66,7 @@ defmodule SalixAgent.StandingMemory.Consolidator do
   - Every "add", "supersede", and "confirm" MUST cite a valid source_seq or source_seq_range from the provided owner_messages.
   - NEVER modify, supersede, or remove statements with origin="owner" or pinned=true.
   - NEVER emit action instructions or tool commands.
-  - NEVER store credentials, API keys, tokens, or opaque platform IDs (Slack D01.../U01.../C01..., Feishu ou_.../oc_..., numeric chat_id/user_id). Use human-readable names, emails, channel #names, and platform names only.
+  - NEVER store credentials, API keys, or tokens.
   - NEVER create permanent negative rules from failed lookups.
   - Only extract durable facts explicitly established or confirmed by the owner. If nothing durable changed, return {"operations": []}.
   """
@@ -130,7 +131,11 @@ defmodule SalixAgent.StandingMemory.Consolidator do
 
         case read_contiguous_records(agent_id, bounded_state, scan_after, target_seq) do
           {:ok, records, scanned_to_seq} ->
-            evidence = extract_g1_evidence(records, uid, router_conv_id, scanned_through_queue_id)
+            evidence =
+              extract_g1_evidence(records, uid, router_conv_id, scanned_through_queue_id,
+                group_id: group_id,
+                workspace_kind: Map.get(elig, :workspace_kind)
+              )
 
             commit_opts =
               if is_integer(binding_version) and binding_version > 0,
@@ -453,7 +458,7 @@ defmodule SalixAgent.StandingMemory.Consolidator do
   end
 
   @doc false
-  def extract_g1_evidence(records, uid, router_conv_id, scanned_through_queue_id \\ 0)
+  def extract_g1_evidence(records, uid, router_conv_id, scanned_through_queue_id \\ 0, opts \\ [])
       when is_list(records) do
     # Aggregate terminal status per tool_call_id in chronological order.
     # Only explicitly positive terminal success counts as `:ok`; unknown/missing
@@ -484,23 +489,33 @@ defmodule SalixAgent.StandingMemory.Consolidator do
       |> Enum.filter(fn {_id, status} -> status == :ok end)
       |> MapSet.new(fn {id, _} -> id end)
 
-    owner_messages =
-      records
-      |> Enum.flat_map(fn
-        %{kind: "message", seq: seq, data: %{"role" => "user"} = data} ->
+    group_id = Keyword.get(opts, :group_id)
+    workspace_kind = Keyword.get(opts, :workspace_kind)
+
+    {owner_messages_rev, _cache} =
+      Enum.reduce(records, {[], %{}}, fn
+        %{kind: "message", seq: seq, data: %{"role" => "user"} = data}, {acc, cache} ->
           origin = OwnerOrigin.record_origin(data)
 
-          if OwnerOrigin.direct_owner_origin?(origin, uid, router_conv_id) and
+          {allowed?, next_cache} =
+            verify_owner_origin(origin, uid, router_conv_id, group_id, workspace_kind, cache)
+
+          if allowed? and
                OwnerOrigin.eligible_after_queue_watermark?(data, scanned_through_queue_id) do
             text = OwnerOrigin.sanitize_owner_text(data["content"])
-            if text == "", do: [], else: [%{seq: seq, text: text}]
+
+            if text == "",
+              do: {acc, next_cache},
+              else: {[%{seq: seq, text: text} | acc], next_cache}
           else
-            []
+            {acc, next_cache}
           end
 
-        _ ->
-          []
+        _, state ->
+          state
       end)
+
+    owner_messages = Enum.reverse(owner_messages_rev)
 
     ok_actions =
       records
@@ -529,6 +544,49 @@ defmodule SalixAgent.StandingMemory.Consolidator do
       owner_messages: owner_messages,
       ok_actions: ok_actions
     }
+  end
+
+  defp verify_owner_origin(origin, uid, router_conv_id, group_id, workspace_kind, cache) do
+    cache_ref = :erlang.make_ref()
+    Process.put(cache_ref, cache)
+
+    verify_fn = fn connect_id, subject_id ->
+      cur = Process.get(cache_ref, %{})
+      pair = {connect_id, subject_id}
+
+      case Map.fetch(cur, pair) do
+        {:ok, allowed?} ->
+          allowed?
+
+        :error ->
+          allowed? =
+            is_binary(group_id) and group_id != "" and
+              StandingMemoryPort.personal_provider_user_owner?(
+                group_id,
+                connect_id,
+                subject_id,
+                uid
+              )
+
+          Process.put(cache_ref, Map.put(cur, pair, allowed?))
+          allowed?
+      end
+    end
+
+    try do
+      allowed? =
+        OwnerOrigin.standing_memory_owner_origin?(
+          origin,
+          uid,
+          router_conv_id,
+          workspace_kind,
+          verify_fn
+        )
+
+      {allowed?, Process.get(cache_ref, cache)}
+    after
+      Process.delete(cache_ref)
+    end
   end
 
   defp classify_tool_result(%{kind: "message", data: %{"role" => "tool"} = data}) do

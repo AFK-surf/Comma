@@ -32,6 +32,8 @@ class ChatTimelineAdapter :
     internal var onSuggestion: ((surf.comma.android.chat.live.ChatSuggestion) -> Unit)? = null
     /** What a generated UI card does on this page. */
     internal var onOpenDynamicUi: ((surf.comma.android.dynamicui.DynamicUiTarget) -> Unit)? = null
+    /** What a folded thread's bar does: opens that thread, by its root message. */
+    internal var onOpenThread: ((String) -> Unit)? = null
     /** What a media tile does when it opens: the page's viewer over all its media. */
     internal var onOpenMedia: ((PreparedChatMessage, Int) -> Unit)? = null
     /** Persistent expanded/browse state for multi-image group rows. */
@@ -75,6 +77,7 @@ class ChatTimelineAdapter :
             if (view is AgentRequestCardView) view.hostOf = { requestHost }
             if (view is surf.comma.android.chat.live.ChatSuggestionsRow) view.hostOf = { onSuggestion }
             if (view is surf.comma.android.dynamicui.DynamicUiChatRow) view.hostOf = { onOpenDynamicUi }
+            if (view is surf.comma.android.chat.live.ThreadReplyRow) view.hostOf = { onOpenThread }
             cardViews[view] = renderer
             CardHolder(view, renderer)
         } else {

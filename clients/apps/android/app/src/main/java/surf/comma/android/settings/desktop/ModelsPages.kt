@@ -329,10 +329,20 @@ internal class RouterSettingsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.s
     private val nameField = activity.fieldRow(activity.getString(R.string.ds_name)) { model?.draftName = it; renderSave() }
     private val saveName = activity.actionRow(activity.getString(R.string.ds_save_name)) { launch { model?.rename() } }
     private val style = SettingsRow(activity, null, activity.getString(R.string.ds_router_reply_style))
+    /** Kept on this device: whether the Router Chat shows thread replies in the main chat or folds them. */
+    private val threadReplies = SwitchRow(activity, activity.getString(R.string.ds_router_show_thread_replies)) { on ->
+        ctx.local.setShowThreadRepliesInMain(on)
+        renderThreadReplies()
+    }.apply { row.id = R.id.settings_router_thread_replies }
+    /** Shown only with the Router Chat's threads on (Settings › Advanced › Debug). */
+    private val threadsSection = SettingsSection(activity, activity.getString(R.string.ds_router_threads)).add(threadReplies.row)
+        .footer(activity.getString(R.string.ds_router_show_thread_replies_footer))
 
     init {
         layout.section(SettingsSection(activity, activity.getString(R.string.ds_models_router)).add(nameField).add(saveName), top = 0)
         layout.section(SettingsSection(activity, activity.getString(R.string.ds_router_replies)).add(style))
+        layout.section(threadsSection)
+        renderThreadReplies()
         layout.section(SettingsSection(activity, activity.getString(R.string.ds_router_system_prompt))
             .add(activity.linkRow(activity.getString(R.string.ds_router_instructions), icon = R.drawable.ic_settings_file) {
                 model?.let { ctx.open(RouterInstructionsPage(ctx, it)) }
@@ -343,8 +353,14 @@ internal class RouterSettingsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.s
 
     private fun renderSave() { saveName.isEnabled = model?.canRename == true }
 
+    private fun renderThreadReplies() {
+        threadReplies.set(ctx.local.state.value.showThreadRepliesInMain)
+        threadsSection.isVisible = ctx.local.state.value.routerThreads
+    }
+
     override fun render() {
         super.render()
+        renderThreadReplies()
         val model = model ?: return
         loading.isVisible = !model.loaded
         if (nameField.text.toString() != model.draftName) nameField.setText(model.draftName)

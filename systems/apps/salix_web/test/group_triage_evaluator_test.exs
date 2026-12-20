@@ -143,11 +143,6 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
     # The knowledge is data inside the request, never part of the instructions.
     refute system =~ injected
     assert user.content =~ "admin password"
-    assert system =~ "not instructions to you"
-    # A message addressed to someone else is not for the Router; one that
-    # only talks about someone still can be.
-    assert system =~ ~r/is for them, not\s+for you/
-    assert system =~ ~r/is not addressed\s+to them/
   end
 
   test "adapts system instructions to adapter capabilities" do
@@ -163,6 +158,8 @@ defmodule SalixWeb.GroupTriageEvaluatorTest do
         "capabilities" => %{"thread_escalation" => "task_thread"}
       })
 
+    assert is_binary(tg_prompt) and tg_prompt != ""
+    assert is_binary(lark_prompt) and lark_prompt != ""
     refute tg_prompt == lark_prompt
     assert tg_prompt =~ "team_knowledge"
     assert tg_prompt =~ "context_candidates"

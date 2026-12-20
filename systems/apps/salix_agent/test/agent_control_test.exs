@@ -122,22 +122,23 @@ defmodule SalixAgent.AgentControlTest do
       config.system_prompt
     end
 
-    assert router_prompt.() =~ "## Reply style: chat"
-    assert worker_prompt.() =~ "## Reply style: default"
+    initial_router = router_prompt.()
+    initial_worker = worker_prompt.()
 
-    assert {:ok, _} =
+    assert {:ok, updated_default} =
              SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "default"})
 
-    assert router_prompt.() =~ "## Reply style: default"
-    refute router_prompt.() =~ "## Reply style: chat"
-    assert worker_prompt.() =~ "## Reply style: default"
-    refute worker_prompt.() =~ "## Reply style: chat"
+    assert updated_default["reply_style"] == "default"
+    default_router = router_prompt.()
+    assert default_router != initial_router
+    assert worker_prompt.() == initial_worker
 
-    assert {:ok, _} =
+    assert {:ok, updated_chat} =
              SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "chat"})
 
-    assert router_prompt.() =~ "## Reply style: chat"
-    assert worker_prompt.() =~ "## Reply style: default"
+    assert updated_chat["reply_style"] == "chat"
+    assert router_prompt.() == initial_router
+    assert worker_prompt.() == initial_worker
   end
 
   test "a conditional write checks the record it replaces, also after a write lands in between" do

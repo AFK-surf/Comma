@@ -251,18 +251,14 @@ defmodule SalixAgent.PrivacyCftPolicy do
     end
   end
 
-  defp policy(ctx) when is_map(ctx) do
-    case value(ctx, :privacy_cft_policy) ||
-           nested_value(ctx, :tool_disclosure, :privacy_cft_policy) do
-      value when value in [:ordinary, "ordinary", nil] -> :ordinary
-      value when value in [:internal, "internal"] -> :internal
-      value when value in [:external, "external"] -> :external
-      value when value in [:unbound, "unbound"] -> :unbound
-      _ -> :unresolved
-    end
+  defp policy(ctx) do
+    SalixAgent.PolicyDecoder.decode(ctx, :privacy_cft_policy, [
+      :ordinary,
+      :internal,
+      :external,
+      :unbound
+    ])
   end
-
-  defp policy(_ctx), do: :ordinary
 
   defp scope(ctx) do
     case value(ctx, :privacy_cft_scope) ||

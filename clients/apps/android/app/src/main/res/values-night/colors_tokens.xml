@@ -51,6 +51,8 @@
     <color name="token_fg_error">#F04438</color>
     <!-- No semantic attention token exists; use the Yellow/400 palette entry. -->
     <color name="token_fg_attention">#FAC515</color>
+    <!-- A thread's unread mark: the Orange/400 palette entry, as on the desktop. -->
+    <color name="token_fg_orange">#F38744</color>
     <color name="token_bg_error_primary">#F04438</color>
     <color name="token_border_error">#F97066</color>
     <!-- The minimized call: a dark card hanging from the top of the screen in both themes.
@@ -79,4 +81,22 @@
     <color name="token_sidebar_icon">#B6B8BB</color>
     <color name="token_cancelled">#F04438</color>
     <color name="token_surface_ink">#0FF6F6F6</color>
+
+    <!-- The Inbox's rows, as the desktop draws them in the dark. -->
+    <color name="token_inbox_badge_gray_bg">#18191B</color>
+    <color name="token_inbox_badge_gray_fg">#D1D1D1</color>
+    <color name="token_inbox_badge_brand_bg">#00010B</color>
+    <color name="token_inbox_badge_brand_fg">#3B7CFF</color>
+    <color name="token_inbox_badge_warning_bg">#4E1D09</color>
+    <color name="token_inbox_badge_warning_fg">#FEC84B</color>
+    <color name="token_inbox_badge_success_bg">#053321</color>
+    <color name="token_inbox_badge_success_fg">#75E0A7</color>
+    <color name="token_inbox_badge_error_bg">#55160C</color>
+    <color name="token_inbox_badge_error_fg">#FDA29B</color>
+    <color name="token_inbox_badge_orange_bg">#511C10</color>
+    <color name="token_inbox_badge_orange_fg">#F7B27A</color>
+    <color name="token_inbox_initials_bg">#54565A</color>
+    <!-- An unread Inbox row's ground: the desktop's bg-tertiary in light, bg-secondary in dark. -->
+    <color name="token_inbox_unread_bg">#18191B</color>
+    <color name="token_text_warning_primary">#FDB022</color>
 </resources>

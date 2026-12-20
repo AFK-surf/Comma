@@ -268,6 +268,32 @@ describe("AppSettingsRoute", () => {
     expect(trigger()).toHaveTextContent("Tasks");
   });
 
+  it("keeps Router threads off until Debug turns them on, and only then offers to show their replies in the chat", async () => {
+    renderSettings();
+    expect(
+      screen.getByRole("button", { name: "General", current: "page" })
+    ).toBeVisible();
+    expect(
+      document.querySelector('[data-setting-id="app.thread-replies-in-chat"]')
+    ).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Debug" }));
+    const threads = setting("debug.router-threads.enabled").getByRole("switch", {
+      name: /Enable Router threads/,
+    });
+    expect(threads).not.toBeChecked();
+    await user.click(threads);
+    expect(threads).toBeChecked();
+    expect(readStoredClientSettings().routerThreadsEnabled).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "General" }));
+    expect(
+      setting("app.thread-replies-in-chat").getByRole("switch", {
+        name: /Show thread replies in Router chat/,
+      })
+    ).not.toBeChecked();
+  });
+
   it("turns /new-task's remembered choices on in General, and changes what it makes there", async () => {
     const core = createScriptedCore({
       values: (topic) => {
@@ -550,6 +576,29 @@ describe("AppSettingsRoute", () => {
       });
     });
 
+    it("starts at medium and saves the reasoning level only for Skydive", async () => {
+      const { update } = installQuickControl({
+        os: "windows",
+        engine: "skydive",
+        auth: { revision: 1, status: "signed_out" },
+      });
+      renderElectronSettings();
+      await user.click(screen.getByRole("button", { name: "Debug" }));
+      await flush();
+      await user.click(
+        setting("debug.quick-control-computer.reasoning").getByRole("button", {
+          name: /Medium/,
+        })
+      );
+      await user.click(dropdownOptions().getByRole("option", { name: "High" }));
+      await flush();
+      expect(update).toHaveBeenLastCalledWith({
+        clientSettings: expect.objectContaining({
+          quickControlComputerReasoning: "high",
+        }),
+      });
+    });
+
     it("keeps Comma Live Control on macOS until Skydive is chosen", async () => {
       const { update, skydive } = installQuickControl({
         os: "macos",
@@ -563,6 +612,11 @@ describe("AppSettingsRoute", () => {
       expect(
         document.querySelector(
           '[data-setting-id="debug.quick-control-computer.chatgpt"]'
+        )
+      ).toBeNull();
+      expect(
+        document.querySelector(
+          '[data-setting-id="debug.quick-control-computer.reasoning"]'
         )
       ).toBeNull();
       expect(skydive.authState.subscribe).not.toHaveBeenCalled();

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="thread_replies">
+        <item quantity="one">%d reply</item>
+        <item quantity="other">%d replies</item>
+    </plurals>
+    <string name="thread_title">Thread</string>
+    <string name="thread_replying">Replying…</string>
+    <string name="thread_waiting_for_you">Waiting for you</string>
+    <string name="thread_open">Open thread</string>
+    <string name="thread_mute">Mute</string>
+    <string name="thread_unmute">Unmute</string>
+    <string name="thread_muted">Muted</string>
+    <string name="thread_mark_unread">Mark as unread</string>
+    <string name="thread_read">Read</string>
+    <string name="thread_unread">Unread</string>
+    <string name="thread_reply_hint">Reply…</string>
+    <string name="thread_send">Send</string>
+    <string name="thread_open_in_chat">View in chat</string>
+    <string name="thread_load_failed">Couldn\'t load this thread</string>
+    <string name="thread_not_found">This thread no longer exists</string>
+    <string name="thread_send_failed">Not sent. Try again.</string>
+    <string name="thread_you">You</string>
+    <string name="inbox_tab_all">All</string>
+    <string name="inbox_tab_tasks">Tasks</string>
+    <string name="inbox_tab_threads">Threads</string>
+    <string name="inbox_threads_failed">Couldn\'t load threads</string>
+    <string name="inbox_threads_empty">No threads yet</string>
+    <string name="inbox_threads_empty_detail">Messages you and Comma reply to in Router chat show up here.</string>
+    <string name="inbox_threads_mark_all_read">Mark all threads read</string>
+    <string name="ds_router_show_thread_replies">Show thread replies in Router chat</string>
+    <string name="ds_router_threads">Threads</string>
+    <string name="ds_router_show_thread_replies_footer">When off, thread replies fold under the message they answer. Tap to open.</string>
+    <string name="inbox_thread_in">Thread in %1$s</string>
+    <string name="inbox_collab_in">in %1$s</string>
+    <string name="inbox_router">Router</string>
+    <string name="inbox_you">You</string>
+    <string name="inbox_someone">Someone</string>
+    <string name="inbox_thread_pending">Waiting for you</string>
+</resources>

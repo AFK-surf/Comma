@@ -275,10 +275,9 @@ export class BlenderService implements BlenderProvider {
     try {
       switch (method) {
         case "initialize": {
-          // A workspace installed the plugin: the bridge goes on, unless the
-          // user already chose on this computer.
-          if ((await this.#switch()) === undefined)
-            await this.setEnabled({ enabled: true });
+          // The bridge stays as the user chose it in Comma > Plugins >
+          // Blender: a remote workspace asking for the server never turns it
+          // on, which would install scripts and run code on this computer.
           const requested =
             typeof params.protocolVersion === "string" ? params.protocolVersion : "";
           return rpcResult(id, {

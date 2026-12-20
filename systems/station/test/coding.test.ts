@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { repoOf } from "../src/tasks/coding.ts";
+import { type Repo, repoOf } from "../src/tasks/coding.ts";
 import { Tasks } from "../src/tasks/tasks.ts";
 import { Rig, settle } from "./hub-fakes.ts";
 import { coding, git, origin, start } from "./support/coding-fixture.ts";
@@ -25,6 +25,15 @@ describe("Coding Sessions", { concurrency: 2 }, () => {
     const b = new Rig();
     const c = coding(b, root);
     const pushes = t.mock.method(c, "push");
+    let releaseCheckout!: () => void;
+    const checkoutGate = new Promise<void>((resolve) => {
+      releaseCheckout = resolve;
+    });
+    const realCheckout = c.checkout.bind(c);
+    t.mock.method(c, "checkout", async (sessionKey: string, workspace: string, repo: Repo) => {
+      await checkoutGate;
+      return realCheckout(sessionKey, workspace, repo);
+    });
     const tasks = new Tasks(b.hub, () => null);
     b.hub.setTasks(tasks);
     tasks.attachHost("salix", async (r: Json) => (r.method === "task.hello" ? {} : { seq: 2 }));
@@ -34,7 +43,8 @@ describe("Coding Sessions", { concurrency: 2 }, () => {
     // Only once the checkout is made does a turn start, in it.
     const workspace = b.store.getSession(session)!.workspace;
     assert.equal(b.claude.sessions.length, 0, "no turn before the checkout");
-    await b.hub.coding!.checkout(session, workspace, repoOf(start())!);
+    releaseCheckout();
+    await b.hub.prepared(session);
     await settle();
     assert.equal(git(workspace, "rev-parse", "--abbrev-ref", "HEAD"), "comma/t1");
     assert.equal(readFileSync(join(workspace, "README.md"), "utf8"), "hello\n");

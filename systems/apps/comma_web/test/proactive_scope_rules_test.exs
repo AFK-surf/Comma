@@ -88,6 +88,8 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
       assert prompt_msg["delivery_filter"] == %{"participant_ids" => []}
       question = ConversationQuestion.question_block(prompt_msg["content"])
       assert Enum.map(question["choices"], & &1["id"]) == ~w(mute brief_only keep)
+      # Permanent scope muting must not be pre-selected via `recommended`.
+      refute Enum.any?(question["choices"], &(&1["recommended"] == true))
 
       # Unverified / non-owner attempt cannot apply the rule OR hijack the canonical answer identity.
       assert {:error, {:conflict, _}} =
@@ -981,6 +983,514 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
                "mode"
              ] ==
                "muted"
+    end
+  end
+
+  describe "conversational scope_rule end-to-end wiring" do
+    test "exposes canonical scope in DirectHome router_context, Router handoff evidence, and proactive.state so proactive.act scope_rule works on card-less reminders" do
+      {:ok, owner} =
+        Accounts.create_user(%{
+          "email" => "scope-wire-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      workspace = create_ready_workspace!(owner, %{"name" => "Scope Wire Test"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+      {:ok, workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+      group_id = workspace["default_group_id"]
+      owner_id = owner["id"]
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      slack_url = "https://acme.slack.com/archives/C0BEVT4QPW1/p1795000010000100"
+      item = slack_item("m-wire-1", slack_url, "Noisy deploy notice", now_dt)
+
+      # 1. DirectHome `build/1` carries `scope` inside `router_context` even when no action card exists.
+      {:ok, _history, snap} = ProactiveDirectHome.snapshot_history(group_id, home)
+
+      direct =
+        ProactiveDirectHome.build(%{
+          home: home,
+          item: item,
+          message: "来自 #marketing-alerts 的更新。",
+          evidence: %{"linked" => []},
+          profile: profile,
+          read_recipe: %{},
+          channel: "#marketing-alerts",
+          continues: nil,
+          snapshot_tail_seq: snap,
+          locale: "zh-CN"
+        })
+
+      assert direct["router_context"]["scope"] == %{
+               "key" => "slack_channel:C0BEVT4QPW1",
+               "label" => "#marketing-alerts"
+             }
+
+      refute Enum.any?(direct["content"], &(&1["type"] == "question"))
+
+      # 2. Router-escalated delivery persists `scope` on MailInteraction and includes `scope`
+      # in the hidden Router handoff JSON evidence and `proactive.state` `sources`.
+      Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+        profile_id: profile.id,
+        source_id: "src_slack",
+        toolkit: "slack",
+        app: "Slack",
+        current_keys: ["m-wire-router"],
+        attempted_at: now_dt,
+        collected_at: now_dt,
+        baseline_at: now_dt
+      })
+
+      rec =
+        Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          item_key: "m-wire-router",
+          url: slack_url,
+          app: "Slack",
+          title: "Noisy deploy notice",
+          excerpt: "FYI marketing digest",
+          relationship: "mentioned_you",
+          facts: %{"channelName" => "marketing-alerts", "sender" => "Bot"},
+          fingerprint: "v3:m-wire-router",
+          baseline: false,
+          first_seen_at: now_dt,
+          last_seen_at: now_dt,
+          changed_at: now_dt
+        })
+
+      routed_item =
+        rec
+        |> CommaWeb.ProactiveCheck.Delivery.view()
+        |> Map.merge(%{
+          "decision" => "interrupt",
+          "role" => "act",
+          "urgency" => "high",
+          "pool" => "ordinary",
+          "reason" => "Tagged in #marketing-alerts",
+          "assessment" => %{"role" => "act", "link" => "named", "reversible" => true}
+        })
+
+      SystemsRuntime.put_env(:comma_web, :proactive_direct_home_enabled, false)
+
+      on_exit(fn ->
+        SystemsRuntime.delete_env(:comma_web, :proactive_direct_home_enabled)
+      end)
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv,
+                 [{routed_item, {:ok, {:handoff, routed_item, "来自 #marketing-alerts 的更新。"}}}],
+                 now_ms + 5_000,
+                 3
+               )
+
+      {:ok, status} = HomeMail.status(owner, %{}, group_id)
+
+      assert Enum.any?(status["sources"], fn src ->
+               src["scope"] == %{
+                 "key" => "slack_channel:C0BEVT4QPW1",
+                 "label" => "#marketing-alerts"
+               }
+             end)
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group_id, home)
+
+      handoff_msg =
+        Enum.find(msgs, fn m ->
+          input = m["agent_input"]
+          origin = is_map(input) && (input["trusted_origin"] || input[:trusted_origin])
+          is_map(origin) and origin["proactive_handoff"] == true
+        end)
+
+      assert is_map(handoff_msg)
+      raw_handoff = handoff_msg["agent_input"]["content"] || handoff_msg["agent_input"][:content]
+      [_, json_part] = String.split(raw_handoff, "\n", parts: 2)
+      handoff_evidence = Jason.decode!(json_part)
+
+      assert handoff_evidence["scope"] == %{
+               "key" => "slack_channel:C0BEVT4QPW1",
+               "label" => "#marketing-alerts"
+             }
+
+      # 3. Owner asks in Home chat to downgrade to daily brief -> Router calls `proactive.act`
+      # `scope_rule` using `scope.key` and `scope.label`.
+      assert {:ok, _} =
+               Proactive.act(
+                 %{
+                   "action" => "scope_rule",
+                   "key" => handoff_evidence["scope"]["key"],
+                   "scope_mode" => "brief_only",
+                   "title" => handoff_evidence["scope"]["label"],
+                   "request_id" => "req-scope-brief-only-1"
+                 },
+                 ctx
+               )
+
+      {:ok, conv_after} = Conversations.get_group_conversation_record(group_id, home)
+      rule = MailInteraction.active_scope_rules(conv_after, owner_id)["slack_channel:C0BEVT4QPW1"]
+      assert rule["mode"] == "brief_only"
+      assert rule["label"] == "#marketing-alerts"
+
+      # 4. Tool wrapper surfaces an actionable hint on invalid scope keys.
+      assert_raise RuntimeError, ~r/slack_channel:<id>.*site_host:<host>/, fn ->
+        SalixAgent.Tools.Proactive.act(
+          %{
+            "action" => "scope_rule",
+            "key" => "not-a-valid-scope",
+            "scope_mode" => "muted"
+          },
+          Map.put(ctx, :tool_call_id, "tc-invalid-scope-1")
+        )
+      end
+    end
+
+    test "clears stale Gmail sender scope when a later message on the same thread has no valid sender and replaces when another valid sender arrives" do
+      {:ok, owner} =
+        Accounts.create_user(%{
+          "email" => "scope-gmail-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      workspace = create_ready_workspace!(owner, %{"name" => "Scope Gmail Thread Test"})
+      {:ok, _profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+      {:ok, _workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+      group_id = workspace["default_group_id"]
+      owner_id = owner["id"]
+      key = MailInteraction.key("src_gmail", "thread-shared-1")
+
+      alice_scope =
+        SalixIM.ProactiveScope.from_item(%{
+          "toolkit" => "gmail",
+          "facts" => %{"sender" => "Alice <alice@example.com>"}
+        })
+
+      assert alice_scope == %{
+               "key" => "mail_sender:alice@example.com",
+               "label" => "alice@example.com"
+             }
+
+      # m1: Alice sends first message in thread-shared-1.
+      assert {:ok, res_1} =
+               ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "key" => key,
+                 "request_id" => "req-gmail-m1",
+                 "account_id" => "src_gmail",
+                 "thread_id" => "thread-shared-1",
+                 "message_id" => "msg-1",
+                 "subject" => "Quarterly plan",
+                 "source_url" => "https://mail.google.com/mail/u/0/#inbox/thread-shared-1",
+                 "scope" => alice_scope,
+                 "text" => "Alice asked for review."
+               })
+
+      {:ok, status_1} = HomeMail.status(owner, %{}, group_id)
+      assert Enum.find(status_1["sources"], &(&1["key"] == key))["scope"] == alice_scope
+
+      # m2: Same thread, different sender whose display string hit the 160-char slice (nil scope).
+      truncated_sender = String.duplicate("A", 160)
+
+      assert nil ==
+               SalixIM.ProactiveScope.from_item(%{
+                 "toolkit" => "gmail",
+                 "facts" => %{"sender" => truncated_sender}
+               })
+
+      assert {:ok, res_2} =
+               ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "key" => key,
+                 "generation" => res_1["generation"],
+                 "request_id" => "req-gmail-m2",
+                 "account_id" => "src_gmail",
+                 "thread_id" => "thread-shared-1",
+                 "message_id" => "msg-2",
+                 "subject" => "Quarterly plan",
+                 "source_url" => "https://mail.google.com/mail/u/0/#inbox/thread-shared-1",
+                 "text" => "Another participant replied."
+               })
+
+      {:ok, status_2} = HomeMail.status(owner, %{}, group_id)
+      refute Map.has_key?(Enum.find(status_2["sources"], &(&1["key"] == key)), "scope")
+
+      {:ok, msgs_2} = Conversations.list_group_conversation_messages(group_id, home)
+
+      m2_handoff =
+        msgs_2
+        |> Enum.reverse()
+        |> Enum.find(fn m ->
+          is_map(m["agent_input"]) and
+            get_in(m, ["metadata", "event_type"]) == "mail.present"
+        end)
+
+      raw_m2 = m2_handoff["agent_input"]["content"] || m2_handoff["agent_input"][:content]
+      [_, json_m2] = String.split(raw_m2, "\n", parts: 2)
+      refute Map.has_key?(Jason.decode!(json_m2), "scope")
+
+      # m3: Bob replies on the same thread -> Bob's scope replaces cleanly and survives snooze.
+      bob_scope =
+        SalixIM.ProactiveScope.from_item(%{
+          "toolkit" => "gmail",
+          "facts" => %{"sender" => "Bob <bob@example.com>"}
+        })
+
+      assert {:ok, res_3} =
+               ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "key" => key,
+                 "generation" => res_2["generation"],
+                 "request_id" => "req-gmail-m3",
+                 "account_id" => "src_gmail",
+                 "thread_id" => "thread-shared-1",
+                 "message_id" => "msg-3",
+                 "subject" => "Quarterly plan",
+                 "source_url" => "https://mail.google.com/mail/u/0/#inbox/thread-shared-1",
+                 "scope" => bob_scope,
+                 "text" => "Bob asked for confirmation."
+               })
+
+      {:ok, status_3} = HomeMail.status(owner, %{}, group_id)
+      assert Enum.find(status_3["sources"], &(&1["key"] == key))["scope"] == bob_scope
+
+      {:ok, msgs_3} = Conversations.list_group_conversation_messages(group_id, home)
+
+      m3_handoff =
+        msgs_3
+        |> Enum.reverse()
+        |> Enum.find(fn m ->
+          is_map(m["agent_input"]) and
+            get_in(m, ["metadata", "event_type"]) == "mail.present"
+        end)
+
+      raw_m3 = m3_handoff["agent_input"]["content"] || m3_handoff["agent_input"][:content]
+      [_, json_m3] = String.split(raw_m3, "\n", parts: 2)
+      assert Jason.decode!(json_m3)["scope"] == bob_scope
+
+      # Snoozing m3 keeps Bob's scope intact.
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      assert {:ok, res_snoozed} =
+               ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
+                 "action" => "snooze",
+                 "key" => key,
+                 "generation" => res_3["generation"],
+                 "request_id" => "req-gmail-m3-snooze",
+                 "run_at" => now_ms + 3_600_000,
+                 "reason" => "Check later"
+               })
+
+      {:ok, status_snoozed} = HomeMail.status(owner, %{}, group_id)
+      assert Enum.find(status_snoozed["sources"], &(&1["key"] == key))["scope"] == bob_scope
+
+      # Tracking the same observation (msg-3) without scope preserves Bob's scope;
+      # tracking a brand-new message on the same thread (msg-4) without scope clears Bob's stale scope.
+      assert {:ok, res_same_track} =
+               ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
+                 "action" => "track",
+                 "key" => key,
+                 "generation" => res_snoozed["generation"],
+                 "request_id" => "req-gmail-m3-track-same",
+                 "account_id" => "src_gmail",
+                 "thread_id" => "thread-shared-1",
+                 "message_id" => "msg-3",
+                 "subject" => "Quarterly plan",
+                 "source_url" => "https://mail.google.com/mail/u/0/#inbox/thread-shared-1"
+               })
+
+      {:ok, status_same_track} = HomeMail.status(owner, %{}, group_id)
+      assert Enum.find(status_same_track["sources"], &(&1["key"] == key))["scope"] == bob_scope
+
+      assert {:ok, _} =
+               ConversationServer.mail_interaction(group_id, home, owner_id, ctx.agent_id, %{
+                 "action" => "track",
+                 "key" => key,
+                 "generation" => res_same_track["generation"],
+                 "request_id" => "req-gmail-m4-track",
+                 "account_id" => "src_gmail",
+                 "thread_id" => "thread-shared-1",
+                 "message_id" => "msg-4",
+                 "subject" => "Quarterly plan",
+                 "source_url" => "https://mail.google.com/mail/u/0/#inbox/thread-shared-1"
+               })
+
+      {:ok, status_tracked} = HomeMail.status(owner, %{}, group_id)
+      tracked_source = Enum.find(status_tracked["sources"], &(&1["key"] == key))
+      assert tracked_source["message_id"] == "msg-4"
+      refute Map.has_key?(tracked_source, "scope")
+    end
+
+    test "persisted Pipeline+Closure scope settlements and configured rules render cleanly in ProactiveNotebook without raw Slack IDs" do
+      {:ok, owner} =
+        Accounts.create_user(%{
+          "email" => "scope-nb-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      workspace = create_ready_workspace!(owner, %{"name" => "Scope Notebook E2E"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
+      {:ok, workspace, ctx, home} = HomeMail.context(owner, %{}, workspace["default_group_id"])
+      group_id = workspace["default_group_id"]
+      owner_id = owner["id"]
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      assert {:ok, _} =
+               ConversationServer.configure_proactive_scope_rule(
+                 group_id,
+                 home,
+                 owner_id,
+                 "slack_channel:C0RAWID9999",
+                 "muted",
+                 "#ops_C0RAWID9999",
+                 "req-nb-mute-1",
+                 ack: false
+               )
+
+      assert {:ok, _} =
+               ConversationServer.configure_proactive_scope_rule(
+                 group_id,
+                 home,
+                 owner_id,
+                 "slack_channel:CABCDEFGH",
+                 "muted",
+                 "#CABCDEFGH",
+                 "req-nb-mute-2",
+                 ack: false
+               )
+
+      assert {:ok, _} =
+               ConversationServer.configure_proactive_scope_rule(
+                 group_id,
+                 home,
+                 owner_id,
+                 "slack_channel:C0MARKUP999",
+                 "brief_only",
+                 "<#C0MARKUP999|release-ops>",
+                 "req-nb-brief-1",
+                 ack: false
+               )
+
+      url_muted = "https://acme.slack.com/archives/C0RAWID9999/p1795000020000100"
+      url_brief = "https://acme.slack.com/archives/C0MARKUP999/p1795000021000100"
+
+      rec_muted =
+        Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          item_key: "nb-muted-1",
+          url: url_muted,
+          app: "Slack",
+          title: "Noisy deploy alert",
+          excerpt: "Deploy bot posted",
+          relationship: "mentioned_you",
+          facts: %{"channelName" => "ops"},
+          fingerprint: "v3:nb-muted-1",
+          baseline: false,
+          first_seen_at: now_dt,
+          last_seen_at: now_dt,
+          changed_at: now_dt
+        })
+
+      rec_brief =
+        Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+          profile_id: profile.id,
+          source_id: "src_slack",
+          toolkit: "slack",
+          item_key: "nb-brief-1",
+          url: url_brief,
+          app: "Slack",
+          title: "Release notes digest",
+          excerpt: "Weekly changelog ready",
+          relationship: "mentioned_you",
+          facts: %{"channelName" => "release-ops"},
+          fingerprint: "v3:nb-brief-1",
+          baseline: false,
+          first_seen_at: now_dt,
+          last_seen_at: now_dt,
+          changed_at: now_dt
+        })
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+      active_rules = MailInteraction.active_scope_rules(conv, owner_id, now_ms)
+
+      matters = [
+        CommaWeb.ProactiveCheck.Delivery.view(rec_muted),
+        CommaWeb.ProactiveCheck.Delivery.view(rec_brief)
+      ]
+
+      ports = %{
+        clock: %{now_ms: now_ms, at: now_dt},
+        decide: :skip,
+        llm: fn _input, _opts ->
+          flunk("scope-matched items must settle before LLM screening")
+        end
+      }
+
+      run =
+        Pipeline.run(
+          matters,
+          %{
+            history: [],
+            timezone: "UTC",
+            statements: [],
+            known: [],
+            notebook: nil,
+            identity: nil,
+            worker_anchors: MapSet.new(),
+            recent_consents: [],
+            scope_rules: active_rules
+          },
+          ports
+        )
+
+      Enum.each(run.screened, fn {matter, result} ->
+        CommaWeb.ProactiveCheck.Closure.settle_screened(
+          ctx,
+          home,
+          profile,
+          conv,
+          matter,
+          result,
+          now_ms
+        )
+      end)
+
+      # Verify English notebook render from real persisted rows + configured rules.
+      assert {:ok, nb_en} = CommaWeb.ProactiveNotebook.render_for(workspace, owner_id)
+      [_, en_watch | _] = String.split(nb_en, "\n## Watching\n")
+      en_watch = hd(String.split(en_watch, "\n## "))
+      assert en_watch =~ "Rule: Slack channel — muted (no interruptions)"
+      assert en_watch =~ "Rule: #release-ops — daily brief only"
+      refute en_watch =~ "C0RAWID9999"
+      refute en_watch =~ "CABCDEFGH"
+      refute en_watch =~ "C0MARKUP999"
+      assert nb_en =~ "Noisy deploy alert](#{url_muted}) — muted by your scope rule"
+
+      assert nb_en =~
+               "Release notes digest](#{url_brief}) — routed to your daily brief by your scope rule"
+
+      # Verify zh-CN render from the exact same persisted rows.
+      assert :adopted = Accounts.adopt_locale(owner_id, "zh-CN")
+      assert {:ok, nb_zh} = CommaWeb.ProactiveNotebook.render_for(workspace, owner_id)
+      [_, zh_watch | _] = String.split(nb_zh, "\n## 我在盯着\n")
+      zh_watch = hd(String.split(zh_watch, "\n## "))
+      assert zh_watch =~ "规则：Slack 频道 — 已静音（不再主动提醒）"
+      assert zh_watch =~ "规则：#release-ops — 仅放每日晨报"
+      refute zh_watch =~ "C0RAWID9999"
+      refute zh_watch =~ "CABCDEFGH"
+      refute zh_watch =~ "C0MARKUP999"
+      assert nb_zh =~ "Noisy deploy alert](#{url_muted}) — 按你的静音规则已忽略"
+      assert nb_zh =~ "Release notes digest](#{url_brief}) — 按你的规则收入每日晨报"
     end
   end
 

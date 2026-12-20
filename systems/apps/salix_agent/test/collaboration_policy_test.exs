@@ -35,11 +35,16 @@ defmodule SalixAgent.CollaborationPolicyTest do
       refute CollaborationPolicy.allowed_tool?(worker, denied), denied
     end
 
-    assert CollaborationPolicy.allowed_tool?(%{}, "memory.search")
+    refute CollaborationPolicy.allowed_tool?(%{}, "memory.search")
+    assert CollaborationPolicy.allowed_tool?(%{collaboration_policy: :ordinary}, "memory.search")
     refute CollaborationPolicy.allowed_tool?(%{collaboration_policy: :bogus}, "web.search")
 
     names =
-      ToolDisclosure.materialize_static("worker", :internal, worker)
+      ToolDisclosure.materialize_static(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(worker)
+      )
       |> Map.fetch!("tools")
       |> Enum.map(& &1["name"])
 
@@ -112,7 +117,10 @@ defmodule SalixAgent.CollaborationPolicyTest do
       ToolDisclosure.materialize_prepared(
         "worker",
         :internal,
-        %{collaboration_policy: :restricted, cloud_vm_retired: false},
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          collaboration_policy: :restricted,
+          cloud_vm_retired: false
+        }),
         im_entries,
         []
       )
@@ -124,7 +132,10 @@ defmodule SalixAgent.CollaborationPolicyTest do
       ToolDisclosure.materialize_prepared(
         "worker",
         :internal,
-        %{collaboration_policy: :ordinary, cloud_vm_retired: false},
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(%{
+          collaboration_policy: :ordinary,
+          cloud_vm_retired: false
+        }),
         im_entries,
         []
       )
@@ -132,23 +143,6 @@ defmodule SalixAgent.CollaborationPolicyTest do
       |> Enum.map(& &1["name"])
 
     assert "im_api.internal.task.create" in ordinary_names
-
-    # Collaboration worker prompt directs sandbox sub-task delegation and never references a Router.
-    collab_prompt =
-      SalixAgent.ToolPolicy.session_prompt(
-        "worker",
-        %{},
-        "agt_collab_prompt",
-        :internal,
-        Map.put(disclosed, "collaboration_policy", "restricted"),
-        %{collaboration_policy: :restricted}
-      )
-
-    assert collab_prompt =~ "runs_on"
-    assert collab_prompt =~ "/task/"
-    assert collab_prompt =~ "stays active"
-    refute collab_prompt =~ "request_review"
-    refute collab_prompt =~ "goes to the Router"
 
     # Repo-less, non-Mini-App sandbox sub-task is allowed for both host and member/guest rounds.
     sandbox_args = %{
@@ -273,9 +267,38 @@ defmodule SalixAgent.CollaborationPolicyTest do
     refute allowed.("fs.read_file", %{"path" => "/task/a\\..\\b.md"})
     refute allowed.("fs.read_file", %{"path" => "/task/a.md" <> <<0>>})
 
-    # Other tools, and any other Agent's file tools, are not asked.
+    # Missing policy fails closed; explicit :ordinary keeps ordinary file access.
     assert allowed.("web.search", %{"query" => "kyoto"})
-    assert CollaborationPolicy.allowed_call?(%{}, "fs.read_file", %{"path" => "/drive/notes.md"})
+    refute CollaborationPolicy.allowed_call?(%{}, "fs.read_file", %{"path" => "/drive/notes.md"})
+
+    assert CollaborationPolicy.allowed_call?(
+             %{collaboration_policy: :ordinary},
+             "fs.read_file",
+             %{"path" => "/drive/notes.md"}
+           )
+
+    # file_ref blocks cannot bypass path checks by omitting environment_id or naming another env.
+    refute allowed.("im_api.internal.send_message", %{
+             "content" => [%{"type" => "image", "file_ref" => %{"path" => "/org/secret.png"}}]
+           })
+
+    refute allowed.("im_api.internal.send_message", %{
+             "content" => [
+               %{
+                 "type" => "image",
+                 "file_ref" => %{"environment_id" => "sandbox", "path" => "/task/t1/ok.png"}
+               }
+             ]
+           })
+
+    assert allowed.("im_api.internal.send_message", %{
+             "content" => [
+               %{
+                 "type" => "image",
+                 "file_ref" => %{"environment_id" => "vfs", "path" => "/task/t1/ok.png"}
+               }
+             ]
+           })
   end
 
   test "a Team Collaborative Task's Worker reads /org, writes nothing there and reaches nothing personal" do
@@ -334,7 +357,11 @@ defmodule SalixAgent.CollaborationPolicyTest do
     assert authorize.("fs.read_file", %{"path" => "/memory/index.md"}) == {:error, :blocked}
 
     names =
-      ToolDisclosure.materialize_static("worker", :internal, worker)
+      ToolDisclosure.materialize_static(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(worker)
+      )
       |> Map.fetch!("tools")
       |> Enum.map(& &1["name"])
 
@@ -381,9 +408,11 @@ defmodule SalixAgent.CollaborationPolicyTest do
              "path" => "/org/handbook.md"
            }) == {:error, :blocked}
 
-    # An ordinary round keeps its Organization Drive rules.
-    assert CollaborationPolicy.organization_read?(%{})
-    assert CollaborationPolicy.organization_write?(%{})
+    # Missing policy fails closed; an explicit :ordinary round keeps Organization Drive rules.
+    refute CollaborationPolicy.organization_read?(%{})
+    refute CollaborationPolicy.organization_write?(%{})
+    assert CollaborationPolicy.organization_read?(%{collaboration_policy: :ordinary})
+    assert CollaborationPolicy.organization_write?(%{collaboration_policy: :ordinary})
   end
 
   test "a Collaborative Task's sandbox TaskAgent uses fail-closed sandbox_restricted policy" do
@@ -417,7 +446,13 @@ defmodule SalixAgent.CollaborationPolicyTest do
       refute CollaborationPolicy.allowed_call?(sandbox_ctx, denied, %{}), denied
     end
 
-    disclosed = ToolDisclosure.materialize_static("worker", :internal, sandbox_ctx)
+    disclosed =
+      ToolDisclosure.materialize_static(
+        "worker",
+        :internal,
+        SalixAgent.PolicyDecoder.with_ordinary_defaults(sandbox_ctx)
+      )
+
     names = Enum.map(disclosed["tools"], & &1["name"])
     assert "web.search" in names
     assert Enum.all?(names, &CollaborationPolicy.allowed_tool?(sandbox_ctx, &1))

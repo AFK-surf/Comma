@@ -21,6 +21,13 @@ struct PhoneRouterSettingsView: View {
                     Text("Standard").tag("default")
                 }.labelsHidden().settingsPickerRow("Reply style").disabled(!model.loaded)
             }
+            if model.scope.store.router.routerThreadsEnabled {
+                SettingsSection(Text("Threads"), footer: Text("Off, each message’s replies fold into a thread you open from under it. Kept on this device.")) {
+                    @Bindable var router = model.scope.store.router
+                    SettingsToggle(title: Text("Show thread replies in Router chat"), isOn: $router.showsThreadRepliesInMain)
+                        .accessibilityIdentifier("showThreadRepliesInMain")
+                }
+            }
             SettingsSection(Text("System prompt"), footer: Text("Custom instructions apply to this workspace’s Router. They are the same instructions shown in System Files.")) {
                 NavigationLink { PhoneRouterInstructionsView(model: model) } label: {
                     SettingsRow(Text("Custom instructions"), icon: "central-file-bend") { SettingsChevron() }

@@ -147,7 +147,7 @@ export function AscAppInfoView({ data }: { data: AscAppInfo }) {
             hierarchy="secondary-gray"
             iconTrailing={<ArrowUpRightIcon />}
             onPress={() => void openUrlInExternalBrowser(ascAppPage(data.app_id!))}
-            size="sm"
+            size="medium"
           >
             {messages.asc_info_edit_in_asc()}
           </Button>

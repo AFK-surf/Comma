@@ -549,7 +549,7 @@ export function AscSalesView({
       <AscEmpty
         action={
           onReconnect ? (
-            <Button hierarchy="secondary-gray" onPress={onReconnect} size="sm">
+            <Button hierarchy="secondary-gray" onPress={onReconnect} size="medium">
               {f.messages.asc_sales_reconnect()}
             </Button>
           ) : undefined
@@ -585,7 +585,7 @@ export function AscSalesView({
         <div className="flex items-center justify-between gap-md">
           <ButtonGroup
             aria-label={f.messages.asc_sales_range_label()}
-            size="sm"
+            size="medium"
             className="dark:bg-[color:var(--comma-asc-well)]"
             variant="segmented"
             items={[

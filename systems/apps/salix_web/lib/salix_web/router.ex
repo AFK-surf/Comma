@@ -103,11 +103,7 @@ defmodule SalixWeb.Router do
   end
 
   defp parse_body(conn, _opts) do
-    if SalixWeb.Auth.oauth_egress_proxy_path?(conn.request_path) do
-      conn
-    else
-      Plug.Parsers.call(conn, @plug_parsers_opts)
-    end
+    Plug.Parsers.call(conn, @plug_parsers_opts)
   end
 
   def cache_raw_body(conn, opts) do
@@ -444,14 +440,6 @@ defmodule SalixWeb.Router do
       {:ok, status} -> send_json(conn, 200, status)
       {:error, reason} -> send_json(conn, 500, %{error: inspect(reason)})
     end
-  end
-
-  # Provider redirect target (willow handleOAuthCallback). PUBLIC: the
-  # browser arrives here from the provider with no bearer token — the route
-  # is carved out in SalixWeb.Auth; the one-time
-  # `state` parameter (consumed atomically) is the credential.
-  match "/v1/oauth/egress-proxy/:provider/*rest" do
-    SalixWeb.OAuthEgressProxy.serve(conn, provider)
   end
 
   get "/v1/oauth/mcp/callback" do

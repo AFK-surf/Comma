@@ -403,7 +403,7 @@ export function TaskPlatformChip({
       onOpen={onOpen}
       testId={testId}
     >
-      <TaskOriginIcon className="size-5 comma-task-label-chip-icon" origin={origin} />
+      <TaskOriginIcon className="size-3.5 comma-task-label-chip-icon" origin={origin} />
       <ChipLabelText text={label} />
     </Chip>
   );

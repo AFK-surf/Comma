@@ -10,12 +10,12 @@ defmodule SalixStore.StatementListTest do
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abcdefghijklmno"
 
     safe =
-      "blob=#{blob_hex} commit=#{git_sha} uuid=#{dashed_uuid} secret: $OPENAI_PROD api_key: ${STRIPE_KEY} private_key: \"~/.ssh/id_ed25519\" token: \"/etc/secrets/token\""
+      "blob=#{blob_hex} commit=#{git_sha} uuid=#{dashed_uuid} secret: $OPENAI_PROD api_key: ${STRIPE_KEY} private_key: \"~/.ssh/id_ed25519\" token: \"/etc/secrets/token\" my_nonsecret=value12345 token_count: 1234567890 db_password=${DB_PASSWORD} slack_token: \"/etc/secrets/slack\""
 
     assert StatementList.redact(safe) == safe
 
     sensitive =
-      ~s(token ghp_abcdefghijklmnopqrstuvwx AKIAIOSFODNN7EXAMPLE Bearer abcdefghijklmnopqrstuv #{jwt} {"password": "hunter2pass"} {"password": "it's_a_secret", "blob_id": "#{blob_hex}"} "client_secret":"abc123def456" 'api_key': 'p@ss\\"word#123' 'token': 'say "hi" secret' password: HUNTER2PASSWORD)
+      ~s(token ghp_abcdefghijklmnopqrstuvwx AKIAIOSFODNN7EXAMPLE Bearer abcdefghijklmnopqrstuv #{jwt} {"password": "hunter2pass"} {"password": "it's_a_secret", "blob_id": "#{blob_hex}"} "client_secret":"abc123def456" 'api_key': 'p@ss\\"word#123' 'token': 'say "hi" secret' password: HUNTER2PASSWORD db_password=hunter2pass slack_token=x12345678 api_token=abcdefgh1234 id_token=fixture_tok_1234 PROD_API_KEY="supersecret1" GITHUB_ACCESS_TOKEN=fixture_tok_1234)
 
     scrubbed = StatementList.redact(sensitive)
 
@@ -30,6 +30,16 @@ defmodule SalixStore.StatementListTest do
     refute scrubbed =~ "word#123"
     refute scrubbed =~ ~s(say "hi" secret)
     refute scrubbed =~ "HUNTER2PASSWORD"
+    refute scrubbed =~ "x12345678"
+    refute scrubbed =~ "abcdefgh1234"
+    refute scrubbed =~ "fixture_tok_1234"
+    refute scrubbed =~ "supersecret1"
+    assert scrubbed =~ "db_password=[redacted]"
+    assert scrubbed =~ "slack_token=[redacted]"
+    assert scrubbed =~ "api_token=[redacted]"
+    assert scrubbed =~ "id_token=[redacted]"
+    assert scrubbed =~ ~s(PROD_API_KEY="[redacted]")
+    assert scrubbed =~ "GITHUB_ACCESS_TOKEN=[redacted]"
     assert scrubbed =~ blob_hex
     assert scrubbed =~ "[redacted]"
   end
@@ -58,6 +68,12 @@ defmodule SalixStore.StatementListTest do
     assert StatementList.contains_credential?("auth_token: zzzz9999yyyy")
     assert StatementList.contains_credential?("refresh_token=rrrr8888ssss")
     assert StatementList.contains_credential?("bot_token=bbbb7777cccc")
+    assert StatementList.contains_credential?("db_password=hunter2pass")
+    assert StatementList.contains_credential?("slack_token=x12345678")
+    assert StatementList.contains_credential?("api_token=abcdefgh1234")
+    assert StatementList.contains_credential?("id_token=fixture_tok_1234")
+    assert StatementList.contains_credential?(~s(PROD_API_KEY="supersecret1"))
+    assert StatementList.contains_credential?("GITHUB_ACCESS_TOKEN=fixture_tok_1234")
     assert StatementList.contains_credential?("sk-abc123456789")
 
     refute StatementList.contains_credential?(
@@ -66,6 +82,10 @@ defmodule SalixStore.StatementListTest do
 
     refute StatementList.contains_credential?(~s(private_key: "~/.ssh/id_ed25519"))
     refute StatementList.contains_credential?("api_key: ${STRIPE_KEY}")
+    refute StatementList.contains_credential?("db_password=${DB_PASSWORD}")
+    refute StatementList.contains_credential?(~s(slack_token: "/etc/secrets/slack"))
+    refute StatementList.contains_credential?("my_nonsecret=value12345")
+    refute StatementList.contains_credential?("token_count: 1234567890")
     refute StatementList.contains_credential?("Prefer Bearer authentication")
     refute StatementList.contains_credential?("Use token: false for local dev")
   end

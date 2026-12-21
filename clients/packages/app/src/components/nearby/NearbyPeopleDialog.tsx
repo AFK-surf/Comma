@@ -80,7 +80,7 @@ export function NearbyPeopleDialog({
         ) : people.length ? null : (
           <div className="comma-nearby-list__empty">
             <p>{m.nearby_dialog_empty()}</p>
-            <Button hierarchy="secondary-gray" onPress={onRescan} size="sm">
+            <Button hierarchy="secondary-gray" onPress={onRescan} size="medium">
               {m.nearby_dialog_rescan()}
             </Button>
           </div>
@@ -121,7 +121,7 @@ export function NearbyPeopleDialog({
                   hierarchy="secondary-gray"
                   isDisabled={person.status === "asking"}
                   onPress={() => onPick(person.id)}
-                  size="sm"
+                  size="medium"
                 >
                   {m.nearby_connect()}
                 </Button>

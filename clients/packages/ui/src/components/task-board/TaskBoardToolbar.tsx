@@ -54,7 +54,7 @@ export const TaskBoardToolbarIconBadge = ({
   <span
     aria-hidden
     className={cx(
-      "box-border inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-secondary text-quaternary [&_svg]:size-3",
+      "box-border inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-secondary text-quaternary [&_svg]:size-3.5",
       className
     )}
     data-slot="task-board-toolbar-icon-badge"

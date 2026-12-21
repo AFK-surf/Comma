@@ -5,6 +5,8 @@ import CoreAudio
 import CUShared
 import Darwin
 import Foundation
+import ImageIO
+import IOKit
 import IOKit.hidsystem
 public enum LiveControlPrivacyPolicy {
     private static let ownNames: Set<String> = ["comma", "quickchathost", "commacomputerusedaemon", "proactivefilecardhost",
@@ -67,13 +69,26 @@ public struct LiveControlSnappedAX: Sendable, Equatable {
     public let role: String, label: String, pt: CGPoint
     public init(role: String, label: String, pt: CGPoint) { self.role = role; self.label = label; self.pt = pt }
 }
+public enum LiveControlWaitCondition: String, Sendable, Equatable {
+    case screenChanged = "screen_changed"
+    case axContains = "ax_contains"
+    case axAbsent = "ax_absent"
+}
 public enum LiveControlAction: Sendable, Equatable {
     case click(x: Double, y: Double, button: MouseButton, clicks: Int)
     case point(x: Double, y: Double)
     case drag(x: Double, y: Double, x2: Double, y2: Double)
     case scroll(x: Double, y: Double, dx: Int32, dy: Int32); case type(x: Double?, y: Double?, text: String, submit: Bool)
-    case key(String); case openApp(String); case openURL(String); case system(action: String, value: Int?); case wait(ms: Int); case invalid(String)
-    var isWindowScoped: Bool { switch self { case .click, .point, .drag, .scroll, .type, .key: true; default: false } }
+    case key(String, repeatCount: Int = 1); case openApp(String); case openURL(String); case system(action: String, value: Int?)
+    case wait(ms: Int); case waitUntil(condition: LiveControlWaitCondition, text: String?, timeoutMs: Int)
+    case batch([LiveControlAction]); case invalid(String)
+    var isWindowScoped: Bool {
+        switch self {
+        case .click, .point, .drag, .scroll, .type, .key: true
+        case let .batch(steps): steps.first?.isWindowScoped ?? false
+        default: false
+        }
+    }
     public static let validSystemActions: Set<String> = [
         "volume_up", "volume_down", "mute", "unmute", "set_volume",
         "brightness_up", "brightness_down", "play_pause", "next_track", "previous_track",
@@ -97,13 +112,16 @@ public enum LiveControlOutcome: String, Sendable, Equatable { case posted, rejec
 public struct LiveControlActionReceipt: Sendable, Equatable {
     public let actionID: String, outcome: LiveControlOutcome, reason: String?, snappedAX: LiveControlSnappedAX?
     public let cursorPt: CGPoint?, postActionTsMs: Int64?, elapsedMs: Int64, nextFrame: LiveControlFrame?, effectChanged: Bool?
+    public let completedSteps: Int?, totalSteps: Int?
     public init(
         actionID: String, outcome: LiveControlOutcome, reason: String?, snappedAX: LiveControlSnappedAX?,
-        cursorPt: CGPoint?, postActionTsMs: Int64?, elapsedMs: Int64, nextFrame: LiveControlFrame?, effectChanged: Bool? = nil
+        cursorPt: CGPoint?, postActionTsMs: Int64?, elapsedMs: Int64, nextFrame: LiveControlFrame?, effectChanged: Bool? = nil,
+        completedSteps: Int? = nil, totalSteps: Int? = nil
     ) {
         self.actionID = actionID; self.outcome = outcome; self.reason = reason; self.snappedAX = snappedAX
         self.cursorPt = cursorPt; self.postActionTsMs = postActionTsMs; self.elapsedMs = elapsedMs
         self.nextFrame = nextFrame; self.effectChanged = effectChanged
+        self.completedSteps = completedSteps; self.totalSteps = totalSteps
     }
 }
 public struct LiveControlRejectedError: Error, Sendable { public let reason: String; public init(_ reason: String) { self.reason = reason } }
@@ -158,8 +176,10 @@ public protocol LiveControlInputSink: Sendable {
     func openApp(_ nameOrBundle: String, shouldContinue: @escaping () -> String?) throws
     func openURL(_ url: URL, shouldContinue: @escaping () -> String?) throws
     func performSystemAction(action: String, value: Int?, shouldContinue: @escaping () -> String?) throws
+    func cleanupOnStop()
 }
 public extension LiveControlInputSink {
+    func cleanupOnStop() {}
     func typeText(
         window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
         shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
@@ -196,14 +216,14 @@ public protocol LiveControlClock: Sendable { func nowMs() -> Int64; func sleep(m
 public final class LiveControlExecutor: @unchecked Sendable {
     private struct ObservedFrame {
         let frameSeq: UInt64, geomGen: Int, resolverGeomGen: Int, displayID: UInt32
-        let activeWindow: LiveControlWindowInfo?, cropRect: CGRect, visibleWindows: [LiveControlWindowInfo], ax: LiveControlAXPayload?
+        let activeWindow: LiveControlWindowInfo?, cropRect: CGRect, visibleWindows: [LiveControlWindowInfo], ax: LiveControlAXPayload?, jpegData: Data
     }
     private struct GeomKey: Equatable {
         let resolverGen: Int, displayID: UInt32, x: Int, y: Int, w: Int, h: Int
         let winID: Int?, winPID: pid_t?, wx: Int, wy: Int, ww: Int, wh: Int
     }
     private static let idempotencyCapacity = 64, snapRadiusPt: CGFloat = 12, highResWidthPt: CGFloat = 1600, maxDrift: CGFloat = 0.25
-    private static let maxPatchDriftMAD: Double = 36.0, minEffectMAD: Double = 6.0, patchSize = 16
+    private static let maxPatchDriftMAD: Double = 36.0, minEffectMAD: Double = 6.0, patchSize = 16, ocrCooldownMs: Int64 = 5_000
     public static func patchMAD(_ a: [UInt8], _ b: [UInt8]) -> Double? {
         guard !a.isEmpty, a.count == b.count else { return nil }
         var sum = 0
@@ -211,6 +231,12 @@ public final class LiveControlExecutor: @unchecked Sendable {
         return Double(sum) / Double(a.count)
     }
     private static func didAXChange(before: LiveControlAXPayload?, after: LiveControlAXPayload?) -> Bool? {
+        if after?.isOCRFallback == true { return nil }
+        if before?.isOCRFallback == true {
+            guard let after else { return nil }
+            if (after.mode == .full || after.mode == .delta) && !after.upsert.isEmpty { return true }
+            return nil
+        }
         guard let after else { return nil }
         switch after.mode {
         case .unchanged: return false
@@ -227,26 +253,27 @@ public final class LiveControlExecutor: @unchecked Sendable {
     private let inputSink: LiveControlInputSink, cursorSink: LiveControlCursorSink, clock: LiveControlClock
     private let isScreenLocked: @Sendable () -> Bool
     private let isSecureInput: @Sendable () -> Bool, isLeaseValid: @Sendable () -> Bool, defaultCrop: String, defaultMaxWidth: Int, defaultQuality: Double
-    private let axMode: LiveControlAXMode, axDiff: LiveControlAXDiff?
+    private let axMode: LiveControlAXMode, axDiff: LiveControlAXDiff?, ocrRecognizer: LiveControlOCRRecognizing?
     private let stateLock = NSLock()
     private var _acting = false
     private var _userTakenOver = false, _stopped = false, ring: [String] = [], ringHead = 0, ringSet: Set<String> = []
     private enum WarmUpState { case idle, warmed([LiveControlWindowInfo]), consumed }
     private var warmUpState: WarmUpState = .idle
     private var lastObserved: ObservedFrame?, lastGeomKey: GeomKey?, effectiveGeomGen = 0, observationGen: UInt64 = 0
+    private var ocrTimeoutStreaks: [pid_t: Int] = [:], ocrCooldownUntilMs: [pid_t: Int64] = [:]
     public init(
         frameSource: LiveControlFrameSource, windowResolver: LiveControlWindowResolver, axSnapper: LiveControlAXSnapper,
         inputSink: LiveControlInputSink, cursorSink: LiveControlCursorSink, clock: LiveControlClock = LiveControlMonotonicClock(),
         isSecureInput: @escaping @Sendable () -> Bool = { false }, isLeaseValid: @escaping @Sendable () -> Bool = { true },
         isScreenLocked: @escaping @Sendable () -> Bool = LiveControlMacAdapters.defaultIsScreenLocked,
         defaultCrop: String = "active_window", defaultMaxWidth: Int = 1280, defaultQuality: Double = 0.75,
-        axMode: LiveControlAXMode = .off, axDiff: LiveControlAXDiff? = nil
+        axMode: LiveControlAXMode = .off, axDiff: LiveControlAXDiff? = nil, ocrRecognizer: LiveControlOCRRecognizing? = nil
     ) {
         self.frameSource = frameSource; self.windowResolver = windowResolver; self.axSnapper = axSnapper; self.inputSink = inputSink
         self.cursorSink = cursorSink; self.clock = clock; self.isSecureInput = isSecureInput; self.isLeaseValid = isLeaseValid
         self.isScreenLocked = isScreenLocked
         self.defaultCrop = defaultCrop; self.defaultMaxWidth = defaultMaxWidth; self.defaultQuality = defaultQuality
-        self.axMode = axMode; self.axDiff = axDiff
+        self.axMode = axMode; self.axDiff = axDiff; self.ocrRecognizer = ocrRecognizer
     }
     public var isActing: Bool { stateLock.withLock { _acting } }
     public var isUserTakenOver: Bool { stateLock.withLock { _userTakenOver } }
@@ -256,14 +283,24 @@ public final class LiveControlExecutor: @unchecked Sendable {
     }
     public func handleLocalPointerInput(isScroll: Bool) {
         let takeover = stateLock.withLock { () -> Bool in
-            if _acting && !isScroll { _userTakenOver = true; warmUpState = .consumed; return true }
+            if _acting && !isScroll {
+                _userTakenOver = true; warmUpState = .consumed
+                ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll()
+                return true
+            }
             observationGen &+= 1; lastObserved = nil; if case .warmed = warmUpState { warmUpState = .consumed }; return false
         }
-        if takeover { axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
-        else { frameSource.invalidateObservedPatch() }
+        if takeover { axDiff?.reset(); ocrRecognizer?.clearCache(); frameSource.stopCapture(); cursorSink.reset(); inputSink.cleanupOnStop() }
+        else { ocrRecognizer?.clearCache(); frameSource.invalidateObservedPatch() }
     }
-    public func triggerUserTakeover() { stateLock.withLock { _userTakenOver = true; warmUpState = .consumed }; axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
-    public func stop() { stateLock.withLock { _stopped = true; warmUpState = .consumed }; axDiff?.reset(); frameSource.stopCapture(); cursorSink.reset() }
+    public func triggerUserTakeover() {
+        stateLock.withLock { _userTakenOver = true; warmUpState = .consumed; ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll() }
+        axDiff?.reset(); ocrRecognizer?.clearCache(); frameSource.stopCapture(); cursorSink.reset(); inputSink.cleanupOnStop()
+    }
+    public func stop() {
+        stateLock.withLock { _stopped = true; warmUpState = .consumed; ocrTimeoutStreaks.removeAll(); ocrCooldownUntilMs.removeAll() }
+        axDiff?.reset(); ocrRecognizer?.clearCache(); frameSource.stopCapture(); cursorSink.reset(); inputSink.cleanupOnStop()
+    }
     public static func computeCropRect(request: LiveControlFrameRequest, activeWindow: LiveControlWindowInfo?, displayBounds: CGRect) -> CGRect {
         if let z = request.zoomRect, z.width > 0, z.height > 0 { let c = displayBounds.isEmpty ? z : z.intersection(displayBounds); return c.isNull || c.isEmpty ? z : c }
         if request.crop == "active_window", let w = activeWindow, w.bounds.width > 0, w.bounds.height > 0, displayBounds.width > highResWidthPt {
@@ -287,6 +324,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
             return true
         }) else { return }
         if let win, !win.isExcluded { axDiff?.prewarm(pid: win.pid) }
+        if axMode != .off { ocrRecognizer?.prewarm() }
         await frameSource.warmUp(cropRect: Self.computeCropRect(request: request, activeWindow: win, displayBounds: display), maxWidth: request.maxWidth)
         if visibleWindows(including: windowResolver.activeWindow()) != initialWindows {
             stateLock.withLock {
@@ -346,8 +384,79 @@ public final class LiveControlExecutor: @unchecked Sendable {
             if axScan?.waitedForScan == true, let blocked = checkPreconditions() {
                 axScan?.cancel(); axDiff?.reset(); frameSource.invalidateObservedPatch(); return .rejected(reason: blocked)
             }
+            if let ocr = ocrRecognizer,
+               axScan?.isCleanEmpty == true,
+               f.ax != nil,
+               axMode != .off,
+               let win = activeWin,
+               !win.isExcluded,
+               !isSecureInput()
+            {
+                let now = clock.nowMs()
+                let inCooldown = stateLock.withLock { (ocrCooldownUntilMs[win.pid] ?? 0) > now }
+                let ocrResult: LiveControlOCRResult
+                if inCooldown {
+                    ocrResult = ocr.cachedNodes(
+                        jpegData: f.jpegData,
+                        windowID: win.windowID,
+                        geomGen: f.geomGen,
+                        cropOriginPt: f.cropOriginPt,
+                        cropSizePt: f.cropSizePt,
+                        nowMs: now
+                    ) ?? .empty
+                } else {
+                    let deadline = now + LiveControlAppleVisionOCR.defaultBudgetMs
+                    let result = await ocr.recognize(
+                        jpegData: f.jpegData,
+                        cropOriginPt: f.cropOriginPt,
+                        cropSizePt: f.cropSizePt,
+                        deadlineMs: deadline,
+                        clock: clock,
+                        isCancelled: { [weak self] in self?.checkPreconditions() != nil },
+                        windowID: win.windowID,
+                        geomGen: f.geomGen
+                    )
+                    if let blocked = checkPreconditions() {
+                        axDiff?.reset(); frameSource.invalidateObservedPatch(); return .rejected(reason: blocked)
+                    }
+                    let finishedAt = clock.nowMs()
+                    let timedOut = result.nodes.isEmpty && finishedAt >= deadline
+                    stateLock.withLock {
+                        if ocrTimeoutStreaks.count > 64 { ocrTimeoutStreaks.removeAll() }
+                        if ocrCooldownUntilMs.count > 64 {
+                            ocrCooldownUntilMs = ocrCooldownUntilMs.filter { $0.value > finishedAt }
+                            if ocrCooldownUntilMs.count > 64 { ocrCooldownUntilMs.removeAll() }
+                        }
+                        if timedOut {
+                            let streak = ocrTimeoutStreaks[win.pid, default: 0] + 1
+                            if streak >= 2 {
+                                ocrTimeoutStreaks[win.pid] = 0
+                                ocrCooldownUntilMs[win.pid] = finishedAt + Self.ocrCooldownMs
+                            } else {
+                                ocrTimeoutStreaks[win.pid] = streak
+                            }
+                        } else {
+                            ocrTimeoutStreaks[win.pid] = 0
+                            ocrCooldownUntilMs.removeValue(forKey: win.pid)
+                        }
+                    }
+                    ocrResult = result
+                }
+                if !ocrResult.nodes.isEmpty {
+                    f.ax = LiveControlAppleVisionOCR.boundedFallbackPayload(from: ocrResult)
+                } else {
+                    f.ax = LiveControlAXPayload(
+                        mode: .full,
+                        baseSeq: nil,
+                        upsert: [],
+                        remove: [],
+                        truncated: false,
+                        isOCRFallback: false
+                    )
+                }
+            }
             let observed = ObservedFrame(frameSeq: f.frameSeq, geomGen: f.geomGen, resolverGeomGen: rGen, displayID: f.displayID,
-                                         activeWindow: activeWin, cropRect: CGRect(origin: o, size: sz), visibleWindows: visibleWindows, ax: f.ax)
+                                         activeWindow: activeWin, cropRect: CGRect(origin: o, size: sz), visibleWindows: visibleWindows, ax: f.ax, jpegData: f.jpegData)
             let commitState: (ok: Bool, matchedGen: Bool) = stateLock.withLock {
                 guard !_stopped && !_userTakenOver else { return (false, false) }
                 let matched = observationGen == startObsGen
@@ -364,12 +473,14 @@ public final class LiveControlExecutor: @unchecked Sendable {
         let startTs = clock.nowMs()
         func finish(
             _ o: LiveControlOutcome, _ r: String? = nil, _ s: LiveControlSnappedAX? = nil, _ c: CGPoint? = nil,
-            _ p: Int64? = nil, _ nf: LiveControlFrame? = nil, _ ec: Bool? = nil, includePostTs: Bool = true
+            _ p: Int64? = nil, _ nf: LiveControlFrame? = nil, _ ec: Bool? = nil, includePostTs: Bool = true,
+            completedSteps: Int? = nil, totalSteps: Int? = nil
         ) -> LiveControlActionReceipt {
             LiveControlActionReceipt(
                 actionID: act.actionID, outcome: o, reason: r, snappedAX: s, cursorPt: c ?? cursorSink.currentPoint(),
                 postActionTsMs: (o == .posted && includePostTs) ? (p ?? clock.nowMs()) : nil,
-                elapsedMs: max(0, clock.nowMs() - startTs), nextFrame: nf, effectChanged: ec
+                elapsedMs: max(0, clock.nowMs() - startTs), nextFrame: nf, effectChanged: ec,
+                completedSteps: completedSteps, totalSteps: totalSteps
             )
         }
         if let blocked = checkPreconditions() { axDiff?.reset(); return finish(.rejected, blocked) }
@@ -390,13 +501,27 @@ public final class LiveControlExecutor: @unchecked Sendable {
                   abs(win.bounds.height - orig.height) / orig.height <= Self.maxDrift else { throw LiveControlRejectedError("stale_target") }
             return (win, CGPoint(x: win.bounds.minX - orig.minX, y: win.bounds.minY - orig.minY))
         }
-        func keyboardTarget() throws -> LiveControlWindowInfo {
+        var batchPid: pid_t? = obs?.activeWindow?.pid
+        func keyboardTarget(useLiveActive: Bool = false) throws -> LiveControlWindowInfo {
+            if useLiveActive {
+                guard let live = windowResolver.activeWindow() else { throw LiveControlRejectedError("stale_target") }
+                if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: live.bundleID, appName: live.appName) {
+                    throw LiveControlRejectedError("permission_denied")
+                }
+                guard !live.isExcluded, !live.bounds.isEmpty else { throw LiveControlRejectedError("stale_target") }
+                guard let expectedPid = batchPid, live.pid == expectedPid else {
+                    throw LiveControlRejectedError("stale_target")
+                }
+                return live
+            }
             guard let anchor = obs?.activeWindow,
                   let live = windowResolver.activeWindow(),
                   live.windowID == anchor.windowID, live.pid == anchor.pid else {
                 throw LiveControlRejectedError("stale_target")
             }
-            return try currentTarget(anchor, anchorBounds: act.anchorWindowBounds).0
+            let win = try currentTarget(anchor, anchorBounds: act.anchorWindowBounds).0
+            batchPid = win.pid
+            return win
         }
         let guardFn: () -> String? = { [weak self] in self?.checkPreconditions() }; var snapped: LiveControlSnappedAX?
         func verify(_ point: CGPoint, in win: LiveControlWindowInfo) throws {
@@ -409,9 +534,36 @@ public final class LiveControlExecutor: @unchecked Sendable {
             case .none: return true
             }
         }
-        func targetAt(_ raw: CGPoint, snap: Bool = false) throws -> (LiveControlWindowInfo, CGPoint, CGPoint) {
+        func targetAt(_ raw: CGPoint, snap: Bool = false, useLiveActive: Bool = false) throws -> (LiveControlWindowInfo, CGPoint, CGPoint) {
             guard raw.x.isFinite, raw.y.isFinite else { throw LiveControlRejectedError("unsupported_action") }
             if windowResolver.windowAt(point: raw) == .blockedVault { throw LiveControlRejectedError("permission_denied") }
+            if useLiveActive {
+                let win: LiveControlWindowInfo
+                switch windowResolver.windowAt(point: raw) {
+                case .blockedVault: throw LiveControlRejectedError("permission_denied")
+                case let .window(w):
+                    guard !w.isExcluded, !w.bounds.isEmpty else { throw LiveControlRejectedError("stale_target") }
+                    win = w
+                case .none:
+                    guard let active = windowResolver.activeWindow() else { throw LiveControlRejectedError("stale_target") }
+                    if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: active.bundleID, appName: active.appName) {
+                        throw LiveControlRejectedError("permission_denied")
+                    }
+                    guard !active.isExcluded, !active.bounds.isEmpty else { throw LiveControlRejectedError("stale_target") }
+                    win = active
+                }
+                guard let expectedPid = batchPid, win.pid == expectedPid else {
+                    throw LiveControlRejectedError("stale_target")
+                }
+                try verify(raw, in: win)
+                if snap, let candidate = resolveAXSnap(at: raw, windowID: win.windowID),
+                   try (candidate.pt == raw || canTarget(windowResolver.windowAt(point: candidate.pt), in: win)) {
+                    try verify(candidate.pt, in: win)
+                    snapped = candidate
+                    return (win, candidate.pt, .zero)
+                }
+                return (win, raw, .zero)
+            }
             guard let obs, let seen = obs.visibleWindows.first(where: { $0.bounds.contains(raw) }) ?? obs.activeWindow else {
                 throw LiveControlRejectedError("stale_target")
             }
@@ -425,6 +577,7 @@ public final class LiveControlExecutor: @unchecked Sendable {
             let point = CGPoint(x: raw.x + delta.x, y: raw.y + delta.y)
             guard try canTarget(windowResolver.windowAt(point: point), in: win) else { throw LiveControlRejectedError("stale_target") }
             try verify(point, in: win)
+            batchPid = win.pid
             if snap, let candidate = resolveAXSnap(at: point, windowID: win.windowID), try (candidate.pt == point || canTarget(windowResolver.windowAt(point: candidate.pt), in: win)) {
                 try verify(candidate.pt, in: win)
                 snapped = candidate
@@ -440,45 +593,30 @@ public final class LiveControlExecutor: @unchecked Sendable {
         }
         var movedPt: CGPoint?
         var effectProbe: (prePatch: [UInt8], postPt: CGPoint, winID: Int)?
-        let isPoint: Bool = if case .point = act.action { true } else { false }
-        do {
-            if let reject = stateLock.withLock({ () -> String? in
-                if _stopped || _userTakenOver { return "user_takeover" }
-                if act.expectedFrameSeq != nil && observationGen != obsGen { return "stale_target" }
-                if !isPoint { _acting = true }
-                return nil
-            }) { return finish(.rejected, reject) }
-            defer { if !isPoint { stateLock.withLock { _acting = false } } }
-            switch act.action {
+        var batchPartialReason: String?
+        var batchCompletedSteps: Int?
+        var batchTotalSteps: Int?
+        var pendingScreenBaseline: (seq: UInt64, jpeg: Data, thumb: [UInt8]?)?
+        func runSingleStep(_ stepAction: LiveControlAction, useLiveActive: Bool, allowEffectProbe: Bool, inBatch: Bool = false) async throws {
+            switch stepAction {
             case let .click(x, y, button, clicks):
                 let raw = CGPoint(x: x, y: y)
-                let (win, checked, delta) = try targetAt(raw, snap: true)
-                try checkPatchGuard(observedPt: raw, currentPt: checked)
-                if act.returnFrameAfterMs != nil,
+                let (win, checked, delta) = try targetAt(raw, snap: true, useLiveActive: useLiveActive)
+                if !useLiveActive { try checkPatchGuard(observedPt: raw, currentPt: checked) }
+                if allowEffectProbe, !useLiveActive, act.returnFrameAfterMs != nil,
                    let pre = frameSource.sampleObservedPatch(around: CGPoint(x: checked.x - delta.x, y: checked.y - delta.y), size: Self.patchSize) {
                     effectProbe = (pre, checked, win.windowID)
                 }
                 movedPt = checked
                 cursorSink.glide(to: checked, kind: .click(button: button, clicks: clicks), window: win)
                 try inputSink.click(window: win, point: checked, button: button, clicks: clicks, shouldContinue: guardFn)
-            case let .point(x, y):
-                let raw = CGPoint(x: x, y: y)
-                let (win, checked, _) = try targetAt(raw, snap: true)
-                try checkPatchGuard(observedPt: raw, currentPt: checked)
-                if let reject = stateLock.withLock({ () -> String? in
-                    if _stopped || _userTakenOver { return "user_takeover" }
-                    if act.expectedFrameSeq != nil && observationGen != obsGen { return "stale_target" }
-                    return nil
-                }) { return finish(.rejected, reject) }
-                cursorSink.glide(to: checked, kind: .hover, window: win)
-                return finish(.posted, nil, snapped, checked, nil, nil, nil, includePostTs: false)
             case let .drag(x, y, x2, y2):
                 let raw = CGPoint(x: x, y: y)
-                let (win, from, _) = try targetAt(raw)
+                let (win, from, _) = try targetAt(raw, useLiveActive: useLiveActive)
                 let to = CGPoint(x: x2 + from.x - x, y: y2 + from.y - y)
-                if windowResolver.windowAt(point: to) == .blockedVault { return finish(.rejected, "permission_denied") }
-                try checkPatchGuard(observedPt: raw, currentPt: from)
-                if act.returnFrameAfterMs != nil, let pre = frameSource.sampleObservedPatch(around: raw, size: Self.patchSize) {
+                if windowResolver.windowAt(point: to) == .blockedVault { throw LiveControlRejectedError("permission_denied") }
+                if !useLiveActive { try checkPatchGuard(observedPt: raw, currentPt: from) }
+                if allowEffectProbe, !useLiveActive, act.returnFrameAfterMs != nil, let pre = frameSource.sampleObservedPatch(around: raw, size: Self.patchSize) {
                     effectProbe = (pre, from, win.windowID)
                 }
                 movedPt = to
@@ -486,8 +624,9 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 try inputSink.drag(window: win, from: from, to: to, shouldContinue: guardFn)
             case let .scroll(x, y, dx, dy):
                 let raw = CGPoint(x: x, y: y)
-                let (win, pt, _) = try targetAt(raw)
-                if act.returnFrameAfterMs != nil, let pre = frameSource.sampleObservedPatch(around: raw, size: Self.patchSize) {
+                let (win, pt, _) = try targetAt(raw, useLiveActive: useLiveActive)
+                if allowEffectProbe, !useLiveActive, act.returnFrameAfterMs != nil,
+                   let pre = frameSource.sampleObservedPatch(around: raw, size: Self.patchSize) {
                     effectProbe = (pre, pt, win.windowID)
                 }
                 movedPt = pt
@@ -496,12 +635,13 @@ public final class LiveControlExecutor: @unchecked Sendable {
                 try inputSink.scroll(window: win, point: pt, dx: dx, dy: dy, shouldContinue: guardFn)
             case let .type(x, y, text, submit):
                 let win: LiveControlWindowInfo
+                var typePoint: CGPoint?
                 var verifyFocus: (() -> String?)?
                 if let x, let y {
                     let raw = CGPoint(x: x, y: y)
-                    let (targetWin, pt, _) = try targetAt(raw, snap: true)
-                    try checkPatchGuard(observedPt: raw, currentPt: pt)
-                    win = targetWin; movedPt = pt
+                    let (targetWin, pt, _) = try targetAt(raw, snap: true, useLiveActive: useLiveActive)
+                    if !useLiveActive { try checkPatchGuard(observedPt: raw, currentPt: pt) }
+                    win = targetWin; typePoint = pt; movedPt = pt
                     cursorSink.glide(to: pt, kind: .click(button: .left, clicks: 1), window: win)
                     if win.windowLayer == 0 {
                         let resolver = windowResolver, wasFrontmost = resolver.activeWindow()?.pid == win.pid
@@ -513,32 +653,154 @@ public final class LiveControlExecutor: @unchecked Sendable {
                         }
                     }
                 } else {
-                    win = try keyboardTarget()
+                    win = try keyboardTarget(useLiveActive: useLiveActive)
                 }
-                try inputSink.typeText(window: win, point: movedPt, text: text, submit: submit, shouldContinue: guardFn, verifyFocus: verifyFocus)
-            case let .key(combo):
-                let win = try keyboardTarget()
-                guard !combo.isEmpty else { return finish(.rejected, "unsupported_action") }
-                try inputSink.pressKey(window: win, combo: combo, shouldContinue: guardFn)
+                try inputSink.typeText(window: win, point: typePoint, text: text, submit: submit, shouldContinue: guardFn, verifyFocus: verifyFocus)
+            case let .key(combo, repeatCount):
+                guard !combo.isEmpty, (1...20).contains(repeatCount) else { throw LiveControlRejectedError("unsupported_action") }
+                let win = try keyboardTarget(useLiveActive: useLiveActive)
+                var pressed = 0
+                for _ in 0..<repeatCount {
+                    if let blocked = guardFn() {
+                        if pressed > 0 { throw LiveControlPartialExecutionError(blocked) }
+                        throw LiveControlRejectedError(blocked)
+                    }
+                    do {
+                        try inputSink.pressKey(window: win, combo: combo, shouldContinue: guardFn)
+                        pressed += 1
+                    } catch let rej as LiveControlRejectedError where pressed > 0 {
+                        throw LiveControlPartialExecutionError(rej.reason)
+                    }
+                }
             case let .openApp(appName):
                 let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return finish(.rejected, "unsupported_action") }
+                guard !trimmed.isEmpty else { throw LiveControlRejectedError("unsupported_action") }
                 let stripped = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
-                if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: trimmed, appName: stripped) { return finish(.rejected, "permission_denied") }
+                if LiveControlPrivacyPolicy.isSensitiveVaultApp(bundleID: trimmed, appName: stripped) { throw LiveControlRejectedError("permission_denied") }
                 try inputSink.openApp(trimmed, shouldContinue: guardFn)
             case let .openURL(raw):
-                guard let u = URL(string: raw), let s = u.scheme?.lowercased(), (s == "http" || s == "https"), u.host?.isEmpty == false else { return finish(.rejected, "unsupported_action") }
+                guard let u = URL(string: raw), let s = u.scheme?.lowercased(), (s == "http" || s == "https"), u.host?.isEmpty == false else { throw LiveControlRejectedError("unsupported_action") }
                 try inputSink.openURL(u, shouldContinue: guardFn)
             case let .system(action, value):
-                guard LiveControlAction.isValidSystem(action, value: value) else { return finish(.rejected, "unsupported_action") }
+                guard LiveControlAction.isValidSystem(action, value: value) else { throw LiveControlRejectedError("unsupported_action") }
                 try inputSink.performSystemAction(action: action, value: value, shouldContinue: guardFn)
-            case let .wait(ms): await clock.sleep(ms: min(2000, max(0, ms)))
-            case let .invalid(reason): return finish(.rejected, reason)
+            case let .wait(ms):
+                await clock.sleep(ms: min(2000, max(0, ms)))
+                if let blocked = guardFn() { throw LiveControlRejectedError(blocked) }
+            case let .waitUntil(condition, text, timeoutMs):
+                let base = pendingScreenBaseline
+                pendingScreenBaseline = nil
+                try await executeWaitUntil(
+                    condition: condition, text: text, timeoutMs: timeoutMs,
+                    screenBaseline: base, enforcePid: inBatch, expectedPid: batchPid
+                )
+            case .point, .batch:
+                throw LiveControlRejectedError("unsupported_action")
+            case let .invalid(reason):
+                throw LiveControlRejectedError(reason)
+            }
+        }
+        let isPoint: Bool = if case .point = act.action { true } else { false }
+        do {
+            if let reject = stateLock.withLock({ () -> String? in
+                if _stopped || _userTakenOver { return "user_takeover" }
+                if act.expectedFrameSeq != nil && observationGen != obsGen { return "stale_target" }
+                if !isPoint { _acting = true }
+                return nil
+            }) { return finish(.rejected, reject) }
+            defer { if !isPoint { stateLock.withLock { _acting = false } } }
+            switch act.action {
+            case let .point(x, y):
+                let raw = CGPoint(x: x, y: y)
+                let (win, checked, _) = try targetAt(raw, snap: true)
+                try checkPatchGuard(observedPt: raw, currentPt: checked)
+                if let reject = stateLock.withLock({ () -> String? in
+                    if _stopped || _userTakenOver { return "user_takeover" }
+                    if act.expectedFrameSeq != nil && observationGen != obsGen { return "stale_target" }
+                    return nil
+                }) { return finish(.rejected, reject) }
+                cursorSink.glide(to: checked, kind: .hover, window: win)
+                return finish(.posted, nil, snapped, checked, nil, nil, nil, includePostTs: false)
+            case let .batch(steps):
+                guard (1...6).contains(steps.count),
+                      !steps.enumerated().contains(where: { idx, step in
+                          switch step {
+                          case .batch, .point: return true
+                          case .openApp, .openURL: return idx < steps.count - 1
+                          default: return false
+                          }
+                      }) else {
+                    return finish(.rejected, "unsupported_action")
+                }
+                let fatalBatchReasons: Set<String> = ["user_takeover", "lease_lost", "screen_locked", "secure_input", "permission_denied"]
+                var completed = 0
+                for (idx, stepAction) in steps.enumerated() {
+                    if let blocked = checkPreconditions() {
+                        if completed > 0 {
+                            ocrRecognizer?.clearCache()
+                            return finish(.unknown, blocked, snapped, movedPt, nil, nil, nil, completedSteps: completed, totalSteps: steps.count)
+                        }
+                        return finish(.rejected, blocked, snapped, movedPt, nil, nil, nil, completedSteps: 0, totalSteps: steps.count)
+                    }
+                    if idx + 1 < steps.count,
+                       case .waitUntil(condition: .screenChanged, _, _) = steps[idx + 1] {
+                        let win = windowResolver.activeWindow()
+                        let display = windowResolver.displayBounds(containing: win?.bounds)
+                        let expectedCropRect = Self.computeCropRect(
+                            request: LiveControlFrameRequest(crop: defaultCrop, maxWidth: defaultMaxWidth, quality: defaultQuality),
+                            activeWindow: win, displayBounds: display
+                        )
+                        if idx == 0, let obs, obs.cropRect == expectedCropRect {
+                            pendingScreenBaseline = (obs.frameSeq, obs.jpegData, Self.thumbnail32(from: obs.jpegData))
+                        } else {
+                            if let snap = try? await frameSource.captureFrame(
+                                cropRect: expectedCropRect, maxWidth: defaultMaxWidth, quality: defaultQuality,
+                                minFrameSeq: nil, minCaptureTsMs: nil, timeoutMs: 40, idleGraceMs: 0
+                            ) {
+                                pendingScreenBaseline = (snap.frameSeq, snap.jpegData, Self.thumbnail32(from: snap.jpegData))
+                            }
+                        }
+                    }
+                    do {
+                        try await runSingleStep(stepAction, useLiveActive: idx > 0, allowEffectProbe: idx == steps.count - 1, inBatch: true)
+                        completed += 1
+                    } catch {
+                        let errReason: String
+                        let isRejected: Bool
+                        if let rej = error as? LiveControlRejectedError {
+                            errReason = rej.reason; isRejected = true
+                        } else if let part = error as? LiveControlPartialExecutionError {
+                            errReason = part.reason; isRejected = false
+                        } else {
+                            errReason = "transport_error"; isRejected = false
+                        }
+                        if completed == 0 {
+                            if !isRejected { ocrRecognizer?.clearCache() }
+                            return finish(isRejected ? .rejected : .unknown, errReason, snapped, completedSteps: 0, totalSteps: steps.count)
+                        }
+                        if !isRejected || fatalBatchReasons.contains(errReason) {
+                            ocrRecognizer?.clearCache()
+                            return finish(.unknown, errReason, snapped, movedPt, nil, nil, nil, completedSteps: completed, totalSteps: steps.count)
+                        }
+                        batchPartialReason = errReason
+                        batchCompletedSteps = completed
+                        batchTotalSteps = steps.count
+                        effectProbe = nil
+                        break
+                    }
+                }
+                if batchCompletedSteps == nil {
+                    batchCompletedSteps = completed
+                    batchTotalSteps = steps.count
+                }
+            default:
+                try await runSingleStep(act.action, useLiveActive: false, allowEffectProbe: true)
             }
         } catch let rej as LiveControlRejectedError { return finish(.rejected, rej.reason, snapped) }
-        catch let part as LiveControlPartialExecutionError { return finish(.unknown, part.reason, snapped) }
-        catch { return finish(.unknown, "transport_error", snapped) }
+        catch let part as LiveControlPartialExecutionError { ocrRecognizer?.clearCache(); return finish(.unknown, part.reason, snapped) }
+        catch { ocrRecognizer?.clearCache(); return finish(.unknown, "transport_error", snapped) }
         let postTs = frameSource.captureClockMs ?? clock.nowMs()
+        ocrRecognizer?.clearCache()
         var piggyback: LiveControlFrame?
         if let afterMs = act.returnFrameAfterMs, checkPreconditions() == nil {
             let delay = min(300, max(0, afterMs))
@@ -557,7 +819,116 @@ public final class LiveControlExecutor: @unchecked Sendable {
             else if let axChanged { effectChanged = axChanged }
             else if piggyback.activeWindow?.windowID != probe.winID { effectChanged = true }
         }
-        return finish(.posted, nil, snapped, movedPt, postTs, piggyback, effectChanged)
+        return finish(
+            .posted, batchPartialReason, snapped, movedPt, postTs, piggyback, effectChanged,
+            completedSteps: batchCompletedSteps, totalSteps: batchTotalSteps
+        )
+    }
+    private static func thumbnail32(from jpegData: Data) -> [UInt8]? {
+        guard let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        return LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: img)
+    }
+    private func executeWaitUntil(
+        condition: LiveControlWaitCondition, text: String?, timeoutMs: Int,
+        screenBaseline: (seq: UInt64, jpeg: Data, thumb: [UInt8]?)? = nil,
+        enforcePid: Bool = false, expectedPid: pid_t? = nil
+    ) async throws {
+        if let blocked = checkPreconditions() { throw LiveControlRejectedError(blocked) }
+        let clampedMs = min(2000, max(100, timeoutMs))
+        switch condition {
+        case .screenChanged:
+            guard text == nil else { throw LiveControlRejectedError("unsupported_action") }
+        case .axContains, .axAbsent:
+            guard let t = text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, t.utf8.count <= 128 else {
+                throw LiveControlRejectedError("unsupported_action")
+            }
+        }
+        func checkPidBinding() throws -> LiveControlWindowInfo? {
+            let win = windowResolver.activeWindow()
+            if enforcePid {
+                guard let expectedPid, let win, !win.isExcluded, win.pid == expectedPid else {
+                    throw LiveControlRejectedError("stale_target")
+                }
+            }
+            return win
+        }
+        let deadline = clock.nowMs() + Int64(clampedMs)
+        let pollStepMs = 40
+        switch condition {
+        case .screenChanged:
+            let win = try checkPidBinding()
+            let display = windowResolver.displayBounds(containing: win?.bounds)
+            let cropRect = Self.computeCropRect(
+                request: LiveControlFrameRequest(crop: defaultCrop, maxWidth: defaultMaxWidth, quality: defaultQuality),
+                activeWindow: win, displayBounds: display
+            )
+            var startSeq: UInt64
+            var startJPEG: Data?
+            var startThumb: [UInt8]?
+            if let base = screenBaseline {
+                startSeq = base.seq
+                startJPEG = base.jpeg
+                startThumb = base.thumb
+            } else {
+                startSeq = frameSource.latestFrameSeq
+                if let initial = try? await frameSource.captureFrame(
+                    cropRect: cropRect, maxWidth: defaultMaxWidth, quality: defaultQuality,
+                    minFrameSeq: nil, minCaptureTsMs: nil, timeoutMs: pollStepMs, idleGraceMs: 0
+                ) {
+                    startSeq = max(startSeq, initial.frameSeq)
+                    startJPEG = initial.jpegData
+                    startThumb = Self.thumbnail32(from: initial.jpegData)
+                }
+            }
+            while true {
+                if let blocked = checkPreconditions() { throw LiveControlRejectedError(blocked) }
+                _ = try checkPidBinding()
+                if let next = try? await frameSource.captureFrame(
+                    cropRect: cropRect, maxWidth: defaultMaxWidth, quality: defaultQuality,
+                    minFrameSeq: startSeq + 1, minCaptureTsMs: nil, timeoutMs: pollStepMs, idleGraceMs: 0
+                ), next.frameSeq > startSeq {
+                    _ = try checkPidBinding()
+                    let changed: Bool
+                    if let st = startThumb, let nt = Self.thumbnail32(from: next.jpegData) {
+                        changed = !LiveControlAppleVisionOCR.thumbnailMatches(st, nt)
+                    } else if let sj = startJPEG {
+                        changed = next.jpegData != sj
+                    } else {
+                        changed = true
+                    }
+                    if changed { return }
+                    startSeq = next.frameSeq
+                }
+                let remaining = deadline - clock.nowMs()
+                if remaining <= 0 { throw LiveControlRejectedError("wait_timeout") }
+                await clock.sleep(ms: Int(min(Int64(pollStepMs), remaining)))
+            }
+        case .axContains, .axAbsent:
+            guard let axDiff else { throw LiveControlRejectedError("wait_timeout") }
+            let needle = text!.lowercased()
+            while true {
+                if let blocked = checkPreconditions() { throw LiveControlRejectedError(blocked) }
+                let activeWin = try checkPidBinding()
+                if let win = activeWin, !win.isExcluded,
+                   let scan = await axDiff.scanLabelsAsync(
+                       window: win, cropRect: win.bounds, deadlineMs: clock.nowMs() + LiveControlAXDiff.budgetMs,
+                       isCancelled: { [weak self] in self?.checkPreconditions() != nil }
+                   ) {
+                    _ = try checkPidBinding()
+                    let hasMatch = scan.labels.contains { $0.lowercased().contains(needle) }
+                    if condition == .axContains && hasMatch {
+                        return
+                    }
+                    if condition == .axAbsent && scan.complete && !hasMatch {
+                        return
+                    }
+                }
+                let remaining = deadline - clock.nowMs()
+                if remaining <= 0 { throw LiveControlRejectedError("wait_timeout") }
+                await clock.sleep(ms: Int(min(Int64(pollStepMs), remaining)))
+            }
+        }
     }
     private func isStoppedOrTakenOver() -> Bool { stateLock.withLock { _userTakenOver || _stopped } }
     private func checkPreconditions() -> String? {
@@ -587,10 +958,48 @@ public struct LiveControlMonotonicClock: LiveControlClock {
     public func nowMs() -> Int64 { Int64(mach_continuous_time() * UInt64(Self.timebase.numer) / UInt64(Self.timebase.denom) / 1_000_000) }
     public func sleep(ms: Int) async { if ms > 0 { try? await Task.sleep(nanoseconds: UInt64(ms) * 1_000_000) } }
 }
+public struct LiveControlAppInstanceCandidate: Sendable, Equatable {
+    public let pid: pid_t
+    public let regular: Bool
+    public let registered: Bool
+    public let hasWindow: Bool
+    public let hidden: Bool
+    public let prohibited: Bool
+
+    public init(
+        pid: pid_t,
+        regular: Bool,
+        registered: Bool,
+        hasWindow: Bool,
+        hidden: Bool = false,
+        prohibited: Bool = false
+    ) {
+        self.pid = pid
+        self.regular = regular
+        self.registered = registered
+        self.hasWindow = hasWindow
+        self.hidden = hidden
+        self.prohibited = prohibited
+    }
+}
+
+private final class UncheckedAXElementBox: @unchecked Sendable {
+    let element: AXUIElement
+    init(_ element: AXUIElement) { self.element = element }
+}
+
 public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWindowResolver, LiveControlAXSnapper, LiveControlCursorSink, @unchecked Sendable {
     private static let roles: Set<String> = [
         "AXButton", "AXLink", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXMenuItem", "AXTab", "AXSlider", "AXDisclosureTriangle",
     ]
+    internal struct ElectronAXReadbackOps: Sendable {
+        var prepareAndReadBefore: @Sendable (pid_t) -> (before: String, readAfter: @Sendable () -> String?)?
+        var timeoutMs: Int = 350
+        var pollIntervalUs: useconds_t = 20_000
+        var focusSettleUs: useconds_t = 15_000
+        var sleepUs: @Sendable (useconds_t) -> Void = { usleep($0) }
+        var nowMs: @Sendable () -> Int64 = { LiveControlMonotonicClock().nowMs() }
+    }
     internal struct DisplayGeometry: Equatable, Sendable {
         let id: CGDirectDisplayID, bounds: CGRect, pixelWidth: Int, pixelHeight: Int
     }
@@ -607,10 +1016,79 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
     internal var coreAudio: CoreAudioOps = LiveControlMacAdapters.liveCoreAudioOps
     internal var systemEventPoster: @Sendable (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
     internal var mouseEventSink: ((CGEvent) -> Void)?
+    internal var keyboardEventSink: ((CGEvent) -> Void)?
+    internal var isElectronDetector: @Sendable (pid_t) -> Bool = ElectronTargetDetector.isElectron
+    internal var isWindowFrontmost: ((LiveControlWindowInfo) -> Bool)?
+    internal var canPostSkyLightEvents: @Sendable () -> Bool = { BackgroundSkyLight.canPostEvents }
+    internal var captureMenusForPID: (@Sendable (pid_t) -> [AXUIElement]?)?
+    internal var foregroundHIDDriver = ForegroundHIDInputDriver()
+    internal let menuGuard = LiveControlMenuGuard()
+    internal var axActionHandler: LiveControlAXActionHandling?
+    internal var makeKeyWindow: ((pid_t, CGWindowID) -> Bool)?
+    internal var deactivateWindow: ((pid_t, CGWindowID) -> Bool)?
+    internal var enableManualAccessibility: ((pid_t) -> Void)?
+    internal var electronAXReadback: ElectronAXReadbackOps = LiveControlMacAdapters.liveElectronAXReadbackOps
     private let cursorOwnerID = UUID()
     private let cursorLock = NSLock(); private var cursorGeneration: UInt64 = 0; private var cursorStopped = false
     @MainActor internal var isVirtualDesktopCursorActive: (@MainActor () -> Bool)?
-    public init() {}
+    public init() {
+        self.axActionHandler = LiveControlAXActions(menuGuard: menuGuard)
+    }
+    public func cleanupOnStop() {
+        menuGuard.closeAllOpenMenusAsync()
+    }
+    private func isTargetWindowFrontmost(_ window: LiveControlWindowInfo) -> Bool {
+        if let isWindowFrontmost {
+            return isWindowFrontmost(window)
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == window.pid
+    }
+    private func activateManualAccessibility(pid: pid_t) {
+        if let enableManualAccessibility {
+            enableManualAccessibility(pid)
+            return
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.1)
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    }
+    private static let liveElectronAXReadbackOps = ElectronAXReadbackOps(
+        prepareAndReadBefore: { pid in
+            guard AXIsProcessTrusted() else { return nil }
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.1)
+            var focusedRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+                  let focusedRef,
+                  CFGetTypeID(focusedRef) == AXUIElementGetTypeID()
+            else {
+                return nil
+            }
+            let element = focusedRef as! AXUIElement
+            AXUIElementSetMessagingTimeout(element, 0.1)
+            var subroleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+               (subroleRef as? String) == "AXSecureTextField"
+            {
+                return nil
+            }
+            var valueRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
+                  let before = valueRef as? String
+            else {
+                return nil
+            }
+            _ = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            let box = UncheckedAXElementBox(element)
+            return (before: before, readAfter: {
+                var ref: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(box.element, kAXValueAttribute as CFString, &ref) == .success else {
+                    return nil
+                }
+                return ref as? String
+            })
+        }
+    )
     final class CommitTracker { var posted = false }
     func mouse(_ w: LiveControlWindowInfo, _ shouldContinue: @escaping () -> String?, _ tracker: CommitTracker) -> BackgroundMouseDispatcher {
         var d = BackgroundMouseDispatcher(targetPID: w.pid, windowNumber: w.windowID, windowLayer: w.windowLayer, windowFrame: w.bounds, modifierFlags: [])
@@ -622,15 +1100,73 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         return d
     }
     public func click(window: LiveControlWindowInfo, point: CGPoint, button: MouseButton, clicks: Int, shouldContinue: @escaping () -> String?) throws {
+        let trackRightClickMenus = button == .right && (captureMenusForPID != nil || (mouseEventSink == nil && AXIsProcessTrusted()))
+        let captureMenus: (pid_t) -> [AXUIElement]? = captureMenusForPID ?? { LiveControlMenuGuard.captureMenus(pid: $0) }
+        let menusBefore: [AXUIElement]? = trackRightClickMenus ? captureMenus(window.pid) : nil
+        func recordNewRightClickMenus() {
+            guard trackRightClickMenus else { return }
+            let menusAfter = captureMenus(window.pid)
+            for menu in LiveControlMenuGuard.newlyOpenedMenus(before: menusBefore, after: menusAfter) {
+                menuGuard.recordDirectMenu(menu, pid: window.pid)
+            }
+        }
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(bundleID: window.bundleID, appName: window.appName) {
+            try foregroundHIDDriver.click(window: window, point: point, button: button, clicks: clicks, shouldContinue: shouldContinue)
+            recordNewRightClickMenus()
+            return
+        }
+        if mouseEventSink == nil {
+            let frontmost = isTargetWindowFrontmost(window)
+            let isElectron = isElectronDetector(window.pid)
+            if (!frontmost && !isElectron) || !canPostSkyLightEvents() {
+                if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+                if let outcome = axActionHandler?.performClick(at: point, window: window, button: button, clicks: clicks, shouldContinue: shouldContinue) {
+                    switch outcome {
+                    case .performed:
+                        return
+                    case let .aborted(reason):
+                        throw LiveControlRejectedError(reason)
+                    case .uncertain:
+                        throw LiveControlPartialExecutionError("ax_action_uncertain")
+                    case .unsupported:
+                        break
+                    }
+                }
+            }
+        }
         try mouse(window, shouldContinue, CommitTracker()).click(at: translatedWindowLocalPoint(screenPoint: point, windowFrame: window.bounds), button: button, clicks: clicks)
+        recordNewRightClickMenus()
     }
     public func drag(window: LiveControlWindowInfo, from: CGPoint, to: CGPoint, shouldContinue: @escaping () -> String?) throws {
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(bundleID: window.bundleID, appName: window.appName) {
+            try foregroundHIDDriver.drag(window: window, from: from, to: to, shouldContinue: shouldContinue)
+            return
+        }
         let lf = translatedWindowLocalPoint(screenPoint: from, windowFrame: window.bounds), lt = translatedWindowLocalPoint(screenPoint: to, windowFrame: window.bounds)
         var h = try mouse(window, shouldContinue, CommitTracker()).startDrag(at: lf, button: .left)
         do { for s in 1...6 { let t = CGFloat(s) / 6.0; try h.move(to: CGPoint(x: lf.x + (lt.x - lf.x) * t, y: lf.y + (lt.y - lf.y) * t)); usleep(8000) }; try h.release(at: lt) }
         catch let e as LiveControlPartialExecutionError { try? h.release(at: lf); throw e } catch { try? h.release(at: lt); throw error }
     }
     public func scroll(window: LiveControlWindowInfo, point: CGPoint, dx: Int32, dy: Int32, shouldContinue: @escaping () -> String?) throws {
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(bundleID: window.bundleID, appName: window.appName) {
+            try foregroundHIDDriver.scroll(window: window, point: point, dx: dx, dy: dy, shouldContinue: shouldContinue)
+            return
+        }
+        if mouseEventSink == nil, !canPostSkyLightEvents() {
+            if let r = shouldContinue() { throw LiveControlRejectedError(r) }
+            if let outcome = axActionHandler?.performScroll(at: point, window: window, dx: dx, dy: dy, shouldContinue: shouldContinue) {
+                switch outcome {
+                case .performed:
+                    return
+                case let .aborted(reason):
+                    throw LiveControlRejectedError(reason)
+                case .uncertain:
+                    throw LiveControlPartialExecutionError("ax_action_uncertain")
+                case .unsupported:
+                    break
+                }
+            }
+        }
         try mouse(window, shouldContinue, CommitTracker()).scroll(
             at: translatedWindowLocalPoint(screenPoint: point, windowFrame: window.bounds), dx: -dx, dy: -dy
         )
@@ -642,14 +1178,83 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
         shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
     ) throws {
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(bundleID: window.bundleID, appName: window.appName) {
+            try foregroundHIDDriver.typeText(
+                window: window, point: point, text: text, submit: submit,
+                shouldContinue: shouldContinue, verifyFocus: verifyFocus
+            )
+            return
+        }
         let tr = CommitTracker(); func abort(_ r: String) -> Error { tr.posted ? LiveControlPartialExecutionError(r) : LiveControlRejectedError(r) }
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
         if let point {
             try mouse(window, shouldContinue, tr).click(at: translatedWindowLocalPoint(screenPoint: point, windowFrame: window.bounds), button: .left, clicks: 1)
             if let r = verifyFocus?() { throw LiveControlPartialExecutionError(r) }
         }
-        let kb = BackgroundKeyboardDispatcher(targetPID: window.pid)
+        let isElectron = isElectronDetector(window.pid)
+        let frontmost = isTargetWindowFrontmost(window)
+        let needsElectronBgActivation = isElectron && !frontmost && window.windowID != 0
+        var shouldDeactivate = false
+        var axReadback: (before: String, readAfter: @Sendable () -> String?)?
+
+        if needsElectronBgActivation {
+            activateManualAccessibility(pid: window.pid)
+            let winID = CGWindowID(window.windowID)
+            if let makeKeyWindow {
+                shouldDeactivate = makeKeyWindow(window.pid, winID)
+            } else {
+                shouldDeactivate = BackgroundSkyLight.activateAndMakeKey(targetPID: window.pid, windowID: winID).activated
+            }
+            if !text.isEmpty {
+                axReadback = electronAXReadback.prepareAndReadBefore(window.pid)
+                if axReadback != nil, electronAXReadback.focusSettleUs > 0 {
+                    electronAXReadback.sleepUs(electronAXReadback.focusSettleUs)
+                }
+            }
+        }
+        defer {
+            if shouldDeactivate, !isTargetWindowFrontmost(window) {
+                let deactivate = deactivateWindow ?? { BackgroundSkyLight.postActivation(targetPID: $0, windowID: $1, active: false) }
+                _ = deactivate(window.pid, CGWindowID(window.windowID))
+            }
+        }
+
+        let kb = BackgroundKeyboardDispatcher(
+            targetPID: window.pid,
+            useSkyLightAuth: isElectron,
+            eventSink: keyboardEventSink
+        )
         for ch in text { if let r = shouldContinue() { throw abort(r) }; try kb.typeText(String(ch)); tr.posted = true }
+
+        if let axReadback, !text.isEmpty {
+            let deadlineMs = electronAXReadback.nowMs() + Int64(max(0, electronAXReadback.timeoutMs))
+            var finalOutcome: BackgroundPartialLanding.Outcome?
+            while true {
+                guard let after = axReadback.readAfter() else {
+                    finalOutcome = nil
+                    break
+                }
+                let outcome = BackgroundPartialLanding.evaluate(
+                    before: axReadback.before,
+                    after: after,
+                    wanted: text
+                )
+                finalOutcome = outcome
+                if outcome == .complete { break }
+                if let r = shouldContinue() { throw abort(r) }
+                if electronAXReadback.nowMs() >= deadlineMs { break }
+                electronAXReadback.sleepUs(electronAXReadback.pollIntervalUs)
+            }
+            if let finalOutcome {
+                switch finalOutcome {
+                case .corrupted, .sendSuffix:
+                    throw LiveControlPartialExecutionError("partial_text_landing")
+                case .complete, .unchanged:
+                    break
+                }
+            }
+        }
+
         if submit {
             if let r = shouldContinue() { throw abort(r) }
             do { try kb.press(keyCombination: "return", shouldContinue: shouldContinue); tr.posted = true }
@@ -657,7 +1262,35 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         }
     }
     public func pressKey(window: LiveControlWindowInfo, combo: String, shouldContinue: @escaping () -> String?) throws {
-        try BackgroundKeyboardDispatcher(targetPID: window.pid).press(keyCombination: combo, shouldContinue: shouldContinue)
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(bundleID: window.bundleID, appName: window.appName) {
+            try foregroundHIDDriver.pressKey(window: window, combo: combo, shouldContinue: shouldContinue)
+            return
+        }
+        let isElectron = isElectronDetector(window.pid)
+        let frontmost = isTargetWindowFrontmost(window)
+        let needsElectronBgActivation = isElectron && !frontmost && window.windowID != 0
+        var shouldDeactivate = false
+        if needsElectronBgActivation {
+            activateManualAccessibility(pid: window.pid)
+            let winID = CGWindowID(window.windowID)
+            if let makeKeyWindow {
+                shouldDeactivate = makeKeyWindow(window.pid, winID)
+            } else {
+                shouldDeactivate = BackgroundSkyLight.activateAndMakeKey(targetPID: window.pid, windowID: winID).activated
+            }
+        }
+        defer {
+            if shouldDeactivate, !isTargetWindowFrontmost(window) {
+                let deactivate = deactivateWindow ?? { BackgroundSkyLight.postActivation(targetPID: $0, windowID: $1, active: false) }
+                _ = deactivate(window.pid, CGWindowID(window.windowID))
+            }
+        }
+        let kb = BackgroundKeyboardDispatcher(
+            targetPID: window.pid,
+            useSkyLightAuth: isElectron,
+            eventSink: keyboardEventSink
+        )
+        try kb.press(keyCombination: combo, shouldContinue: shouldContinue)
     }
     private static let appAliases = [
         "微信": "WeChat", "访达": "Finder", "备忘录": "Notes", "日历": "Calendar", "终端": "Terminal",
@@ -688,6 +1321,71 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         } }
         return matchAppCandidate(query, in: bundles) { [$0.deletingPathExtension().lastPathComponent] }
     }
+    public static func selectBestRunningAppIndex(_ candidates: [LiveControlAppInstanceCandidate]) -> Int? {
+        guard !candidates.isEmpty else { return nil }
+        let nonProhibited = candidates.indices.filter { !candidates[$0].prohibited }
+        let pool = nonProhibited.isEmpty ? Array(candidates.indices) : nonProhibited
+        var bestIndex: Int?
+        var bestScore = -1
+        for index in pool {
+            let c = candidates[index]
+            let score = (c.regular ? 8 : 0) + (c.registered ? 4 : 0) + (c.hasWindow ? 2 : 0) + (c.hidden ? 0 : 1)
+            if score > bestScore {
+                bestScore = score
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+    private static func sameBundleURL(_ lhs: URL?, _ rhs: URL?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        return lhs.standardizedFileURL.resolvingSymlinksInPath().path == rhs.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+    private static func matchExactOrNormalizedRunningApplications(_ query: String, in apps: [NSRunningApplication]) -> [NSRunningApplication] {
+        let exact = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let norm = normalizeAppKey(query)
+        guard !exact.isEmpty else { return [] }
+        let eligible = apps.filter { $0.activationPolicy != .prohibited }
+        func appNames(_ app: NSRunningApplication) -> [String?] {
+            [app.localizedName, app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent]
+        }
+        let exactMatches = eligible.filter { app in
+            appNames(app).contains { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == exact }
+        }
+        if !exactMatches.isEmpty { return exactMatches }
+        guard !norm.isEmpty else { return [] }
+        return eligible.filter { app in
+            appNames(app).contains { $0.map(normalizeAppKey) == norm }
+        }
+    }
+    /// Pure helper for single-bundle partial matching (e.g. `"剪映"` -> `"剪映专业版"`).
+    /// Matches ONLY display/bundle names (never `bundleIdentifier`), skips `.prohibited` processes,
+    /// and requires all matches to share a single bundle ID with at least one `.regular` process.
+    internal static func matchPartialAppIndices<T>(
+        _ query: String,
+        in apps: [T],
+        displayNames: (T) -> [String?],
+        bundleID: (T) -> String?,
+        isRegular: (T) -> Bool,
+        isProhibited: (T) -> Bool
+    ) -> [Int] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard needle.count >= 2 else { return [] }
+        let matched = apps.indices.filter { idx in
+            let app = apps[idx]
+            guard !isProhibited(app) else { return false }
+            return displayNames(app).contains { name in
+                guard let name, !name.isEmpty else { return false }
+                return name.lowercased().contains(needle)
+            }
+        }
+        guard !matched.isEmpty else { return [] }
+        let bundleIDs = Set(matched.map { bundleID(apps[$0]) ?? "" })
+        guard bundleIDs.count == 1, matched.contains(where: { isRegular(apps[$0]) }) else {
+            return []
+        }
+        return matched
+    }
     public func openApp(_ name: String) throws { try openApp(name, shouldContinue: { nil }) }
     public func openApp(_ name: String, shouldContinue: @escaping () -> String?) throws {
         let ws = NSWorkspace.shared, trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -702,19 +1400,48 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
             if let reason = shouldContinue() { throw LiveControlRejectedError(reason) }
             ws.openApplication(at: url, configuration: .init())
         }
-        if let url = ws.urlForApplication(withBundleIdentifier: trimmed) { try open(url); return }
-        if let app = Self.matchAppCandidate(canonical, in: ws.runningApplications, names: {
-            [$0.localizedName, $0.bundleIdentifier, $0.bundleURL?.deletingPathExtension().lastPathComponent]
-        }) {
-            try checkVault(app.bundleIdentifier, app.localizedName); try checkVault(app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent)
+        func activateBestRunning(_ matchedRunning: [NSRunningApplication]) throws -> Bool {
+            guard !matchedRunning.isEmpty else { return false }
+            let windowPIDs = Set(
+                (Self.listWindows() ?? [])
+                    .filter { $0.info.windowLayer == 0 && $0.alpha > 0 && $0.info.bounds.width >= 40 && $0.info.bounds.height >= 40 }
+                    .map(\.info.pid)
+            )
+            let candidates = matchedRunning.map { app in
+                LiveControlAppInstanceCandidate(
+                    pid: app.processIdentifier,
+                    regular: app.activationPolicy == .regular,
+                    registered: app.bundleIdentifier.map { Self.sameBundleURL(app.bundleURL, ws.urlForApplication(withBundleIdentifier: $0)) } ?? false,
+                    hasWindow: windowPIDs.contains(app.processIdentifier),
+                    hidden: app.isHidden,
+                    prohibited: app.activationPolicy == .prohibited
+                )
+            }
+            guard let bestIdx = Self.selectBestRunningAppIndex(candidates) else { return false }
+            let app = matchedRunning[bestIdx]
+            try checkVault(app.bundleIdentifier, app.localizedName)
+            try checkVault(app.bundleIdentifier, app.bundleURL?.deletingPathExtension().lastPathComponent)
             if let reason = shouldContinue() { throw LiveControlRejectedError(reason) }
-            app.activate(options: []); return
+            app.activate(options: [])
+            return true
         }
+        if let url = ws.urlForApplication(withBundleIdentifier: trimmed) { try open(url); return }
+        let running = ws.runningApplications
+        if try activateBestRunning(Self.matchExactOrNormalizedRunningApplications(canonical, in: running)) { return }
         let fm = FileManager.default
         let roots = ["/Applications", "/System/Applications", "/System/Applications/Utilities"].map(URL.init(fileURLWithPath:))
             + [fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications")]
         if let url = Self.findAppBundleURL(matching: canonical, in: roots, fileManager: fm) { try open(url); return }
         if canonical.lowercased() == "finder" { try open(URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")); return }
+        let partialIndices = Self.matchPartialAppIndices(
+            canonical,
+            in: running,
+            displayNames: { [$0.localizedName, $0.bundleURL?.deletingPathExtension().lastPathComponent] },
+            bundleID: { $0.bundleIdentifier },
+            isRegular: { $0.activationPolicy == .regular },
+            isProhibited: { $0.activationPolicy == .prohibited }
+        )
+        if try activateBestRunning(partialIndices.map { running[$0] }) { return }
         throw LiveControlRejectedError("unsupported_action")
     }
     public func openURL(_ url: URL) throws { try openURL(url, shouldContinue: { nil }) }
@@ -838,14 +1565,85 @@ public final class LiveControlMacAdapters: LiveControlInputSink, LiveControlWind
         default: throw LiveControlRejectedError("unsupported_action")
         }
     }
+    private static func boolFlag(_ value: Any?) -> Bool? {
+        if let b = value as? Bool { return b }
+        if let n = value as? NSNumber { return n.boolValue }
+        return nil
+    }
+    private static func intFlag(_ value: Any?) -> Int? {
+        if let i = value as? Int { return i }
+        if let n = value as? NSNumber { return n.intValue }
+        return nil
+    }
     public static func isSessionLocked(_ session: [String: Any]?) -> Bool {
+        isSessionLocked(session, consoleLocked: nil, consoleUsers: nil, uid: 0)
+    }
+    public static func isSessionLocked(
+        _ session: [String: Any]?,
+        consoleLocked: Bool?,
+        consoleUsers: [[String: Any]]?,
+        uid: UInt32
+    ) -> Bool {
         guard let session else { return true }
-        return (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true
-            || (session[kCGSessionOnConsoleKey as String] as? NSNumber)?.boolValue == false
-            || (session[kCGSessionLoginDoneKey as String] as? NSNumber)?.boolValue == false
+        if boolFlag(session["CGSSessionScreenIsLocked"]) == true
+            || boolFlag(session[kCGSessionOnConsoleKey as String]) == false
+            || boolFlag(session[kCGSessionLoginDoneKey as String]) == false
+        {
+            return true
+        }
+        if let mine = consoleUsers?.first(where: { intFlag($0["kCGSSessionUserIDKey"]) == Int(uid) }) {
+            if boolFlag(mine["kCGSSessionOnConsoleKey"]) == false
+                || boolFlag(mine["CGSSessionScreenIsLocked"]) == true
+            {
+                return true
+            }
+        }
+        if consoleLocked == true {
+            return true
+        }
+        return false
+    }
+    internal static func readIOKitConsoleLockState() -> (consoleLocked: Bool?, consoleUsers: [[String: Any]]?) {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard root != 0 else { return (nil, nil) }
+        defer { IOObjectRelease(root) }
+        let lockedVal = IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        let usersVal = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        return (boolFlag(lockedVal), usersVal as? [[String: Any]])
+    }
+    /// Checks only explicit screen-lock flags (never treats a headless `nil` session as locked),
+    /// matching `ScreenAccess.isScreenLocked` / `ComputerUseCore.requireUnlocked` semantics.
+    public static func isScreenLockFlagSet(
+        _ session: [String: Any]?,
+        consoleLocked: Bool?,
+        consoleUsers: [[String: Any]]?,
+        uid: UInt32
+    ) -> Bool {
+        if let session, boolFlag(session["CGSSessionScreenIsLocked"]) == true {
+            return true
+        }
+        if consoleLocked == true {
+            return true
+        }
+        if let mine = consoleUsers?.first(where: { intFlag($0["kCGSSessionUserIDKey"]) == Int(uid) }),
+           boolFlag(mine["CGSSessionScreenIsLocked"]) == true
+        {
+            return true
+        }
+        return false
+    }
+    public static func liveScreenLockFlagSet() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let (consoleLocked, consoleUsers) = readIOKitConsoleLockState()
+        return isScreenLockFlagSet(session, consoleLocked: consoleLocked, consoleUsers: consoleUsers, uid: getuid())
+    }
+    public static func liveSessionLocked() -> Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let (consoleLocked, consoleUsers) = readIOKitConsoleLockState()
+        return isSessionLocked(session, consoleLocked: consoleLocked, consoleUsers: consoleUsers, uid: getuid())
     }
     public static func defaultIsScreenLocked() -> Bool {
-        ScreenAccess.isScreenLocked() || isSessionLocked(CGSessionCopyCurrentDictionary() as? [String: Any])
+        ScreenAccess.isScreenLocked() || liveSessionLocked()
     }
 
     static func resolveActiveWindow(frontmostPID: pid_t, frontmostBundleID: String?, frontmostName: String?, windows: [LiveControlWindowInfo]) -> LiveControlWindowInfo? {

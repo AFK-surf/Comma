@@ -549,6 +549,7 @@ export interface ElectronMainRuntimeDeps {
   computeNodeAdapter?: ComputeNodeRuntimeAdapter | undefined;
   computeNodeFilePath?: string | undefined;
   computeNodeLifecyclePath?: string | undefined;
+  computeNodeHome?: string | undefined;
   createPeerMessageChannel?:
     | (() => {
         port1: { close(): void };
@@ -2272,6 +2273,10 @@ export async function createElectronMainContext(
             overlay
               ? service.showProposals({ ...overlay, appearance: "system" })
               : service.hideProposals(options),
+          showProposalPreview: (preview) => service.showProposalPreview(preview),
+          updateProposalPreview: (preview) => service.updateProposalPreview(preview),
+          collapseProposalPreview: () => service.collapseProposalPreview(),
+          proposalCopied: (itemId) => service.proposalCopied(itemId),
         },
         arbiter: proactivity.arbiter,
         deviceId: (workspaceId) =>
@@ -2308,7 +2313,27 @@ export async function createElectronMainContext(
           ...(deps.connectLocalStation ? { connect: deps.connectLocalStation } : {}),
         }).proactiveLocalCli(),
         labels: () => proposalLabels(currentMainLocale()),
+        locale: currentMainLocale,
+        writeClipboardText: async (text) => {
+          try {
+            await deps.writeClipboardText(text);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        pauseAll: (durationMs) => service.pauseForMs(durationMs),
+        isPaused: (now) => service.isTimedPaused(now),
+        isSiteMuted: (host) => service.isSiteMuted(host),
+        onSiteMutePending: (host) => service.onPendingSiteMute(host),
+        confirmSiteMute: (host) => service.addMutedSiteHost(host),
+        logDiag: (event, fields) =>
+          deps.logger?.info?.(`proactivity.${event}`, {
+            source: "proactivity",
+            ...fields,
+          }),
       });
+      service.setSiteMutedPredicate((host) => proposals.isSiteMutedPending(host));
       previewWindow = proposalsPlatform.createPreviewWindow?.(() =>
         proposals.previewWindowClosed()
       );
@@ -2337,7 +2362,13 @@ export async function createElectronMainContext(
   const installAuthorization = new ComputeNodeInstallAuthorization(session, () =>
     coreHost?.client()
   );
-  const hostConfiguration = resolveHostConfiguration(getCommaReleaseConfig().flavor);
+  // Keep maintenance and the installed helper in the same test home without changing process.env.HOME.
+  const computeNodeHome = deps.computeNodeHome ?? homedir();
+  const hostConfiguration = resolveHostConfiguration(
+    getCommaReleaseConfig().flavor,
+    process.env,
+    computeNodeHome
+  );
   const localComputeJournalDirectory = join(
     dirname(deps.secureSessionFilePath),
     "local-compute-disposals"
@@ -2359,7 +2390,9 @@ export async function createElectronMainContext(
     deps.computeNodeFilePath ??
     join(dirname(deps.secureSessionFilePath), "compute-node-intent.json");
   const sharedHostPreparation = new AgentVMMHostPreparation(
-    hostConfiguration.sourcePath ? resolveHostConfiguration("prod") : hostConfiguration,
+    hostConfiguration.sourcePath
+      ? resolveHostConfiguration("prod", process.env, computeNodeHome)
+      : hostConfiguration,
     runComputeCommand,
     fetch,
     clock
@@ -2391,7 +2424,7 @@ export async function createElectronMainContext(
     localCompute,
     new LocalHostMaintenance(
       sharedHostPreparation,
-      join(homedir(), "Library", "Application Support", "Agent VMM Maintenance"),
+      join(computeNodeHome, "Library", "Application Support", "Agent VMM Maintenance"),
       runComputeCommand,
       deps.confirmHostMaintenance,
       localCompute,

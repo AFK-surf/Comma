@@ -1,6 +1,6 @@
 # SalixLlm
 
-The [Lean provider kernel](../../native/verified_kernel/README.md#provider-domain) owns provider codecs and stream state.
+The [Salix verified kernel](../../native/verified_kernel/README.md#domains) owns provider codecs and stream state.
 Elixir owns credentials, network I/O, timeouts, and callback delivery. Site and media APIs have separate contracts.
 
 The Anthropic Messages encoder accepts `low`, `medium`, `high`, `xhigh`, and `max` in `output_config.effort`.

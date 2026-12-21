@@ -197,7 +197,7 @@ export function OnboardingIntro({
                   onPressStart();
                   startRef.current();
                 }}
-                size="lg"
+                size="large"
               >
                 {messages.onboarding_intro_start()}
               </Button>

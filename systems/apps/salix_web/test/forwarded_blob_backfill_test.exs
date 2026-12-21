@@ -325,4 +325,479 @@ defmodule SalixWeb.ForwardedBlobBackfillTest do
 
     assert current_uuid == failing_ref.uuid
   end
+
+  test "concurrent Team copy during apply keeps marker incomplete until a follow-up run verifies zero live shared blobs" do
+    {:ok, personal_t} = Tenants.create(%{"name" => "Personal Race"})
+    personal_tid = personal_t["tenant_id"]
+    {:ok, personal_g} = Groups.create(%{"name" => "Personal Race Group"}, personal_tid)
+    personal_gid = personal_g["group_id"]
+    personal_agent = seed_agent!(personal_tid, personal_gid)
+
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Race"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Race Group"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+    team_peer = seed_agent!(team_tid, team_gid)
+
+    {:ok, shared_ref} = Blob.put(personal_agent, "race-shared-bytes")
+
+    shared_str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      AgentWorkspace.prepare_seed(personal_agent, %{
+        "/uploads/race.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    :ok =
+      AgentWorkspace.prepare_seed(team_worker, %{
+        "/initial.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    # Simulate a concurrent Team copy landing between isolation and post-apply verification.
+    after_isolate = fn ->
+      :ok =
+        AgentWorkspace.prepare_seed(team_peer, %{
+          "/late-copy.txt" => %{
+            "ref" => shared_str_ref,
+            "size" => shared_ref.size,
+            "hash" => shared_ref.hash
+          }
+        })
+    end
+
+    assert {:ok, first_run} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: false,
+               after_isolate_fun: after_isolate
+             )
+
+    assert first_run.failed == 0
+    assert first_run.isolated >= 1
+    assert first_run.post_apply_verified == true
+    assert first_run.post_apply_live_shared_blob_uuids == 1
+    assert first_run.marker_complete_cleanly == false
+    refute TenantErasure.blob_backfill_complete?()
+
+    assert %{
+             "phase" => "incomplete",
+             "post_apply_verified" => true,
+             "post_apply_live_shared_blob_uuids" => 1
+           } = CutoverMarkers.get(TenantErasure.blob_backfill_marker())
+
+    # Second run isolates the remaining late copy and verifies zero live shared blobs.
+    assert {:ok, second_run} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: false
+             )
+
+    assert second_run.failed == 0
+    assert second_run.isolated == 1
+    assert second_run.post_apply_verified == true
+    assert second_run.post_apply_live_shared_blob_uuids == 0
+    assert second_run.marker_complete_cleanly == true
+    assert TenantErasure.blob_backfill_complete?()
+  end
+
+  test "post-apply verification S3 error fails closed and leaves cutover marker incomplete" do
+    {:ok, personal_t} = Tenants.create(%{"name" => "Personal Verify Err"})
+    personal_tid = personal_t["tenant_id"]
+    {:ok, personal_g} = Groups.create(%{"name" => "Personal Verify Err Group"}, personal_tid)
+    personal_gid = personal_g["group_id"]
+    personal_agent = seed_agent!(personal_tid, personal_gid)
+
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Verify Err"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Verify Err Group"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+
+    {:ok, shared_ref} = Blob.put(personal_agent, "verify-err-bytes")
+
+    shared_str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      AgentWorkspace.prepare_seed(personal_agent, %{
+        "/uploads/err.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    after_isolate = fn ->
+      :ok =
+        AgentWorkspace.prepare_seed(team_worker, %{
+          "/late-err.txt" => %{
+            "ref" => shared_str_ref,
+            "size" => shared_ref.size,
+            "hash" => shared_ref.hash
+          }
+        })
+
+      SalixStore.S3.Fake.set_fault({:fail, 503, :head, Keys.blob(shared_ref.uuid)})
+    end
+
+    result =
+      ForwardedBlobBackfill.run(
+        team_group_ids: [team_gid],
+        personal_group_ids: [personal_gid],
+        dry_run: false,
+        after_isolate_fun: after_isolate
+      )
+
+    SalixStore.S3.Fake.set_fault(nil)
+
+    assert {:error, {:post_apply_verification_failed, {:post_apply_head_failed, _, _}}} = result
+    refute TenantErasure.blob_backfill_complete?()
+
+    assert %{
+             "phase" => "incomplete",
+             "post_apply_verified" => false,
+             "error_code" => "post_apply_head_failed"
+           } = CutoverMarkers.get(TenantErasure.blob_backfill_marker())
+  end
+
+  test "ambiguous_after commit settles as isolated and preserves new Team blob after personal deletion" do
+    {:ok, personal_t} = Tenants.create(%{"name" => "Personal Ambiguous After"})
+    personal_tid = personal_t["tenant_id"]
+    {:ok, personal_g} = Groups.create(%{"name" => "Personal Amb G"}, personal_tid)
+    personal_gid = personal_g["group_id"]
+    personal_agent = seed_agent!(personal_tid, personal_gid)
+
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Ambiguous After"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Amb G"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+
+    {:ok, shared_ref} = Blob.put(personal_agent, "ambiguous-after-bytes")
+
+    shared_str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      AgentWorkspace.prepare_seed(personal_agent, %{
+        "/p.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    :ok =
+      AgentWorkspace.prepare_seed(team_worker, %{
+        "/t.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    manifest_key = Keys.agent_workspace_state(team_worker)
+    SalixStore.S3.Fake.set_fault({:ambiguous_after, :put, manifest_key})
+
+    assert {:ok, report} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: false
+             )
+
+    SalixStore.S3.Fake.set_fault(nil)
+
+    assert report.isolated == 1
+    assert report.failed == 0
+    assert report.marker_complete_cleanly == true
+    assert TenantErasure.blob_backfill_complete?()
+
+    assert :ok = S3.delete(Keys.blob(shared_ref.uuid))
+    assert {:ok, "ambiguous-after-bytes"} = AgentWorkspace.read(team_worker, "/t.txt")
+  end
+
+  test "apply_after_next_get commit fails closed without discarding the prepared Team blob" do
+    {:ok, personal_t} = Tenants.create(%{"name" => "Personal Late Put"})
+    personal_tid = personal_t["tenant_id"]
+    {:ok, personal_g} = Groups.create(%{"name" => "Personal Late G"}, personal_tid)
+    personal_gid = personal_g["group_id"]
+    personal_agent = seed_agent!(personal_tid, personal_gid)
+
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Late Put"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Late G"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+
+    {:ok, shared_ref} = Blob.put(personal_agent, "late-put-bytes")
+
+    shared_str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      AgentWorkspace.prepare_seed(personal_agent, %{
+        "/p.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    :ok =
+      AgentWorkspace.prepare_seed(team_worker, %{
+        "/t.txt" => %{
+          "ref" => shared_str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    manifest_key = Keys.agent_workspace_state(team_worker)
+    SalixStore.S3.Fake.set_fault({:apply_after_next_get, :put, manifest_key})
+
+    assert {:ok, report} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: false
+             )
+
+    SalixStore.S3.Fake.set_fault(nil)
+
+    assert report.failed == 1
+    assert report.isolated == 0
+    assert report.marker_complete_cleanly == false
+    refute TenantErasure.blob_backfill_complete?()
+
+    assert %{"phase" => "incomplete"} = CutoverMarkers.get(TenantErasure.blob_backfill_marker())
+
+    # The settlement GET triggered the late PUT; because we did NOT discard the
+    # prepared blob, deleting the original personal blob leaves the Team copy readable.
+    assert :ok = S3.delete(Keys.blob(shared_ref.uuid))
+    assert {:ok, "late-put-bytes"} = AgentWorkspace.read(team_worker, "/t.txt")
+  end
+
+  test "stale complete marker is revoked immediately when a re-run fails during Pass 1" do
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Revoke"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Revoke G"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+
+    CutoverMarkers.record(TenantErasure.blob_backfill_marker(), %{
+      "phase" => "complete",
+      "processed" => 0,
+      "failed" => 0,
+      "post_apply_verified" => true,
+      "post_apply_live_shared_blob_uuids" => 0
+    })
+
+    assert TenantErasure.blob_backfill_complete?()
+
+    SalixStore.S3.Fake.set_fault({:fail, 503, :get, Keys.agent_workspace_state(team_worker)})
+
+    assert {:error, {:team_manifest_read_failed, _, _}} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [],
+               dry_run: false
+             )
+
+    SalixStore.S3.Fake.set_fault(nil)
+
+    refute TenantErasure.blob_backfill_complete?()
+
+    assert %{
+             "phase" => "incomplete",
+             "post_apply_verified" => false,
+             "error_code" => "team_manifest_read_failed"
+           } = CutoverMarkers.get(TenantErasure.blob_backfill_marker())
+  end
+
+  test "legacy manifest entry with outer size (missing nested ref.size) is detected and isolated" do
+    {:ok, personal_t} = Tenants.create(%{"name" => "Personal Legacy"})
+    personal_tid = personal_t["tenant_id"]
+    {:ok, personal_g} = Groups.create(%{"name" => "Personal Legacy G"}, personal_tid)
+    personal_gid = personal_g["group_id"]
+    personal_agent = seed_agent!(personal_tid, personal_gid)
+
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Legacy"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Legacy G"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+
+    {:ok, shared_ref} = Blob.put(personal_agent, "legacy-outer-size-bytes")
+
+    legacy_ref = %{"kind" => "blob", "uuid" => shared_ref.uuid}
+
+    :ok =
+      AgentWorkspace.prepare_seed(personal_agent, %{
+        "/legacy-p.txt" => %{
+          "ref" => legacy_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    :ok =
+      AgentWorkspace.prepare_seed(team_worker, %{
+        "/legacy-t.txt" => %{
+          "ref" => legacy_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    assert {:ok, dry} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: true,
+               classify_live: true
+             )
+
+    assert dry.shared_blob_uuids == 1
+    assert dry.live_shared_blob_uuids == 1
+    assert dry.missing_shared_blob_uuids == 0
+
+    assert {:ok, applied} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: false
+             )
+
+    assert applied.isolated == 1
+    assert applied.failed == 0
+    assert applied.marker_complete_cleanly == true
+
+    assert :ok = S3.delete(Keys.blob(shared_ref.uuid))
+    assert {:ok, "legacy-outer-size-bytes"} = AgentWorkspace.read(team_worker, "/legacy-t.txt")
+  end
+
+  test "minimal legacy manifest entry with no size, kind, or hash is isolated using S3.head size" do
+    {:ok, personal_t} = Tenants.create(%{"name" => "Personal Minimal Legacy"})
+    personal_tid = personal_t["tenant_id"]
+    {:ok, personal_g} = Groups.create(%{"name" => "Personal Min Legacy G"}, personal_tid)
+    personal_gid = personal_g["group_id"]
+    personal_agent = seed_agent!(personal_tid, personal_gid)
+
+    {:ok, team_t} = Tenants.create(%{"name" => "Team Minimal Legacy"})
+    team_tid = team_t["tenant_id"]
+    {:ok, team_g} = Groups.create(%{"name" => "Team Min Legacy G"}, team_tid)
+    team_gid = team_g["group_id"]
+    team_worker = seed_agent!(team_tid, team_gid)
+
+    {:ok, shared_ref} = Blob.put(personal_agent, "minimal-legacy-bytes")
+    minimal_entry = %{"ref" => %{"uuid" => shared_ref.uuid}}
+
+    :ok = AgentWorkspace.prepare_seed(personal_agent, %{"/min-p.txt" => minimal_entry})
+    :ok = AgentWorkspace.prepare_seed(team_worker, %{"/min-t.txt" => minimal_entry})
+
+    assert {:ok, dry} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: true,
+               classify_live: true
+             )
+
+    assert dry.shared_blob_uuids == 1
+    assert dry.live_shared_blob_uuids == 1
+
+    assert {:ok, applied} =
+             ForwardedBlobBackfill.run(
+               team_group_ids: [team_gid],
+               personal_group_ids: [personal_gid],
+               dry_run: false
+             )
+
+    assert applied.isolated == 1
+    assert applied.failed == 0
+    assert applied.marker_complete_cleanly == true
+
+    assert :ok = S3.delete(Keys.blob(shared_ref.uuid))
+    assert {:ok, "minimal-legacy-bytes"} = AgentWorkspace.read(team_worker, "/min-t.txt")
+  end
+
+  test "expired running lease rejects late complete, allows incomplete finalization, and finish always persists run_id" do
+    run_id_1 = "bf_expired_lease_test_1"
+    assert :ok = CutoverMarkers.claim_forwarded_blob_isolation_run(run_id_1)
+    assert {:error, :already_running} = CutoverMarkers.claim_forwarded_blob_isolation_run("other")
+
+    Repo.query!(
+      """
+      UPDATE salix_cutover_markers
+      SET completed_at = now() - interval '40 minutes'
+      WHERE name = $1
+      """,
+      [TenantErasure.blob_backfill_marker()]
+    )
+
+    assert {:error, :run_lost_ownership} =
+             CutoverMarkers.finish_forwarded_blob_isolation_run(run_id_1, %{
+               "phase" => "complete",
+               "failed" => 0,
+               "post_apply_verified" => true,
+               "post_apply_live_shared_blob_uuids" => 0
+             })
+
+    refute TenantErasure.blob_backfill_complete?()
+
+    assert :ok =
+             CutoverMarkers.finish_forwarded_blob_isolation_run(run_id_1, %{
+               "phase" => "incomplete",
+               "post_apply_verified" => false
+             })
+
+    assert %{"phase" => "incomplete", "run_id" => ^run_id_1} =
+             CutoverMarkers.get(TenantErasure.blob_backfill_marker())
+
+    # Consecutive clean run persists its own run_id on complete.
+    run_id_2 = "bf_expired_lease_test_2"
+    assert :ok = CutoverMarkers.claim_forwarded_blob_isolation_run(run_id_2)
+
+    assert :ok =
+             CutoverMarkers.finish_forwarded_blob_isolation_run(run_id_2, %{
+               "phase" => "complete",
+               "failed" => 0,
+               "post_apply_verified" => true,
+               "post_apply_live_shared_blob_uuids" => 0
+             })
+
+    assert TenantErasure.blob_backfill_complete?()
+
+    assert %{"phase" => "complete", "run_id" => ^run_id_2} =
+             CutoverMarkers.get(TenantErasure.blob_backfill_marker())
+  end
 end

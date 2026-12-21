@@ -110,6 +110,8 @@ export type Input =
       localFiles?: boolean;
       /** The app reads parts of its picks (`Host.readLocalFile`): each part read is an answer (`HOST localFile:…`). */
       readsLocalFiles?: boolean;
+      /** The app reads signed media URLs directly (`Host.readMediaUrl`). */
+      readsMediaUrl?: boolean;
       /** The app the core's requests report (`Host.client`). */
       client?: ClientIdentity;
     }
@@ -295,6 +297,15 @@ function recordChatPick(answer: ChatPickAnswer): RecordedChatPick {
       item.kind === "upload" ? { ...item, bytes: base64(item.bytes) } : item
     ),
   };
+}
+
+function redactMediaUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "<media-url>";
+  }
 }
 
 /** The log of one core's run, in memory. */
@@ -548,8 +559,16 @@ export class Recorder {
       ...(host.screenFrames ? { screenFrames: true } : {}),
       ...(host.uploadsLocalFiles ? { localFiles: true } : {}),
       ...(host.readLocalFile ? { readsLocalFiles: true } : {}),
+      ...(host.readMediaUrl ? { readsMediaUrl: true } : {}),
       ...(host.client ? { client: host.client } : {}),
     });
+    const readMedia = host.readMediaUrl?.bind(host);
+    if (readMedia)
+      recorded.readMediaUrl = (request) =>
+        answered(
+          { method: "GET", path: redactMediaUrl(request.url) },
+          readMedia(request)
+        );
     const readLocal = host.readLocalFile?.bind(host);
     if (readLocal)
       (recorded as { readLocalFile?: Host["readLocalFile"] }).readLocalFile = (

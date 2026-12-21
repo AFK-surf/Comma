@@ -125,7 +125,7 @@ fn install_phone_host(b : comma_bridge::Bridge) -> Unit {
   comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
     match what {
       comma_app::WebSlot::MiniAppSlot(id) => mini.mount(slot, id)
-      comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => comma_host::mount_html_preview(slot, id, bytes)
+      comma_app::WebSlot::HtmlPreviewSlot(id, bytes, corners) => comma_host::mount_html_preview(slot, id, bytes, corners=corners)
       comma_app::WebSlot::DynamicUiSlot(ui) => comma_host::mount_dynamic_ui(slot, ui)
       _ => false
     }

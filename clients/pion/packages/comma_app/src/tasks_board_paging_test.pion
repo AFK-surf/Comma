@@ -43,11 +43,11 @@ fn tbpg_asks(fx : Array[comma_app_state::Effect]) -> Int {
   n
 }
 
-fn tbpg_board(loading~ : Bool = false) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+fn tbpg_board(loading~ : Bool = false, h~ : Double = 900.0) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None), tasks=tbpg_tasks(50))
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::TasksPaging(comma_app_state::TaskPaging::{ has_more: true, loading_more: loading }))
-  let t = page(m)
+  let t = page(m, h=h)
   t.run_shown(1500.0)
   (m, fx, t)
 }
@@ -87,7 +87,7 @@ test "Tasks board: the loading mark is a row of its own after a column's last ca
 }
 
 test "Tasks board: a page that lands and pushes a column's end out of sight asks nothing more till that end is reached again" {
-  let (m, fx, t) = tbpg_board()
+  let (m, fx, t) = tbpg_board(h=620.0)
   let area = t.get(view::Role::ScrollArea, label=msg("tasks_done")).rect
   t.wheel(area.0 + area.2 * 0.5, area.1 + area.3 * 0.5, 100000.0)
   t.run_for(600.0)

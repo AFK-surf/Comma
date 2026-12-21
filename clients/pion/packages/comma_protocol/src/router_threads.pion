@@ -21,7 +21,7 @@ pub struct ThreadSummary {
 }
 
 pub struct ThreadsPage { pub data : Array[ThreadSummary]; pub next_cursor : Option[String]; pub has_more : Bool; pub unread_thread_count : Int; pub threads_read_all_seq : Int64; pub threads_indexed : Bool }
-pub struct ThreadMessagesPage { pub root : SalixMessage; pub thread_summary : Option[ThreadSummary]; pub data : Array[SalixMessage]; pub covered : Option[SeqRange]; pub has_older : Bool; pub has_newer : Bool }
+pub struct ThreadMessagesPage { pub root : SalixMessage; pub thread_summary : Option[ThreadSummary]; pub data : Array[SalixMessage]; pub covered : Option[SeqRange]; pub has_older : Bool; pub has_newer : Bool; pub question_answers : Array[SalixMessage] }
 #derive(Eq)
 pub struct ThreadStateMutation { pub root_message_id : String; pub read_seq : Int64; pub unread : Bool; pub muted : Bool; pub unread_thread_count : Int }
 #derive(Eq)
@@ -84,7 +84,7 @@ pub fn decode_thread_messages_page(v : json::Json, path : String) -> Result[Thre
   let thread_summary = match v.get("thread_summary") { None | Some(json::Json::Null) => None; Some(s) => Some(decode_thread_summary(s, path + ".thread_summary")?) }
   let rows = req_array(v, "data", path)?; let data : Array[SalixMessage] = []
   for i, r in rows { data.push(decode_message(r, path + ".data[" + i.to_string() + "]")?) }
-  Ok(ThreadMessagesPage::{ root, thread_summary, data, covered: decode_range(v, "covered", path)?, has_older: opt_bool(v, "has_older", path)?.unwrap_or(false), has_newer: opt_bool(v, "has_newer", path)?.unwrap_or(false) })
+  Ok(ThreadMessagesPage::{ root, thread_summary, data, covered: decode_range(v, "covered", path)?, has_older: opt_bool(v, "has_older", path)?.unwrap_or(false), has_newer: opt_bool(v, "has_newer", path)?.unwrap_or(false), question_answers: decode_question_answers(v, path)? })
 }
 
 pub fn decode_thread_state_mutation(v : json::Json, path : String) -> Result[ThreadStateMutation, DecodeError] {

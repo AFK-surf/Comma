@@ -55,7 +55,7 @@ export function useAirDropNameSetting({
           hierarchy="link-gray"
           iconTrailing={<ChevronRightSmallIcon className="size-4 shrink-0" />}
           onPress={() => setDraft(currentName)}
-          size="sm"
+          size="medium"
         >
           <span className="max-w-64 truncate">{currentName}</span>
         </Button>

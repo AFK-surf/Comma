@@ -5,7 +5,9 @@ defmodule SalixAgent.AgentWorkspace do
   The workspace owns the agent's virtual filesystem manifest. Bodies live
   immutably in canonical blob objects (`SalixStore.Blob`). Runtime code prepares
   workspace events here, commits them through an idempotent workspace operation,
-  then commits its own session result separately.
+  then commits its own session result separately. Cross-agent file copies
+  (`prepare_isolated_copy_entry/4`) always stream into a fresh destination blob
+  rather than sharing blob refs across agents.
 
   The operation ledger (`State.operations`) is a bounded idempotency and staging
   window, not history. A committed operation answers a retry of the same
@@ -105,9 +107,22 @@ defmodule SalixAgent.AgentWorkspace do
   @spec prepare_delete(String.t()) :: map()
   def prepare_delete(path), do: %{"type" => "vfs_delete", "path" => path}
 
-  @doc "The `vfs_copy` workspace event."
-  @spec prepare_copy(String.t(), String.t()) :: map()
-  def prepare_copy(from, to), do: %{"type" => "vfs_copy", "from" => from, "to" => to}
+  @doc """
+  The `vfs_copy` workspace event.
+
+  Pass `from_snapshot: true` to validate that `from` exists in the pre-batch
+  manifest (`{:error, :missing_source}` if absent) and copy from the pre-batch
+  snapshot so overlapping destinations in the same batch cannot overwrite each
+  other's sources.
+  """
+  @spec prepare_copy(String.t(), String.t(), keyword()) :: map()
+  def prepare_copy(from, to, opts \\ []) when is_list(opts) do
+    base = %{"type" => "vfs_copy", "from" => from, "to" => to}
+
+    if Keyword.get(opts, :from_snapshot, false),
+      do: Map.put(base, "from_snapshot", true),
+      else: base
+  end
 
   @doc "Return true when an event mutates agent workspace state."
   @spec workspace_event?(map()) :: boolean()
@@ -203,10 +218,10 @@ defmodule SalixAgent.AgentWorkspace do
   end
 
   @doc """
-  Build a `vfs_write` event that re-points `path` at an existing manifest
-  `entry`'s already-stored blob body (zero-copy cross-agent share). Reuses the
-  entry's ref/size/hash verbatim with a fresh `modified_at`. The entry shape
-  matches `entry/2`'s return and what `apply_workspace_event/2` stores.
+  Build a low-level `vfs_write` event that re-points `path` at an existing
+  manifest `entry`'s already-stored blob body. Cross-agent callers must use
+  `prepare_isolated_copy_entry/4` so destination agents own isolated blobs
+  rather than sharing blob refs across agents.
   """
   @spec prepare_copy_entry(String.t(), map()) :: {:ok, map()}
   def prepare_copy_entry(path, entry) when is_map(entry) do
@@ -220,6 +235,70 @@ defmodule SalixAgent.AgentWorkspace do
        "modified_at" => SystemsClock.system_time(:second)
      }}
   end
+
+  @doc """
+  Stream an existing manifest `entry`'s blob body into a fresh isolated blob
+  owned by `dst_agent_id` at `dst_path`, verifying that the written byte count
+  matches the authoritative `S3.head/1` object size.
+  """
+  @spec prepare_isolated_copy_entry(String.t(), String.t(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def prepare_isolated_copy_entry(src_agent_id, dst_agent_id, dst_path, entry)
+      when is_binary(src_agent_id) and is_binary(dst_agent_id) and is_binary(dst_path) and
+             is_map(entry) do
+    with {:ok, uuid} <- extract_entry_blob_uuid(entry),
+         :ok <- validate_entry_blob_kind(entry),
+         {:ok, head} <- S3.head(Keys.blob(uuid)),
+         {:ok, head_size} <- extract_head_blob_size(head),
+         stream_ref = %{"kind" => "blob", "uuid" => uuid, "size" => head_size},
+         {:ok, stream, _size} <- Blob.stream(src_agent_id, stream_ref),
+         {:ok, event} <- prepare_managed_write_stream(dst_agent_id, dst_path, stream) do
+      if event["size"] == head_size do
+        {:ok, event}
+      else
+        _ = discard_prepared_write(event)
+        {:error, {:copy_size_mismatch, head_size, event["size"]}}
+      end
+    end
+  end
+
+  defp extract_entry_blob_uuid(%{"ref" => %{"uuid" => uuid}})
+       when is_binary(uuid) and uuid != "",
+       do: {:ok, uuid}
+
+  defp extract_entry_blob_uuid(%{ref: %{uuid: uuid}})
+       when is_binary(uuid) and uuid != "",
+       do: {:ok, uuid}
+
+  defp extract_entry_blob_uuid(%{"ref" => %{uuid: uuid}})
+       when is_binary(uuid) and uuid != "",
+       do: {:ok, uuid}
+
+  defp extract_entry_blob_uuid(%{ref: %{"uuid" => uuid}})
+       when is_binary(uuid) and uuid != "",
+       do: {:ok, uuid}
+
+  defp extract_entry_blob_uuid(_entry), do: {:error, :invalid_blob_ref}
+
+  defp validate_entry_blob_kind(entry) do
+    ref = Map.get(entry, "ref") || Map.get(entry, :ref)
+
+    case is_map(ref) && (Map.get(ref, "kind") || Map.get(ref, :kind)) do
+      nil -> :ok
+      false -> :ok
+      "blob" -> :ok
+      other -> {:error, {:unsupported_blob_kind, other}}
+    end
+  end
+
+  defp extract_head_blob_size(head) when is_map(head) do
+    case Map.get(head, :size) || Map.get(head, "size") do
+      size when is_integer(size) and size >= 0 -> {:ok, size}
+      _ -> {:error, :invalid_blob_size}
+    end
+  end
+
+  defp extract_head_blob_size(_head), do: {:error, :invalid_blob_size}
 
   @doc "List manifest paths, optionally under a prefix, sorted."
   @spec list(String.t(), String.t()) :: [String.t()]
@@ -359,8 +438,8 @@ defmodule SalixAgent.AgentWorkspace do
               }
 
               next_state =
-                events
-                |> Enum.reduce(state, &apply_workspace_event/2)
+                state
+                |> apply_workspace_events(events)
                 |> put_operation(operation_id, record)
 
               {:ok,
@@ -494,8 +573,8 @@ defmodule SalixAgent.AgentWorkspace do
             }
 
             next_state =
-              events
-              |> Enum.reduce(state, &apply_workspace_event/2)
+              state
+              |> apply_workspace_events(events)
               |> put_operation(operation_id, record)
 
             case write_state(agent_id, next_state, etag) do
@@ -539,6 +618,13 @@ defmodule SalixAgent.AgentWorkspace do
         case Map.get(state.vfs, path) do
           %{"hash" => ^expected} -> {:cont, :ok}
           _ -> {:halt, {:error, :hash_mismatch}}
+        end
+
+      %{"type" => "vfs_copy", "from" => from, "from_snapshot" => true}, :ok ->
+        if Map.has_key?(state.vfs, from) do
+          {:cont, :ok}
+        else
+          {:halt, {:error, :missing_source}}
         end
 
       _event, :ok ->
@@ -596,7 +682,16 @@ defmodule SalixAgent.AgentWorkspace do
 
   defp normalize_state(agent_id, _state), do: %State{agent_id: agent_id}
 
-  defp apply_workspace_event(%{"type" => "vfs_write", "path" => path} = ev, %State{} = state) do
+  defp apply_workspace_events(%State{} = state, events) do
+    initial_vfs = state.vfs
+    Enum.reduce(events, state, &apply_workspace_event(&1, &2, initial_vfs))
+  end
+
+  defp apply_workspace_event(
+         %{"type" => "vfs_write", "path" => path} = ev,
+         %State{} = state,
+         _initial_vfs
+       ) do
     entry = %{"ref" => ev["ref"], "size" => ev["size"], "hash" => ev["hash"]}
 
     entry =
@@ -608,13 +703,29 @@ defmodule SalixAgent.AgentWorkspace do
     %State{state | vfs: Map.put(state.vfs, path, entry)}
   end
 
-  defp apply_workspace_event(%{"type" => "vfs_delete", "path" => path}, %State{} = state) do
+  defp apply_workspace_event(
+         %{"type" => "vfs_delete", "path" => path},
+         %State{} = state,
+         _initial_vfs
+       ) do
     %State{state | vfs: Map.delete(state.vfs, path)}
   end
 
   defp apply_workspace_event(
+         %{"type" => "vfs_copy", "from" => from, "to" => to, "from_snapshot" => true},
+         %State{} = state,
+         initial_vfs
+       ) do
+    case Map.get(initial_vfs, from) do
+      nil -> state
+      entry -> %State{state | vfs: Map.put(state.vfs, to, entry)}
+    end
+  end
+
+  defp apply_workspace_event(
          %{"type" => "vfs_copy", "from" => from, "to" => to},
-         %State{} = state
+         %State{} = state,
+         _initial_vfs
        ) do
     case Map.get(state.vfs, from) do
       nil -> state
@@ -622,7 +733,7 @@ defmodule SalixAgent.AgentWorkspace do
     end
   end
 
-  defp apply_workspace_event(_event, %State{} = state), do: state
+  defp apply_workspace_event(_event, %State{} = state, _initial_vfs), do: state
 
   defp put_operation(%State{} = state, operation_id, record) do
     operations =

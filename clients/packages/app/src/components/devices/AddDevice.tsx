@@ -27,7 +27,7 @@ export function AddCommaDeviceOption({ onSetUp }: { onSetUp: () => void }) {
         <Button
           className={settingsCompactButtonClassName}
           hierarchy="secondary-gray"
-          size="sm"
+          size="medium"
           onPress={onSetUp}
         >
           {m.devices_add_comma()}
@@ -200,7 +200,7 @@ export function AddDevice({
                         action={
                           <Button
                             hierarchy="secondary-gray"
-                            size="sm"
+                            size="medium"
                             className={deviceSettingsButtonClassName}
                             aria-label={m.devices_add_code_title({
                               name: device.name,
@@ -268,7 +268,7 @@ export function AddDevice({
                       action={
                         <Button
                           hierarchy="secondary-gray"
-                          size="sm"
+                          size="medium"
                           className={deviceSettingsButtonClassName}
                           onPress={() => {
                             setNetwork("");
@@ -311,7 +311,7 @@ export function AddDevice({
                         action={
                           <Button
                             hierarchy="secondary-gray"
-                            size="sm"
+                            size="medium"
                             className={deviceSettingsButtonClassName}
                             aria-label={ap.ssid}
                             onPress={() => {
@@ -330,7 +330,7 @@ export function AddDevice({
               {!selectedNetwork && (
                 <Button
                   hierarchy="link-gray"
-                  size="sm"
+                  size="medium"
                   disabled={state.scanning}
                   onPress={() => send({ type: "rescan" })}
                 >

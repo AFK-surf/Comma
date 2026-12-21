@@ -874,7 +874,13 @@ describe("a Task a station hosts", () => {
     await expect(t.client.call("files.link", source)).rejects.toMatchObject({
       code: "no_link",
     });
-    // Its picture shows in the chat as the host draws it from the bytes its station gave.
+    // Its picture shows in the chat as the host draws it from the station's thumbnail
+    // (which may transcode opaque `.png` screenshots to `image/jpeg`).
+    t.a.files.set("s_1/2026-10-25-shot.png", {
+      type: "image/png",
+      bytes: Uint8Array.of(1, 2, 3),
+      thumb: { type: "image/jpeg", bytes: Uint8Array.of(4, 5) },
+    });
     const drawn = t.client.call("chat.readGroupImage", {
       source: "attachment",
       groupId: GROUP,
@@ -884,8 +890,11 @@ describe("a Task a station hosts", () => {
       fileName: "shot.png",
     });
     await t.time.pass(100);
-    expect(new Uint8Array((await drawn) as Uint8Array)).toEqual(
-      Uint8Array.of(9, 1, 2, 3)
+    expect(new Uint8Array((await drawn) as Uint8Array)).toEqual(Uint8Array.of(9, 4, 5));
+    // Image previews ask the station for a thumbnail (`thumb=1`), while full reads ask for the original file.
+    expect(t.a.asked).toContain("GET /sessions/s_1/files?name=2026-10-25-shot.png");
+    expect(t.a.asked).toContain(
+      "GET /sessions/s_1/files?name=2026-10-25-shot.png&thumb=1"
     );
     // Comma's server is never asked for them.
     expect(t.host.api.requests.some((r) => r.path.includes("/attachments/"))).toBe(

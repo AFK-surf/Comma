@@ -572,6 +572,7 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
           |> tr!("tr_draft", "life-19", now + 101, %{"draft_id" => "d-life", "draft_rev" => 1})
           |> ok!()
           |> tr!("tr_claim", "life-19", now + 31 * 60_000, %{
+            "draft_id" => "d-life",
             "draft_rev" => 1,
             "device_id" => "mac-a"
           })
@@ -1025,7 +1026,11 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
         |> ok!()
         |> tr!("tr_draft", "x", @t0, %{"draft_id" => "d-x", "draft_rev" => 1})
         |> ok!()
-        |> tr!("tr_claim", "x", @t0, %{"draft_rev" => 1, "device_id" => "mac-a"})
+        |> tr!("tr_claim", "x", @t0, %{
+          "draft_id" => "d-x",
+          "draft_rev" => 1,
+          "device_id" => "mac-a"
+        })
         |> ok!()
         |> observe_all!(for(i <- 1..cap, do: "o#{i}"), @t0 + 1_000)
 
@@ -1103,7 +1108,8 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
 
       for {action, conv, extra} <- [
             {"tr_propose", observed, %{}},
-            {"tr_claim", drafted, %{"draft_rev" => 1, "device_id" => "mac-a"}}
+            {"tr_claim", drafted,
+             %{"draft_id" => "d-late", "draft_rev" => 1, "device_id" => "mac-a"}}
           ] do
         assert tr!(conv, action, "late", @t0, Map.put(extra, "deliver_before_ms", @t0)) ==
                  {:error, :tr_delivery_expired},

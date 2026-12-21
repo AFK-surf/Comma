@@ -129,7 +129,7 @@ function previewViewportAvailable() {
 }
 
 const itemClassName =
-  "group flex cursor-default select-none items-start gap-md rounded-lg p-md outline-none " +
+  "group flex cursor-default select-none items-start gap-md rounded-md px-md py-sm outline-none " +
   "transition-[background-color,color] duration-[50ms] " +
   "data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-[var(--opacity-disabled)] " +
   "data-[selected=true]:bg-sidebar-bg-item motion-reduce:transition-none";
@@ -166,7 +166,7 @@ const CommandPaletteItemView = <TValue extends string>({
     {item.icon ? (
       <span
         aria-hidden="true"
-        className="comma-icon-slot mt-xxs flex size-2xl shrink-0 items-center justify-center text-fg-tertiary transition-colors duration-[50ms] group-data-[selected=true]:text-fg-secondary motion-reduce:transition-none [&_svg]:size-full"
+        className="comma-icon-slot mt-xxs flex size-xl shrink-0 items-center justify-center text-fg-tertiary transition-colors duration-[50ms] group-data-[selected=true]:text-fg-secondary motion-reduce:transition-none [&_svg]:size-full"
         data-slot="command-palette-item-icon"
       >
         {item.icon}
@@ -259,7 +259,7 @@ const CommandPaletteFooter = ({
   hints: readonly CommandPaletteFooterHint[];
 }) => (
   <footer
-    className="flex shrink-0 flex-wrap items-center gap-xl border-t-[length:var(--border-width-0-5)] border-primary px-xl py-lg text-xs text-quaternary"
+    className="flex shrink-0 flex-wrap items-center gap-xl border-t-[length:var(--border-width-0-5)] border-primary px-xl py-sm text-xs text-quaternary"
     data-slot="command-palette-footer"
   >
     {hints.map((hint) => (
@@ -480,7 +480,7 @@ export function CommandPalette<TValue extends string = string>({
               {listLabel}: {status}
             </output>
             <header
-              className="flex shrink-0 items-center gap-lg px-xl pt-xl pb-md"
+              className="flex shrink-0 items-center gap-lg px-xl pt-lg pb-sm"
               data-slot="command-palette-header"
             >
               <Command.Input
@@ -501,7 +501,7 @@ export function CommandPalette<TValue extends string = string>({
               />
               <button
                 aria-label={closeLabel}
-                className="comma-icon-slot inline-flex size-2xl shrink-0 items-center justify-center rounded-sm text-fg-tertiary outline-none [--button-press-scale:var(--motion-scale-tactile-pressed)] hover:bg-sidebar-bg-item hover:text-secondary focus-visible:shadow-focus-gray-shadow-xs [&_svg]:size-full"
+                className="comma-icon-slot inline-flex size-2xl shrink-0 items-center justify-center rounded-sm text-fg-tertiary outline-none [--button-press-scale:var(--motion-scale-tactile-pressed)] hover:bg-sidebar-bg-item hover:text-secondary focus-visible:shadow-focus-gray-shadow-xs [&_svg]:size-3.5"
                 data-slot="command-palette-close"
                 onClick={() => handleOpenChange(false)}
                 onKeyDown={(event) => {
@@ -563,7 +563,7 @@ export function CommandPalette<TValue extends string = string>({
                   >
                     {visibleGroups.map((group) => (
                       <Command.Group
-                        className="py-md [&_[cmdk-group-heading]]:px-md [&_[cmdk-group-heading]]:pb-sm [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-quaternary [&_[cmdk-group-items]]:flex [&_[cmdk-group-items]]:flex-col [&_[cmdk-group-items]]:gap-xxs"
+                        className="py-sm [&_[cmdk-group-heading]]:px-md [&_[cmdk-group-heading]]:pb-xs [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-quaternary [&_[cmdk-group-items]]:flex [&_[cmdk-group-items]]:flex-col [&_[cmdk-group-items]]:gap-xxs"
                         heading={group.heading}
                         key={group.id}
                         value={group.id}

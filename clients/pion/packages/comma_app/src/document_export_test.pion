@@ -1,0 +1,194 @@
+// A document copied as other products take it (document_export.pion, documentExport.ts and FilePreviewPanel's
+// `copyDocument`): its front matter left out, portable Markdown (blank lines before lists and tables, a table's rows as
+// wide as its header, emphasis a strict reader takes) and the same document as clean HTML beside it, every word
+// escaped and no link but to the web, mail or the page; Drive's Copy as Markdown puts both on the clipboard.
+
+import "comma_app_state"
+import "hostapi"
+import "view"
+
+test "P-184 export: front matter left out, a list and a table after a paragraph each a blank line apart, emphasis moved inward" {
+  let md = "---\ntitle: Plan\ntags: [a]\n---\n# Plan\n\nIntro **标签：**正文 and *it* ~~old~~ `a|b`.\n- one\n- two\n\n| Name | Score |\n|---|:-:|\n| Lin |\n"
+  let out = document_portable_markdown(md)
+  let want = "# Plan\n\nIntro **标签**：正文 and *it* ~~old~~ `a|b`.\n\n- one\n- two\n\n| Name | Score |\n| --- | :-: |\n| Lin |  |\n"
+  debug_assert(out == want, "portable Markdown:\n\{out}")
+  debug_assert(!out.contains("title:"), "no front matter")
+  // (nested lists under their items' words, a numbered item's children past its marker, a task's box)
+  let lists = document_portable_markdown("1. first\n   - inner\n2. second\n- [x] done\n")
+  debug_assert(lists.contains("1. first\n   - inner\n2. second"), "a numbered item's child under its words:\n\{lists}")
+  debug_assert(lists.contains("- [x] done"), "a task's box kept")
+  // (text that would start a span read back as itself)
+  debug_assert(document_portable_markdown("a \\* b and 2 \\< 3\n") == "a \\* b and 2 < 3\n", "escapes kept where they mean the mark")
+  debug_assert(document_portable_markdown("") == "", "an empty page nothing")
+}
+
+test "P-184 export: the HTML holds headings, lists (nested), tables, code and links in their tags alone" {
+  let html = document_html("---\nfront: x\n---\n# Plan\n\nIntro **bold** and *it* [site](https://example.com).\n\n- a\n  - b\n- c\n\n1. x\n\n| Name | Score |\n|---|:-:|\n| Lin | 9 |\n\n```js\nif (a < b) {}\n```\n\n---\n\n> quoted\n")
+  debug_assert(html.starts_with("<meta charset=\"utf-8\"><h1>Plan</h1>"), "its head and the heading: \{html}")
+  debug_assert(html.contains("<p>Intro <strong>bold</strong> and <em>it</em> <a href=\"https://example.com\">site</a>.</p>"), "inline marks and a link: \{html}")
+  debug_assert(html.contains("<ul><li>a<ul><li>b</li></ul></li><li>c</li></ul><ol><li>x</li></ol>"), "nested lists: \{html}")
+  debug_assert(html.contains("<table><thead><tr><th>Name</th><th style=\"text-align: center\">Score</th></tr></thead><tbody><tr><td>Lin</td><td style=\"text-align: center\">9</td></tr></tbody></table>"), "the table: \{html}")
+  debug_assert(html.contains("<pre><code class=\"language-js\">if (a &lt; b) {}</code></pre>"), "code escaped: \{html}")
+  debug_assert(html.contains("<hr>") && html.contains("<blockquote><p>quoted</p></blockquote>"), "a rule and a quote")
+  debug_assert(!html.contains("front: x"), "no front matter")
+}
+
+test "P-184 export: HTML in the document, script links and hostile attributes never reach the copy as markup" {
+  let md = "Hi <script>alert(1)</script> & \"q\" <img src=x onerror=alert(1)>\n\n[run](javascript:alert(1)) ![p](data:text/html;base64,AAAA) [ok](mailto:lin@example.com)\n\nTone <span data-color=\"red\">red</span> <span data-color=\"evil\" onclick=\"x\">no</span>\n\n```\n\"><script>\n<b>\n```\n"
+  let html = document_html(md)
+  debug_assert(!html.contains("<img src=x") && html.contains("&lt;img src=x onerror=alert(1)&gt;"), "a picture element of the document's as its words: \{html}")
+  debug_assert(!html.contains("<script"), "no script element: \{html}")
+  debug_assert(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && html.contains("&amp; \"q\""), "its words escaped: \{html}")
+  debug_assert(!html.contains("javascript:") && !html.contains("data:text"), "no script or data address: \{html}")
+  debug_assert(html.contains("<a href=\"mailto:lin@example.com\">ok</a>"), "a mail link kept: \{html}")
+  debug_assert(html.contains("<span data-color=\"red\">red</span>"), "a palette colour written anew: \{html}")
+  debug_assert(!html.contains("onclick") || html.contains("&lt;span data-color=\"evil\" onclick=\"x\"&gt;"), "an unknown colour's tag as text: \{html}")
+  debug_assert(html.contains("<pre><code>\"&gt;&lt;script&gt;\n&lt;b&gt;</code></pre>"), "code's words escaped: \{html}")
+  debug_assert(safe_href(" JavaScript:alert(1)") == "" && safe_href("HTTPS://a.example") == "HTTPS://a.example" && safe_href("#top") == "#top", "only the web, mail and the page")
+}
+
+test "P-184 Drive: Copy as Markdown puts portable Markdown and its HTML on the clipboard; a host without HTML the Markdown alone" {
+  let body = "---\nowner: lin@example.com\n---\n# Plan\nIntro **标签：**正文\n- a\n- b\n"
+  let f = dpt_md("x-doc", "plan.md", body.length().to_int64(), body)
+  let (m, _fx, t) = dpt_drive([f])
+  m.act(comma_app_state::AppAction::PreviewFile(Some("x-doc")))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "# Plan\n\nIntro **标签**：正文\n\n- a\n- b\n", "portable Markdown: \{t.clipboard()}")
+  debug_assert(t.clipboard_html() == "<meta charset=\"utf-8\"><h1>Plan</h1><p>Intro <strong>标签：</strong>正文</p><ul><li>a</li><li>b</li></ul>", "its HTML: \{t.clipboard_html()}")
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.title == msg("file_preview_document_copied"), "said copied: \{n.title}")
+    None => debug_assert(false, "said")
+  }
+  // (a host whose clipboard takes words alone: the Markdown, no HTML, still said copied)
+  let was = hostapi::host().clipboard_set_html_then
+  let words : Array[String] = []
+  hostapi::host().clipboard_set_html_then = None
+  let was_text = hostapi::host().clipboard_set_then
+  hostapi::host().clipboard_set_then = Some(fn(s : String, done : (Bool) -> Unit) { words.push(s); done(true) })
+  t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
+  t.run_for(200.0)
+  debug_assert(words == ["# Plan\n\nIntro **标签**：正文\n\n- a\n- b\n"], "the Markdown alone: \{words.length()}")
+  hostapi::host().clipboard_set_html_then = was
+  hostapi::host().clipboard_set_then = was_text
+  // (while the page is edited: its edits are what is copied)
+  let _ = doc_editing_open("x-doc", "# Edited\n\nNew words\n", "e1")
+  t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == "# Edited\n\nNew words\n", "the edits copied: \{t.clipboard()}")
+  doc_editing_close("x-doc")
+  // (a clipboard that refuses the write: said failed, not copied)
+  t.clipboard_refuses(true)
+  t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
+  t.run_for(200.0)
+  match m.ui.notice.get() {
+    Some(n) => debug_assert(n.title == msg("drive_preview_copy_failed_title") && n.tone == comma_app_state::NoticeTone::NoticeFailed, "refused: said failed (\{n.title})")
+    None => debug_assert(false, "refused: said")
+  }
+  t.clipboard_refuses(false)
+  t.dispose()
+}
+
+test "P-184 export: front matter set aside once, a paragraph right over a table, line starts escaped, a list's first number" {
+  // (a page that opens with `---` after the front matter keeps it)
+  // (two rules round a paragraph after the front matter: read as front matter twice, the page would lose them all)
+  let md = "---\ntitle: x\n---\n---\n\nKept words\n\n---\n"
+  debug_assert(document_portable_markdown(md) == "---\n\nKept words\n\n---\n", "the rules after the front matter kept: \{document_portable_markdown(md)}")
+  debug_assert(document_html(md) == "<meta charset=\"utf-8\"><hr><p>Kept words</p><hr>", "and in the HTML: \{document_html(md)}")
+  // (a paragraph with no blank line before its table: the table its own)
+  let tab = "Totals:\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+  debug_assert(document_portable_markdown(tab) == "Totals:\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n", "the table after the paragraph: \{document_portable_markdown(tab)}")
+  debug_assert(document_html(tab).contains("<p>Totals:</p><table>"), "its HTML table")
+  // (words that would start a heading, a quote, an item or a rule where they begin a line, escaped)
+  debug_assert(document_portable_markdown("\\# not a heading\n") == "\\# not a heading\n", "a heading's mark: \{document_portable_markdown("\\# not a heading\n")}")
+  debug_assert(document_portable_markdown("2\\. not a list\n") == "2\\. not a list\n", "a number's dot: \{document_portable_markdown("2\\. not a list\n")}")
+  debug_assert(document_portable_markdown("\\> not a quote and \\- no item\n") == "\\> not a quote and - no item\n", "a quote's mark at the start only")
+  // (a numbered list from 3)
+  debug_assert(document_portable_markdown("3. three\n4. four\n") == "3. three\n4. four\n", "its numbers kept: \{document_portable_markdown("3. three\n4. four\n")}")
+  debug_assert(document_html("3. three\n4. four\n").contains("<ol start=\"3\"><li>three</li><li>four</li></ol>"), "the HTML's start")
+}
+
+test "P-184 export: HTML up to 4,000,000 characters goes beside the words, past it the words alone; a refused write said" {
+  let (m, _fx, t) = dpt_drive([])
+  let small = "# A\n"
+  let was = hostapi::host().clipboard_set_html_then
+  let htmls : Array[String] = []
+  hostapi::host().clipboard_set_html_then = Some(fn(_w : String, h : String, done : (Bool) -> Unit) { htmls.push(h); done(true) })
+  copy_document(small, fn(_ok : Bool) { () })
+  // (just past the bound: one paragraph of escaped words over 4,000,000 characters of HTML)
+  let big = StringBuilder::new()
+  for _i in 0..<(clipboard_html_max / 12 + 10) {
+    big.write_string("&<>a")
+  }
+  let words_was = hostapi::host().clipboard_set_then
+  let words : Array[String] = []
+  hostapi::host().clipboard_set_then = Some(fn(w : String, done : (Bool) -> Unit) { words.push(w); done(false) })
+  let told : Array[Bool] = []
+  copy_document(big.to_string(), fn(ok : Bool) { told.push(ok) })
+  t.run_for(100.0)
+  debug_assert(htmls.length() == 1 && words.length() == 1, "under the bound with HTML, past it the words alone: \{htmls.length()} \{words.length()}")
+  debug_assert(told == [false], "a refused write told")
+  hostapi::host().clipboard_set_html_then = was
+  hostapi::host().clipboard_set_then = words_was
+  let _ = m
+  t.dispose()
+}
+
+test "P-184 lists: a numbered list's first number kept through the editor, its save and its copy; 0 kept; kinds in turn start again" {
+  for md in ["3. three\n4. four\n", "0. zero\n1. one\n"] {
+    let (front, blocks) = comma_app_state::document_blocks(md)
+    debug_assert(comma_app_state::document_markdown(front, blocks) == md, "saved as written: \{comma_app_state::document_markdown(front, blocks)}")
+    debug_assert(document_portable_markdown(md) == md, "copied as written: \{document_portable_markdown(md)}")
+  }
+  // (edited, then copied: the page's numbers)
+  let e = doc_editing_open("lists-doc", "Plan\n\n3. three\n4. four\n", "e1")
+  debug_assert(e.markdown() == "Plan\n\n3. three\n4. four\n", "the editor keeps them: \{e.markdown()}")
+  debug_assert(document_portable_markdown(e.markdown()) == "Plan\n\n3. three\n4. four\n", "its copy too")
+  doc_editing_close("lists-doc")
+  // (numbered, bulleted, numbered at one depth: the second numbered list from 1 again)
+  let mixed = "1. a\n2. b\n- c\n1. d\n"
+  debug_assert(document_portable_markdown(mixed) == "1. a\n2. b\n- c\n1. d\n", "copied: \{document_portable_markdown(mixed)}")
+  let (f2, b2) = comma_app_state::document_blocks(mixed)
+  debug_assert(comma_app_state::document_markdown(f2, b2) == "1. a\n2. b\n\n- c\n\n1. d\n", "saved: \{comma_app_state::document_markdown(f2, b2)}")
+  debug_assert(document_html(mixed) == "<meta charset=\"utf-8\"><ol><li>a</li><li>b</li></ol><ul><li>c</li></ul><ol><li>d</li></ol>", "its HTML: \{document_html(mixed)}")
+}
+
+test "P-184 lists: one count for the page, its save and its copy: a parent's 3 goes on to 4 over its children's 1; two explicit 0s alike" {
+  let md = "3. parent\n   1. child\n   2. child\n4. parent again\n"
+  let (front, blocks) = comma_app_state::document_blocks(md)
+  let numbers = comma_app_state::doc_list_numbers(blocks)
+  debug_assert(numbers == [3, 1, 2, 4], "numbered: \{numbers.length()}")
+  let saved = comma_app_state::document_markdown(front, blocks)
+  debug_assert(saved.contains("3. parent") && saved.contains("1. child") && saved.contains("2. child") && saved.contains("4. parent again"), "saved: \{saved}")
+  let copied = document_portable_markdown(md)
+  debug_assert(copied == "3. parent\n   1. child\n   2. child\n4. parent again\n", "copied: \{copied}")
+  debug_assert(document_html(md) == "<meta charset=\"utf-8\"><ol start=\"3\"><li>parent<ol><li>child</li><li>child</li></ol></li><li>parent again</li></ol>", "HTML: \{document_html(md)}")
+  // (two items both written 0: counted alike everywhere)
+  let zeros = "0. a\n0. b\n"
+  let (f2, b2) = comma_app_state::document_blocks(zeros)
+  let n2 = comma_app_state::doc_list_numbers(b2)
+  debug_assert(n2 == [0, 1], "0 then 1")
+  debug_assert(comma_app_state::document_markdown(f2, b2) == "0. a\n1. b\n" && document_portable_markdown(zeros) == "0. a\n1. b\n", "saved and copied alike")
+  // (the page shows the same numbers)
+  let e = doc_editing_open("nums-doc", md, "e1")
+  let (_e2, t) = (e, de_tree_open(e))
+  for w in ["3.", "1.", "2.", "4."] {
+    debug_assert(t.drawn_of(w) is Some(_), "the page shows \{w}")
+  }
+  t.dispose()
+  doc_editing_close("nums-doc")
+}
+
+
+test "CH2 export keeps unmatched delimiters literal" {
+  for piece in ["[", "*a "] {
+    let src = StringBuilder()
+    for _ in 0..<(16384 / piece.length()) {
+      src.write_string(piece)
+    }
+    let value = src.to_string()
+    debug_assert(plain_words(inline_nodes(value)) == value, "literal")
+  }
+  debug_assert(plain_words(inline_nodes("[[link](url)")) == "[link", "inner link still closes")
+}

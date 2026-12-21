@@ -171,17 +171,17 @@ pub fn call_bar(parent : view::View, f : Frame) -> Unit {
         match k.0 {
           comma_app_state::VoiceCall::Connecting(_) => {
             pill_words(p, fn() { msg("voice_call_calling") }, fn() { "" })
-            let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Xs)
+            let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Small)
           }
           comma_app_state::VoiceCall::InCall(at, muted) => {
             pill_words(p, fn() { elapsed_words(m, at) }, fn() { "" })
-            let _ = comma_ui::icon_button_node(p, ic(if muted { "MicrophoneOffIcon" } else { "MicrophoneIcon" }), fn() { msg(if muted { "voice_call_unmute" } else { "voice_call_mute" }) }, fn() { call(comma_app_state::CallEvent::Mute(!muted)) }, size=comma_ui::Size::Xs)
-            let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Xs)
+            let _ = comma_ui::icon_button_node(p, ic(if muted { "MicrophoneOffIcon" } else { "MicrophoneIcon" }), fn() { msg(if muted { "voice_call_unmute" } else { "voice_call_mute" }) }, fn() { call(comma_app_state::CallEvent::Mute(!muted)) }, size=comma_ui::Size::Small)
+            let _ = comma_ui::button_node(p, fn() { msg("voice_call_end") }, fn() { call(comma_app_state::CallEvent::HangUp) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Small)
           }
           comma_app_state::VoiceCall::Ending => pill_words(p, fn() { msg("voice_call_end") }, fn() { "" })
           comma_app_state::VoiceCall::CallEnded(why) => {
             pill_words(p, fn() { msg(if why == "dropped" { "voice_call_connection_lost" } else { "voice_call_failed" }) }, fn() { "" }, ink=fn() { comma_ui::colors().text_error_primary })
-            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { call(comma_app_state::CallEvent::DismissEnd) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+            let _ = comma_ui::button_node(p, fn() { msg("ui_meeting_recorder_dismiss") }, fn() { call(comma_app_state::CallEvent::DismissEnd) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
           }
           comma_app_state::VoiceCall::NoCall => ()
         }
@@ -919,12 +919,12 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
             match shows {
               RecShows::RecSaved(_, issue) => {
                 if issue != "" {
-                  let _ = comma_ui::icon_node(logo, ic("CircleXIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary })
+                  let _ = comma_ui::icon_node(logo, ic("CircleXIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_error_primary })
                 } else {
-                  let _ = comma_ui::icon_node(logo, ic("CircleCheckIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_success_primary })
+                  let _ = comma_ui::icon_node(logo, ic("CircleCheckIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
                 }
               }
-              RecShows::RecFailed(_) => { let _ = comma_ui::icon_node(logo, ic("CircleXIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary }) }
+              RecShows::RecFailed(_) => { let _ = comma_ui::icon_node(logo, ic("CircleXIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_error_primary }) }
               RecShows::RecLive(paused, _) => {
                 let g = comma_mark_node(logo, recorder_mark(comma_tokens::space_3xl), fn() { if paused { comma_ui::colors().ai_input_panel_icon_disabled } else { comma_ui::colors().text_primary } })
                 let _ = g.scale(view::Live::By(fn() { side() / comma_tokens::space_3xl }))
@@ -980,10 +980,10 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
                   let _ = copy.box(fn(acts : view::View) -> Unit {
                     let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
                     if issue != "" {
-                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small)
                     }
                     if reveal_target != "" {
-                      let _ = comma_ui::button_node(acts, fn() { msg("file_download_show_in_folder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                      let _ = comma_ui::button_node(acts, fn() { msg("file_download_show_in_folder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                     }
                   })
                 }
@@ -1013,13 +1013,13 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
                     // (MeetingRecordingBlock.tsx's error actions: Open folder (the recordings folder, FolderIcon) before
                     // Retry (ReloadIcon))
                     if local_path != "" {
-                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_block_open_folder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("FolderIcon"))
+                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_block_open_folder") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::OpenRecordingsFolder))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, leading=ic("FolderIcon"))
                     }
                     if can_retry {
-                      let _ = comma_ui::button_node(acts, fn() { msg("common_retry") }, fn() { meet(comma_app_state::MeetingEvent::Retry) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("ReloadIcon"))
+                      let _ = comma_ui::button_node(acts, fn() { msg("common_retry") }, fn() { meet(comma_app_state::MeetingEvent::Retry) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading=ic("ReloadIcon"))
                     }
                     if why == "denied" && can_open_settings {
-                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                     }
                   })
                 }
@@ -1170,7 +1170,7 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
                   } else {
                     meet(comma_app_state::MeetingEvent::Record(now))
                   }
-                }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_sm, comma_tokens::space_xs), words=comma_tokens::type_mini)
+                }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, compact=(comma_tokens::space_sm, comma_tokens::space_xs), words=comma_tokens::type_mini)
                 // (`.comma-recorder-start`: `--meeting-recorder-start-button-height`, `padding: xs sm`, `text-mini`)
                 let _ = start.height(view::Live::Is(Some(comma_tokens::meeting_recorder_start_button_height)))
                 let _ = recorder_control(acts, ic("XIcon"), fn() { msg("ui_meeting_recorder_not_now") }, fn() {
@@ -1249,7 +1249,7 @@ pub fn meeting_bar(parent : view::View, f : Frame, at~ : RecorderAt = RecorderAt
           let _ = words_node(ni, shown_notice, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
           if can_open_settings {
             ni.show(shown_silent, fn(l : view::View) -> Unit {
-              let _ = comma_ui::button_node(l, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
+              let _ = comma_ui::button_node(l, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Small)
             })
           }
         })
@@ -1354,7 +1354,7 @@ fn failed_sync_card(parent : view::View, f : Frame, it : comma_app_state::Meetin
     let action = fn(row : view::View, label : String, icon : String, hierarchy : comma_ui::Hierarchy, press : () -> Unit) {
       let _ = row.box(fn(cell : view::View) -> Unit {
         let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::button_node(cell, fn() { label }, press, hierarchy~, size=comma_ui::Size::Xs, leading=ic(icon), full_width=true, height=comma_ui::tw(7.0), words=comma_tokens::type_scale_text_xs, icon_side=comma_ui::tw(3.5))
+        let _ = comma_ui::button_node(cell, fn() { label }, press, hierarchy~, size=comma_ui::Size::Small, leading=ic(icon), full_width=true, height=comma_ui::tw(7.0), words=comma_tokens::type_scale_text_xs, icon_side=comma_ui::tw(3.5))
       })
     }
     let _ = card.box(fn(acts : view::View) -> Unit {
@@ -1684,7 +1684,7 @@ fn upcoming_button(
       label,
       press,
       hierarchy~,
-      size=comma_ui::Size::Xs,
+      size=comma_ui::Size::Small,
       leading?=leading,
       trailing?=trailing,
       disabled~,
@@ -2064,7 +2064,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
             let _ = stage.box(fn(acts : view::View) -> Unit {
               let _ = acts.gap(view::Live::Is(comma_tokens::space_sm))
               if join_url != "" {
-                let _ = comma_ui::button_node(acts, fn() { upcoming_join_label(it) }, join, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, full_width=true)
+                let _ = comma_ui::button_node(acts, fn() { upcoming_join_label(it) }, join, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, full_width=true)
               }
               let sending_bot = joining_urls.contains(it.meeting_url.trim(" ").to_string())
               // (no bot sent while this device records (UpcomingMeetingReminderHost.tsx: no onSendBot while local is active))
@@ -2126,7 +2126,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                         fn() { msg("upcoming_meeting_record_locally") },
                         fn() { if !sending_bot { record() } },
                         hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                        size=comma_ui::Size::Xs,
+                        size=comma_ui::Size::Small,
                         leading=ic("MicrophoneIcon"),
                         disabled=fn() { sending_bot },
                         hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
@@ -2376,7 +2376,7 @@ fn cloud_meeting_card(parent : view::View, f : Frame, bot : comma_app_state::Per
       let _ = row.box(fn(cell : view::View) -> Unit {
         let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
         cell.switch_by(spins, fn(c : view::View, pending : Bool) -> Unit {
-          let _ = comma_ui::button_node(c, fn() { label }, press, hierarchy~, size=comma_ui::Size::Xs, leading=ic(icon), disabled~, full_width=true, height=comma_ui::tw(7.0), words=comma_tokens::type_scale_text_xs, icon_side=glyph, spins=pending)
+          let _ = comma_ui::button_node(c, fn() { label }, press, hierarchy~, size=comma_ui::Size::Small, leading=ic(icon), disabled~, full_width=true, height=comma_ui::tw(7.0), words=comma_tokens::type_scale_text_xs, icon_side=glyph, spins=pending)
         })
       })
     }

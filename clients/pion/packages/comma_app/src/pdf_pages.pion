@@ -313,7 +313,7 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
     reader_ref.v = Some(rd)
     let _ = rd.fill().row(view::Live::Is(true)).focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label=if label != "" { label } else { msg("file_preview_pdf_navigation") }))))
     let _ = rd.on_focused_key(fn(k : view::Key) -> Bool {
-      if k.code == ui::key_escape && signals::untracked(fn() { editing.get() }) {
+      if k.code == ui::key_escape && !ui::field_has_focus() && signals::untracked(fn() { editing.get() }) {
         if signals::untracked(fn() { pick.get() }) != None {
           comma_ui::cause(fn() { pick.set(None) })
         } else {
@@ -368,7 +368,7 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
         let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
         let _ = words_node(h, fn() { msg("file_preview_pdf_pages", args=[("count", count.to_string()), ("formattedCount", count.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
         let _ = spring_node(h)
-        let _ = comma_ui::icon_button_node(h, ic("PanelLeftIcon"), fn() { msg("file_preview_pdf_hide_pages") }, fn() { comma_ui::cause(fn() { rail_now.set(false) }) }, size=comma_ui::Size::Xs)
+        let _ = comma_ui::icon_button_node(h, ic("PanelLeftIcon"), fn() { msg("file_preview_pdf_hide_pages") }, fn() { comma_ui::cause(fn() { rail_now.set(false) }) }, size=comma_ui::Size::Small)
       })
       let _ = rl.box(fn(ra : view::View) -> Unit {
         let _ = ra.fill().clips(view::Live::Is(true))
@@ -434,7 +434,7 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
         let _ = spring_node(bar)
         let open = signals::signal(false)
         let percent = fn() { pdf_percent(scale()) }
-        let zb = comma_ui::button_node(bar, fn() { percent().to_string() + "%" }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, trailing=ic("ChevronDownSmallIcon"))
+        let zb = comma_ui::button_node(bar, fn() { percent().to_string() + "%" }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"))
         let _ = zb.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("file_preview_pdf_zoom", args=[("percent", percent().to_string())]))) }))
         let items = fn() -> Array[comma_ui::MenuRow] {
           let z = zoom.get()
@@ -459,7 +459,7 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
           Some(_) => {
             let eb = comma_ui::icon_button_node(bar, ic("SquareCursorIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() {
               if signals::untracked(fn() { editing.get() }) { stop_editing() } else { comma_ui::cause(fn() { editing.set(true) }) }
-            }, size=comma_ui::Size::Xs)
+            }, size=comma_ui::Size::Small)
             let _ = eb.ink(view::Live::By(fn() { let cl = comma_ui::colors(); if editing.get() { cl.fg_brand_primary } else { cl.button_tertiary_fg } }))
           }
           None => ()
@@ -660,9 +660,13 @@ fn pdf_pick_node(ov : view::View, index : Int, count : Int, size : (Double, Doub
       (if left < 0.0 { 0.0 } else { left }, comma_tokens::space_md, 0.0, 0.0)
     })).width(view::Live::Is(Some(width))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
     comma_ui::face(cw, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
-    let _ = comma_ui::icon_button_node(cw, ic("CrossLargeIcon"), fn() { msg("common_close") }, cancel, size=comma_ui::Size::Xs)
+    let _ = comma_ui::icon_button_node(cw, ic("CrossLargeIcon"), fn() { msg("common_close") }, cancel, size=comma_ui::Size::Small)
     let field = ui::Field::new()
+    let _ = cw.on_focused_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape && !field.composing() { cancel(); true } else { false }
+    })
     let send = fn(words : String) {
+      if field.composing() { return }
       let w = words.trim(" \n\t").to_string()
       match (ask, signals::untracked(fn() { pick.get() })) {
         (Some(f), Some(pk)) if w != "" => {
@@ -677,6 +681,6 @@ fn pdf_pick_node(ov : view::View, index : Int, count : Int, size : (Double, Doub
       let input = comma_ui::input_node(fb, field, placeholder=msg("file_preview_pdf_edit_placeholder"), label=msg("file_preview_pdf_edit_placeholder"), size=comma_ui::ControlSize::ControlSm, submitted=send)
       let _ = input.ask_focus()
     })
-    let _ = comma_ui::icon_button_node(cw, ic("ArrowUpIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() { send(field.text()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+    let _ = comma_ui::icon_button_node(cw, ic("ArrowUpIcon"), fn() { msg("file_preview_pdf_request_edits") }, fn() { send(field.text()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small)
   })
 }

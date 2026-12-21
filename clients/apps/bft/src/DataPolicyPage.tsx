@@ -352,7 +352,7 @@ function TaskHandoffPolicy({ org }: { org: string }) {
         <p className="bft-quiet bft-quiet-inline" role="alert">
           {t.personalHandoffUnavailable}
         </p>
-        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={retry} size="medium">
           {messages.states.retry}
         </Button>
       </FormSection>
@@ -1255,7 +1255,7 @@ export function PersonPicker({
           disabled={disabled || loading || !query.trim()}
           hierarchy="secondary-gray"
           onPress={search}
-          size="sm"
+          size="medium"
         >
           {t.personSearch}
         </Button>

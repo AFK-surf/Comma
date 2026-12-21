@@ -7,8 +7,10 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
   require Logger
 
+  import Ecto.Query, only: [from: 2]
+
   alias Comma.Data.MemberSourceItem
-  alias Comma.MemberSourceItems
+  alias Comma.{MemberSourceItems, Repo}
 
   alias CommaWeb.{
     HomeMail,
@@ -24,9 +26,6 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
   @judged_limit 24
   @handoffs_per_check 3
-  @max_ambient_signals_per_24h 1
-  @ambient_signal_window_ms 24 * 60 * 60 * 1000
-  @ambient_signal_skew_grace_ms 10 * 60 * 1000
   @recheck_timeout_ms 4_000
   @retry_after_ms 60 * 60 * 1000
   @repeat_ms 24 * 60 * 60 * 1000
@@ -204,74 +203,62 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
             else:
               SalixStore.ProactiveKernel.active_meeting_end_ms(calendar_events(profile.id), now)
 
-        initial_ambient_count =
-          recent_ambient_signal_count(MailInteraction.entries(conversation), profile.user_id, now)
-
-        {outcomes_rev, _latest_conv, _routed_count, _ambient_routed} =
-          Enum.reduce_while(
-            deduped_handoffs,
-            {[], conversation, 0, 0},
-            fn {item, message}, {acc, conv, routed_count, ambient_routed} ->
-              dispose_opts =
-                Keyword.put(opts, :ambient_signal_floor, initial_ambient_count + ambient_routed)
-
-              result =
-                dispose(
-                  workspace,
-                  ctx,
-                  home,
-                  profile,
-                  conv,
-                  item,
-                  message,
-                  now,
-                  meeting_busy,
-                  dispose_opts
-                )
-
-              Logger.info(
-                "proactive_check disposed decision=#{item["decision"]} role=#{item["role"]} " <>
-                  "outcome=#{inspect(elem(result, 1))}"
+        {outcomes_rev, _latest_conv, _routed_count} =
+          Enum.reduce_while(deduped_handoffs, {[], conversation, 0}, fn {item, message},
+                                                                        {acc, conv, routed_count} ->
+            result =
+              dispose(
+                workspace,
+                ctx,
+                home,
+                profile,
+                conv,
+                item,
+                message,
+                now,
+                meeting_busy,
+                opts
               )
 
-              item_pool = QuietHours.pool_for(item, now_dt)
+            Logger.info(
+              "proactive_check disposed decision=#{item["decision"]} role=#{item["role"]} " <>
+                "outcome=#{inspect(elem(result, 1))}"
+            )
 
-              {next_conv, next_routed, next_ambient} =
-                case result do
-                  {:ok, :routed} ->
-                    refreshed_conv =
-                      case ctx do
-                        %{group_id: group_id} when is_binary(group_id) ->
-                          case Conversations.get_group_conversation_record(group_id, home) do
-                            {:ok, %{} = refreshed} -> refreshed
-                            _ -> conv
-                          end
+            {next_conv, next_routed} =
+              case result do
+                {:ok, :routed} ->
+                  refreshed_conv =
+                    case ctx do
+                      %{group_id: group_id} when is_binary(group_id) ->
+                        case Conversations.get_group_conversation_record(group_id, home) do
+                          {:ok, %{} = refreshed} -> refreshed
+                          _ -> conv
+                        end
 
-                        _ ->
-                          conv
-                      end
+                      _ ->
+                        conv
+                    end
 
-                    bump = if ambient_signal_item?(item, item_pool), do: 1, else: 0
-                    {refreshed_conv, routed_count + 1, ambient_routed + bump}
+                  {refreshed_conv, routed_count + 1}
 
-                  _ ->
-                    {conv, routed_count, ambient_routed}
-                end
-
-              next_acc = [result | acc]
-
-              cond do
-                fatal_dispose_error?(result) ->
-                  {:halt, {next_acc, next_conv, next_routed, next_ambient}}
-
-                next_routed >= handoff_limit ->
-                  {:halt, {next_acc, next_conv, next_routed, next_ambient}}
-
-                true ->
-                  {:cont, {next_acc, next_conv, next_routed, next_ambient}}
+                _ ->
+                  {conv, routed_count}
               end
+
+            next_acc = [result | acc]
+
+            cond do
+              fatal_dispose_error?(result) ->
+                {:halt, {next_acc, next_conv, next_routed}}
+
+              next_routed >= handoff_limit ->
+                {:halt, {next_acc, next_conv, next_routed}}
+
+              true ->
+                {:cont, {next_acc, next_conv, next_routed}}
             end
-          )
+          end)
 
         outcomes = Enum.reverse(outcomes_rev)
         finalize_dispose_outcomes(outcomes, screened)
@@ -692,20 +679,13 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
         {:ok, :quiet}
 
-      ambient_signal_item?(item, pool) and
-          max(
-            recent_ambient_signal_count(routed_entries, owner, now_ms),
-            Keyword.get(opts, :ambient_signal_floor, 0)
-          ) >= @max_ambient_signals_per_24h ->
-        Closure.settle_if_pending([item], "quiet", item["urgency"], item["assessment"],
-          pool: pool,
-          decision: item["decision"],
-          reason: "signal_daily_cap"
-        )
-
-        {:ok, :quiet}
-
-      is_integer(quiet_until_ms = QuietHours.quiet_hours_until_ms(timezone, item, pool, now_ms)) ->
+      is_integer(
+        quiet_until_ms =
+            QuietHours.quiet_hours_until_ms(timezone, item, pool, now_ms,
+              conversation: conversation,
+              owner_id: profile.user_id
+            )
+      ) ->
         defer_and_record_obligation(
           profile,
           item,
@@ -714,7 +694,8 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           quiet_until_ms,
           busy_until_ms,
           now_ms,
-          timezone
+          timezone,
+          quiet_recheck: {ctx.group_id, home}
         )
 
       is_integer(busy_until_ms) ->
@@ -759,33 +740,164 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
          opens_at,
          busy_until_ms,
          now_ms,
-         timezone
+         timezone,
+         opts \\ []
        ) do
     case defer_handoff_with_primary(item, pool, reason, opens_at, busy_until_ms, now_ms, timezone) do
-      {:ok, :deferred, primary_settled?} ->
+      {:ok, :deferred, primary_settled?, next_at, settled_ids} ->
         if primary_settled? do
           Closure.maybe_record_assigned_obligation(profile, item, item["assessment"], now_ms)
         end
 
-        {:ok, :deferred}
+        reconcile_result =
+          if reason == "quiet_hours" do
+            case Keyword.get(opts, :quiet_recheck) do
+              {group_id, home} when is_binary(group_id) and is_binary(home) ->
+                reconcile_quiet_deferral(
+                  profile,
+                  item,
+                  pool,
+                  next_at,
+                  busy_until_ms,
+                  timezone,
+                  group_id,
+                  home,
+                  settled_ids
+                )
+
+              _ ->
+                :ok
+            end
+          else
+            :ok
+          end
+
+        case reconcile_result do
+          :ok -> {:ok, :deferred}
+          {:error, _} = error -> error
+        end
 
       {:ok, :withdrawn} ->
         {:ok, :withdrawn}
     end
   end
 
+  defp reconcile_quiet_deferral(
+         profile,
+         item,
+         pool,
+         next_at,
+         busy_until_ms,
+         timezone,
+         group_id,
+         home,
+         settled_ids
+       ) do
+    recheck_now_ms = SystemsClock.system_time(:millisecond)
+
+    case Conversations.get_group_conversation_record(group_id, home) do
+      {:ok, fresh_conv} ->
+        latest_quiet_until_ms =
+          QuietHours.quiet_hours_until_ms(timezone, item, pool, recheck_now_ms,
+            conversation: fresh_conv,
+            owner_id: profile.user_id
+          )
+
+        latest_target_ms =
+          if is_integer(latest_quiet_until_ms) do
+            QuietHours.quiet_defer_next_at(
+              item,
+              latest_quiet_until_ms,
+              recheck_now_ms,
+              busy_until_ms
+            )
+          else
+            if is_integer(busy_until_ms) and busy_until_ms > recheck_now_ms,
+              do: busy_until_ms,
+              else: recheck_now_ms
+          end
+
+        if latest_target_ms < next_at do
+          pull_back_quiet_deferral(item, settled_ids, latest_target_ms)
+
+          if latest_target_ms <= recheck_now_ms do
+            CommaWeb.ProactiveCheck.maybe_enqueue_followup(profile.id,
+              check_prep?: true,
+              strict?: true
+            )
+          else
+            CommaWeb.ProactiveCheck.schedule_wakeup(profile.id, recheck_now_ms, strict?: true)
+          end
+        else
+          :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp pull_back_quiet_deferral(
+         %{"meeting_prep" => true, "record" => %MemberSourceItem{id: record_id}},
+         _settled_ids,
+         target_ms
+       ) do
+    from(i in MemberSourceItem,
+      where:
+        i.id == ^record_id and
+          not is_nil(i.attention) and
+          fragment("?->>'prep_deferred_reason' = 'quiet_hours'", i.attention) and
+          fragment("(?->>'prep_deferred_until') ~ '^\\d+$'", i.attention) and
+          fragment("(?->>'prep_deferred_until')::bigint > ?", i.attention, ^target_ms),
+      update: [
+        set: [
+          attention:
+            fragment(
+              "jsonb_set(?, '{prep_deferred_until}', to_jsonb(?::bigint), false)",
+              i.attention,
+              ^target_ms
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    :ok
+  end
+
+  defp pull_back_quiet_deferral(_item, settled_ids, target_ms) do
+    ids = Enum.to_list(settled_ids)
+
+    if ids != [] do
+      from(i in MemberSourceItem,
+        where:
+          i.id in ^ids and
+            not is_nil(i.attention) and
+            fragment("?->>'outcome' = 'deferred'", i.attention) and
+            fragment("?->>'reason' = 'quiet_hours'", i.attention) and
+            fragment("(?->>'next_at') ~ '^\\d+$'", i.attention) and
+            fragment("(?->>'next_at')::bigint > ?", i.attention, ^target_ms),
+        update: [
+          set: [
+            attention:
+              fragment(
+                "jsonb_set(?, '{next_at}', to_jsonb(?::bigint), false)",
+                i.attention,
+                ^target_ms
+              )
+          ]
+        ]
+      )
+      |> Repo.update_all([])
+    end
+
+    :ok
+  end
+
   defp defer_handoff_with_primary(item, pool, reason, opens_at, busy_until_ms, now_ms, timezone) do
     next_at =
       if reason == "quiet_hours" do
-        item_due_ms = QuietHours.due_ms(item)
-
-        pierce_at =
-          if is_integer(item_due_ms) and item_due_ms - QuietHours.pierce_due_ms() > now_ms,
-            do: item_due_ms - QuietHours.pierce_due_ms(),
-            else: opens_at
-
-        base = min(opens_at, pierce_at)
-        if is_integer(busy_until_ms) and busy_until_ms > base, do: busy_until_ms, else: base
+        QuietHours.quiet_defer_next_at(item, opens_at, now_ms, busy_until_ms)
       else
         %{next_at: scheduled} =
           SalixStore.ProactiveKernel.schedule_deferral(
@@ -821,7 +933,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
       Logger.info("proactive_check defer_skipped_settled pool=#{pool} reason=#{reason}")
       {:ok, :withdrawn}
     else
-      {:ok, :deferred, Closure.primary_record_settled?(item, settled_ids)}
+      {:ok, :deferred, Closure.primary_record_settled?(item, settled_ids), next_at, settled_ids}
     end
   end
 
@@ -961,6 +1073,11 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
     {message, evidence} =
       if delivery_mode == :direct do
+        briefing_opts =
+          opts
+          |> Keyword.put(:direct_code?, direct_code?)
+          |> Keyword.put(:continues, item_continues)
+
         CommaWeb.ProactiveBriefing.enrich(
           workspace,
           ctx,
@@ -968,7 +1085,7 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
           item,
           message,
           evidence,
-          Keyword.put(opts, :direct_code?, direct_code?)
+          briefing_opts
         )
       else
         {message, evidence}
@@ -982,15 +1099,42 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
 
     _ = CommaWeb.ProactiveUnreadFallback.ensure_read_baseline(workspace)
 
+    commit_route = fn ->
+      commit_now_ms = max(now_ms, SystemsClock.system_time(:millisecond))
+
+      fresh_conv =
+        case Conversations.get_group_conversation_record(ctx.group_id, home) do
+          {:ok, %{} = conv} -> conv
+          _ -> conversation
+        end
+
+      commit_pool =
+        item["pool"] ||
+          QuietHours.pool_for(item, DateTime.from_unix!(commit_now_ms, :millisecond))
+
+      case QuietHours.quiet_hours_until_ms(
+             Map.get(profile, :timezone),
+             item,
+             commit_pool,
+             commit_now_ms,
+             conversation: fresh_conv,
+             owner_id: profile.user_id
+           ) do
+        quiet_until_ms when is_integer(quiet_until_ms) ->
+          {:error, {:quiet_deferred, quiet_until_ms, commit_pool, commit_now_ms}}
+
+        nil ->
+          route(ctx, home, profile.user_id, fresh_conv, item, message, evidence, route_opts)
+      end
+    end
+
     routed =
       case item do
         %{"meeting_prep" => true, "record" => %MemberSourceItem{} = record} ->
-          MemberSourceItems.while_current(record, fn ->
-            route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
-          end)
+          MemberSourceItems.while_current(record, commit_route)
 
         %{"meeting_prep" => true} ->
-          route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
+          commit_route.()
 
         _ ->
           MemberSourceItems.while_pending(item["record"], fn ->
@@ -1002,12 +1146,25 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
                  ) == :expired do
               {:error, :expired_code}
             else
-              route(ctx, home, profile.user_id, conversation, item, message, evidence, route_opts)
+              commit_route.()
             end
           end)
       end
 
     case routed do
+      {:error, {:quiet_deferred, quiet_until_ms, commit_pool, commit_now_ms}} ->
+        defer_and_record_obligation(
+          profile,
+          item,
+          commit_pool,
+          "quiet_hours",
+          quiet_until_ms,
+          nil,
+          commit_now_ms,
+          Map.get(profile, :timezone),
+          quiet_recheck: {ctx.group_id, home}
+        )
+
       {:ok, %{mode: mode, entry: committed, key: routed_key, request_id: routed_request_id}} ->
         fallback_result =
           if mode == :direct do
@@ -1137,59 +1294,6 @@ defmodule CommaWeb.ProactiveCheck.Delivery do
   end
 
   defp rank(level), do: Enum.find_index(@levels_by_rank, &(&1 == level)) || -1
-
-  @doc false
-  def ambient_signal_item?(item, pool) when is_map(item) do
-    pool == "signal" and get_in(item, ["assessment", "link"]) != "named"
-  end
-
-  def ambient_signal_item?(_item, _pool), do: false
-
-  @doc false
-  def recent_ambient_signal_count(entries, owner, now_ms)
-      when is_map(entries) and is_binary(owner) and is_integer(now_ms) do
-    Enum.count(entries, fn {_key, entry} ->
-      ambient_signal_entry_in_window?(entry, owner, now_ms)
-    end)
-  end
-
-  def recent_ambient_signal_count(_entries, _owner, _now_ms), do: 0
-
-  defp ambient_signal_entry_in_window?(%{} = entry, owner, now_ms) do
-    entry["owner_id"] == owner and
-      entry["automatic"] == true and
-      entry["pool"] == "signal" and
-      get_in(entry, ["assessment", "link"]) != "named" and
-      case ambient_signal_entry_ts(entry) do
-        ts when is_integer(ts) ->
-          now_ms - ts < @ambient_signal_window_ms and
-            ts - now_ms <= @ambient_signal_skew_grace_ms
-
-        _ ->
-          false
-      end
-  end
-
-  defp ambient_signal_entry_in_window?(_, _, _), do: false
-
-  defp ambient_signal_entry_ts(entry) do
-    cond do
-      get_in(entry, ["decision", "decision"]) == "notify" ->
-        get_in(entry, ["decision", "decided_at"]) || entry["changed_at"]
-
-      entry["state"] == "active" and is_nil(entry["decision"]) and
-          (match?(
-             %{"command" => %{"action" => "present", "automatic" => true}},
-             entry["pending"]
-           ) or
-             match?(%{"action" => "present"}, entry["last_command"]) or
-             is_integer(entry["presented_seq"])) ->
-        entry["changed_at"]
-
-      true ->
-        nil
-    end
-  end
 
   defp earlier?(due, previous) do
     with {:ok, due, _} <- DateTime.from_iso8601(due || ""),

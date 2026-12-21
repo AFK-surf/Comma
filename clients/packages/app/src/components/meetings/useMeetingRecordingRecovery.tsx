@@ -101,7 +101,7 @@ export function useMeetingRecordingRecovery({
         type: "custom",
         content: (
           <Button
-            size="sm"
+            size="medium"
             hierarchy="secondary-gray"
             iconLeading={<FolderIcon />}
             isDisabled={openingFolder}

@@ -235,9 +235,10 @@ defmodule SalixAgent.ToolPolicyTest do
         agent_prompt: nil
       )
 
-    # Guardrail against static prompt prose bloat (ToolDisclosure + BuiltinSkills are ~31.7 KB).
+    # Guardrail against static prompt prose bloat (ToolDisclosure + BuiltinSkills are ~35.5 KB
+    # including inline declarative ui.create).
     assert desc["sections"]["prose_chars"] <= 34_000
-    assert desc["bytes"] <= 66_560
+    assert desc["bytes"] <= 71_680
   end
 
   defp callable_names(role) do

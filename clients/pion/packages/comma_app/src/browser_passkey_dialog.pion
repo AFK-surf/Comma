@@ -60,6 +60,7 @@ pub fn browser_passkey_words(p : BrowserPasskeyPrompt) -> (String, String, Strin
     msg("browser_passkey_sign_in_title")
   }
   let about = match p.phase {
+    BrowserPasskeyPhase::Scan if p.bluetooth == BrowserPasskeyBluetooth::BluetoothUnsupported => ""
     BrowserPasskeyPhase::Scan => msg(if p.create { "browser_passkey_scan_create" } else { "browser_passkey_scan_sign_in" }, args=[("site", p.site)])
     BrowserPasskeyPhase::Connecting => msg("browser_passkey_connecting")
     BrowserPasskeyPhase::Phone => msg("browser_passkey_phone")
@@ -106,9 +107,9 @@ pub fn browser_passkey_dialog_node(owner : view::View, layer : comma_ui::Layer, 
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   comma_ui::dialog_node(layer, open, fn() { browser_passkey_words(p()).0 }, description=fn() { browser_passkey_words(p()).1 }, owner~, body=fn(b : view::View) {
     // (`flex flex-col items-center gap-3`: the 208 px code on a white tile, then the warning and the security key's note)
-    b.show(fn() { p().phase == BrowserPasskeyPhase::Scan && p().qr != "" }, fn(col : view::View) -> Unit {
+    b.show(fn() { p().phase == BrowserPasskeyPhase::Scan }, fn(col : view::View) -> Unit {
       let _ = col.gap(view::Live::Is(comma_ui::tw(3.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
-      let _ = col.box(fn(fig : view::View) -> Unit {
+      col.show(fn() { p().bluetooth != BrowserPasskeyBluetooth::BluetoothUnsupported && p().qr != "" }, fn(fig : view::View) -> Unit {
         // (`rounded-lg`: QRCodeCanvas draws its own quiet zone, `marginSize={4}`, white)
         let _ = fig.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
         comma_ui::face(fig, fn() { comma_tokens::radius_lg }, fn() { 0xFFFFFFFFL })

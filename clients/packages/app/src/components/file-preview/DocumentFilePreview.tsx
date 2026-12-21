@@ -410,7 +410,7 @@ function DocumentWriterCaret({
                   follows.current = true;
                   caretRef.current?.scrollIntoView({ block: "center" });
                 }}
-                size="xs"
+                size="small"
               >
                 {messages.file_preview_document_writing({ name })}
               </Button>

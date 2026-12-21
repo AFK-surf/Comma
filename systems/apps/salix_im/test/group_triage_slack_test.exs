@@ -1810,7 +1810,7 @@ defmodule SalixIM.GroupTriageSlackTest do
       refute_received :handed_off
       assert [[_, _, "applied", "ambient_chatter", nil]] = batches()
 
-      # :router no_useful_addition proceeds to router_handoff as cmft_router_low_signal
+      # :router no_useful_addition settles silently without waking router_handoff
       Repo.query!("DELETE FROM slack_group_triage_batches")
 
       :ok =
@@ -1825,8 +1825,8 @@ defmodule SalixIM.GroupTriageSlackTest do
                  intake_gate: low_signal_gate
                )
 
-      assert_received :handed_off
-      assert [[_, _, "applied", "cmft_router_low_signal", nil]] = batches()
+      refute_received :handed_off
+      assert [[_, _, "applied", "no_useful_addition", nil]] = batches()
 
       # :router gate returns :investigate -> proceeds to router_handoff as cmft_router
       Repo.query!("DELETE FROM slack_group_triage_batches")
@@ -1845,7 +1845,7 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert [[_, _, "applied", "cmft_router", nil]] = batches()
     end
 
-    test "non-operator :router isolates low-signal bot wake rate limit from actionable bot alerts",
+    test "non-operator :router settles no_useful_addition bot digests silently without consuming the bot wake rate limit",
          %{connect: connect} do
       owner = SystemsRuntime.Proc.self()
 
@@ -1866,49 +1866,36 @@ defmodule SalixIM.GroupTriageSlackTest do
         |> Map.delete("user")
       end
 
-      # Fill the low-signal bot-only bucket (limit: 2) -> both land as cmft_router_low_signal.
+      # no_useful_addition bot-only digests settle silently and do not wake the Router.
       for offset <- [0, 1] do
         :ok = GroupTriage.Slack.observe_slack(connect, bot_event.(offset, "CI green #{offset}"))
 
-        assert [{_id, "applied"}] =
+        assert [{silenced_id, "applied"}] =
                  run(
                    voice_port: RouterVoice,
                    router_handoff: handoff,
                    intake_gate: low_signal_gate,
-                   operator_bot_wake_limit: 2
+                   operator_bot_wake_limit: 1
                  )
 
-        assert_received :handed_off
+        refute_received :handed_off
+
+        assert [["silence", "no_useful_addition"]] =
+                 Repo.query!(
+                   "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+                   [silenced_id]
+                 ).rows
       end
 
-      # 3rd low-signal bot-only batch is rate-limited.
-      :ok = GroupTriage.Slack.observe_slack(connect, bot_event.(2, "CI green 2"))
-
-      assert [{limited_id, "applied"}] =
-               run(
-                 voice_port: RouterVoice,
-                 router_handoff: handoff,
-                 intake_gate: low_signal_gate,
-                 operator_bot_wake_limit: 2
-               )
-
-      refute_received :handed_off
-
-      assert [["silence", "bot_rate_limited"]] =
-               Repo.query!(
-                 "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
-                 [limited_id]
-               ).rows
-
       # An actionable bot alert immediately afterward still succeeds in the cmft_router bucket.
-      :ok = GroupTriage.Slack.observe_slack(connect, bot_event.(3, "PROD 502 spike"))
+      :ok = GroupTriage.Slack.observe_slack(connect, bot_event.(2, "PROD 502 spike"))
 
       assert [{alert_id, "applied"}] =
                run(
                  voice_port: RouterVoice,
                  router_handoff: handoff,
                  intake_gate: investigate_gate,
-                 operator_bot_wake_limit: 2
+                 operator_bot_wake_limit: 1
                )
 
       assert_received :handed_off
@@ -1917,6 +1904,25 @@ defmodule SalixIM.GroupTriageSlackTest do
                Repo.query!(
                  "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
                  [alert_id]
+               ).rows
+
+      # A subsequent actionable bot-only batch beyond the limit is rate-limited.
+      :ok = GroupTriage.Slack.observe_slack(connect, bot_event.(3, "PROD 502 spike 2"))
+
+      assert [{limited_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 intake_gate: investigate_gate,
+                 operator_bot_wake_limit: 1
+               )
+
+      refute_received :handed_off
+
+      assert [["silence", "bot_rate_limited"]] =
+               Repo.query!(
+                 "SELECT decision_kind, reason_code FROM slack_group_triage_batches WHERE id = $1",
+                 [limited_id]
                ).rows
     end
 

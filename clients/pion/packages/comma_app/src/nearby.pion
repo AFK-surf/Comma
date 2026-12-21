@@ -121,7 +121,7 @@ pub fn nearby_people_node(f : Frame, people : NearbyPeople) -> Unit {
           // (`__empty`: `flex-1 items-center justify-center gap-lg text-sm text-tertiary text-center`)
           let _ = top.grow(view::Live::Is(1.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg))
           let _ = words_node(top, fn() { msg("nearby_dialog_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-          let _ = comma_ui::button_node(top, fn() { msg("nearby_dialog_rescan") }, rescan, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(top, fn() { msg("nearby_dialog_rescan") }, rescan, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         }
       })
       let _ = list.box(fn(rows : view::View) -> Unit {
@@ -229,7 +229,7 @@ fn nearby_row(row : view::View, m : comma_app_state::AppModel, people : NearbyPe
         let _ = comma_ui::icon_node(done, ic("CheckIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_white })
       })
     } else {
-      let _ = comma_ui::button_node(end, fn() { msg("nearby_connect") }, fn() { people.pick(m, p.id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { status() == "asking" })
+      let _ = comma_ui::button_node(end, fn() { msg("nearby_connect") }, fn() { people.pick(m, p.id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { status() == "asking" })
     }
   })
 }
@@ -515,7 +515,7 @@ fn nearby_card(s : view::View, open : () -> Bool, said : () -> CardShown, busy :
         // (`w-full h-[50px] rounded-full text-md`, lg)
         let b = comma_ui::button_node(slot, fn() { if is_connected { msg("nearby_send_first") } else if unreadable { msg("nearby_close") } else { msg("nearby_connect") } }, fn() {
           if is_connected { send_first() } else if unreadable { close() } else { accept() }
-        }, hierarchy=if unreadable { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Lg, full_width=true, disabled=fn() { busy() || (!is_connected && rd == "reading") })
+        }, hierarchy=if unreadable { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Large, full_width=true, disabled=fn() { busy() || (!is_connected && rd == "reading") })
         let _ = b.height(view::Live::Is(Some(50.0))).radius(view::Live::Is(comma_tokens::radius_full))
       })
     })

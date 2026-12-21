@@ -11,6 +11,7 @@ typedef HRESULT (WINAPI *CreateDeviceFn)(IDXGIAdapter *,D3D_DRIVER_TYPE,HMODULE,
   const D3D_FEATURE_LEVEL *,UINT,UINT,ID3D11Device **,D3D_FEATURE_LEVEL *,ID3D11DeviceContext **);
 static struct {
   HMONITOR monitor;
+  LUID adapter_luid;
   BOOL protected_context;
   IDXGIOutputDuplication *dup;
   ID3D11Device *device;
@@ -18,19 +19,25 @@ static struct {
   ID3D11Texture2D *staging;
   UINT width,height;
 } dx;
-static volatile LONG overlay_active, dx_reset;
+static volatile LONG dx_reset;
 static BOOL separate_pointer;
 static int64_t dx_retry;
 
 #include "skydive_mf.h"
 
-static void release_dx(void) {
+static void release_dx_dup(void) {
   if (dx.staging) ID3D11Texture2D_Release(dx.staging);
   if (dx.dup) IDXGIOutputDuplication_Release(dx.dup);
+  dx.staging=NULL;
+  dx.dup=NULL;
+  dx.width=dx.height=0;
+  separate_pointer=FALSE;
+}
+static void release_dx(void) {
+  release_dx_dup();
   if (dx.context) ID3D11DeviceContext_Release(dx.context);
   if (dx.device) ID3D11Device_Release(dx.device);
   memset(&dx,0,sizeof dx);
-  separate_pointer=FALSE;
 }
 
 static BOOL open_dx(HMONITOR monitor) {
@@ -49,16 +56,23 @@ static BOOL open_dx(HMONITOR monitor) {
       IDXGIOutput *output=NULL;
       if (FAILED(IDXGIAdapter1_EnumOutputs(adapter,j,&output))) break;
       DXGI_OUTPUT_DESC desc;
+      DXGI_ADAPTER_DESC1 ad;
       IDXGIOutput1 *one=NULL;
       if (SUCCEEDED(IDXGIOutput_GetDesc(output,&desc)) && desc.Monitor==monitor &&
           desc.Rotation==DXGI_MODE_ROTATION_IDENTITY &&
+          SUCCEEDED(IDXGIAdapter1_GetDesc1(adapter,&ad)) &&
           SUCCEEDED(IDXGIOutput_QueryInterface(output,&sd_iid_dxgi_output1,(void **)&one))) {
-        if (video_device((IDXGIAdapter *)adapter,&dx.device,&dx.context)) {
+        if (dx.device && (memcmp(&ad.AdapterLuid,&dx.adapter_luid,sizeof ad.AdapterLuid) ||
+            FAILED(ID3D11Device_GetDeviceRemovedReason(dx.device)) ||
+            FAILED(IDXGIOutput1_DuplicateOutput(one,(IUnknown *)dx.device,&dx.dup))))
+          release_dx();
+        if (!dx.dup && video_device((IDXGIAdapter *)adapter,&dx.device,&dx.context)) {
+          dx.adapter_luid=ad.AdapterLuid;
           dx.protected_context=protect_video_device(dx.device);
-          if (SUCCEEDED(IDXGIOutput1_DuplicateOutput(one,(IUnknown *)dx.device,&dx.dup)))
-            dx.monitor=monitor;
-          else release_dx();
+          if (FAILED(IDXGIOutput1_DuplicateOutput(one,(IUnknown *)dx.device,&dx.dup)))
+            release_dx();
         }
+        if (dx.dup) dx.monitor=monitor;
         IDXGIOutput1_Release(one);
       }
       IDXGIOutput_Release(output);
@@ -69,20 +83,27 @@ static BOOL open_dx(HMONITOR monitor) {
   return dx.dup!=NULL;
 }
 
-// The overlay is a layered window. Only the GDI path can omit it.
+static BOOL dx_excluded(const int32_t *bounds) {
+  return InterlockedCompareExchange(&overlay_active,0,0) != 0 || parent_qcc_on_monitor(bounds);
+}
+
+// Yield to Magnification for window filtering. GDI is the unfiltered fallback.
+// Check again before publishing a frame in case a panel opened during capture.
 // Use GDI also on a static screen when duplication has no post-fence frame.
 static BOOL copy_dx(HMONITOR m,HDC dc,int w,int h,const int32_t *bounds,int64_t *mono,int64_t *wall,
-                    int64_t fence,BOOL *draw_pointer,sd_grid *grid,BYTE *dib) {
+                    int64_t fence,BOOL *draw_pointer,sd_grid *grid,BYTE *dib,int excluded_count) {
   if (InterlockedExchange(&dx_reset,0)) {
+    close_mag();
     release_dx();
     dx_retry=0;
   }
-  if (InterlockedCompareExchange(&overlay_active,0,0)) {
-    release_dx();
+  if (excluded_count || InterlockedCompareExchange(&overlay_active,0,0)) {
+    release_dx_dup();
+    if (dx.device && FAILED(ID3D11Device_GetDeviceRemovedReason(dx.device))) release_dx();
     return FALSE;
   }
   if (sd_mono_us()<dx_retry) return FALSE;
-  if (dx.monitor!=m) release_dx();
+  if (dx.monitor!=m) release_dx_dup();
   if (!dx.dup && !open_dx(m)) {
     dx_retry=sd_mono_us()+5000000;
     return FALSE;
@@ -116,7 +137,7 @@ static BOOL copy_dx(HMONITOR m,HDC dc,int w,int h,const int32_t *bounds,int64_t 
   if (desc.Width!=(UINT)bounds[2] || desc.Height!=(UINT)bounds[3] ||
       desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM) { reset=TRUE; goto done; }
   if (encode_dx(src,desc.Width,desc.Height,w,h,grid,received-age,separate_pointer,dib)) {
-    if (InterlockedCompareExchange(&overlay_active,0,0)) {
+    if (dx_excluded(bounds)) {
       finish_frame();
       goto done;
     }
@@ -158,7 +179,7 @@ static BOOL copy_dx(HMONITOR m,HDC dc,int w,int h,const int32_t *bounds,int64_t 
   int rows=StretchDIBits(dc,0,0,w,h,0,0,dx.width,dx.height,map.pData,&bi,DIB_RGB_COLORS,SRCCOPY);
   GdiFlush();
   ID3D11DeviceContext_Unmap(dx.context,(ID3D11Resource *)dx.staging,0);
-  if (rows>0 && !InterlockedCompareExchange(&overlay_active,0,0)) {
+  if (rows>0 && !dx_excluded(bounds)) {
     *mono=received-age;
     *wall=wall_ms-age/1000;
     *draw_pointer=separate_pointer;

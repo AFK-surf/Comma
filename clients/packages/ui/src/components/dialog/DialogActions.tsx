@@ -68,7 +68,7 @@ const DialogActionButton = ({ action }: { action: DialogAction }) => {
       type="button"
       className={dialogActionButton}
       hierarchy={action.hierarchy ?? "secondary-gray"}
-      size="md"
+      size="normal"
       {...(action.pending ? pending : {})}
       {...definedProps({
         disabled: action.disabled,

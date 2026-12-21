@@ -9,6 +9,7 @@ Task status is Conversation-owned; cards only project it. Provider cards and cli
 ## Ordinary Tasks
 
 One primary Worker and at most six Worker Sessions; Routers own delegation and status, Workers publish Messages. A Task and its first command commit together. `SalixIM.TaskWorkerWatch` reminds a silent Worker once (`task_worker_nudge`), then tells the initiator once (`task_worker_stopped`); clients hide these watch Messages.
+A Worker that published a result and then settles a Router follow-up with `end_turn(outcome: "done", no_reply: true)` gets no reminder; the Router gets one `task_status_pending` for that result. A follow-up is a Message the Router wrote itself. A person's Message, a new Task command, or a runtime Message under the Router's name (such as `task_mail_followup`) still needs a result (owner decision, 2026-12-17).
 
 For a final text answer in Comma, the Worker sends the full answer in a separate Task Message. It keeps execution notes in `end_turn.reason`. The Router reviews the answer before it sends. It can use the `task_message_text` parameter in `im_api.internal.send_message` to include the full text from its current input. The send must go to the Task's original Comma chat and reply to the resolved parent Message.
 

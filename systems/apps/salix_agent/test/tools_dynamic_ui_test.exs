@@ -724,5 +724,70 @@ defmodule SalixAgent.Tools.DynamicUITest do
                inspect(node)
       end
     end
+
+    test "declarative_only mode accepts declarative views and rejects legacy html/script/data" do
+      example = DynamicUI.example_params()
+      assert {:ok, %{"version" => 4}} = DynamicUI.validate(example, declarative_only: true)
+
+      valid = declarative_input(%{"type" => "text", "text" => "26 °C"}, %{})
+      assert {:ok, %{"version" => 4}} = DynamicUI.validate(valid, declarative_only: true)
+
+      for rejected <- [
+            input(),
+            Map.put(valid, "html", "<p>Legacy</p>"),
+            Map.put(valid, "script", ""),
+            Map.put(valid, "data", %{}),
+            %{"view" => %{}, "summary" => "Empty"},
+            %{"summary" => "No view"},
+            "not-a-map"
+          ] do
+        assert {:error, "view", reason, _hint} =
+                 DynamicUI.validate(rejected, declarative_only: true),
+               inspect(rejected)
+
+        assert reason =~ "declarative view"
+      end
+    end
+
+    test "router role create persists declarative view with nil origin_task_id and rejects legacy fields" do
+      router_ctx = %{agent_id: "agt1_router_ui", role: "router"}
+      example = DynamicUI.example_params()
+
+      {result, [event]} = DynamicUI.create(example, router_ctx)
+      decoded = Jason.decode!(result)
+      block = decoded["content"]
+
+      assert block["type"] == "dynamic_ui"
+      assert block["origin_task_id"] == nil
+      assert block["version"] == 4
+      assert block["ui_ref"] == decoded["ui_ref"]
+      assert String.starts_with?(block["path"], "/.salix/ui/")
+      assert event["ref"]["uuid"] == decoded["ui_ref"]
+
+      for legacy_args <- [
+            input(),
+            Map.put(example, "html", "<p>Hi</p>"),
+            Map.put(example, "script", ""),
+            Map.put(example, "data", %{})
+          ] do
+        err = DynamicUI.create(legacy_args, router_ctx) |> Jason.decode!()
+        assert err["error"] == "invalid_dynamic_ui"
+        assert err["field"] == "view"
+      end
+
+      string_role_err =
+        DynamicUI.create(input(), %{"agent_id" => "agt1_router_ui", "role" => "router"})
+        |> Jason.decode!()
+
+      assert string_role_err["error"] == "invalid_dynamic_ui"
+
+      # Worker role keeps legacy html/script/data compatibility.
+      {worker_res, _worker_events} =
+        DynamicUI.create(input(), %{agent_id: "agt1_worker_ui", role: "worker"})
+
+      worker_block = Jason.decode!(worker_res)["content"]
+      assert worker_block["type"] == "dynamic_ui"
+      assert worker_block["version"] == 1
+    end
   end
 end

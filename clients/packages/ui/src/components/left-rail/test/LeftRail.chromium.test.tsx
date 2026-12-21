@@ -57,7 +57,7 @@ describe("LeftRail", () => {
     ).not.toBeNull();
   });
 
-  it("renders a 44px icon-only rail with centered 32x32 slots, 20px icons, and a 24px avatar", async () => {
+  it("renders a 44px rail with 28px slots, 18px icons, and a 24px avatar", async () => {
     await page.viewport(640, 640);
     render(
       <div className="flex h-[600px] bg-window">
@@ -98,11 +98,12 @@ describe("LeftRail", () => {
     const homeSvgRect = homeSvg.getBoundingClientRect();
     const homeLabelRect = homeLabel.getBoundingClientRect();
 
-    expect(Math.round(homeRect.height)).toBe(40);
-    expect(Math.round(homeIconRect.width)).toBe(32);
-    expect(Math.round(homeIconRect.height)).toBe(32);
-    expect(Math.round(homeSvgRect.width)).toBe(20);
-    expect(Math.round(homeSvgRect.height)).toBe(20);
+    expect(homeRect.height).toBe(28);
+    expect(homeIconRect.width).toBe(28);
+    expect(homeIconRect.height).toBe(28);
+    expect(homeRect.top - railRect.top).toBe(8);
+    expect(Math.round(homeSvgRect.width)).toBe(18);
+    expect(Math.round(homeSvgRect.height)).toBe(18);
     expect(
       Math.abs(homeIconRect.left + homeIconRect.width / 2 - railCenterX)
     ).toBeLessThanOrEqual(0.5);
@@ -113,17 +114,23 @@ describe("LeftRail", () => {
     expect(homeIconRect.right).toBeLessThanOrEqual(homeRect.right + 0.5);
     expect(homeIconRect.top).toBeGreaterThanOrEqual(homeRect.top - 0.5);
     expect(homeIconRect.bottom).toBeLessThanOrEqual(homeRect.bottom + 0.5);
+    expect(homeSvgRect.top - homeIconRect.top).toBe(5);
     expect(homeLabelRect.width).toBeLessThanOrEqual(1);
     expect(homeLabelRect.height).toBeLessThanOrEqual(1);
 
     const inbox = page.getByRole("button", { name: "Inbox" }).element();
-    expect(Math.round(inbox.getBoundingClientRect().top - homeRect.bottom)).toBe(4);
+    expect(inbox.getBoundingClientRect().top - homeRect.top).toBe(32);
+    const inboxSlotRect = inbox
+      .querySelector<HTMLElement>('[data-slot="left-rail-item-icon"]')!
+      .getBoundingClientRect();
     const inboxBadge = inbox.querySelector<HTMLElement>(
       '[data-slot="left-rail-item-badge"]'
     )!;
-    expect(inboxBadge.getBoundingClientRect().right).toBeLessThanOrEqual(
-      railRect.right + 0.5
-    );
+    const inboxBadgeRect = inboxBadge.getBoundingClientRect();
+    expect(inboxBadgeRect.width).toBeCloseTo(7.2, 1);
+    expect(inboxBadgeRect.height).toBeCloseTo(7.2, 1);
+    expect(inboxSlotRect.right - inboxBadgeRect.right).toBeCloseTo(4);
+    expect(inboxBadgeRect.top - inboxSlotRect.top).toBe(2);
 
     const account = page.getByRole("button", { name: "Account" }).element();
     const accountRect = account.getBoundingClientRect();
@@ -137,13 +144,14 @@ describe("LeftRail", () => {
       '[data-slot="left-rail-item-badge"]'
     )!;
 
-    expect(Math.round(accountRect.height)).toBe(40);
-    expect(Math.round(accountSlotRect.width)).toBe(32);
-    expect(Math.round(accountSlotRect.height)).toBe(32);
+    expect(accountRect.height).toBe(28);
+    expect(accountSlotRect.width).toBe(28);
+    expect(accountSlotRect.height).toBe(28);
+    expect(railRect.bottom - accountRect.bottom).toBe(8);
     const homeRadii = cornerRadii(homeIcon);
     const accountRadii = cornerRadii(accountSlot);
-    expect(homeRadii.every((radius) => radius > 0 && radius < 16)).toBe(true);
-    expect(accountRadii.every((radius) => radius >= 16)).toBe(true);
+    expect(homeRadii.every((radius) => radius > 0 && radius < 14)).toBe(true);
+    expect(accountRadii.every((radius) => radius >= 14)).toBe(true);
     expect(Math.round(accountAvatarRect.width)).toBe(24);
     expect(Math.round(accountAvatarRect.height)).toBe(24);
     expect(
@@ -156,9 +164,10 @@ describe("LeftRail", () => {
     expect(accountSlotRect.right).toBeLessThanOrEqual(accountRect.right + 0.5);
     expect(accountSlotRect.top).toBeGreaterThanOrEqual(accountRect.top - 0.5);
     expect(accountSlotRect.bottom).toBeLessThanOrEqual(accountRect.bottom + 0.5);
-    expect(accountBadge.getBoundingClientRect().right).toBeLessThanOrEqual(
-      railRect.right + 0.5
-    );
+    expect(accountAvatarRect.top - accountSlotRect.top).toBe(2);
+    const accountBadgeRect = accountBadge.getBoundingClientRect();
+    expect(accountSlotRect.right - accountBadgeRect.right).toBeCloseTo(4);
+    expect(accountBadgeRect.top - accountSlotRect.top).toBe(2);
   });
 
   it("stays fixed at 44px on a narrow viewport while primary content shrinks beside it", async () => {

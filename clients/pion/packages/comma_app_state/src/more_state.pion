@@ -1426,8 +1426,6 @@ pub enum MoreFeed {
   PluginDetail(PluginDetailFeed)
   // What an install waits on from the person (its scan's code, or the credential it asks for), None nothing.
   PluginInstall(Option[PluginInstallFeed])
-  // The sole owner's personal IM settings and send log (personal_im.pion), None never read.
-  PersonalIm(Option[PersonalImFeed])
   // The MCP servers' read ("" not asked, loading, failed, ready), and how an MCP server's add ended ("" added, else
   // the server's code).
   McpLoad(String)
@@ -2112,12 +2110,6 @@ pub enum MoreCmd {
   CancelPluginInstall(String, String, Int)
   // A row's install let go (`plugin.cancel`, Onboarding's Cancel): (the row's workspace, plugin_id).
   CancelPluginInstallIn(String, String)
-  // The owner's personal IM settings and send log read in a workspace (PersonalImSettingsSection); its attribution
-  // suffix turned on or off, its language set (zh_Hans | en), a trusted target let go (provider, chat_id | open_id, id).
-  LoadPersonalIm(String)
-  SetPersonalImSuffix(String, Bool)
-  SetPersonalImLocale(String, String)
-  RemovePersonalImTarget(String, String, String, String)
   // A window came to the front: the sign-in an install waits on is checked at once (pluginInstall.tsx:345-350).
   CheckPluginAuthorization
   // The MCP servers read again (their read failed).
@@ -2362,7 +2354,6 @@ pub struct MoreState {
   task_participants : signals::Signal[Array[TaskParticipantRow]]
   plugin_detail : signals::Signal[Option[PluginDetailFeed]]
   plugin_install : signals::Signal[Option[PluginInstallFeed]]
-  personal_im : signals::Signal[Option[PersonalImFeed]]
   // Each Task's last answer about a runtime's update (`MoreFeed::RuntimeUpdate`), by Task.
   runtime_updates : signals::Signal[Array[(String, RuntimeUpdateSaid)]]
   // Home's Router chat's conversation as the host resolved it ("" not yet): the chat its label proposals name.
@@ -3055,7 +3046,6 @@ pub fn MoreState::new() -> MoreState {
     task_participants: signals::signal([]),
     plugin_detail: signals::signal(None),
     plugin_install: signals::signal(None),
-    personal_im: signals::signal(None),
     runtime_updates: signals::signal([]),
     home_conversation: signals::signal(""),
     panel_dismissed: signals::signal([]),
@@ -3144,7 +3134,6 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_participants.set([])
   self.plugin_detail.set(None)
   self.plugin_install.set(None)
-  self.personal_im.set(None)
   self.mcp_load.set("")
   self.mcp_adding.set(McpAdding::McpAddIdle)
   self.task_previews.set([])
@@ -3791,7 +3780,6 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       s.runtime_updates.set(next)
     }
     MoreFeed::PluginInstall(pi) => if signals::untracked(fn() { s.plugin_install.get() }) != pi { s.plugin_install.set(pi) }
-    MoreFeed::PersonalIm(pi) => if signals::untracked(fn() { s.personal_im.get() }) != pi { s.personal_im.set(pi) }
     MoreFeed::McpLoad(l) => if signals::untracked(fn() { s.mcp_load.get() }) != l { s.mcp_load.set(l) }
     MoreFeed::McpAdded(code) => s.mcp_adding.set(if code == "" { McpAdding::McpAddDone } else { McpAdding::McpAddFailed(code) })
     MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)

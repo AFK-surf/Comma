@@ -268,7 +268,7 @@ export function InvitationDetail({ item }: { item: Collaboration }) {
                 hierarchy="secondary-gray"
                 isDisabled={busy}
                 onPress={() => answer("decline")}
-                size="sm"
+                size="medium"
               >
                 {m.people_decline()}
               </Button>
@@ -276,7 +276,7 @@ export function InvitationDetail({ item }: { item: Collaboration }) {
                 hierarchy="primary"
                 isDisabled={busy}
                 onPress={() => answer("accept")}
-                size="sm"
+                size="medium"
               >
                 {m.people_join()}
               </Button>

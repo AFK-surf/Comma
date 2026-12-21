@@ -66,7 +66,7 @@ export const SelectItem = ({
             indicator={
               <CheckIcon
                 className={cx(
-                  "size-5 text-fg-brand-primary transition-[opacity,filter,transform] duration-200 ease-[cubic-bezier(0.2,0,0,1)]",
+                  "size-4 text-fg-brand-primary transition-[opacity,filter,transform] duration-200 ease-[cubic-bezier(0.2,0,0,1)]",
                   state.isSelected
                     ? "opacity-100 blur-0 scale-100"
                     : "opacity-0 blur-[4px] scale-[0.25]"

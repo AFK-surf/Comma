@@ -553,6 +553,144 @@ defmodule Comma.ProactiveDraftsTest do
     assert results == [:ok, {:error, :daily_budget_exhausted}]
   end
 
+  test "R2-C-b I0: PG DML executes before commit_handle so deterministic DB errors never touch Home" do
+    {profile, workspace} = profile_fixture!()
+    calls = :atomics.new(1, signed: false)
+
+    assert_raise Postgrex.Error, fn ->
+      ProactiveDrafts.put(
+        %{
+          profile_id: profile.id,
+          owner_user_id: profile.user_id,
+          workspace_id: workspace.id,
+          root_key: "rk1:dml_first",
+          mail_key: ~s(["proactive_root","rk1:dml_first"]),
+          intent_epoch: "e1",
+          evidence_rev: "ev1:x",
+          # NOT NULL constraint violation on ephemeral_proactive_drafts.title
+          title: nil,
+          contributing_sources: [
+            %{"source_id" => "ca_slack", "toolkit" => "slack", "anchor_key" => "slack:a/C1/1"}
+          ],
+          body_markdown: "# PRD\n",
+          artifact_kind: "prd"
+        },
+        @now,
+        fn _handle ->
+          :atomics.add(calls, 1, 1)
+          :ok
+        end
+      )
+    end
+
+    assert :atomics.get(calls, 1) == 0
+    refute ProactiveDrafts.for_root(workspace.id, profile.user_id, "rk1:dml_first")
+  end
+
+  test "R2-C-b I3: replaces allows replacing an unheld orphan, rolls back on commit_handle error, and never replaces a burning draft" do
+    {profile, workspace} = profile_fixture!()
+    {:ok, orig} = put!(profile, workspace, root: "rk1:orphan")
+
+    # Without :replaces, first-draft put against readable row still fails
+    assert {:error, :draft_rev_changed} = put!(profile, workspace, root: "rk1:orphan")
+
+    # With :replaces, commit_handle receives replaced_id and rolls back PG delete+insert on error
+    assert {:error, :still_held} =
+             ProactiveDrafts.put(
+               %{
+                 profile_id: profile.id,
+                 owner_user_id: profile.user_id,
+                 workspace_id: workspace.id,
+                 root_key: "rk1:orphan",
+                 mail_key: ~s(["proactive_root","rk1:orphan"]),
+                 intent_epoch: "e2",
+                 evidence_rev: "ev2:x",
+                 title: "Replacement",
+                 contributing_sources: [
+                   %{
+                     "source_id" => "ca_slack",
+                     "toolkit" => "slack",
+                     "anchor_key" => "slack:a/C1/1"
+                   }
+                 ],
+                 body_markdown: "# New\n",
+                 artifact_kind: "prd",
+                 replaces: orig.id
+               },
+               @now,
+               fn handle ->
+                 assert handle.replaced_id == orig.id
+                 {:error, :still_held}
+               end
+             )
+
+    assert ProactiveDrafts.for_root(workspace.id, profile.user_id, "rk1:orphan").id == orig.id
+
+    # With :replaces and :ok commit_handle, orphan is replaced with rev 1 and bumped row_generation
+    assert {:ok, replaced} =
+             ProactiveDrafts.put(
+               %{
+                 profile_id: profile.id,
+                 owner_user_id: profile.user_id,
+                 workspace_id: workspace.id,
+                 root_key: "rk1:orphan",
+                 mail_key: ~s(["proactive_root","rk1:orphan"]),
+                 intent_epoch: "e2",
+                 evidence_rev: "ev2:x",
+                 title: "Replacement",
+                 contributing_sources: [
+                   %{
+                     "source_id" => "ca_slack",
+                     "toolkit" => "slack",
+                     "anchor_key" => "slack:a/C1/1"
+                   }
+                 ],
+                 body_markdown: "# New\n",
+                 artifact_kind: "prd",
+                 replaces: orig.id
+               },
+               @now,
+               fn handle ->
+                 assert handle.replaced_id == orig.id
+                 :ok
+               end
+             )
+
+    assert replaced.id != orig.id
+    assert replaced.draft_rev == 1
+    assert replaced.row_generation == orig.row_generation + 1
+
+    # Burning draft is NEVER replaced even with :replaces
+    {:ok, burning} =
+      ProactiveDrafts.discard(replaced.id, profile.user_id, workspace.id, 1, @now)
+
+    assert {:error, :draft_unavailable} =
+             ProactiveDrafts.put(
+               %{
+                 profile_id: profile.id,
+                 owner_user_id: profile.user_id,
+                 workspace_id: workspace.id,
+                 root_key: "rk1:orphan",
+                 mail_key: ~s(["proactive_root","rk1:orphan"]),
+                 intent_epoch: "e3",
+                 evidence_rev: "ev3:x",
+                 title: "Should Not Replace Burning",
+                 contributing_sources: [
+                   %{
+                     "source_id" => "ca_slack",
+                     "toolkit" => "slack",
+                     "anchor_key" => "slack:a/C1/1"
+                   }
+                 ],
+                 body_markdown: "# Nope\n",
+                 artifact_kind: "prd",
+                 replaces: burning.id
+               },
+               DateTime.add(@now, 1, :second),
+               fn _ -> flunk("commit_handle must not run for burning draft") end
+             )
+  end
+
   defp put!(profile, workspace, opts \\ []) do
     root = Keyword.get(opts, :root, "rk1:root")
 

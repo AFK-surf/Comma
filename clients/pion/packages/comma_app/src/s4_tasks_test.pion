@@ -1,0 +1,81 @@
+import "comma_app_state"
+import "comma_i18n"
+import "ui"
+import "view"
+
+test "S4 Worker combines with labels and clears" {
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-q4"), labels: ["l1"], host: Some(comma_app_state::TaskHost::{ station: "a", model: "claude-opus-5" }) },
+    comma_app_state::TaskMeta::{ ..tfd_meta("t-trip"), labels: ["l1"], host: Some(comma_app_state::TaskHost::{ station: "b", model: "gpt-5-codex" }) },
+  ]))))
+  let t = page(m)
+  t.run_for(400.0)
+  tfd_open_filter(t, msg("tasks_filter_worker"))
+  debug_assert(shows(t, "Claude") && shows(t, "Codex"), "both workers")
+  t.click(view::Role::MenuItemCheckbox, label="Codex")
+  t.run_for(300.0)
+  debug_assert(m.task_facets.get().chosen("worker") == Some(["claude"]), "Codex unchecked")
+  m.act(comma_app_state::AppAction::SetTaskFacets(m.task_facets.get().put(comma_app_state::task_by_label, Some(["l1"]))))
+  let rows = tasks_shown_for_filter(m, None, 0L)
+  debug_assert(rows.length() == 1 && rows[0].id == "t-q4", "Claude with Bug")
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_none))
+  debug_assert(tasks_shown_for_filter(m, None, 0L) == m.tasks.get(), "all again")
+  t.dispose()
+}
+
+test "S4 Loop hover shows cadence without selecting the trigger" {
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  t.run_for(500.0)
+  let (x, y) = t.find(msg("task_loop_scheduled")).unwrap_or((-1.0, -1.0))
+  debug_assert(x > 0.0, "scheduled chip")
+  t.move_to(x, y)
+  t.run_for(700.0)
+  debug_assert(t.query(view::Role::Group, label=msg("task_loop_scheduled")) is Some(_) && shows(t, cadence_words(comma_app_state::LoopCadence::Cron("0 9 * * *", "Asia/Shanghai"))) && !m.task_facets.get().narrows(), "preview")
+  t.tap_text(msg("task_loop_scheduled"))
+  t.run_for(300.0)
+  debug_assert(m.task_facets.get().chosen(comma_app_state::task_by_schedule) == Some(["scheduled"]), "click still filters")
+  t.dispose()
+}
+
+test "S4 Chinese Feed chat name" {
+  set_locale(comma_i18n::Locale::ZhCn)
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    feed_column_chat(root, Frame::{ model: m, layer: own_layer(root, None) }, tlf_entry("sample", comma_app_state::TaskState::Done, 1L), "")
+  }, w=400.0, h=500.0)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Group, label="聊天：Task sample") is Some(_), "localized feed")
+  set_locale(comma_i18n::Locale::En)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Group, label="Chat: Task sample") is Some(_), "live language change")
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "S4 Feed empty title uses the bare chat name" {
+  set_locale(comma_i18n::Locale::ZhCn)
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let e = comma_app_state::FeedEntry::{ ..tlf_entry("sample", comma_app_state::TaskState::Done, 1L), title: "" }
+    feed_column_chat(root, Frame::{ model: m, layer: own_layer(root, None) }, e, "")
+  }, w=400.0, h=500.0)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Group, label="聊天") is Some(_), "no colon")
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "S4 no Worker section without recognized tasks unless a selection needs clearing" {
+  let (m, _) = tfd_model(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None))
+  let has_worker = fn() {
+    for section in task_filter_sections(m) {
+      if section.id == "worker" { return true }
+    }
+    false
+  }
+  debug_assert(!has_worker(), "no workers")
+  m.act(comma_app_state::AppAction::SetTaskFacets(comma_app_state::task_facets_only("worker", "codex")))
+  debug_assert(has_worker(), "can clear an existing filter")
+}

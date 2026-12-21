@@ -2,7 +2,8 @@
 // opened with pion-packages' `zip` and its parts read with `xml`. A Word document (`word/document.xml`) as its
 // headings, paragraphs, list items and tables (a long one's blocks made only as they come into view:
 // `word_blocks_whole_max`); a workbook (`xl/workbook.xml`, `xl/_rels/workbook.xml.rels`,
-// `xl/sharedStrings.xml`, `xl/worksheets/*.xml`) as its sheets' grids; a presentation (`ppt/presentation.xml` and its
+// `xl/sharedStrings.xml`, `xl/worksheets/*.xml`) as its sheets' grids, one at a time, chosen from the tabs along its
+// foot where it has more than one (`sheet_tabs_node`); a presentation (`ppt/presentation.xml` and its
 // rels, `ppt/slides/slide*.xml`) as one card per slide, its title over its text. The old binary formats (.doc, .xls,
 // .ppt) are not read.
 //
@@ -1002,6 +1003,12 @@ pub let word_blocks_whole_max : Int = 200
 // (how many of a Word document's blocks were made (word_block_node): what the tests count)
 let word_blocks_made : signals::Ref[Int] = signals::ref_new(0)
 
+// (a workbook's page with its tabs: as tall as Drive's preview below its bars, less its inset (`p-xl`))
+fn sheet_page_height(v : view::View) -> Double {
+  let h = word_page_height(v) - 2.0 * comma_tokens::space_xl
+  if h < comma_ui::tw(48.0) { comma_ui::tw(48.0) } else { h }
+}
+
 // (a long document's page: as tall as Drive's preview below its bars (drive_document_height's), from the window's height)
 fn word_page_height(v : view::View) -> Double {
   let h = v.window_h() - comma_app_state::window_bar_height - comma_tokens::space_xs - 2.0 * comma_ui::tw(11.0)
@@ -1069,29 +1076,44 @@ pub fn office_node(parent : view::View, doc : OfficeDoc) -> Unit {
       OfficeDoc::SheetDoc(sheets) => {
         if sheets.length() == 0 {
           let _ = words_node(b, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+          return
         }
-        let mut cells = 0
-        for s in sheets {
-          cells += s.rows.length() * grid_cols(s.rows)
+        // (one sheet at a time (SheetFilePreview.tsx): the one chosen in the tabs under it, its grid with the column
+        // letters and row numbers. With tabs, the preview as tall as Drive's panel below its bars, the grid scrolling
+        // in the room over the tabs, the tabs held at its foot; another sheet opens at its A1 (a scroller of its own))
+        let tabbed = sheets.length() > 1
+        if tabbed {
+          let _ = b.height(view::Live::By(fn() { Some(sheet_page_height(b)) })).gap(view::Live::Is(0.0))
         }
-        let made = cells_made(b, cells)
-        cells = 0
-        for s in sheets {
-          // (the sheet's name as its tab, then its grid with the column letters and row numbers)
-          let _ = b.box(fn(tab : view::View) -> Unit {
-            let _ = tab.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
-            let _ = comma_ui::icon_node(tab, ic("LayoutGridIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_quaternary })
-            let _ = words_node(tab, fn() { s.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-          })
-          if s.rows.length() == 0 {
-            let _ = words_node(b, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        let shown : signals::Signal[Int] = signals::signal(0)
+        b.switch_by(fn() { shown.get() }, fn(slot : view::View, at : Int) -> Unit {
+          let s = sheets[if at >= 0 && at < sheets.length() { at } else { 0 }]
+          let _ = slot.says(view::Live::Is(Some(view::said(view::Role::Group, label="office-sheet:" + s.name))))
+          let sheet = fn(col : view::View) {
+            let _ = col.gap(view::Live::Is(comma_tokens::space_md))
+            if s.cut {
+              let _ = words_node(col, fn() { msg("file_preview_sheet_cut", args=[("rows", "\{sheet_rows_max}"), ("columns", "\{sheet_cols_max}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }
+            if s.rows.length() == 0 {
+              let _ = words_node(col, fn() { msg("file_preview_sheet_empty") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+            } else {
+              grid_node(col, s.rows, heads=true)
+            }
+          }
+          if tabbed {
+            let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+            let _ = comma_ui::scroll_area_node(slot, fn(col : view::View) { let _ = col.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md))); sheet(col) }, label="office-sheet-grid")
           } else {
-            grid_node(b, s.rows, heads=true, from=cells, made~)
-            cells += s.rows.length() * grid_cols(s.rows)
+            sheet(slot)
           }
-          if s.cut {
-            let _ = words_node(b, fn() { msg("file_preview_sheet_cut", args=[("rows", "\{sheet_rows_max}"), ("columns", "\{sheet_cols_max}")]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+        // (a workbook of one sheet has nothing to choose: no tabs)
+        if tabbed {
+          let names : Array[String] = []
+          for s in sheets {
+            names.push(s.name)
           }
+          sheet_tabs_node(b, names, shown)
         }
       }
       OfficeDoc::SlideDoc(slides) => {
@@ -1112,5 +1134,92 @@ pub fn office_node(parent : view::View, doc : OfficeDoc) -> Unit {
         }
       }
     }
+  })
+}
+
+///|
+/// A workbook's sheets as tabs along the foot of its grid (SheetFilePreview.tsx `SheetTabs`, `.comma-sheet-tabs` and
+/// `.comma-sheet-tab`), `shown` the one chosen: a strip on bg-secondary under a 0.5px border-primary edge that scrolls
+/// across where the names are wider than it; each tab its name (`text-xs font-medium`, cut at `max-w-11xl`), the shown
+/// one on bg-primary in text-primary over a `xxs` brand bar, the others text-tertiary (hover bg-secondary-hover,
+/// text-secondary); pressed, or Left, Right, Home and End on a tab, another sheet shown.
+pub fn sheet_tabs_node(parent : view::View, names : Array[String], shown : signals::Signal[Int]) -> Unit {
+  let last = names.length() - 1
+  // (each tab's node: the one chosen takes the focus, as the arrows move it (SheetTabs' `select`))
+  let tabs : Array[view::View] = []
+  let across = view::Scroll::across()
+  let strip_area : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let choose = fn(i : Int) {
+    let to = if i < 0 { 0 } else if i > last { last } else { i }
+    if signals::untracked(fn() { shown.get() }) != to {
+      comma_ui::cause(fn() { shown.set(to) })
+    }
+    if to < tabs.length() {
+      let _ = tabs[to].ask_focus()
+      // (the chosen tab brought into the strip's view at once (`scrollIntoView` nearest))
+      match strip_area.v {
+        Some(area) => {
+          let (ax, _ay, aw, _ah) = area.rect()
+          let (tx, _ty, tw, _th) = tabs[to].rect()
+          let at = across.drawn_now()
+          if tx < ax {
+            across.put(at - (ax - tx))
+          } else if tx + tw > ax + aw {
+            across.put(at + (tx + tw - ax - aw))
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  let _ = parent.box(fn(strip : view::View) -> Unit {
+    // (`.comma-sheet-tabs`: min-h-4xl, bg-secondary, its top edge drawn under the tabs so the shown one covers it)
+    let _ = strip.height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+    .says(view::Live::Is(Some(view::said(view::Role::TabList, label=msg("file_preview_sheet_tabs")))))
+    let _ = strip.box(fn(edge : view::View) -> Unit {
+      let _ = edge.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    strip_area.v = Some(comma_ui::scroll_area_x_node(strip, fn(row : view::View) {
+      let _ = row.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_4xl)))
+      for i, name in names {
+        // (what the tab reads of the choice, followed once a tab: 1 shown, 2 the one before the shown, 0 neither; a
+        // long workbook's tabs stay within the graph's fan-out)
+        let mine = row_copy(row, fn() { let s = shown.get(); if s == i { 1 } else if s == i + 1 { 2 } else { 0 } })
+        let on = fn() { mine() == 1 }
+        // (the tab before the shown one closes it in at the strip's border tone, as the shown one does)
+        let closes = fn() { mine() != 0 }
+        let _ = row.box(fn(tab : view::View) -> Unit {
+          tabs.push(tab)
+          let _ = tab.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).max_width(view::Live::Is(Some(comma_tokens::space_11xl))).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+          .ground(view::Live::By(fn() { let c = comma_ui::colors(); if on() { c.bg_primary } else if comma_ui::lit(tab, fn() { true }) { c.bg_secondary_hover } else { 0L } }))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::Tab, label=name, selected=on())) }))
+          .cursor(view::Live::By(fn() { if on() { None } else { comma_ui::interactive_cursor() } }))
+          .focusable(view::Live::Is(true))
+          .tab_stop(view::Live::By(on))
+          .on_press(fn() { choose(i) })
+          .on_focused_key(fn(k : view::Key) -> Bool {
+            if k.mods != 0 {
+              return false
+            }
+            let next = if k.code == ui::key_code_right { i + 1 } else if k.code == ui::key_code_left { i - 1 } else if k.code == ui::key_code_home { 0 } else if k.code == ui::key_code_end { last } else { -1 }
+            if next < 0 {
+              return false
+            }
+            choose(next)
+            true
+          })
+          let _ = words_node(tab, fn() { name }, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else if comma_ui::lit(tab, fn() { true }) { c.text_secondary } else { c.text_tertiary } }, weight=comma_tokens::weight_medium, max_lines=1)
+          // (its right rule, border-secondary; border-primary beside the shown one)
+          let _ = tab.box(fn(rule : view::View) -> Unit {
+            let _ = rule.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { let c = comma_ui::colors(); if closes() { c.border_primary } else { c.border_secondary } }))
+          })
+          // (the shown one's brand bar along its foot)
+          let _ = tab.box(fn(bar : view::View) -> Unit {
+            let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::space_xxs))).points(view::Live::Is(false)).ground(view::Live::By(fn() { if on() { comma_ui::colors().fg_brand_primary } else { 0L } }))
+          })
+          comma_ui::ring_node(tab, ink=comma_ui::focus_ink_gray())
+        })
+      }
+    }, label=msg("file_preview_sheet_tabs"), scroll=across))
   })
 }

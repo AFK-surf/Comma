@@ -879,7 +879,7 @@ defmodule CommaWeb.RecommendationOAuthSource do
         do: path,
         else: "/open-apis/" <> String.trim_leading(path, "/")
 
-    case SalixStore.OAuth.EgressPolicy.path_capability("GET", normalized_path) do
+    case SalixStore.OAuth.LarkSuite.OrgPolicy.path_capability("GET", normalized_path) do
       cap when is_binary(cap) -> Enum.uniq(["routine", cap])
       _ -> ["routine"]
     end

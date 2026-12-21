@@ -207,9 +207,9 @@ fn router_launcher(area : view::View, f : Frame, r : RouterLive) -> Unit {
       })
       b.switch_by(fn() { !(r.open)() && router_typing(m) }, fn(slot : view::View, busy : Bool) -> Unit {
         if busy {
-          let _ = comma_logo_animation_node(slot, comma_tokens::space_2xl, fn() { comma_ui::colors().text_primary })
+          let _ = comma_logo_animation_node(slot, comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
         } else {
-          let _ = comma_ui::product_mark_node(slot, side=comma_tokens::space_2xl, ink=fn() { comma_ui::colors().text_primary }, label="")
+          let _ = comma_ui::product_mark_node(slot, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary }, label="")
         }
       })
     })

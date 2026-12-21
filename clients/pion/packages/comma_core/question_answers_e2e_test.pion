@@ -1,0 +1,370 @@
+// Question cards whose answers `scope=main` folds into threads (#8327, question.test.ts and router-threads.test.ts):
+// the server's `question_answers` beside a snapshot, a page or a thread's page decide them; a degraded read decides
+// nothing; the answer on its way shows on its card, never as a bubble of the chat; the questions still open are asked
+// about on the next read; what decided them is kept on the device; a thread refused while its questions were indexed
+// is read again once they are.
+
+fn qa_q(id : String, seq : Int, root~ : String = "") -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\"" + (if root != "" { ",\"thread_root_message_id\":\"" + root + "\"" } else { "" }) + ",\"content\":[{\"type\":\"question\",\"prompt\":\"Pick\",\"multi_select\":false,\"allow_other\":true,\"choices\":[{\"id\":\"c1\",\"label\":\"Yes\"},{\"id\":\"c2\",\"label\":\"No\"}]}]}"
+}
+
+fn qa_ans(id : String, seq : Int, q : String, root : String, crid~ : String = "", choice~ : String = "c1") -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"user\",\"thread_root_message_id\":\"" + root + "\",\"reply_to_message_id\":\"" + q + "\"" + (if crid != "" { ",\"client_request_id\":\"" + crid + "\"" } else { "" }) + ",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"" + q + "\",\"choice_ids\":[\"" + choice + "\"]}]}"
+}
+
+fn qa_rep(id : String, seq : Int, q : String, root : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"user\",\"thread_root_message_id\":\"" + root + "\",\"reply_to_message_id\":\"" + q + "\",\"content\":[{\"type\":\"text\",\"text\":\"in words\"}]}"
+}
+
+fn qa_snap(msgs : Array[String], answers : Array[String], applied~ : String = "main", indexed~ : Bool = true) -> String {
+  "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + msgs.join(",") + "],\"question_answers\":[" + answers.join(",") + "],\"unread_thread_count\":0,\"threads_indexed\":" + (if indexed { "true" } else { "false" }) + ",\"applied_scope\":\"" + applied + "\"}\n\n"
+}
+
+fn qa_state(s : CardState) -> String {
+  match s {
+    CardState::Open => "open"
+    CardState::Sending => "sending"
+    CardState::Answered(a) => "answered:" + a.choice_ids.join(",")
+    CardState::AnswerFailed(_) => "failed"
+    CardState::Replaced => "replaced"
+    CardState::Replied => "replied"
+  }
+}
+
+fn qa_card(h : FakeHost, q : String) -> String {
+  for c in h.core.chat_cards(CONV).questions {
+    if c.card.message_id == q {
+      return qa_state(c.state)
+    }
+  }
+  "none"
+}
+
+fn qa_thread_card(h : FakeHost, t : RouterThreadTarget, q : String) -> String {
+  for c in h.core.router_thread_questions(t) {
+    if c.card.message_id == q {
+      return qa_state(c.state)
+    }
+  }
+  "none"
+}
+
+fn qa_last(h : FakeHost, substr : String) -> String {
+  let mut out = ""
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path.contains(substr) {
+      out = r.req.path
+    }
+  }
+  out
+}
+
+fn qa_rows(h : FakeHost) -> Int {
+  match h.core.chat_view(CONV) {
+    Some(v) => v.rows.length()
+    None => -1
+  }
+}
+
+fn qa_any(h : FakeHost, substr : String) -> Bool {
+  for r in h.sent {
+    if r.req.path.contains(substr) {
+      return true
+    }
+  }
+  false
+}
+
+// (a restart of `h`'s device: what it kept (but keys holding any of `drop`), Router threads on or off, Home's chat
+// opened again)
+fn qa_restart(h : FakeHost, threads_on : Bool, drop~ : Array[String]) -> FakeHost {
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    let mut skip = false
+    for d in drop {
+      if k.contains(d) {
+        skip = true
+      }
+    }
+    if !skip {
+      h2.store.set(k, h.store.get(k).unwrap_or(""))
+    }
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  h2.cmd(CoreCmd::Extra(ExtraCmd::SetPref("routerThreadsEnabled", if threads_on { "true" } else { "false" })))
+  h2.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h2
+}
+
+// (Home's chat open in `scope=main`, its stream accepted)
+fn qa_main_chat(h : FakeHost) -> String {
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let _ = h.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  let ev_path = rt_conv_prefix(GROUP, CONV) + "/events"
+  debug_assert(h.stream_accept(ev_path, 200, ""), "main stream opened")
+  ev_path
+}
+
+test "question answers #8327: a snapshot's question_answers answer and reply to folded questions and settle the answer on its way" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1), qa_q("q2", 3), qa_q("q3", 5)], []))
+  debug_assert(qa_card(h, "q1") == "replaced" && qa_card(h, "q2") == "replaced" && qa_card(h, "q3") == "open", "the latest open, the earlier replaced")
+  debug_assert(h.store.get("acct:u_1:chat_qd:cnv_1") == Some("[]"), "a main chat keeps its deciders even when none")
+  // (answered on its card: on its way it shows there, not as a bubble of the main chat)
+  h.cmd(CoreCmd::AnswerCard(CONV, "q1", ["c1"].to_imm(), None, false))
+  debug_assert(qa_card(h, "q1") == "sending", "q1 on its way: " + qa_card(h, "q1"))
+  debug_assert(qa_rows(h) == 3, "no pending bubble for the card's answer under scope=main: " + qa_rows(h).to_string())
+  debug_assert(h.respond("POST", base + "/messages", 200, "{\"id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"a1\"}"), "answer accepted")
+  // (the server folds it into q1's thread and says so beside the snapshot; q2 replied to in its thread)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1), qa_q("q2", 3), qa_q("q3", 5)], [qa_ans("a1", 2, "q1", "q1", crid="question-answer:q1"), qa_rep("r2", 4, "q2", "q2")]))
+  debug_assert(qa_card(h, "q1") == "answered:c1", "q1 answered: " + qa_card(h, "q1"))
+  debug_assert(qa_card(h, "q2") == "replied", "q2 replied: " + qa_card(h, "q2"))
+  debug_assert(qa_card(h, "q3") == "open", "q3 open")
+  debug_assert(qa_rows(h) == 3, "the folded answer stays out of the main chat")
+  // (answered once: no second answer goes)
+  let posts = rt_req_count(h, "POST", base + "/messages")
+  h.cmd(CoreCmd::AnswerCard(CONV, "q1", ["c2"].to_imm(), None, false))
+  debug_assert(rt_req_count(h, "POST", base + "/messages") == posts, "an answered card takes no second answer")
+  // (read again: the open ones are asked about, waiting before replied; the confirmed answer and its send are not)
+  debug_assert(h.stream_end(ev_path, None), "stream ended")
+  h.advance(3000L)
+  debug_assert(h.stream_open(ev_path), "read again")
+  let p = qa_last(h, "/events?")
+  debug_assert(p.contains("after_seq=") && p.contains("&open_question_ids=q3%2Cq2") , "open ids: " + p)
+  // (kept: the decider of q1)
+  match h.store.get("acct:u_1:chat_qd:cnv_1") {
+    Some(s) => debug_assert(s.contains("\"a1\"") && s.contains("\"r2\""), "deciders kept: " + s)
+    None => debug_assert(false, "chat_qd kept")
+  }
+}
+
+test "question answers #8327: a degraded read decides nothing and bridges no gap; a ready page's answers do" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  // (applied all, not indexed: its answers and inline replies are not taken; seqs 1 and 5 leave a gap to read)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1), qa_ans("a1", 2, "q1", "q1"), qa_q("q5", 5)], [qa_ans("a1", 2, "q1", "q1")], applied="all", indexed=false))
+  debug_assert(qa_card(h, "q1") == "replaced", "degraded answers decide nothing: " + qa_card(h, "q1"))
+  debug_assert(qa_rows(h) == 2, "inline reply folded")
+  let gap = qa_last(h, "/messages?")
+  debug_assert(gap.contains("after=2") && gap.contains("scope=main") && gap.contains("open_question_ids=q5%2Cq1"), "the gap is read, asking about the open questions: " + gap)
+  // (the gap's page is ready main: its answers decide)
+  debug_assert(h.respond("GET", base + "/messages?", 200, "{\"data\":[],\"covered\":{\"first\":3,\"last\":4},\"applied_scope\":\"main\",\"threads_indexed\":true,\"question_answers\":[" + qa_ans("a1", 2, "q1", "q1") + "]}"), "gap page answered")
+  debug_assert(qa_card(h, "q1") == "answered:c1", "a ready page's answer decides: " + qa_card(h, "q1"))
+  // (a live folded answer from elsewhere while not indexed: not taken)
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + qa_ans("a5", 6, "q5", "q5") + "}\n\n")
+  debug_assert(qa_card(h, "q5") == "open", "degraded live answer not taken: " + qa_card(h, "q5"))
+  // (ready again: a live folded answer decides, unconfirmed, so it is still asked about)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1), qa_q("q5", 5)], []))
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + qa_ans("a5b", 7, "q5", "q5") + "}\n\n")
+  debug_assert(qa_card(h, "q5") == "answered:c1", "live answer decides: " + qa_card(h, "q5"))
+  debug_assert(h.stream_end(ev_path, None), "stream ended")
+  h.advance(3000L)
+  let p = qa_last(h, "/events?")
+  debug_assert(p.contains("open_question_ids=q5") && !p.contains("q1"), "only the unconfirmed one is asked about: " + p)
+  // (another scope: what was decided is forgotten with the transcript)
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::All))))
+  debug_assert(h.stream_accept(ev_path, 200, ""), "all stream")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::SetChatScope(CONV, Some(comma_protocol::ThreadScope::Main))))
+  debug_assert(h.stream_accept(ev_path, 200, ""), "main stream again")
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1), qa_q("q5", 5)], []))
+  debug_assert(qa_card(h, "q5") == "open" && qa_card(h, "q1") == "replaced", "a scope switch forgets the deciders: " + qa_card(h, "q5"))
+}
+
+test "question answers #8327: kept deciders come back after a restart; a main chat kept before them is read again" {
+  let h = signed_in_host()
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1), qa_q("q3", 3)], [qa_ans("a1", 2, "q1", "q1")]))
+  debug_assert(qa_card(h, "q1") == "answered:c1", "answered before the restart")
+  let h2 = qa_restart(h, true, drop=[])
+  debug_assert(qa_card(h2, "q1") == "answered:c1" && qa_card(h2, "q3") == "open", "deciders back with the kept chat: " + qa_card(h2, "q1"))
+  h2.cmd(CoreCmd::AnswerCard(CONV, "q1", ["c2"].to_imm(), None, false))
+  debug_assert(rt_req_count(h2, "POST", "/messages") == 0, "a restored answered card takes no second answer")
+  let _ = h2.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  let p2 = qa_last(h2, "/events?")
+  debug_assert(p2.contains("scope=main") && p2.contains("after_seq=3"), "read on from what was kept, in main: " + p2)
+  // (kept with questions before deciders were: shown none of it, read again from nothing)
+  let h3 = qa_restart(h, true, drop=[":chat_qd:"])
+  debug_assert(h3.core.chat_cards(CONV).questions.length() == 0 && qa_rows(h3) <= 0, "kept before deciders were: shown none of it")
+  let _ = h3.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  let p3 = qa_last(h3, "/events?")
+  debug_assert(p3.contains("scope=main") && !p3.contains("after_seq="), "read again from nothing: " + p3)
+  debug_assert(!qa_any(h3, "after_seq="), "no read carries the stale cursor")
+  let _ = h3.stream_accept(rt_conv_prefix(GROUP, CONV) + "/events", 200, "")
+  let _ = h3.stream_push(rt_conv_prefix(GROUP, CONV) + "/events", qa_snap([qa_q("q1", 1), qa_q("q3", 3)], [qa_ans("a1", 2, "q1", "q1")]))
+  debug_assert(qa_card(h3, "q1") == "answered:c1", "back once the server answered")
+  // (threads turned off since: what was kept in main is not this scope's; read again, no scope asked)
+  let h4 = qa_restart(h, false, drop=[])
+  debug_assert(h4.core.chat_cards(CONV).questions.length() == 0, "kept in another scope: none of it shown")
+  let _ = h4.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  let p4 = qa_last(h4, "/events?")
+  debug_assert(p4 != "" && !p4.contains("scope=") && !p4.contains("open_question_ids") && !p4.contains("after_seq="), "threads off: no scope, no ids, no stale cursor: " + p4)
+}
+
+test "question answers #8327: a live folded answer alone is kept, unconfirmed, across a restart" {
+  let h = signed_in_host()
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], []))
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + qa_ans("a1", 2, "q1", "q1") + "}\n\n")
+  debug_assert(qa_card(h, "q1") == "answered:c1", "live answer decides")
+  let h2 = qa_restart(h, true, drop=[])
+  debug_assert(qa_card(h2, "q1") == "answered:c1", "kept without a later read: " + qa_card(h2, "q1"))
+  let _ = h2.answer_detail(GROUP, CONV, "{\"data\":[]}", kind="user_chat")
+  let p = qa_last(h2, "/events?")
+  debug_assert(p.contains("open_question_ids=q1"), "still unconfirmed, still asked about: " + p)
+}
+
+test "question answers #8327: a chat's answer refused (409) reads the chat again, asking about its question" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], []))
+  let before = rt_req_count(h, "GET", "/events?")
+  h.cmd(CoreCmd::AnswerCard(CONV, "q1", ["c1"].to_imm(), None, false))
+  debug_assert(h.respond("POST", base + "/messages", 409, "{\"error\":{\"code\":\"question_already_answered\",\"message\":\"answered elsewhere\"}}"), "refused")
+  debug_assert(rt_req_count(h, "GET", "/events?") == before + 1, "stream opened again")
+  let p = qa_last(h, "/events?")
+  debug_assert(p.contains("after_seq=1") && p.contains("open_question_ids=q1"), "resumed asking about q1: " + p)
+  debug_assert(h.stream_accept(ev_path, 200, ""), "accepted")
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"after_seq\":1,\"messages\":[],\"question_answers\":[" + qa_ans("a_else", 2, "q1", "q1", choice="c2") + "],\"threads_indexed\":true,\"applied_scope\":\"main\"}\n\n")
+  debug_assert(qa_card(h, "q1") == "answered:c2", "answered as the server says: " + qa_card(h, "q1"))
+}
+
+test "question answers #8327: the chat and a thread decide apart; a degraded live answer reaches neither the chat's card nor its ids" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], [], indexed=false))
+  let t = rt_target("ws_1", GROUP, CONV, "q1")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/q1/messages", 200, "{\"root\":" + qa_q("q1", 1) + ",\"data\":[],\"has_older\":false,\"has_newer\":false}"), "thread read")
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + qa_ans("a1", 2, "q1", "q1") + "}\n\n")
+  debug_assert(qa_card(h, "q1") == "open", "the chat's card: not from a degraded stream nor the thread: " + qa_card(h, "q1"))
+  debug_assert(qa_thread_card(h, t, "q1") == "answered:c1", "the thread's own message decides its card: " + qa_thread_card(h, t, "q1"))
+  debug_assert(h.stream_end(ev_path, None), "ended")
+  h.advance(3000L)
+  debug_assert(qa_last(h, "/events?").contains("open_question_ids=q1"), "still asked about: " + qa_last(h, "/events?"))
+}
+
+test "question answers #8327: an earlier answer in the thread is the thread's, a later live one the chat's" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([qa_q("q1", 1)], []))
+  let t = rt_target("ws_1", GROUP, CONV, "q1")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/q1/messages", 200, "{\"root\":" + qa_q("q1", 1) + ",\"data\":[" + qa_ans("a_early", 2, "q1", "q1", choice="c1") + "],\"has_older\":false,\"has_newer\":false}"), "thread read")
+  let _ = h.stream_push(ev_path, "event: message\ndata: {\"type\":\"message\",\"message\":" + qa_ans("a_late", 30, "q1", "q1", choice="c2") + "}\n\n")
+  debug_assert(qa_card(h, "q1") == "answered:c2", "the chat's: its own decider: " + qa_card(h, "q1"))
+  debug_assert(qa_thread_card(h, t, "q1") == "answered:c1", "the thread's: the earlier answer, not the chat's unconfirmed one: " + qa_thread_card(h, t, "q1"))
+}
+
+test "question answers #8327: a thread reply on its way aimed at a message leaves an unrelated question open" {
+  // (tq asked; the person then answered the root in words (aimed, so tq stays open); a reply on its way aimed at that)
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"data\":[" + qa_q("tq", 2, root="m_root") + "," + qa_rep("m_r", 3, "m_root", "m_root") + "],\"has_older\":false,\"has_newer\":false}"), "thread read")
+  debug_assert(qa_thread_card(h, t, "tq") == "open", "open before")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::Send(t, Some("About that"), Some("crid-r"))))
+  debug_assert(h.core.router_thread_messages(t).pending.length() == 1 && h.core.router_thread_messages(t).pending[0].reply_to_message_id == "m_r", "aimed at m_r")
+  debug_assert(qa_thread_card(h, t, "tq") == "open", "not replied by a reply aimed elsewhere: " + qa_thread_card(h, t, "tq"))
+}
+
+test "question answers #8327: a thread's question_answers decide its questions past its page; a card's answer on its way shows there" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/m_root/messages", 200, "{\"root\":" + rt_msg_json("m_root", 1, "user", "Origin") + ",\"data\":[" + qa_q("tq1", 2, root="m_root") + "," + qa_q("tq2", 3, root="m_root") + "," + qa_q("tq3", 4, root="m_root") + "],\"has_older\":false,\"has_newer\":false,\"question_answers\":[" + qa_ans("ta1", 80, "tq1", "m_root") + "," + qa_rep("tr2", 81, "tq2", "m_root") + "]}"), "thread read")
+  debug_assert(qa_thread_card(h, t, "tq1") == "answered:c1", "answered past the page: " + qa_thread_card(h, t, "tq1"))
+  debug_assert(qa_thread_card(h, t, "tq2") == "replied", "replied past the page: " + qa_thread_card(h, t, "tq2"))
+  debug_assert(qa_thread_card(h, t, "tq3") == "open", "tq3 open")
+  h.cmd(CoreCmd::AnswerCard(CONV, "tq3", ["c1"].to_imm(), None, false))
+  debug_assert(qa_thread_card(h, t, "tq3") == "sending", "the chat's answer on its way shows in the thread: " + qa_thread_card(h, t, "tq3"))
+}
+
+test "question answers #8327: a thread refused while its questions are indexed is read again once they are" {
+  let h = signed_in_host()
+  let base = rt_conv_prefix(GROUP, CONV)
+  let ev_path = qa_main_chat(h)
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  let t = rt_target("ws_1", GROUP, CONV, "m_root")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t)))
+  debug_assert(h.respond("GET", base + "/threads/m_root/messages", 503, "{\"error\":{\"code\":\"question_state_indexing\",\"message\":\"question_state_indexing\"}}"), "refused while indexing")
+  debug_assert(rt_req_count(h, "GET", "/threads/m_root/messages") == 1, "one read")
+  // (not indexed yet: nothing more)
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], [], indexed=false))
+  debug_assert(rt_req_count(h, "GET", "/threads/m_root/messages") == 1, "not again before indexed")
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  debug_assert(rt_req_count(h, "GET", "/threads/m_root/messages") == 2, "read again once indexed")
+  // (another 503 is no indexing one: not read again)
+  let t2 = rt_target("ws_1", GROUP, CONV, "m_two")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t2)))
+  debug_assert(h.respond("GET", base + "/threads/m_two/messages", 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"down\"}}"), "plain 503")
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  debug_assert(rt_req_count(h, "GET", "/threads/m_two/messages") == 1, "a plain 503 is not retried on indexing")
+  // (said in its words only: still the indexing one; a code merely containing it is not)
+  let t3 = rt_target("ws_1", GROUP, CONV, "m_three")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t3)))
+  debug_assert(h.respond("GET", base + "/threads/m_three/messages", 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"question_state_indexing\"}}"), "indexing in words")
+  let t4 = rt_target("ws_1", GROUP, CONV, "m_four")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t4)))
+  debug_assert(h.respond("GET", base + "/threads/m_four/messages", 503, "{\"error\":{\"code\":\"foo_question_state_indexing_bar\",\"message\":\"down\"}}"), "look-alike code")
+  let t5 = rt_target("ws_1", GROUP, CONV, "m_five")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t5)))
+  debug_assert(h.respond("GET", base + "/threads/m_five/messages", 503, "{\"error\":\"foo_question_state_indexing_bar\"}"), "look-alike code, no words")
+  let t6 = rt_target("ws_1", GROUP, CONV, "m_six")
+  h.cmd(CoreCmd::RouterThreads(RouterThreadsCmd::OpenThread(t6)))
+  debug_assert(h.respond("GET", base + "/threads/m_six/messages", 503, "{\"message\":\"question_state_indexing\"}"), "words only, no code")
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  debug_assert(rt_req_count(h, "GET", "/threads/m_three/messages") == 2, "indexing said in words: read again")
+  debug_assert(rt_req_count(h, "GET", "/threads/m_four/messages") == 1, "a look-alike code: not read again")
+  debug_assert(rt_req_count(h, "GET", "/threads/m_five/messages") == 1, "a look-alike code without words: not read again")
+  debug_assert(rt_req_count(h, "GET", "/threads/m_six/messages") == 2, "a top-level message saying it: read again")
+  // (read again and answered badly: no longer waiting on the index, never read again in a loop)
+  debug_assert(h.respond("GET", base + "/threads/m_three/messages", 200, "{\"root\":42}"), "malformed 200")
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  let _ = h.stream_push(ev_path, qa_snap([rt_msg_json("m_root", 1, "user", "Origin")], []))
+  debug_assert(rt_req_count(h, "GET", "/threads/m_three/messages") == 2, "no retry loop after a malformed answer")
+}
+
+// (a device whose older core kept Home's chat r_1 and Task t_run, saying no scope and keeping no deciders)
+fn qa_legacy_home(threads_on : Bool) -> FakeHost {
+  let h = lv_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::SetPref("routerThreadsEnabled", if threads_on { "true" } else { "false" })))
+  let c = h.core
+  c.kept.set(c.acct_key("home_chat:ws_1"), "r_1")
+  c.kept.set(c.acct_key("chat:r_1"), "[" + qa_q("q1", 1) + "," + qa_q("q5", 5) + "]")
+  c.kept.set(c.acct_key("chat_ranges:r_1"), "[[1,5]]")
+  c.kept.set(c.acct_key("chat:t_run"), "[" + lv_text_msg("tm1", 1, "user", "Go") + "," + lv_text_msg("tm2", 2, "agent", "Done") + "]")
+  c.kept.set(c.acct_key("chat_ranges:t_run"), "[[1,2]]")
+  h
+}
+
+test "question answers #8327: Home kept by an older core (no scope said) is read again from nothing, threads on or off; a Task's cache stays" {
+  for threads_on in [false, true] {
+    let h = qa_legacy_home(threads_on)
+    h.cmd(CoreCmd::OpenHomeChat)
+    let held = match h.core.chats.get("r_1") { Some(c) => c.messages.length(); None => -1 }
+    debug_assert(held == 0, "nothing of the legacy Home shown (threads \{threads_on}): \{held}")
+    debug_assert(!qa_any(h, "r_1?after_seq=") && !qa_any(h, "r_1/events?message_limit=24&after_seq="), "no stale cursor (threads \{threads_on})")
+    // (the server's read restores it)
+    let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/r_1/events", 200, "")
+    let _ = h.stream_push("/v1/comma/groups/g_1/conversations/r_1/events", "event: snapshot\ndata: {\"type\":\"snapshot\",\"conversation_id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" + qa_q("q1", 1) + "," + qa_q("q5", 5) + "]}\n\n")
+    debug_assert(h.core.chat_cards("r_1").questions.length() == 2, "back from the server (threads \{threads_on})")
+    // (a Task kept the same way keeps its cache)
+    h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+    let task_held = match h.core.chats.get("t_run") { Some(c) => c.messages.length(); None => -1 }
+    debug_assert(task_held == 2, "a Task's cache kept (threads \{threads_on}): \{task_held}")
+  }
+}

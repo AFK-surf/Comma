@@ -77,7 +77,7 @@ export function McpServers({
           className="h-7 px-lg py-xs"
           hierarchy="secondary-gray"
           onPress={() => setAdding(true)}
-          size="sm"
+          size="medium"
         >
           {messages.plugins_mcp_add()}
         </Button>
@@ -107,7 +107,7 @@ export function McpServers({
                         hierarchy="secondary-gray"
                         isDisabled={pending !== undefined}
                         onPress={() => connect(server)}
-                        size="sm"
+                        size="medium"
                       >
                         {server.status === "needs_authorization"
                           ? messages.plugins_mcp_sign_in()
@@ -122,7 +122,7 @@ export function McpServers({
                       hierarchy="tertiary-gray"
                       isDisabled={pending !== undefined}
                       onPress={() => remove(server)}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.team_settings_mcp_disconnect()}
                     </Button>

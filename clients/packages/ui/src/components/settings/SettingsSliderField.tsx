@@ -494,7 +494,7 @@ export const SettingsSliderField = ({
           iconLeading={<ResetIcon />}
           iconOnly
           onPress={reset}
-          size="sm"
+          size="medium"
         />
       </Tooltip>
       {trailing}

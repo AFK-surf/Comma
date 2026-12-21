@@ -446,7 +446,7 @@ function QuestionForm({
               iconOnly
               iconLeading={<ImageIcon />}
               onPress={() => fileRef.current?.click()}
-              size="xs"
+              size="small"
             />
             <input
               accept="image/*"
@@ -472,7 +472,7 @@ function QuestionForm({
       {failed ? (
         <div className="comma-question-card-error" role="alert">
           <span>{messages.chat_question_failed()}</span>
-          <Button hierarchy="secondary-gray" onPress={submit} size="xs">
+          <Button hierarchy="secondary-gray" onPress={submit} size="small">
             {messages.chat_question_retry()}
           </Button>
         </div>
@@ -491,7 +491,7 @@ function QuestionForm({
                 })
                 .catch(() => undefined);
             }}
-            size="xs"
+            size="small"
           >
             {part.skipBehavior === "dismiss"
               ? messages.chat_question_dismiss()
@@ -504,7 +504,7 @@ function QuestionForm({
               </kbd>
             }
             hierarchy="primary"
-            size="xs"
+            size="small"
             type="submit"
           >
             {messages.chat_question_send()}

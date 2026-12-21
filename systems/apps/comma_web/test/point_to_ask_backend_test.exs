@@ -684,7 +684,7 @@ defmodule CommaWeb.PointToAskBackendTest do
       "authority" => %{"integrity" => "command", "principal" => "comma_user|#{f.user["id"]}"}
     }
 
-    dispatch_via_provenance = fn activation_sources, origins, explicit_source, text ->
+    dispatch_via_provenance = fn activation_sources, origins, explicit_source, text, passive ->
       args =
         %{
           "connect_id" => "internal",
@@ -696,7 +696,11 @@ defmodule CommaWeb.PointToAskBackendTest do
           if explicit_source, do: Map.put(m, "source_message_id", explicit_source), else: m
         end)
 
-      call = %{name: "im_api.internal.send_message", args: args}
+      call =
+        %{name: "im_api.internal.send_message", args: args}
+        |> then(fn c ->
+          if explicit_source, do: Map.put(c, :acting_source_message_id, explicit_source), else: c
+        end)
 
       activation_ctx = %{
         agent_id: f.router,
@@ -705,6 +709,7 @@ defmodule CommaWeb.PointToAskBackendTest do
         role: "router",
         activation_source_message_ids: activation_sources,
         source_message_ids: activation_sources,
+        passive_source_message_ids: passive,
         trusted_origins: origins
       }
 
@@ -721,7 +726,7 @@ defmodule CommaWeb.PointToAskBackendTest do
     end
 
     # 1) Pure B -> [msg_b]
-    r1 = dispatch_via_provenance.([src_b], [owner_origin.(src_b, msg_b)], nil, "Answer B")
+    r1 = dispatch_via_provenance.([src_b], [owner_origin.(src_b, msg_b)], nil, "Answer B", [])
 
     # 2) Same-person Home A+B with explicit call targeting [B] -> activation union yields [msg_a, msg_b]
     r2 =
@@ -729,7 +734,8 @@ defmodule CommaWeb.PointToAskBackendTest do
         [src_a, src_b],
         [owner_origin.(src_a, msg_a), owner_origin.(src_b, msg_b)],
         src_b,
-        "Answer AB narrowed"
+        "Answer AB narrowed",
+        []
       )
 
     # 3) External Slack + Home B with explicit call targeting [B] -> omitted (never partial [msg_b])
@@ -738,7 +744,30 @@ defmodule CommaWeb.PointToAskBackendTest do
         [foreign_src, src_b],
         [slack_origin, owner_origin.(src_b, msg_b)],
         src_b,
-        "Answer Mixed"
+        "Answer Mixed",
+        []
+      )
+
+    # 3b) Passive no_wake proactive context + Home B -> passive excluded, yields [msg_b]
+    passive_src = "proactive-direct-ctx:msg1_2134874862894710784"
+
+    r3b =
+      dispatch_via_provenance.(
+        [passive_src, src_b],
+        [owner_origin.(src_b, msg_b)],
+        src_b,
+        "Answer B with passive proactive context",
+        [passive_src]
+      )
+
+    # 3c) Passive context + external active Slack + Home B -> still omitted (fail-closed)
+    r3c =
+      dispatch_via_provenance.(
+        [passive_src, foreign_src, src_b],
+        [slack_origin, owner_origin.(src_b, msg_b)],
+        src_b,
+        "Answer Mixed with passive context",
+        [passive_src]
       )
 
     {:ok, snap} = Conversations.get(f.user, f.session, f.group, f.home_id)
@@ -747,6 +776,8 @@ defmodule CommaWeb.PointToAskBackendTest do
     assert by_id[r1]["metadata"]["source_message_ids"] == [msg_b]
     assert by_id[r2]["metadata"]["source_message_ids"] == [msg_a, msg_b]
     assert Map.has_key?(by_id[r3]["metadata"], "source_message_ids") == false
+    assert by_id[r3b]["metadata"]["source_message_ids"] == [msg_b]
+    assert Map.has_key?(by_id[r3c]["metadata"], "source_message_ids") == false
 
     # 4) Non-Home user_chat (e.g. secondary/Linear user_chat) must NOT write source_message_ids
     {:ok, non_home} =

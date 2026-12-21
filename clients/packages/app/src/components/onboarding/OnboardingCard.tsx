@@ -89,7 +89,7 @@ export function OnboardingPrimaryButton({
       hierarchy={done ? "primary" : quietSkip ? "tertiary-gray" : "secondary-gray"}
       isPending={busy}
       onPress={onPress}
-      size="md"
+      size="normal"
     >
       <OnboardingSwap
         states={[

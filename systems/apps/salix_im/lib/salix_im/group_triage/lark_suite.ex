@@ -26,7 +26,9 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   alias SalixIM.{
     FeishuThreadTaskBinding,
     GroupTriage,
+    LarkThreads,
     LarkThreadTaskBinding,
+    ProviderConnects,
     ProviderObservations
   }
 
@@ -72,7 +74,9 @@ defmodule SalixIM.GroupTriage.LarkSuite do
          connect_id when connect_id != "" <- text(connect["connect_id"]),
          message_id when message_id != "" <- text(message["message_id"]),
          true <- chat_id != "",
-         true <- not bound_thread?(provider, connect, chat_id, thread_id) do
+         true <- not bound_thread?(provider, connect, chat_id, thread_id),
+         true <-
+           not left_thread?(provider, connect, chat_id, thread_id, text(message["root_id"])) do
       {sent_at_ms, sent_at_verified} = sent_at(message)
 
       GroupTriage.store_ambient(provider, tenant_id, connect_id, chat_id, thread_id, %{
@@ -139,6 +143,30 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
   defp bound_thread?("lark", connect, chat_id, thread_id),
     do: LarkThreadTaskBinding.active_binding(connect, chat_id, thread_id) != :none
+
+  defp left_thread?(provider, connect, chat_id, "", root_id),
+    do:
+      (root_id != "" and thread_status(provider, connect, chat_id, root_id) == :left) or
+        thread_status(provider, connect, chat_id, chat_id) == :left
+
+  defp left_thread?(provider, connect, chat_id, thread_id, root_id) do
+    case thread_status(provider, connect, chat_id, thread_id) do
+      :left -> true
+      s when s in [:joined, :participating] -> false
+      :none -> root_id != "" and thread_status(provider, connect, chat_id, root_id) == :left
+    end
+  end
+
+  defp left_target?(batch, connect, target) do
+    thread_id = if (t = text(target["thread_id"])) != "", do: t, else: text(batch.thread_key)
+    left_thread?(batch.provider, connect, batch.chat_id, thread_id, text(target["root_id"]))
+  end
+
+  defp thread_status("feishu", connect, chat_id, id),
+    do: ProviderConnects.feishu_thread_participation_status(connect, chat_id, id)
+
+  defp thread_status("lark", connect, chat_id, id),
+    do: LarkThreads.status(connect, chat_id, id)
 
   @doc false
   # The readable text of a Feishu or Lark message: text and rich-text (post)
@@ -627,7 +655,8 @@ defmodule SalixIM.GroupTriage.LarkSuite do
   def current?(batch, connect, opts) do
     if batch.thread_key != "" do
       with {:ok, page} <- live_page(batch, connect, "get_thread_replies", batch.thread_key, opts),
-           {:ok, target} <- unchanged_target(page, batch) do
+           {:ok, target} <- unchanged_target(page, batch),
+           false <- left_target?(batch, connect, target) do
         not written_after?(page, target, batch)
       else
         _unprovable -> false
@@ -637,6 +666,7 @@ defmodule SalixIM.GroupTriage.LarkSuite do
       # target in its own thread, that thread is read too.
       with {:ok, page} <- live_page(batch, connect, "get_chat_history", batch.chat_id, opts),
            {:ok, target} <- unchanged_target(page, batch),
+           false <- left_target?(batch, connect, target),
            false <- written_after?(page, target, batch) do
         case text(target["thread_id"]) do
           "" ->
@@ -644,7 +674,8 @@ defmodule SalixIM.GroupTriage.LarkSuite do
 
           thread_id ->
             with {:ok, thread} <- live_page(batch, connect, "get_thread_replies", thread_id, opts),
-                 {:ok, thread_target} <- unchanged_target(thread, batch) do
+                 {:ok, thread_target} <- unchanged_target(thread, batch),
+                 false <- left_target?(batch, connect, thread_target) do
               not written_after?(thread, thread_target, batch)
             else
               _changed_or_unreadable -> false

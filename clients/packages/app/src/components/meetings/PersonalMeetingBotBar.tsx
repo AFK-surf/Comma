@@ -178,7 +178,7 @@ export function PersonalMeetingBotBar({
         data-status="failed"
       >
         <div className="flex items-center gap-md" data-recorder-drag-handle>
-          <span className="inline-flex size-5 shrink-0 items-center justify-center">
+          <span className="inline-flex size-4 shrink-0 items-center justify-center">
             <ExclamationTriangleIcon className="size-4 text-error-primary" />
           </span>
           <span className="min-w-0 flex-1 truncate text-mini font-medium text-error-primary">
@@ -198,7 +198,7 @@ export function PersonalMeetingBotBar({
             title={subtitle}
             data-slot="personal-meeting-bot-title"
           >
-            <span className="inline-flex size-5 shrink-0 items-center justify-center">
+            <span className="inline-flex size-4 shrink-0 items-center justify-center">
               <GoogleMeetAppTileLogo className="size-4" />
             </span>
             <span className="truncate">{subtitle}</span>
@@ -216,7 +216,7 @@ export function PersonalMeetingBotBar({
             {onRetry && onRecordLocally ? (
               <>
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="secondary-gray"
                   className="h-7 min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                   iconLeading={<ReloadIcon />}
@@ -227,7 +227,7 @@ export function PersonalMeetingBotBar({
                   {m.personal_meeting_bot_retry_action()}
                 </Button>
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="primary"
                   className="h-7 min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                   iconLeading={<MicrophoneIcon />}
@@ -240,7 +240,7 @@ export function PersonalMeetingBotBar({
             ) : onRetry && onViewTask ? (
               <>
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="secondary-gray"
                   className="h-7 min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                   iconLeading={<ArrowUpRightIcon />}
@@ -249,7 +249,7 @@ export function PersonalMeetingBotBar({
                   {m.personal_meeting_bot_view_task()}
                 </Button>
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="primary"
                   className="h-7 min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                   iconLeading={<ReloadIcon />}
@@ -263,7 +263,7 @@ export function PersonalMeetingBotBar({
             ) : onRecordLocally && onViewTask ? (
               <>
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="secondary-gray"
                   className="h-7 min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                   iconLeading={<ArrowUpRightIcon />}
@@ -272,7 +272,7 @@ export function PersonalMeetingBotBar({
                   {m.personal_meeting_bot_view_task()}
                 </Button>
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="primary"
                   className="h-7 min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                   iconLeading={<MicrophoneIcon />}
@@ -283,7 +283,7 @@ export function PersonalMeetingBotBar({
               </>
             ) : onRetry ? (
               <Button
-                size="xs"
+                size="small"
                 hierarchy="primary"
                 className="h-7 min-w-0 flex-1 rounded-sm px-md text-xs [&_.comma-icon-slot]:size-3.5"
                 iconLeading={<ReloadIcon />}
@@ -295,7 +295,7 @@ export function PersonalMeetingBotBar({
               </Button>
             ) : onRecordLocally ? (
               <Button
-                size="xs"
+                size="small"
                 hierarchy="primary"
                 className="h-7 min-w-0 flex-1 rounded-sm px-md text-xs [&_.comma-icon-slot]:size-3.5"
                 iconLeading={<MicrophoneIcon />}
@@ -305,7 +305,7 @@ export function PersonalMeetingBotBar({
               </Button>
             ) : onViewTask ? (
               <Button
-                size="xs"
+                size="small"
                 hierarchy="secondary-gray"
                 className="h-7 min-w-0 flex-1 rounded-sm px-md text-xs [&_.comma-icon-slot]:size-3.5"
                 iconLeading={<ArrowUpRightIcon />}
@@ -335,7 +335,7 @@ export function PersonalMeetingBotBar({
     >
       <div className="flex items-center gap-md" data-recorder-drag-handle>
         <CommaMark
-          className="size-5 shrink-0 text-primary"
+          className="size-4 shrink-0 text-primary"
           viewBox="3.75 4.44 40.56 40.56"
         />
         <span
@@ -362,7 +362,7 @@ export function PersonalMeetingBotBar({
           title={subtitle}
           data-slot="personal-meeting-bot-title"
         >
-          <span className="inline-flex size-5 shrink-0 items-center justify-center">
+          <span className="inline-flex size-4 shrink-0 items-center justify-center">
             <GoogleMeetAppTileLogo className="size-4" />
           </span>
           <span className="truncate">{subtitle}</span>
@@ -386,7 +386,7 @@ export function PersonalMeetingBotBar({
       <div className={onViewTask ? "grid grid-cols-2 gap-sm" : "flex"}>
         {onViewTask && (
           <Button
-            size="xs"
+            size="small"
             hierarchy="secondary-gray"
             className="h-7 min-w-0 rounded-sm px-md text-xs [&_.comma-icon-slot]:size-3.5"
             iconLeading={<ArrowUpRightIcon />}
@@ -396,7 +396,7 @@ export function PersonalMeetingBotBar({
           </Button>
         )}
         <Button
-          size="xs"
+          size="small"
           hierarchy="destructive"
           className="h-7 min-w-0 flex-1 rounded-sm px-md text-xs [&_.comma-icon-slot]:size-3"
           iconLeading={<StopIcon />}

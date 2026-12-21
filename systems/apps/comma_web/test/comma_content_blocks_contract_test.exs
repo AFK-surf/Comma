@@ -130,6 +130,77 @@ defmodule CommaWeb.CommaMessageResourceTest do
     assert user_req(outsider["token"], :get, resource_url).status in [403, 404]
   end
 
+  test "router-created declarative dynamic_ui binds blob_ref, survives history reload, and rejects outsiders" do
+    %{workspace: workspace, session: session} =
+      create_workspace_session("router-dynamic-ui@example.com", "Router Dynamic UI")
+
+    grant_credits!(workspace)
+    conversation = create_conversation(session, workspace)
+    router_id = workspace["router_agent_id"]
+    group_id = workspace["default_group_id"]
+    example = SalixAgent.Tools.DynamicUI.example_params()
+
+    assert {:ok, %{"version" => 4} = payload} =
+             SalixAgent.Tools.DynamicUI.validate(example, declarative_only: true)
+
+    bytes = Jason.encode!(payload)
+
+    {result, events} =
+      SalixAgent.Tools.DynamicUI.create(example, %{agent_id: router_id, role: "router"})
+
+    block = Jason.decode!(result)["content"]
+    ui_ref = block["ui_ref"]
+    assert block["type"] == "dynamic_ui"
+    assert block["origin_task_id"] == nil
+    assert block["version"] == 4
+
+    assert {:ok, _} =
+             SalixAgent.AgentWorkspace.seed_operation(
+               router_id,
+               "router-ui-create-test",
+               %{},
+               events
+             )
+
+    assert {:ok, [bound] = content} =
+             SalixIM.ConversationAttachments.bind_sender_files(router_id, [block])
+
+    assert bound["ui_ref"] == ui_ref
+    assert bound["origin_task_id"] == nil
+    assert %{"kind" => "blob", "uuid" => uuid} = bound["blob_ref"]
+    assert is_binary(uuid) and uuid != ""
+
+    assert {:ok, %{"message_id" => message_id}} =
+             SalixIM.ConversationServer.append_group_conversation_agent_message(
+               group_id,
+               conversation["id"],
+               router_id,
+               %{"client_request_id" => "router-dynamic-ui-1", "content" => content}
+             )
+
+    url = "/v1/comma/groups/#{group_id}/conversations/#{conversation["id"]}"
+    detail = user_req(session["token"], :get, url) |> expect_status(200)
+    message = Enum.find(detail.body["messages"], &(&1["message_id"] == message_id))
+
+    assert [
+             %{
+               "type" => "dynamic_ui",
+               "ui_ref" => ^ui_ref,
+               "blob_ref" => %{"uuid" => ^uuid},
+               "version" => 4,
+               "origin_task_id" => nil
+             }
+           ] = message["content"]
+
+    resource_url = url <> "/messages/#{message_id}/attachments/0"
+
+    assert (user_req(session["token"], :get, resource_url, decode_body: false)
+            |> expect_status(200)).body == bytes
+
+    %{session: outsider} = create_workspace_session("router-ui-outsider@example.com", "Other")
+    assert user_req(outsider["token"], :get, resource_url).status in [403, 404]
+  end
+
   test "a question card sent by the Agent is answered once, only with its own choices" do
     %{workspace: workspace, session: session} =
       create_workspace_session("question-card@example.com", "Question Card")

@@ -252,7 +252,7 @@ export function AscScreenshots({
           <div className="p-sm">
             <div className="comma-asc-well flex rounded-sm flex-col items-center gap-md px-xl py-2xl text-center">
               <span className="comma-asc-card flex size-10 items-center justify-center rounded-xl text-secondary">
-                <DeviceIcon className="size-5" type={type} />
+                <DeviceIcon className="size-4" type={type} />
               </span>
               <div className="flex max-w-[280px] flex-col gap-xxs">
                 <span className="text-sm font-semibold text-primary">
@@ -283,7 +283,7 @@ export function AscScreenshots({
                       }),
                     })}
                   />
-                  <Button hierarchy="primary-gray" onPress={pick} size="xs">
+                  <Button hierarchy="primary-gray" onPress={pick} size="small">
                     {messages.asc_shots_upload_many()}
                   </Button>
                 </div>
@@ -339,7 +339,7 @@ export function AscScreenshots({
                   onPress={pick}
                   style={{ aspectRatio: ratio }}
                 >
-                  <PlusSmallIcon aria-hidden className="size-5" />
+                  <PlusSmallIcon aria-hidden className="size-3.5" />
                   <span className="text-xs font-medium">
                     {dragging ? messages.asc_shots_drop() : messages.asc_shots_slot()}
                   </span>
@@ -407,7 +407,7 @@ function Thumb({ shot, number }: { shot: AscScreenshot; number: number }) {
         />
       ) : (
         <span className="flex size-full items-center justify-center text-quaternary">
-          <ImageIcon aria-hidden className="size-5" />
+          <ImageIcon aria-hidden className="size-4" />
         </span>
       )}
       {processing ? (

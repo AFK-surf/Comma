@@ -56,7 +56,7 @@ fn tbg_seen(t : ui::Tester, w : String) -> Bool {
 fn tbg_glyph_turn(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[Double] {
   let (x, y, w, h) = r
   for d in t.drawn() {
-    if (d.w - 18.0).abs() < 0.5 && (d.h - 18.0).abs() < 0.5 && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
+    if (d.w - comma_tokens::space_xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
       return Some(d.turn)
     }
   }

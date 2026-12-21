@@ -747,3 +747,45 @@ test "home desk: empty daily sections stay hidden and all-empty collapses into o
   debug_assert(!fr_shows(t, msg("home_daily_meetings")) && !fr_shows(t, msg("home_daily_todos")) && !fr_shows(t, msg("home_daily_loops")) && !fr_shows(t, msg("home_daily_collabs")), "all four empty headings omitted: " + fr_words(t).join(" | "))
   t.dispose()
 }
+
+test "CH1 Router controls stay inside Drive after a completed close" {
+  for width in [1440.0, 1280.0, 853.0] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive), tasks=comma_app_state::fixture_tasks(), chat=comma_app_state::fixture_home_chat(), platform=comma_app_state::Platform::MacOS)
+    let fx : Array[comma_app_state::Effect] = []
+    m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+    m.act(comma_app_state::AppAction::Resized(width, 800.0, 0.0))
+    m.act(comma_app_state::AppAction::DriveLoaded(comma_app_state::fixture_spaces(), []))
+    let t = fr_page(m, w=width, h=800.0)
+    fr_press(t, fr_open_label())
+    m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, false))
+    t.run_for(900.0)
+    debug_assert(!m.router_open() && !fr_shows(t, msg("router_floating_title")), "Escape closed Router")
+    if width == 853.0 {
+      // Drive's upload button lies under the closed window.
+      let upload = t.get(view::Role::Button, label=msg("drive_empty_folder_upload")).rect
+      let px = upload.0 + upload.2 / 2.0
+      let py = upload.1 + upload.3 / 2.0
+      debug_assert(px > width - 440.0 && px < width - 20.0 && py > 160.0 && py < 780.0, "inside former shell")
+      t.tap(px, py)
+      t.run_for(400.0)
+      debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickUpload))), "Drive receives the click")
+    }
+    debug_assert(t.idle_said().is_none(), "closed Router still active: \{t.idle_said().unwrap_or("")}")
+    fr_press(t, fr_open_label())
+    let (x, y, w, h) = t.get(view::Role::Group, label=msg("router_floating_title")).rect
+    let inside = fn(rect : (Double, Double, Double, Double)) {
+      let (a, b, c, d) = rect
+      debug_assert(c > 0.0 && d > 0.0 && a >= x && b >= y && a + c <= x + w && b + d <= y + h && a >= 0.0 && b >= 0.0 && a + c <= width && b + d <= 800.0, "width \{width}: control \{a},\{b},\{c},\{d} outside \{x},\{y},\{w},\{h}")
+    }
+    let field = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+    inside(field)
+    inside(t.get(view::Role::Button, label=msg("ui_ai_voice_input")).rect)
+    t.tap(field.0 + field.2 / 2.0, field.1 + field.3 / 2.0)
+    t.type_text("router-reopen")
+    t.run_for(400.0)
+    inside(t.get(view::Role::Button, label=msg("ui_ai_send_message")).rect)
+    fr_press(t, msg("ui_ai_send_message"))
+    debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", "router-reopen")), "sent by pointer")
+    t.dispose()
+  }
+}

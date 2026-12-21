@@ -541,51 +541,6 @@ defmodule SalixAgent.Tools.HttpRequest do
           |> to_string()
           |> String.trim()
 
-        cond do
-          provider in ~w(feishu lark) and alias_name == "#{provider}-member" and
-            SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
-              provider,
-              http_method,
-              uri.path
-            ) and
-              not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(
-                resolve_group_id(ctx, agent_id)
-              ) ->
-            raise "#{@tool}: #{provider}-member credential cannot call #{http_method} #{uri.path}; use personal_im.send_message instead"
-
-          provider == "slack" and
-              String.downcase(String.trim(uri.host || "")) == "files.slack.com" ->
-            if http_method not in ["GET", "HEAD"] and
-                 not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(
-                   resolve_group_id(ctx, agent_id)
-                 ) do
-              raise "#{@tool}: slack credential on files.slack.com only allows GET or HEAD"
-            end
-
-          provider == "slack" and
-            SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
-              "slack",
-              http_method,
-              uri.path
-            ) and
-              not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(
-                resolve_group_id(ctx, agent_id)
-              ) ->
-            raise "#{@tool}: slack credential cannot call #{http_method} #{uri.path}; only read-only Slack Web API methods are allowed here, use personal_im.send_message for sending messages"
-
-          true ->
-            :ok
-        end
-
-        check_member_http_capability_policy!(
-          provider,
-          alias_name,
-          ctx,
-          agent_id,
-          http_method,
-          uri.path
-        )
-
         # A person's own typed secret goes where they use it. Any other
         # provider sends its credential only to hosts its adapter names, and
         # a provider whose adapter names no allowed hosts sends its credential
@@ -619,6 +574,15 @@ defmodule SalixAgent.Tools.HttpRequest do
             raise "#{@tool}: credential for provider #{provider} has no allowed hosts, so it cannot be sent to #{uri.host}"
         end
 
+        check_member_http_capability_policy!(
+          provider,
+          alias_name,
+          ctx,
+          agent_id,
+          http_method,
+          uri
+        )
+
       _ ->
         :ok
     end)
@@ -641,9 +605,11 @@ defmodule SalixAgent.Tools.HttpRequest do
          ctx,
          agent_id,
          http_method,
-         path
+         uri
        )
        when provider in ~w(feishu lark) do
+    path = uri.path || ""
+
     if alias_name == "#{provider}-member" do
       group_id = resolve_group_id(ctx, agent_id)
 
@@ -652,7 +618,7 @@ defmodule SalixAgent.Tools.HttpRequest do
           case SalixStore.OAuth.LarkSuite.OrgPolicy.check_member_path_for_group(
                  gid,
                  http_method,
-                 path || ""
+                 path
                ) do
             :ok ->
               :ok
@@ -663,8 +629,14 @@ defmodule SalixAgent.Tools.HttpRequest do
             {:error, {:capability_disabled, capability}} ->
               raise "#{@tool}: organization policy disables #{capability} for #{provider}-member requests"
 
+            {:error, :im_send_requires_personal_im_tool} ->
+              raise "#{@tool}: #{provider}-member credential cannot call #{http_method} #{uri.path} in a Team Workspace; use personal_im.send_message instead"
+
+            {:error, :invalid_member_path} ->
+              raise "#{@tool}: invalid #{provider}-member request path #{http_method} #{uri.path} refused fail-closed"
+
             {:error, :unclassified_path_blocked} ->
-              raise "#{@tool}: organization policy disables personal IM capabilities; unclassified #{provider}-member path #{http_method} #{path} is refused fail-closed"
+              raise "#{@tool}: organization policy disables personal IM capabilities; unclassified #{provider}-member path #{http_method} #{uri.path} is refused fail-closed"
           end
 
         _ ->
@@ -676,12 +648,51 @@ defmodule SalixAgent.Tools.HttpRequest do
   end
 
   defp check_member_http_capability_policy!(
+         "slack",
+         _alias_name,
+         ctx,
+         agent_id,
+         http_method,
+         uri
+       ) do
+    group_id = resolve_group_id(ctx, agent_id)
+
+    case group_id do
+      gid when is_binary(gid) and gid != "" ->
+        case SalixStore.OAuth.LarkSuite.OrgPolicy.check_slack_member_path_for_group(
+               gid,
+               http_method,
+               uri.host,
+               uri.path || ""
+             ) do
+          :ok ->
+            :ok
+
+          {:error, :org_policy_unavailable} ->
+            raise "#{@tool}: organization member IM policy is currently unavailable; slack request refused fail-closed"
+
+          {:error, {:capability_disabled, capability}} ->
+            raise "#{@tool}: organization policy disables #{capability} for slack requests"
+
+          {:error, :im_send_requires_personal_im_tool} ->
+            raise "#{@tool}: slack credential cannot call #{http_method} #{uri.path} in a Team Workspace; only read-only Slack Web API methods are allowed here, use personal_im.send_message for sending messages"
+
+          {:error, :invalid_member_path} ->
+            raise "#{@tool}: invalid slack request path #{http_method} #{uri.path} refused fail-closed"
+        end
+
+      _ ->
+        raise "#{@tool}: organization member IM policy is currently unavailable; slack request refused fail-closed"
+    end
+  end
+
+  defp check_member_http_capability_policy!(
          _provider,
          _alias_name,
          _ctx,
          _agent_id,
          _http_method,
-         _path
+         _uri
        ),
        do: :ok
 

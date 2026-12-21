@@ -67,7 +67,7 @@ fn drive_local_toolbar_controls(
           let enabled = fn() { m.ui.drive_local.get().local_sync_enabled }
           let _ = sw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary })).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
           sw.switch_by(enabled, fn(slot : view::View, on : Bool) -> Unit {
-            let _ = comma_ui::icon_node(slot, ic(if on { "CloudCheckIcon" } else { "CloudOffIcon" }), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+            let _ = comma_ui::icon_node(slot, ic(if on { "CloudCheckIcon" } else { "CloudOffIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
           })
           let _ = sw.box(fn(txt : view::View) -> Unit {
             let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -94,7 +94,7 @@ fn drive_local_toolbar_controls(
         // Sync location row (`px-lg gap-lg`)
         let _ = p.box(fn(loc_row : view::View) -> Unit {
           let _ = loc_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
-          let _ = comma_ui::icon_node(loc_row, ic("FolderOpenIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+          let _ = comma_ui::icon_node(loc_row, ic("FolderOpenIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
           let _ = loc_row.box(fn(txt : view::View) -> Unit {
             let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(txt, fn() { msg("drive_sync_location_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
@@ -107,7 +107,7 @@ fn drive_local_toolbar_controls(
         // Sync history row (`px-lg gap-lg`)
         let _ = p.box(fn(hist_row : view::View) -> Unit {
           let _ = hist_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
-          let _ = comma_ui::icon_node(hist_row, ic("HistoryIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+          let _ = comma_ui::icon_node(hist_row, ic("HistoryIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
           let _ = hist_row.box(fn(txt : view::View) -> Unit {
             let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(txt, fn() { msg("drive_sync_history_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
@@ -242,7 +242,7 @@ fn drive_sync_folders_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
                   chosen.set(next)
                 })
               }, fn() { sp_name })
-              let _ = comma_ui::icon_node(row, ic("Folder1Icon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+              let _ = comma_ui::icon_node(row, ic("Folder1Icon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
               let _ = row.box(fn(nm : view::View) -> Unit {
                 let _ = nm.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                 let _ = words_node(nm, fn() { sp_name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
@@ -368,7 +368,7 @@ fn drive_sync_history_dialog(layer : comma_ui::Layer, m : comma_app_state::AppMo
                 // Name + optional failure reason
                 let _ = tr.box(fn(nc : view::View) -> Unit {
                   let _ = nc.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-                  let _ = comma_ui::icon_node(nc, ic(if e.folder { "Folder1Icon" } else { "FileIcon" }), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+                  let _ = comma_ui::icon_node(nc, ic(if e.folder { "Folder1Icon" } else { "FileIcon" }), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
                   let _ = nc.box(fn(col : view::View) -> Unit {
                     let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                     let _ = words_node(col, fn() { e.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)

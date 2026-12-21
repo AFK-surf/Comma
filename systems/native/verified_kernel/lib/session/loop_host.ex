@@ -177,6 +177,14 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
       Round.text_key(card, "status") == "not_applicable"
   end
 
+  defp non_slack_reply_source?(result) do
+    content = decoded_content(result)
+    source = Round.text_key(content, "task_reply_source")
+
+    is_map(content) and Round.text_key(content, "created") === true and is_map(source) and
+      Round.text_key(source, "provider") in ["feishu", "lark"]
+  end
+
   defp resolved(session_id, key) do
     %{
       "type" => "provider_reply_obligation_resolved",
@@ -272,7 +280,7 @@ defmodule SalixVerifiedKernel.Session.LoopHost do
       {operation, _params} = operation_and_params(result, fallback)
 
       if operation != @task_create or is_map(automatic_card_target(result)) or
-           card_not_applicable?(result) do
+           card_not_applicable?(result) or non_slack_reply_source?(result) do
         []
       else
         content = decoded_content(result)

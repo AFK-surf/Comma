@@ -3,7 +3,60 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
 
   import SalixIM.Provider.Util, only: [ensure_connected: 1, int_or: 2, maybe_put: 3, str: 1]
 
-  alias SalixIM.Provider.LarkSuite.{Message, TargetVerification}
+  alias SalixIM.Provider.LarkSuite.Message
+
+  @unknown_delivery_message "Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+                              "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user."
+
+  @doc "Standard message returned when a post-dispatch send outcome is unknown."
+  @spec unknown_delivery_message() :: String.t()
+  def unknown_delivery_message, do: @unknown_delivery_message
+
+  @doc """
+  Returns `true` when an error from a Feishu/Lark write request indicates an
+  ambiguous post-dispatch transport/timeout/5xx outcome.
+  """
+  @spec ambiguous_write_error?(term()) :: boolean()
+  def ambiguous_write_error?(reason) when is_binary(reason) do
+    down = String.downcase(reason)
+
+    if String.contains?(down, "tenant_access_token") do
+      false
+    else
+      String.contains?(down, "write outcome unknown") or
+        String.contains?(down, "http 502") or
+        String.contains?(down, "http 503") or
+        String.contains?(down, "http 504") or
+        String.contains?(down, ":timeout") or
+        String.contains?(down, "timeout") or
+        String.contains?(down, ":closed") or
+        String.contains?(down, "econnreset")
+    end
+  end
+
+  def ambiguous_write_error?(:delivery_outcome_unknown), do: true
+  def ambiguous_write_error?(:timeout), do: true
+  def ambiguous_write_error?(:closed), do: true
+  def ambiguous_write_error?(:econnreset), do: true
+  def ambiguous_write_error?(_reason), do: false
+
+  @doc """
+  Maps an ambiguous Feishu/Lark write error in native `im_api.*` operations to
+  an explicit `unknown_delivery_outcome_do_not_retry` error string.
+  """
+  @spec wrap_native_write_result({:ok, term()} | {:error, term()}) ::
+          {:ok, term()} | {:error, term()}
+  def wrap_native_write_result({:ok, _} = ok), do: ok
+
+  def wrap_native_write_result({:error, reason}) do
+    if ambiguous_write_error?(reason) do
+      detail = if is_binary(reason), do: " (#{reason})", else: ""
+
+      {:error, "unknown_delivery_outcome_do_not_retry: " <> @unknown_delivery_message <> detail}
+    else
+      {:error, reason}
+    end
+  end
 
   def post_reply_card(connect, message_id, card, uuid, reply_in_thread?, region) do
     region.api.post(connect, "/im/v1/messages/#{segment(message_id)}/reply", %{
@@ -253,7 +306,7 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
 
   defp map_send_as_user_error({:error, reason}, region) when is_binary(reason) do
     cond do
-      TargetVerification.ambiguous_write_error?(reason) ->
+      ambiguous_write_error?(reason) ->
         {:error, :delivery_outcome_unknown}
 
       String.contains?(reason, "99991679") ->
@@ -276,7 +329,7 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
   end
 
   defp map_send_as_user_error({:error, reason}, _region) do
-    if TargetVerification.ambiguous_write_error?(reason) do
+    if ambiguous_write_error?(reason) do
       {:error, :delivery_outcome_unknown}
     else
       {:error, reason}

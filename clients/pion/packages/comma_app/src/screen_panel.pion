@@ -233,7 +233,7 @@ fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, la
     let hand = comma_ui::eased_by(b, fn() { pressed() || comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(screen_bar_button))).height(view::Live::Is(Some(screen_bar_button))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
-    let face = comma_ui::icon_node(b, ic(icon), comma_tokens::space_2xl, fn() {
+    let face = comma_ui::icon_node(b, ic(icon), comma_ui::tw(3.5), fn() {
       let c = comma_ui::colors()
       if disabled() {
         c.fg_disabled

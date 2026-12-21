@@ -268,7 +268,7 @@ export function PeopleRoute() {
                 onPress={() =>
                   void call("taskRequests.refresh", {}).catch(() => undefined)
                 }
-                size="sm"
+                size="medium"
               >
                 {m.common_retry()}
               </Button>
@@ -379,7 +379,7 @@ function AddButtons({
       {!isTeamWorkspace ? (
         <div className="flex flex-wrap items-center justify-center gap-sm">
           {add.nearby.available ? (
-            <Button hierarchy="secondary-gray" onPress={add.nearby.open} size="sm">
+            <Button hierarchy="secondary-gray" onPress={add.nearby.open} size="medium">
               {m.nearby_dialog_title()}
             </Button>
           ) : null}
@@ -393,7 +393,7 @@ function AddButtons({
               hierarchy="secondary-gray"
               isDisabled={!workspace}
               onPress={add.createInvite}
-              size="sm"
+              size="medium"
             >
               {m.people_add_link()}
             </Button>
@@ -403,7 +403,7 @@ function AddButtons({
             placement="bottom"
             supportingText={m.people_add_enter_tooltip()}
           >
-            <Button hierarchy="secondary-gray" onPress={add.enter} size="sm">
+            <Button hierarchy="secondary-gray" onPress={add.enter} size="medium">
               {m.people_add_enter()}
             </Button>
           </Tooltip>
@@ -419,7 +419,7 @@ function AddButtons({
             hierarchy="link-color"
             isDisabled={!workspace}
             onPress={onStartByEmail}
-            size="sm"
+            size="medium"
           >
             {m.people_start_by_email_link()}
           </Button>
@@ -543,7 +543,7 @@ function Profile({
                 hierarchy="secondary-gray"
                 isDisabled={Boolean(person.blocked)}
                 onPress={onTaskTogether}
-                size="sm"
+                size="medium"
               >
                 {m.people_task_together()}
               </Button>
@@ -558,7 +558,7 @@ function Profile({
                   hierarchy="secondary-gray"
                   isDisabled={!newTask.available || Boolean(person.blocked)}
                   onPress={() => newTask.open(workspace, { requestTo: sendTo.grant })}
-                  size="sm"
+                  size="medium"
                 >
                   {m.people_send_request()}
                 </Button>
@@ -762,7 +762,7 @@ function StartTogether({
                     iconLeading={<EmailPlusIcon />}
                     iconOnly
                     onPress={() => setInviting(true)}
-                    size="xs"
+                    size="small"
                   />
                 </Tooltip>
               ) : null}
@@ -771,7 +771,7 @@ function StartTogether({
                 hierarchy="tertiary-gray"
                 isDisabled={pending}
                 onPress={onCancel}
-                size="xs"
+                size="small"
               >
                 {m.people_cancel()}
               </Button>
@@ -782,7 +782,7 @@ function StartTogether({
                   : {})}
                 isDisabled={pending || body === "" || !workspace || nobody}
                 onPress={start}
-                size="xs"
+                size="small"
               >
                 {m.station_task_together_start()}
               </Button>
@@ -879,7 +879,7 @@ function PersonMenu({
         hierarchy="tertiary-gray"
         iconLeading={<MoreHorizontalIcon />}
         iconOnly
-        size="sm"
+        size="medium"
       />
       <MenuPopover placement="bottom start">
         <Menu aria-label={m.people_actions({ name })} className="min-w-56">

@@ -1,0 +1,36 @@
+// The decisions reel stepping through its cards (comma_app home_reel_node, HomeReel.tsx and homeDeckMotion.ts): three
+// cards open, Next twice and Previous twice as a person presses the arrows, filmed at 60 fps with COMMA_SHOTS_FILM=1
+// only, light, at the window size of a laptop's Comma (1080 x 680).
+//
+//   home-reel-step-light.mp4
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn home_reel_step_page(root : view::View) -> Unit {
+  comma_app::set_web_views(None)
+  let m = comma_app_state::AppModel::new(w=1080.0, h=680.0)
+  shot_home_desk(m, 138)
+  comma_ui::set_theme(None)
+  comma_app::app_root(root, m)
+  // (opened on its first card as the greeting's "to decide" does: an act, so it opens as it does for a person)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::FocusDeckItem("r-brief")))
+}
+
+fn home_reel_step_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let name = "home-reel-step-light"
+  if !comma_ui_shots_film() || !wanted(name) {
+    return 0
+  }
+  comma_ui::set_dark(Some(false))
+  let next = "tap " + comma_app::msg("home_reel_next")
+  let prev = "tap " + comma_app::msg("home_reel_previous")
+  let script = "wait 400\n\{next}\nwait 500\n\{next}\nwait 500\n\{prev}\nwait 500\n\{prev}\nwait 400"
+  let out = "\{dir}/\{name}.mp4"
+  let ok = film::film(home_reel_step_page, script~, out~, w=1080.0, h=680.0, scale=2.0, dark=false, prepare="wait 800", theme=comma_ui::ui_theme)
+  film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+  if ok { 0 } else { 1 }
+}

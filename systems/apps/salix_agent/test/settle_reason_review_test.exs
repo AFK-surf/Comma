@@ -20,7 +20,7 @@ defmodule SalixAgent.SettleReasonReviewTest do
     end)
   end
 
-  # `llmFailureAck` (Query/Round.lean) keeps a source for retries or one
+  # `llm_failure_ack?` (`Query.Round`) keeps a source for retries or one
   # notification. Before the fix, its no-destination branch ACKed on the first
   # retryable failure. That ACK cleared the Slack reminder and the active
   # source while the retry still ran later. Now only a final failure ACKs.

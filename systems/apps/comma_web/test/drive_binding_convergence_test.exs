@@ -175,4 +175,41 @@ defmodule CommaWeb.DriveBindingConvergenceTest do
     assert %{success: 0, failure: 0, cancelled: 0} =
              Oban.drain_queue(Comma.Oban, queue: :comma_drive)
   end
+
+  test "AgentDrive.status triggers self-heal for a missing binding and respects disabled bindings",
+       %{workspace: workspace, group_id: group_id} do
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [status: "active"]
+    )
+
+    assert {:error, :not_found} = DriveBindings.stored(group_id)
+
+    assert {:ok, %{available: false, writable: false, detail: detail}} =
+             Salix.Bindings.AgentDrive.status(group_id)
+
+    assert detail == SalixAgent.DriveMount.describe(:not_provisioned)
+    assert %{success: 1} = Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+    assert_received {:mint, _}
+    assert {:ok, %{"source" => "comma", "enabled" => true}} = DriveBindings.stored(group_id)
+
+    # Disabling the binding prevents automatic re-enqueuing from AgentDrive.status,
+    # even if sync_org_id/sync_network_id are nil on the workspace.
+    assert {:ok, _} = DriveBindings.put(group_id, %{"source" => "manual", "enabled" => false})
+
+    Repo.update_all(
+      from(w in Workspace, where: w.id == ^workspace.id),
+      set: [sync_org_id: nil, sync_network_id: nil]
+    )
+
+    assert {:ok, :skipped} = Synchronicity.ensure_enqueued_for_group(group_id)
+
+    assert {:ok, %{available: false, writable: false, detail: disabled_detail}} =
+             Salix.Bindings.AgentDrive.status(group_id)
+
+    assert disabled_detail =~ "no Drive binding"
+
+    assert %{success: 0, failure: 0, cancelled: 0} =
+             Oban.drain_queue(Comma.Oban, queue: :comma_drive)
+  end
 end

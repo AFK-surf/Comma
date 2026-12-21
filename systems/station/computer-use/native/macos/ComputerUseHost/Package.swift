@@ -32,9 +32,13 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("AudioToolbox"),
                 .linkedFramework("CoreAudio"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("Vision"),
             ]
         ),
         .target(

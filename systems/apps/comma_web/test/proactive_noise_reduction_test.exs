@@ -878,14 +878,15 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
     end
   end
 
-  describe "rolling 24h ambient-signal competition cap" do
-    test "enforces 1/24h across direct_home, post-admission Router in-flight, quiet release, mid-screening clock skew, and named-first priority under handoff_limit=1" do
+  describe "signal priority and uncapped delivery" do
+    test "prioritizes named signals under handoff_limit=1 and routes multiple non-named signals without a 24h cap across direct_home and Router paths" do
       {:ok, owner} =
         Accounts.create_user(%{
-          "email" => "signal-cap-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+          "email" =>
+            "signal-uncapped-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
         })
 
-      workspace = create_ready_workspace!(owner, %{"name" => "Signal Cap Test"})
+      workspace = create_ready_workspace!(owner, %{"name" => "Signal Uncapped Test"})
       {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], owner["id"])
       profile = profile |> Ecto.Changeset.change(timezone: "Asia/Singapore") |> Repo.update!()
 
@@ -896,103 +897,19 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
       day1_dt = advance_to_local_time!("Asia/Singapore", 14, 0)
       day1_ms = DateTime.to_unix(day1_dt, :millisecond)
 
-      # Unit-level accounting: includes committed notify, pre-admission pending,
-      # post-admission Router in-flight (pending cleared, decision nil, presented_seq set),
-      # and mid-screening Router notify slightly ahead of batch `now_ms`.
-      entries = %{
-        "k-notified-ambient" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "pool" => "signal",
-          "decision" => %{"decision" => "notify", "decided_at" => day1_ms - 3_600_000},
-          "changed_at" => day1_ms - 3_600_000,
-          "assessment" => %{"link" => "portrait"}
-        },
-        "k-pending-command-only" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "state" => "active",
-          "pool" => "signal",
-          "decision" => nil,
-          "pending" => %{"command" => %{"action" => "present", "automatic" => true}},
-          "presented_seq" => nil,
-          "last_command" => nil,
-          "changed_at" => day1_ms - 5_000,
-          "assessment" => %{"link" => "portrait"}
-        },
-        "k-router-inflight-cleared-pending" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "state" => "active",
-          "pool" => "signal",
-          "decision" => nil,
-          "pending" => nil,
-          "presented_seq" => 12,
-          "last_command" => %{"action" => "present"},
-          "changed_at" => day1_ms - 10_000,
-          "assessment" => %{"link" => "portrait"}
-        },
-        "k-mid-screening-notify" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "state" => "active",
-          "pool" => "signal",
-          "decision" => %{"decision" => "notify", "decided_at" => day1_ms + 30_000},
-          "changed_at" => day1_ms + 30_000,
-          "assessment" => %{"link" => "portrait"}
-        },
-        "k-failed-present" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "state" => "failed",
-          "pool" => "signal",
-          "decision" => nil,
-          "pending" => nil,
-          "last_command" => %{"action" => "present"},
-          "changed_at" => day1_ms - 10_000,
-          "assessment" => %{"link" => "portrait"}
-        },
-        "k-named-signal" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "pool" => "signal",
-          "decision" => %{"decision" => "notify", "decided_at" => day1_ms - 60_000},
-          "changed_at" => day1_ms - 60_000,
-          "assessment" => %{"link" => "named"}
-        },
-        "k-quiet-signal" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "pool" => "signal",
-          "decision" => %{"decision" => "quiet", "decided_at" => day1_ms - 60_000},
-          "changed_at" => day1_ms - 60_000,
-          "assessment" => %{"link" => "portrait"}
-        },
-        "k-expired-signal" => %{
-          "owner_id" => owner_id,
-          "automatic" => true,
-          "pool" => "signal",
-          "decision" => %{"decision" => "notify", "decided_at" => day1_ms - 25 * 3_600_000},
-          "changed_at" => day1_ms - 25 * 3_600_000,
-          "assessment" => %{"link" => "portrait"}
-        }
-      }
-
-      assert Delivery.recent_ambient_signal_count(entries, owner_id, day1_ms) == 4
-
       Repo.insert!(%MemberSourceState{
         profile_id: profile.id,
         source_id: "src-slack",
         toolkit: "slack",
         app: "Slack",
         current_keys:
-          ~w(sig-prio-amb sig-prio-named sig-router-1 sig-router-2 sig-router-3 sig-amb-1 sig-amb-2 sig-amb-3 int-1 sig-amb-4),
+          ~w(sig-prio-amb sig-prio-named sig-batch-portrait sig-batch-authored sig-batch-account sig-router-2 sig-later-1 int-1),
         attempted_at: day1_dt,
         collected_at: day1_dt,
         baseline_at: day1_dt
       })
 
-      # A. `handoff_limit: 1` proves `link == "named"` sorts ahead of an older ambient signal.
+      # A. `handoff_limit: 1` proves `link == "named"` sorts ahead of an older non-named signal.
       rec_prio_amb = insert_pool_item!(profile.id, "sig-prio-amb", "Older bot update", day1_dt)
 
       rec_prio_named =
@@ -1030,11 +947,63 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
       assert Repo.get!(MemberSourceItem, rec_prio_named.id).attention["outcome"] == "routed"
       assert is_nil(Repo.get!(MemberSourceItem, rec_prio_amb.id).attention)
 
-      # B. Post-admission Router in-flight (pending cleared by admission, decision still nil)
-      # blocks a 2nd ambient signal, and Router deciding `quiet` releases the cap immediately.
+      # B. Same check batch: multiple non-named signals (`portrait`, `authored`, `account`) all route.
+      rec_batch_portrait =
+        insert_pool_item!(profile.id, "sig-batch-portrait", "Portrait rollout update", day1_dt)
+
+      rec_batch_authored =
+        insert_pool_item!(profile.id, "sig-batch-authored", "Authored rollout update", day1_dt)
+
+      rec_batch_account =
+        insert_pool_item!(profile.id, "sig-batch-account", "Account rollout update", day1_dt)
+
+      {:ok, conv_batch} = Conversations.get_group_conversation_record(group_id, home)
+      {:ok, _hist, snap_batch} = ProactiveDirectHome.snapshot_history(group_id, home)
+
+      assert {:ok, :routed} =
+               Delivery.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv_batch,
+                 [
+                   signal_handoff(
+                     rec_batch_portrait,
+                     "portrait",
+                     "Portrait signal landed.",
+                     DateTime.add(day1_dt, -300, :second)
+                   ),
+                   signal_handoff(
+                     rec_batch_authored,
+                     "authored",
+                     "Authored signal landed.",
+                     DateTime.add(day1_dt, -240, :second)
+                   ),
+                   signal_handoff(
+                     rec_batch_account,
+                     "account",
+                     "Account signal landed.",
+                     DateTime.add(day1_dt, -180, :second)
+                   )
+                 ],
+                 day1_ms,
+                 3,
+                 snapshot_tail_seq: snap_batch
+               )
+
+      assert Repo.get!(MemberSourceItem, rec_batch_portrait.id).attention["outcome"] == "routed"
+      assert Repo.get!(MemberSourceItem, rec_batch_authored.id).attention["outcome"] == "routed"
+      assert Repo.get!(MemberSourceItem, rec_batch_account.id).attention["outcome"] == "routed"
+
+      assert_direct_home_signal_persisted!(group_id, home, rec_batch_portrait)
+      assert_direct_home_signal_persisted!(group_id, home, rec_batch_authored)
+      assert_direct_home_signal_persisted!(group_id, home, rec_batch_account)
+
+      # C. Post-admission Router in-flight non-named signal does not cap subsequent non-named signals.
       router_key = MailInteraction.key("src-slack", "slack:C0FARVIEW/router-inflight")
 
-      assert {:ok, presented_router} =
+      assert {:ok, _presented_router} =
                ConversationServer.mail_interaction(
                  group_id,
                  home,
@@ -1051,8 +1020,8 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
                    },
                    "key" => router_key,
                    "request_id" => "req-router-inflight-1",
-                   "text" => "Router-mode ambient signal",
-                   "subject" => "Router ambient #1",
+                   "text" => "Router-mode non-named signal",
+                   "subject" => "Router signal #1",
                    "account_id" => "src-slack",
                    "thread_id" => "slack:C0FARVIEW/router-inflight",
                    "message_id" => "v1",
@@ -1061,18 +1030,22 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
                )
 
       assert {:ok, conv_inflight} = Conversations.get_group_conversation_record(group_id, home)
-      # Verify pending was cleared after admission while decision is still nil.
       inflight_entry = MailInteraction.entries(conv_inflight)[router_key]
       assert inflight_entry["state"] == "active"
       assert is_nil(inflight_entry["decision"])
       assert is_nil(inflight_entry["pending"])
 
       rec_router_2 =
-        insert_pool_item!(profile.id, "sig-router-2", "Blocked while Router decides", day1_dt)
+        insert_pool_item!(
+          profile.id,
+          "sig-router-2",
+          "Second signal during Router in-flight",
+          day1_dt
+        )
 
       {:ok, _hist, snap_r2} = ProactiveDirectHome.snapshot_history(group_id, home)
 
-      assert {:ok, :quiet} =
+      assert {:ok, :routed} =
                Delivery.route_screened(
                  workspace,
                  ctx,
@@ -1083,7 +1056,7 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
                    signal_handoff(
                      rec_router_2,
                      "portrait",
-                     "Should cap during in-flight.",
+                     "Routes alongside Router in-flight signal.",
                      day1_dt
                    )
                  ],
@@ -1092,97 +1065,18 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
                  snapshot_tail_seq: snap_r2
                )
 
-      r2_att = Repo.get!(MemberSourceItem, rec_router_2.id).attention
-      assert r2_att["outcome"] == "quiet"
-      assert r2_att["reason"] == "signal_daily_cap"
+      assert Repo.get!(MemberSourceItem, rec_router_2.id).attention["outcome"] == "routed"
+      assert_direct_home_signal_persisted!(group_id, home, rec_router_2)
 
-      # Router decides `quiet` on the in-flight signal -> cap releases and next ambient signal routes.
-      assert {:ok, _} =
-               ConversationServer.mail_interaction(
-                 group_id,
-                 home,
-                 owner_id,
-                 workspace["router_agent_id"],
-                 %{
-                   "action" => "quiet",
-                   "key" => router_key,
-                   "generation" => presented_router["generation"],
-                   "request_id" => "req-router-quiet-1",
-                   "reason" => "Already resolved"
-                 }
-               )
-
-      {:ok, conv_after_quiet} = Conversations.get_group_conversation_record(group_id, home)
-      {:ok, _hist, snap_1} = ProactiveDirectHome.snapshot_history(group_id, home)
-
-      # C. Direct Home batch: 1st ambient routes, 2nd ambient in same batch settles `signal_daily_cap`.
-      rec_amb_1 = insert_pool_item!(profile.id, "sig-amb-1", "Bot rollout update #1", day1_dt)
-      rec_amb_2 = insert_pool_item!(profile.id, "sig-amb-2", "Bot rollout update #2", day1_dt)
-
-      assert {:ok, :routed} =
-               Delivery.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv_after_quiet,
-                 [
-                   signal_handoff(
-                     rec_amb_1,
-                     "portrait",
-                     "Bot rollout #1 landed.",
-                     DateTime.add(day1_dt, -300, :second)
-                   ),
-                   signal_handoff(
-                     rec_amb_2,
-                     "portrait",
-                     "Bot rollout #2 landed.",
-                     DateTime.add(day1_dt, -180, :second)
-                   )
-                 ],
-                 day1_ms,
-                 3,
-                 snapshot_tail_seq: snap_1
-               )
-
-      assert Repo.get!(MemberSourceItem, rec_amb_1.id).attention["outcome"] == "routed"
-
-      amb_2_att = Repo.get!(MemberSourceItem, rec_amb_2.id).attention
-      assert amb_2_att["outcome"] == "quiet"
-      assert amb_2_att["reason"] == "signal_daily_cap"
-
-      # D. 2 hours later: even after owner dismisses ambient #1, ambient #3 is still capped while
-      # an interrupt routes untouched.
+      # D. 2 hours later (still within 24h): another non-named signal and an interrupt both route cleanly.
       SystemsClock.advance(2 * 3_600_000)
       later_dt = SystemsClock.utc_now()
       later_ms = DateTime.to_unix(later_dt, :millisecond)
 
-      {:ok, conv_after_1} = Conversations.get_group_conversation_record(group_id, home)
+      {:ok, conv_later} = Conversations.get_group_conversation_record(group_id, home)
+      {:ok, _hist, snap_later} = ProactiveDirectHome.snapshot_history(group_id, home)
 
-      {amb_1_key, amb_1_entry} =
-        conv_after_1
-        |> MailInteraction.entries()
-        |> Enum.find(fn {_k, v} -> v["source_url"] == rec_amb_1.url end)
-
-      assert {:ok, _} =
-               ConversationServer.mail_interaction(
-                 group_id,
-                 home,
-                 owner_id,
-                 workspace["router_agent_id"],
-                 %{
-                   "action" => "handled",
-                   "key" => amb_1_key,
-                   "generation" => amb_1_entry["generation"],
-                   "request_id" => "dismiss-amb-1",
-                   "resolution" => %{"kind" => "card_dismissed"}
-                 }
-               )
-
-      {:ok, conv_after_dismiss} = Conversations.get_group_conversation_record(group_id, home)
-      {:ok, _hist, snap_2} = ProactiveDirectHome.snapshot_history(group_id, home)
-
-      rec_amb_3 = insert_pool_item!(profile.id, "sig-amb-3", "Bot rollout update #3", later_dt)
+      rec_later_1 = insert_pool_item!(profile.id, "sig-later-1", "Later rollout update", later_dt)
 
       rec_int =
         insert_pool_item!(profile.id, "int-1", "Your Claude subscription ends Dec 24", later_dt)
@@ -1193,46 +1087,34 @@ defmodule CommaWeb.ProactiveNoiseReductionTest do
                  ctx,
                  home,
                  profile,
-                 conv_after_dismiss,
+                 conv_later,
                  [
-                   signal_handoff(rec_amb_3, "portrait", "Bot rollout #3 landed.", later_dt),
+                   signal_handoff(rec_later_1, "portrait", "Later signal landed.", later_dt),
                    interrupt_handoff(rec_int, "Your Claude subscription ends Dec 24.", later_dt)
                  ],
                  later_ms,
                  3,
-                 snapshot_tail_seq: snap_2
+                 snapshot_tail_seq: snap_later
                )
 
       assert Repo.get!(MemberSourceItem, rec_int.id).attention["outcome"] == "routed"
-
-      amb_3_att = Repo.get!(MemberSourceItem, rec_amb_3.id).attention
-      assert amb_3_att["outcome"] == "quiet"
-      assert amb_3_att["reason"] == "signal_daily_cap"
-
-      # E. 25 hours after Day 1: window rolls over and ambient #4 routes cleanly.
-      SystemsClock.advance(23 * 3_600_000)
-      day2_dt = SystemsClock.utc_now()
-      day2_ms = DateTime.to_unix(day2_dt, :millisecond)
-
-      {:ok, conv_day2} = Conversations.get_group_conversation_record(group_id, home)
-      {:ok, _hist, snap_3} = ProactiveDirectHome.snapshot_history(group_id, home)
-      rec_amb_4 = insert_pool_item!(profile.id, "sig-amb-4", "Day 2 rollout update", day2_dt)
-
-      assert {:ok, :routed} =
-               Delivery.route_screened(
-                 workspace,
-                 ctx,
-                 home,
-                 profile,
-                 conv_day2,
-                 [signal_handoff(rec_amb_4, "portrait", "Day 2 rollout landed.", day2_dt)],
-                 day2_ms,
-                 3,
-                 snapshot_tail_seq: snap_3
-               )
-
-      assert Repo.get!(MemberSourceItem, rec_amb_4.id).attention["outcome"] == "routed"
+      assert Repo.get!(MemberSourceItem, rec_later_1.id).attention["outcome"] == "routed"
+      assert_direct_home_signal_persisted!(group_id, home, rec_later_1)
     end
+  end
+
+  defp assert_direct_home_signal_persisted!(group_id, home, rec) do
+    {:ok, conv} = Conversations.get_group_conversation_record(group_id, home)
+
+    entry =
+      conv
+      |> MailInteraction.entries()
+      |> Enum.find_value(fn {_k, v} -> if v["source_url"] == rec.url, do: v end)
+
+    assert is_map(entry), "expected MailInteraction entry for #{rec.item_key}"
+    assert entry["pool"] == "signal"
+    assert get_in(entry, ["decision", "decision"]) == "notify"
+    assert is_binary(entry["home_message_id"]) and entry["home_message_id"] != ""
   end
 
   defp insert_pool_item!(profile_id, key, title, dt) do

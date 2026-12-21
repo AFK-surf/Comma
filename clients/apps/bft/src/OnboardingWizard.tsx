@@ -243,7 +243,7 @@ function Actions({
             disabled={busy}
             hierarchy="secondary-gray"
             onPress={() => navigate(wizardPath(back, targetOrg))}
-            size="sm"
+            size="medium"
           >
             {t.back}
           </Button>
@@ -252,12 +252,12 @@ function Actions({
           disabled={busy}
           hierarchy="tertiary-gray"
           onPress={() => setAsking(true)}
-          size="sm"
+          size="medium"
         >
           {t.skip}
         </Button>
         <span className="bft-wizard-spacer" />
-        <Button disabled={busy} hierarchy="primary" onPress={onPrimary} size="sm">
+        <Button disabled={busy} hierarchy="primary" onPress={onPrimary} size="medium">
           {busy ? messages.common.working : primaryLabel}
         </Button>
       </div>
@@ -718,7 +718,7 @@ function ToolkitAction({
           disabled={busy || state === "unconfigured"}
           hierarchy="secondary-gray"
           onPress={onConnect}
-          size="xs"
+          size="small"
         >
           {i.connect}
         </Button>

@@ -173,7 +173,7 @@ const FileTransferFiles = ({ files }: { files: readonly FileTransferToastFile[] 
                     src={file.preview.src}
                   />
                 ) : (
-                  <KindIcon className="size-2xl" kind={file.kind} />
+                  <KindIcon className="size-xl" kind={file.kind} />
                 )}
               </li>
             ) : (

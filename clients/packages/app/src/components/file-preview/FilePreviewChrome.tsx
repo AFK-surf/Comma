@@ -65,7 +65,7 @@ export function PreviewMessage({
       {icon ? (
         <span
           aria-hidden
-          className="comma-icon-slot inline-flex size-5 text-fg-quaternary [&_svg]:size-full"
+          className="comma-icon-slot inline-flex size-4 text-fg-quaternary [&_svg]:size-full"
         >
           {icon}
         </span>

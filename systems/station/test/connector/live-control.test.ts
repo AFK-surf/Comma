@@ -476,3 +476,58 @@ test("close stays fail-closed across cache eviction and connector recreation", u
   const reply = await Effect.runPromise(fresh.call({ op: "close", session_id: "A" }));
   assert.equal(reply.code, "transport_error");
 });
+
+test("live control validates batch and key.repeat, uses 15s batch timeout, and forwards completed_steps/total_steps", unix, async (t) => {
+  const f = await fixture(t);
+  const { socket } = await f.open();
+
+  for (const badAction of [
+    { type: "batch", steps: [] },
+    { type: "batch", steps: Array.from({ length: 7 }, () => ({ type: "key", key: "tab" })) },
+    { type: "batch", steps: [{ type: "batch", steps: [{ type: "key", key: "tab" }] }] },
+    { type: "batch", steps: [{ type: "point", x: 1, y: 2 }] },
+    { type: "batch", steps: [{ type: "open_app", name: "Notes" }, { type: "type", text: "hi" }] },
+    { type: "batch", steps: [{ type: "open_url", url: "https://example.com" }, { type: "key", key: "return" }] },
+    { type: "batch", steps: [{ type: " " }] },
+    { type: "batch", steps: "not-an-array" },
+    { type: "key", key: "down", repeat: 0 },
+    { type: "key", key: "down", repeat: 21 },
+    { type: "key", key: "down", repeat: 1.5 },
+    { type: "key", key: "down", repeat: true },
+    { type: "batch", steps: [{ type: "key", key: "down", repeat: 25 }] },
+  ]) {
+    const reply = await f.call("act", { ...click, action: badAction });
+    assert.equal(reply.code, "invalid_params");
+  }
+
+  // Valid batch forwards and preserves completed_steps / total_steps on partial receipt.
+  const batchAction = {
+    type: "batch",
+    steps: [
+      { type: "click", x: 10, y: 20 },
+      { type: "wait", until: "screen_changed", timeout_ms: 500 },
+      { type: "key", key: "return", repeat: 2 },
+    ],
+  };
+  const pending = f.call("act", { ...click, action_id: "b1", action: batchAction, return_frame_after_ms: 80 });
+  const { message } = await f.next();
+  assert.deepEqual(message.action, batchAction);
+  const partialReceipt = {
+    ...unknown, id: message.id, action_id: "b1", outcome: "posted", reason: "wait_timeout",
+    post_action_ts_ms: 55, elapsed_ms: 120, completed_steps: 1, total_steps: 3,
+  };
+  socket.write(line(partialReceipt));
+  assert.deepEqual(await pending, partialReceipt);
+
+  // Batch act uses 15_000 ms timeout (survives 8_000 ms, times out at 15_000 ms).
+  let settled = false;
+  const slowBatch = f.call("act", { ...click, action_id: "b2", action: batchAction }).then((r) => { settled = true; return r; });
+  await f.next();
+  await f.advance(14_999);
+  assert.equal(settled, false);
+  await f.advance(1);
+  const timedOut = await slowBatch;
+  assert.equal(timedOut.outcome, "unknown");
+  assert.equal(timedOut.reason, "transport_error");
+  assert.equal(timedOut.elapsed_ms, 15_000);
+});

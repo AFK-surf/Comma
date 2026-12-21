@@ -629,6 +629,8 @@ defmodule SalixAgent.ToolDisclosure do
   end
 
   defp candidate_to_disclosure(candidate, role, runtime_kind, visibility) do
+    normalized_role = normalize_role(role)
+    candidate = adapt_candidate_for_role(candidate, normalized_role)
     name = candidate["name"]
 
     %{
@@ -636,7 +638,7 @@ defmodule SalixAgent.ToolDisclosure do
       "prompt_visibility" =>
         if(name in @internal_controls,
           do: @hidden,
-          else: default_visibility(candidate, normalize_role(role), visibility)
+          else: default_visibility(candidate, normalized_role, visibility)
         ),
       "summary" => candidate["summary"] || "",
       "manual_available" => candidate["manual_available"] != false,
@@ -653,6 +655,18 @@ defmodule SalixAgent.ToolDisclosure do
     |> maybe_put_safety(candidate["safety"])
     |> maybe_mark_router_only(candidate, role)
   end
+
+  defp adapt_candidate_for_role(%{"name" => "ui.create"} = candidate, "router") do
+    schema = SalixAgent.Tools.DynamicUI.router_schema()
+
+    candidate
+    |> Map.put("summary", SalixAgent.Tools.DynamicUI.router_summary())
+    |> Map.put("manual", SalixAgent.Tools.DynamicUI.router_manual())
+    |> Map.put("input_schema", schema)
+    |> Map.put("examples", Tools.help_examples("ui.create", schema))
+  end
+
+  defp adapt_candidate_for_role(candidate, _role), do: candidate
 
   # A Router delegates to Workers, so it must know which of its tools a Worker
   # lacks. The mark comes from the same role metadata that removes the tool
@@ -1011,6 +1025,8 @@ defmodule SalixAgent.ToolDisclosure do
        do: @summary
 
   defp default_visibility(_candidate, _role, true), do: @hidden
+
+  defp default_visibility(%{"name" => "ui.create"}, "router", false), do: @manual
 
   defp default_visibility(%{"name" => name}, "router", false)
        when name in @router_summary_im_tools,

@@ -689,6 +689,7 @@
   --opacity-disabled: 0.5;
   --z-index-picture-in-picture: 40;
   --z-index-modal-overlay: 100000;
+  --default-border-width: var(--border-width-default);
   --font-weight-normal: 450;
   --font-weight-regular: 450;
   --font-weight-medium: 500;
@@ -725,19 +726,19 @@
   --text-md--letter-spacing: 0em;
   --text-sm: 0.8125rem;
   --text-sm--line-height: 1.25rem;
-  --text-sm--letter-spacing: 0em;
+  --text-sm--letter-spacing: -0.01em;
   --text-xs: 0.75rem;
   --text-xs--line-height: 1.125rem;
-  --text-xs--letter-spacing: 0em;
+  --text-xs--letter-spacing: -0.01em;
   --text-micro: 0.6875rem;
   --text-micro--line-height: 1rem;
   --text-micro--letter-spacing: 0em;
   --text-mini: 0.75rem;
   --text-mini--line-height: 1.125rem;
-  --text-mini--letter-spacing: 0em;
+  --text-mini--letter-spacing: -0.01em;
   --text-small: 0.8125rem;
   --text-small--line-height: 1.25rem;
-  --text-small--letter-spacing: 0em;
+  --text-small--letter-spacing: -0.01em;
   --text-regular: 0.9375rem;
   --text-regular--line-height: 1.5rem;
   --text-regular--letter-spacing: 0em;
@@ -897,6 +898,21 @@
   --meeting-recorder-compact-height: 42px;
   --meeting-recorder-start-button-height: 26px;
   --meeting-recorder-viewport-inset-top: 56px;
+}
+
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {
+  :root,
+  [data-theme="Light mode"] {
+    --border-width-default: 0.5px;
+  }
+}
+
+@supports (font-size: round(up, 1rem, 1px)) {
+  @media not (min-resolution: 2dppx) {
+    :root {
+      --text-micro: min(round(up, 0.6875rem, 2px), var(--text-mini));
+    }
+  }
 }
 
 [data-theme="Light mode"] {

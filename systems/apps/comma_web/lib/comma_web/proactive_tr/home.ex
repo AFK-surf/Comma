@@ -24,6 +24,30 @@ defmodule CommaWeb.ProactiveTr.Home do
     end
   end
 
+  def check_scope_allowed(scope, anchor, entry \\ nil) do
+    keys =
+      (ProactiveScope.keys_from_anchor(anchor) ++
+         List.wrap(entry && ProactiveScope.key_from_entry(entry)))
+      |> Enum.uniq()
+
+    if keys == [] do
+      :ok
+    else
+      case Conversations.get_group_conversation_record(scope.group, scope.home) do
+        {:ok, conv} ->
+          if Enum.any?(
+               keys,
+               &MailInteraction.scope_muted_or_brief_only?(conv, scope.owner_id, &1)
+             ),
+             do: {:error, :scope_muted},
+             else: :ok
+
+        _ ->
+          {:error, :draft_unavailable}
+      end
+    end
+  end
+
   def mute_scope(user, session, req) do
     scope_key = req["scope_key"]
     mode = req["mode"]
@@ -99,10 +123,13 @@ defmodule CommaWeb.ProactiveTr.Home do
 
   defp current_draft(scope, root, entry, req, ports) do
     handle = get_in(entry, ["tr", "draft"]) || %{}
+    req_rev = req["draft_rev"]
+    handle_rev = handle["draft_rev"]
 
-    if handle["draft_id"] == req["draft_id"] and handle["draft_rev"] == req["draft_rev"],
-      do: revision(scope, root, req, ports, :draft_mismatch),
-      else: {:error, :draft_mismatch}
+    if handle["draft_id"] == req["draft_id"] and is_integer(req_rev) and req_rev >= 1 and
+         is_integer(handle_rev) and req_rev <= handle_rev,
+       do: revision(scope, root, req, ports, :draft_mismatch),
+       else: {:error, :draft_mismatch}
   end
 
   defp revision(scope, root, ref, ports, reason) do
@@ -117,21 +144,53 @@ defmodule CommaWeb.ProactiveTr.Home do
     view = MailInteraction.tr_view(entry)
 
     with "R" <- req["lane"],
+         true <- req["intent_epoch"] == view["intent_epoch"] || {:error, :intent_epoch_changed},
          {:ok, row} <- current_draft(scope, root, entry, req, ports),
          :ok <- Drafts.ensure_artifact_supported(row, opts),
          :ok <- Drafts.consent(scope, row) do
       if req["burn_after_save"] == true do
-        cmd = %{
-          "action" => "tr_save_ack",
-          "key" => root.mail_key,
-          "intent_epoch" => view["intent_epoch"],
-          "draft_rev" => row.draft_rev
-        }
+        lock = fn locked_row ->
+          fresh_entry = entry(scope, root.mail_key)
 
-        with {:ok, value} <- mail_tr(scope, cmd) do
-          ProactiveDrafts.delete(Drafts.draft_ref(row))
-          if value["transitioned"] == true, do: emit("R", row.artifact_kind, "accepted")
-          {:ok, %{ok: true, burned: true}}
+          with :ok <- Drafts.consent(scope, locked_row),
+               true <- locked_row.root_key == root.root_key || {:error, :draft_mismatch},
+               true <-
+                 locked_row.intent_epoch == req["intent_epoch"] || {:error, :intent_epoch_changed},
+               true <-
+                 (is_map(fresh_entry) and fresh_entry["message_id"] == req["intent_epoch"]) ||
+                   {:error, :intent_epoch_changed},
+               true <-
+                 get_in(fresh_entry, ["tr", "draft", "draft_id"]) == locked_row.id ||
+                   {:error, :draft_mismatch},
+               :ok <- ProactiveDrafts.delete_locked!(locked_row) do
+            case mail_tr(scope, %{
+                   "action" => "tr_save_ack",
+                   "key" => root.mail_key,
+                   "intent_epoch" => req["intent_epoch"],
+                   "draft_id" => locked_row.id,
+                   "draft_rev" => locked_row.draft_rev
+                 }) do
+              {:ok, %{"transitioned" => true} = value} -> {:ok, {locked_row.artifact_kind, value}}
+              {:ok, _} -> {:error, :draft_mismatch}
+              {:error, _} = err -> err
+            end
+          end
+        end
+
+        case ProactiveDrafts.with_locked(
+               req["draft_id"],
+               scope.owner_id,
+               scope.workspace_id,
+               req["draft_rev"],
+               fn -> Drafts.now(ports) end,
+               lock
+             ) do
+          {:ok, {kind, value}} ->
+            if value["transitioned"] == true, do: emit("R", kind, "accepted")
+            {:ok, %{ok: true, burned: true}}
+
+          error ->
+            accept_error(error, scope, root)
         end
       else
         {:ok, %{ok: true, burned: false}}
@@ -441,7 +500,7 @@ defmodule CommaWeb.ProactiveTr.Home do
     attrs =
       %{
         "client_request_id" => request_id,
-        "title" => String.slice(value["subject"] || "Task", 0, 160),
+        "title" => Comma.ProactiveText.clip_utf8_bytes(value["subject"] || "Task", 160),
         "content" => content,
         "owner_user_id" => scope.owner_id,
         "runs_on" => target.runs_on,
@@ -501,65 +560,92 @@ defmodule CommaWeb.ProactiveTr.Home do
     cmd = %{"action" => "tr_dismiss", "key" => key, "intent_epoch" => req["intent_epoch"]}
 
     with {:ok, c, ports} <- Drafts.context(user, session, req["workspace_id"]),
-         entry when is_map(entry) <- entry(c, key),
-         true <-
-           not is_binary(id) or get_in(entry, ["tr", "draft", "draft_id"]) == id or
-             get_in(entry, ["tr", "intent", "draft_id"]) == id,
-         {:ok, value} <- mail_tr(c, cmd) do
-      if is_binary(id), do: cleanup_staged_intent(c, id, ports)
-      kind = burn_shown(c, entry, id, ports)
+         initial_entry when is_map(initial_entry) <- entry(c, key),
+         root_key when is_binary(root_key) <- initial_entry["thread_id"],
+         {:ok, outcome} <-
+           ProactiveDrafts.with_root_locked(c.owner_id, c.workspace_id, root_key, fn current ->
+             fresh_entry = entry(c, key)
 
-      if value["transitioned"] == true,
-        do: Telemetry.emit_proactive_tr_outcome(dismiss_telemetry_lane(entry, kind), "dismissed")
+             cond do
+               not is_map(fresh_entry) ->
+                 {:error, :proposal_unavailable}
 
-      {:ok, %{ok: true}}
+               is_binary(id) and get_in(fresh_entry, ["tr", "draft", "draft_id"]) != id and
+                   get_in(fresh_entry, ["tr", "intent", "draft_id"]) != id ->
+                 {:error, :draft_mismatch}
+
+               true ->
+                 fresh_view = MailInteraction.tr_view(fresh_entry)
+                 target_draft_id = id || get_in(fresh_entry, ["tr", "draft", "draft_id"])
+                 now = Drafts.now(ports)
+
+                 epoch_matches? =
+                   fresh_entry["message_id"] == req["intent_epoch"] and
+                     not fresh_view["dismissed"]
+
+                 burned_row =
+                   if epoch_matches? and not is_nil(current) and
+                        current.id == target_draft_id and
+                        current.root_key == root_key and
+                        current.intent_epoch == req["intent_epoch"] and
+                        ProactiveDrafts.readable?(current, now) do
+                     ProactiveDrafts.burn_locked!(current, now)
+                   else
+                     nil
+                   end
+
+                 case mail_tr(c, cmd) do
+                   {:ok, %{"transitioned" => true}} ->
+                     {:ok, {:transitioned, fresh_entry, burned_row}}
+
+                   {:ok, _value} when not is_nil(burned_row) ->
+                     {:error, :noop_dismiss}
+
+                   {:ok, _value} ->
+                     {:ok, :noop}
+
+                   {:error, reason} ->
+                     {:error, reason}
+                 end
+             end
+           end) do
+      case outcome do
+        {:transitioned, fresh_entry, burned_row} ->
+          if burned_row do
+            ProactiveDraftReaper.schedule(burned_row, burned_row.burn_at, ports)
+          end
+
+          redis_targets =
+            [
+              id,
+              get_in(fresh_entry, ["tr", "intent", "draft_id"]),
+              get_in(fresh_entry, ["tr", "draft", "draft_id"])
+            ]
+            |> Enum.filter(&is_binary/1)
+            |> Enum.uniq()
+
+          for target_id <- redis_targets do
+            ProactiveLocalDocs.delete_intent_and_writing(c.owner_id, c.workspace_id, target_id)
+          end
+
+          kind = burned_row && burned_row.artifact_kind
+
+          Telemetry.emit_proactive_tr_outcome(
+            dismiss_telemetry_lane(fresh_entry, kind),
+            "dismissed"
+          )
+
+          {:ok, %{ok: true}}
+
+        :noop ->
+          {:ok, %{ok: true}}
+      end
     else
       nil -> {:error, :proposal_unavailable}
-      false -> {:error, :draft_mismatch}
+      {:error, :noop_dismiss} -> {:ok, %{ok: true}}
       {:error, :tr_already_accepted} -> {:error, :already_accepted}
       {:error, :mail_source_not_found} -> {:error, :proposal_unavailable}
       error -> error
-    end
-  end
-
-  defp cleanup_staged_intent(c, id, ports) do
-    case ProactiveLocalDocs.get_intent(
-           c.owner_id,
-           c.workspace_id,
-           id,
-           CommaWeb.ProactiveTr.now_ms(ports)
-         ) do
-      {:ok, %{"root_key" => rk, "evidence_rev" => rev, "context_token" => tok}} ->
-        _ =
-          ProactiveLocalDocs.pop_writing(%{
-            "root_key" => rk,
-            "evidence_rev" => rev,
-            "context_token" => tok
-          })
-
-      _ ->
-        :ok
-    end
-
-    ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
-  end
-
-  defp burn_shown(c, entry, id, ports) do
-    with true <- is_binary(id),
-         {:ok, row} <- Drafts.fetch(c, id, ports),
-         true <- row.root_key == entry["thread_id"],
-         {:ok, row} <-
-           ProactiveDrafts.discard(
-             id,
-             c.owner_id,
-             c.workspace_id,
-             row.draft_rev,
-             Drafts.now(ports)
-           ) do
-      ProactiveDraftReaper.schedule(row, row.burn_at, ports)
-      row.artifact_kind
-    else
-      _ -> nil
     end
   end
 end

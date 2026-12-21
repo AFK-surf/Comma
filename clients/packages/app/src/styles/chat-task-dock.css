@@ -708,8 +708,8 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  inline-size: var(--spacing-2xl);
-  block-size: var(--spacing-2xl);
+  inline-size: var(--spacing-xl);
+  block-size: var(--spacing-xl);
 }
 
 .comma-chat-task-item-icon svg {
@@ -1413,8 +1413,8 @@
 
 .comma-router-onboarding__card-icon svg,
 .comma-router-onboarding__card-icon img {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   object-fit: contain;
 }
 

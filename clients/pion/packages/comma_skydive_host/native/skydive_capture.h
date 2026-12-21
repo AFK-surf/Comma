@@ -5,12 +5,32 @@
 #include <stdlib.h>
 #ifdef _WIN32
 static SRWLOCK cap_mu = SRWLOCK_INIT;
-static CONDITION_VARIABLE cap_cv = CONDITION_VARIABLE_INIT;
+static HANDLE cap_wake;
 static HANDLE cap_thread;
 #define cap_lock() AcquireSRWLockExclusive(&cap_mu)
 #define cap_unlock() ReleaseSRWLockExclusive(&cap_mu)
-#define cap_wait() SleepConditionVariableSRW(&cap_cv, &cap_mu, INFINITE, 0)
-#define cap_notify() WakeConditionVariable(&cap_cv)
+#define cap_wait() cap_wait_win()
+#define cap_notify() SetEvent(cap_wake)
+
+// The hidden Magnifier host receives synchronous broadcasts even between frames.
+// Dispatch outside the lock and bound each batch so requests and stop get a turn.
+static void cap_wait_win(void) {
+  cap_unlock();
+  // Paint and timer activity on the hidden child must not wake an idle worker.
+  DWORD r = MsgWaitForMultipleObjectsEx(1, &cap_wake, INFINITE,
+                                       QS_SENDMESSAGE | QS_POSTMESSAGE, MWMO_INPUTAVAILABLE);
+  if (r == WAIT_OBJECT_0 + 1) {
+    MSG msg;
+    for (int i = 0; i < 64 && PeekMessageW(&msg, NULL, 0, 0,
+                                         PM_REMOVE | PM_QS_SENDMESSAGE | PM_QS_POSTMESSAGE); ++i) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  } else if (r == WAIT_FAILED) {
+    Sleep(1);
+  }
+  cap_lock();
+}
 #else
 #include <pthread.h>
 static pthread_mutex_t cap_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -36,7 +56,7 @@ static void *capture_main(void *arg) {
 #endif
   (void)arg;
 #ifdef _WIN32
-  HRESULT apt = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  HRESULT apt = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 #endif
   cap_lock();
   for (;;) {
@@ -55,10 +75,10 @@ static void *capture_main(void *arg) {
       rc = capture_after(cap.pixels, cap.w, cap.h, &cap.wall, &cap.mono, &cap.seq, cap.requested,
                          target_rate == UINT32_MAX ? NULL : &cap.current);
       sampled = borrowed_frame != NULL;
-      if (rc > 0 && !sampled && target_rate != UINT32_MAX &&
+      if (rc > 0 && !sampled && target_rate != UINT32_MAX && sd_mono_us() >= retry_hw &&
           !sd_os_hw_encode_h264(cap.pixels,cap.w,cap.h,request_idr,target_rate,cap.mono)) {
         close_hw_enc();
-        retry_hw = sd_mono_us() + 5000000;
+        sd_hw_failure(&request_idr,&retry_hw,&hw_failures,sd_mono_us(),0);
       }
     }
 #elif defined(_WIN32)
@@ -68,7 +88,7 @@ static void *capture_main(void *arg) {
                        target_rate == UINT32_MAX ? NULL : &cap.current);
     sampled = gpu_frame;
     if (rc > 0 && !sampled && target_rate != UINT32_MAX && sd_mono_us() >= retry_hw)
-      encode_upload(cap.pixels,cap.w,cap.h,cap.mono);
+      if (!mf.idr_miss || mf.last_frame != cap.mono) encode_upload(cap.pixels,cap.w,cap.h,cap.mono);
 #else
       rc = sd_os_capture_bgra_meta(cap.pixels, cap.w, cap.h, &cap.wall, &cap.mono, &cap.seq);
       if (rc > 0 && cap.mono < cap.requested) rc = 0;
@@ -85,7 +105,9 @@ static void *capture_main(void *arg) {
 #ifdef _WIN32
   finish_frame();
   close_hw_enc();
+  hw_failures = 0;
   retry_hw = 0;
+  close_mag();
   release_dx();
   if (SUCCEEDED(apt)) CoUninitialize();
 #endif
@@ -96,8 +118,14 @@ int32_t sd_os_capture_request(void *rtc, int32_t w, int32_t h, int64_t requested
   if (w <= 0 || h <= 0 || (int64_t)w*h > INT32_MAX/4) return -1;
   if (!cap.running) {
 #ifdef _WIN32
+    cap_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!cap_wake) return -1;
     cap_thread = CreateThread(NULL, 0, capture_main, NULL, 0, NULL);
-    if (!cap_thread) return -1;
+    if (!cap_thread) {
+      CloseHandle(cap_wake);
+      cap_wake = NULL;
+      return -1;
+    }
 #else
     if (pthread_create(&cap_thread, NULL, capture_main, NULL)) return -1;
 #endif
@@ -168,12 +196,16 @@ void sd_os_capture_stop(void) {
 #ifdef _WIN32
   WaitForSingleObject(cap_thread, INFINITE);
   CloseHandle(cap_thread);
+  cap_thread = NULL;
+  CloseHandle(cap_wake);
+  cap_wake = NULL;
   free_dib(&capture_cache);
 #else
   pthread_join(cap_thread, NULL);
 #ifdef __APPLE__
   finish_frame();
   close_hw_enc();
+  hw_failures = 0;
   retry_hw = 0;
 #endif
 #endif

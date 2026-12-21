@@ -243,7 +243,7 @@ export const InboxThreadRow = memo(function InboxThreadRow({
         aria-haspopup="menu"
         aria-label={messages.router_thread_more()}
         className={cx(
-          "absolute bottom-md right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary",
+          "absolute bottom-md right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary [&_svg]:size-3.5",
           // Hidden until the row is hovered or focused, and not pressable while hidden.
           menu.isOpen
             ? "opacity-100"

@@ -250,7 +250,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
               hierarchy="primary"
               iconLeading={<PlusIcon />}
               onPress={() => setModal({ kind: "add" })}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cmft_add_account()}
             </Button>
@@ -261,7 +261,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
                 hierarchy="tertiary-gray"
                 iconLeading={<MoreHorizontalIcon />}
                 iconOnly
-                size="sm"
+                size="medium"
               />
               <MenuPopover placement="bottom end">
                 <Menu
@@ -382,7 +382,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
                           <Button
                             hierarchy="secondary-gray"
                             onPress={() => setModal({ account, kind: "rotate" })}
-                            size="sm"
+                            size="medium"
                           >
                             {messages.admin_cmft_rotate_short()}
                           </Button>
@@ -391,7 +391,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
                             hierarchy="secondary-gray"
                             isDisabled={swarmOptions.length === 0}
                             onPress={() => setModal({ account, kind: "assign" })}
-                            size="sm"
+                            size="medium"
                           >
                             {messages.admin_cmft_assign()}
                           </Button>
@@ -405,7 +405,7 @@ export function CmftPoolsPanel({ model }: { model: CmftModel }) {
                             hierarchy="tertiary-gray"
                             iconLeading={<MoreHorizontalIcon />}
                             iconOnly
-                            size="sm"
+                            size="medium"
                           />
                           <MenuPopover placement="bottom end">
                             <Menu

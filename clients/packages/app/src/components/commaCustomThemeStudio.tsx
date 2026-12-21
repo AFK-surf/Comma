@@ -711,7 +711,7 @@ export function CustomThemeStudio() {
                 iconOnly={Boolean(Icon)}
                 key={scheme.id}
                 onPress={() => handleScheme(scheme.id)}
-                size="xs"
+                size="small"
               >
                 {Icon ? null : scheme.label}
               </Button>
@@ -1008,7 +1008,7 @@ export function ThemePicker() {
               onClick={backToThemes}
               type="button"
             >
-              <ChevronLeftSmallIcon className="size-5" />
+              <ChevronLeftSmallIcon className="size-3.5" />
             </button>
             <p
               className="comma-custom-theme-studio-panel__description"

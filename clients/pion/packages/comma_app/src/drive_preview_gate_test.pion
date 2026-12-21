@@ -85,7 +85,7 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
   let second = t.get(view::Role::Button, label="x-001.md").rect
   let pitch = second.1 - first.1
   let list = t.get(view::Role::ScrollArea, label=msg("drive_files")).rect
-  t.wheel(list.0 + list.2 / 2.0, list.1 + list.3 / 2.0, 2000.0)
+  t.wheel(list.0 + list.2 / 2.0, list.1 + list.3 / 2.0, 1200.0)
   t.run_for(600.0)
   // (the row in the middle of what shows now)
   let mut opened = ""
@@ -99,7 +99,7 @@ test "P1-049 list: a Markdown file's text arriving leaves the list scrolled wher
   debug_assert(opened != "", "a row in the middle")
   let before = t.get(view::Role::Button, label=opened)
   let offset = first.1 + k.to_double() * pitch - before.rect.1
-  debug_assert((offset - 2000.0).abs() <= 1.0, "scrolled to 2000: \{offset}")
+  debug_assert((offset - 1200.0).abs() <= 1.0, "scrolled to 1200: \{offset}")
   t.click(view::Role::Button, label=opened)
   t.run_for(600.0)
   // (the list's row, not the preview's tab of the same name)

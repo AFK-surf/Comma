@@ -288,7 +288,12 @@ export function SaveButton({
   label?: string;
 }) {
   return (
-    <Button disabled={busy || disabled} hierarchy="primary" onPress={onPress} size="sm">
+    <Button
+      disabled={busy || disabled}
+      hierarchy="primary"
+      onPress={onPress}
+      size="medium"
+    >
       {busy ? t.saving : label}
     </Button>
   );

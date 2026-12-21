@@ -1,0 +1,142 @@
+// Words sent on their own (CoreCmd::SendDirect: a selection's question, SelectionActionBar's reply): its conversation's
+// composer, its kept draft and its reply target stay as they were; the send is followed by its key until it is taken
+// or fails; nothing to send into is refused at once.
+
+fn ds_body(h : FakeHost, path : String) -> String {
+  match h.find("POST", path) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => ""
+  }
+}
+
+test "direct send: Home's draft, kept draft and reply target untouched; followed by its key till the server takes it" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SetComposer("r_1", "my half-written draft"))
+  h.cmd(CoreCmd::SetReplyTo("r_1", Some("a1")))
+  h.cmd(CoreCmd::SendDirect("home", "Why did it pass?", "qa-1", ""))
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let body = ds_body(h, path)
+  debug_assert(body.contains("Why did it pass?") && !body.contains("reply_to_message_id"), "its own words, replying to nothing: " + body)
+  match h.core.chat_view("r_1") {
+    Some(v) => {
+      debug_assert(v.composer == "my half-written draft", "the composer untouched: " + v.composer)
+      debug_assert(v.reply_to == Some("a1"), "the reply target untouched")
+    }
+    None => debug_assert(false, "Home's chat")
+  }
+  debug_assert(h.core.drafts().contains(("r_1", "my half-written draft")), "the draft kept on the device")
+  debug_assert(h.core.direct_send_status("qa-1") == (0, ""), "going")
+  let crid = rw_crid(h, path)
+  let u2 = nt_msg("u2", 2, "user", "Why did it pass?", more=",\"client_request_id\":\"" + crid + "\"")
+  debug_assert(h.respond("POST", path, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"u2\",\"messages\":[" + u2 + "]}"), "taken")
+  debug_assert(h.core.direct_send_status("qa-1").0 == 1, "taken: \{h.core.direct_send_status("qa-1").0}")
+  debug_assert(h.core.sent_order(crid) > 0, "one of this device's sends, in its order")
+}
+
+test "direct send: a send the server refuses fails under its key; nothing to send into is refused at once" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-2", ""))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/r_1/messages", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"no\"}}"), "refused")
+  debug_assert(h.core.direct_send_status("qa-2").0 == 2, "failed: \{h.core.direct_send_status("qa-2").0}")
+  h.cmd(CoreCmd::SendDirect("t-none", "Why?", "qa-3", ""))
+  debug_assert(h.core.direct_send_status("qa-3") == (2, "refused"), "no such conversation: refused")
+  h.cmd(CoreCmd::SendDirect("r_1", "   ", "qa-4", ""))
+  debug_assert(h.core.direct_send_status("qa-4") == (2, "refused"), "no words: refused")
+  debug_assert(h.core.direct_send_status("qa-none") == (-1, ""), "never asked: none")
+}
+
+// (the person's sends the chat shows as rows of its own: (words, client request id) each)
+fn ds_outgoing(h : FakeHost, conv : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match h.core.chat_view(conv) {
+    Some(v) => {
+      for r in v.rows {
+        match r {
+          ChatRow::Outgoing(p) => out.push((p.text, p.client_request_id))
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+test "direct send: the same question sent again goes as the failed send (its row, its request id); a rewritten one goes once the failed row is discarded" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-1", ""))
+  let crid = rw_crid(h, path)
+  debug_assert(h.respond("POST", path, 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"later\"}}"), "refused")
+  debug_assert(h.core.direct_send_status("qa-1").0 == 2, "failed")
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-2", "qa-1"))
+  debug_assert(rw_crid(h, path) == crid, "sent again under its request id")
+  debug_assert(ds_outgoing(h, "r_1").length() == 1, "one row of it: \{ds_outgoing(h, "r_1").length()}")
+  debug_assert(h.core.direct_send_status("qa-2") == (0, ""), "going again under the new key")
+  debug_assert(h.core.direct_send_status("qa-1") == (-1, ""), "the failed key handed on")
+  debug_assert(h.respond("POST", path, 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"later\"}}"), "refused again")
+  h.cmd(CoreCmd::SendDirect("r_1", "Why not?", "qa-3", "qa-2"))
+  let rows = ds_outgoing(h, "r_1")
+  debug_assert(rows.length() == 1 && rows[0].0 == "Why not?" && rows[0].1 != crid, "the failed row gone, the rewritten one its own: \{rows.length()}")
+}
+
+test "direct send: one going when the account closes failed signed out, never said taken" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-1", ""))
+  debug_assert(h.core.direct_send_status("qa-1") == (0, ""), "going")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.direct_send_status("qa-1") == (2, "signed_out"), "failed, signed out: \{h.core.direct_send_status("qa-1").0}")
+}
+
+test "direct send: past 64 going a new one is refused busy; ended ones are let go before any going one" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  for i in 0..<64 {
+    h.cmd(CoreCmd::SendDirect("r_1", "Question \{i}", "qa-\{i}", ""))
+  }
+  h.cmd(CoreCmd::SendDirect("r_1", "One more", "qa-more", ""))
+  debug_assert(h.core.direct_send_status("qa-more") == (2, "busy"), "busy")
+  for i in 0..<20 {
+    h.cmd(CoreCmd::SendDirect("r_1", "x", "qa-refused-\{i}", ""))
+  }
+  for i in 0..<64 {
+    debug_assert(h.core.direct_send_status("qa-\{i}").0 == 0, "send \{i} still followed")
+  }
+  debug_assert(h.core.direct_send_status("qa-more") == (-1, "") && h.core.direct_send_status("qa-refused-19") == (2, "busy"), "the oldest ended let go first, the newest kept")
+}
+
+test "direct send: a failed send's key outlives 20 sends ended after it while its row stands; the same words then go as it" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-1", ""))
+  let crid = rw_crid(h, path)
+  debug_assert(h.respond("POST", path, 503, "{\"error\":{\"code\":\"unavailable\",\"message\":\"later\"}}"), "refused")
+  for i in 0..<20 {
+    h.cmd(CoreCmd::SendDirect("nowhere", "x", "qa-x-\{i}", ""))
+  }
+  debug_assert(h.core.direct_send_status("qa-1").0 == 2, "still known, failed")
+  debug_assert(h.core.direct_send_status("qa-x-0") == (-1, ""), "the oldest refused let go")
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-2", "qa-1"))
+  debug_assert(rw_crid(h, path) == crid && ds_outgoing(h, "r_1").length() == 1, "sent again as the failed one")
+  debug_assert(h.core.direct_send_status("qa-2") == (0, ""), "going under the new key")
+}
+
+test "direct send: a send still going is not one to send again: nothing changes, the new key refused" {
+  let h = nt_home([nt_msg("a1", 1, "agent", "History")])
+  h.cmd(CoreCmd::SendDirect("r_1", "Why?", "qa-1", ""))
+  h.cmd(CoreCmd::SendDirect("r_1", "Why not?", "qa-2", "qa-1"))
+  debug_assert(h.core.direct_send_status("qa-2") == (2, "refused"), "refused")
+  debug_assert(h.core.direct_send_status("qa-1") == (0, "") && ds_outgoing(h, "r_1").length() == 1, "the first still going, its row kept")
+}
+
+test "direct send: a station Task's send the station refuses fails with its words; the same words go again as it and are taken" {
+  let h = review_chat_host()
+  let conv = "station:mac-1:7"
+  h.cmd(CoreCmd::SendDirect(conv, "Why?", "qa-s1", ""))
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(500, [], "{\"error\":\"station down\"}".to_bytes()))
+  debug_assert(h.core.direct_send_status("qa-s1").0 == 2, "failed: \{h.core.direct_send_status("qa-s1").0}")
+  h.cmd(CoreCmd::SendDirect(conv, "Why?", "qa-s2", "qa-s1"))
+  debug_assert(h.core.direct_send_status("qa-s2") == (0, ""), "going again under the new key")
+  debug_assert(ds_outgoing(h, conv).length() == 1, "one row of it: \{ds_outgoing(h, conv).length()}")
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], "{\"n\":2}".to_bytes()))
+  debug_assert(h.core.direct_send_status("qa-s2").0 == 1, "taken: \{h.core.direct_send_status("qa-s2").0}")
+}

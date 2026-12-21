@@ -443,7 +443,7 @@ To deploy sandboxes:
 2. Make the IdP signing key. Register L4ES as an IdP client and set a default GitHub OAuth app.
 3. Set the L4ES issuer to the API origin, with the client id and secret.
 4. The release names the image `Coding sandbox image` built from its sources. Salix adds it and its dm-verity root to each L4ES workspace.
-   x86_64 images have make, GCC/G++, headers, Go, the `systems` CI build packages, rustup and elan (Rust and Lean install on first use).
+   x86_64 images have make, GCC/G++, headers, Go, the `systems` CI build packages, and rustup (Rust installs on first use).
    FFmpeg/ffprobe use Debian snapshots.
    They also have Chromium (`CHROMIUM_BIN`), fonts for Latin, CJK and emoji text, and an on-demand Xvfb display (`DISPLAY=:99`, 1280×720, `comma-display.service`) started on first headed browser launch or screen view.
    The Station gives Claude Code and Codex the Playwright MCP server (`COMMA_BROWSER_MCP_CONFIG`, `browser-mcp.json`): browser tools that open this Chromium as a window on the display, with a profile kept in memory.

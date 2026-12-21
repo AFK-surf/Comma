@@ -57,7 +57,7 @@ export function OrganizationSandboxesSection({
             <Button
               hierarchy="secondary-gray"
               onPress={() => run(model.reload)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_retry()}
             </Button>
@@ -229,7 +229,7 @@ function LimitRow({
           aria-label={changeLabel}
           hierarchy="secondary-gray"
           onPress={onEdit}
-          size="sm"
+          size="medium"
         >
           {messages.admin_change()}
         </Button>
@@ -284,11 +284,11 @@ function LimitRow({
           hierarchy="secondary-gray"
           isDisabled={busy}
           onPress={() => run(model.cancelEdit)}
-          size="sm"
+          size="medium"
         >
           {messages.admin_cancel()}
         </Button>
-        <Button isDisabled={busy || !form.changed} size="sm" type="submit">
+        <Button isDisabled={busy || !form.changed} size="medium" type="submit">
           {messages.admin_org_sandboxes_review()}
         </Button>
       </div>
@@ -338,7 +338,7 @@ function SandboxRow({
         })}
         hierarchy="secondary-gray"
         onPress={() => run(model.reviewRelease(sandbox.workload_id))}
-        size="sm"
+        size="medium"
       >
         {messages.admin_org_sandboxes_release()}
       </Button>

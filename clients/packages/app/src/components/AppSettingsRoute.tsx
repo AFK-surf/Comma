@@ -156,7 +156,7 @@ import {
   openNativePlatformExternalUrlFromUserAction,
 } from "../nativePlatformActions";
 
-const fontSizePreferences = ["small", "default", "large"] as const;
+const fontSizePreferences = ["smaller", "small", "default", "large", "larger"] as const;
 // Font menu keys. The prefix keeps a family named "default" apart from Comma's own.
 const defaultFontFamilyKey = "default";
 const fontFamilyKeyPrefix = "family:";
@@ -2144,7 +2144,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                               disabled={profileLoading}
                               hierarchy="link-gray"
                               onPress={() => fileInput.current?.click()}
-                              size="md"
+                              size="normal"
                             >
                               <UserAvatar
                                 {...(avatarUrl ? { avatarUrl } : {})}
@@ -2184,7 +2184,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                             <ChevronRightSmallIcon className="size-4 shrink-0" />
                           }
                           onPress={openNameDialog}
-                          size="sm"
+                          size="medium"
                         >
                           <span className="max-w-64 truncate">{currentName}</span>
                         </Button>
@@ -2203,7 +2203,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         <Button
                           hierarchy="secondary-gray"
                           onPress={() => setChangeEmailOpen(true)}
-                          size="sm"
+                          size="medium"
                         >
                           {m.settings_change_email()}
                         </Button>
@@ -2220,7 +2220,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         <Button
                           hierarchy="secondary-gray"
                           onPress={() => auth.signOut()}
-                          size="sm"
+                          size="medium"
                         >
                           {m.nav_sign_out()}
                         </Button>
@@ -2253,7 +2253,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                                         toast.error(m.settings_switch_account_failed())
                                       )
                                   }
-                                  size="sm"
+                                  size="medium"
                                 >
                                   {m.settings_switch_account()}
                                 </Button>
@@ -2268,7 +2268,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                                         )
                                       )
                                   }
-                                  size="sm"
+                                  size="medium"
                                 >
                                   {m.nav_sign_out()}
                                 </Button>
@@ -2292,7 +2292,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                                       toast.error(m.settings_add_account_failed())
                                     )
                                 }
-                                size="sm"
+                                size="medium"
                               >
                                 {m.settings_add_account()}
                               </Button>
@@ -2318,7 +2318,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         <Button
                           hierarchy="destructive"
                           onPress={() => setDeleteAccountOpen(true)}
-                          size="sm"
+                          size="medium"
                         >
                           {m.settings_delete_account()}
                         </Button>
@@ -2389,6 +2389,10 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                       placeholder: m.settings_font_size_select(),
                       items: [
                         {
+                          id: "smaller",
+                          label: m.settings_font_size_smaller(),
+                        },
+                        {
                           id: "small",
                           label: m.settings_font_size_small(),
                         },
@@ -2396,6 +2400,10 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         {
                           id: "large",
                           label: m.settings_font_size_large(),
+                        },
+                        {
+                          id: "larger",
+                          label: m.settings_font_size_larger(),
                         },
                       ],
                       onChange: (value) => {
@@ -2628,7 +2636,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                   setShortcutConflicts({});
                   resetAppShortcuts();
                 }}
-                size="sm"
+                size="medium"
               >
                 {m.settings_reset_shortcuts()}
               </Button>
@@ -3443,7 +3451,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
             hierarchy="primary"
             isPending={guestSignUpPending}
             onPress={beginGuestSignUp}
-            size="sm"
+            size="medium"
           >
             {m.guest_banner_sign_up()}
           </Button>
@@ -3460,7 +3468,7 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
           <Button
             hierarchy="secondary-gray"
             onPress={() => setGuestDiscardOpen(true)}
-            size="sm"
+            size="medium"
           >
             {m.settings_guest_discard()}
           </Button>

@@ -93,8 +93,6 @@ function cardKindIcon(kind: ChatAttentionCardKind) {
       return <PuzzleIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;
     case "task_create":
       return <ListChecksIcon aria-hidden className="comma-chat-dock-card-icon-brand" />;
-    case "personal_im_send":
-      return <BubbleAlertIcon aria-hidden className="comma-chat-dock-card-icon-warn" />;
     case "labels":
       return <TagLabelIcon aria-hidden className="comma-chat-dock-card-icon-brand" />;
   }

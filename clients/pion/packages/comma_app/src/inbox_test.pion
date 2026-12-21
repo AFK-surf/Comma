@@ -1,0 +1,136 @@
+import "comma_ui"
+import "signals"
+import "ui"
+import "comma_app_state"
+import "view"
+
+test "S4 Inbox continues past 25 filtered pages on demand and stops when exhausted" {
+  let rows = [ib_row("done", "Done", comma_app_state::TaskState::Done, 60000L)]
+  let m = ib_model(rows, [], has_more=true)
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some(["needs_review"]))))
+  let t = page(m)
+  t.run_for(300.0)
+  for i in 0..<25 {
+    ib_feed(m, rows, [], has_more=true, loading_more=true)
+    t.run_for(30.0)
+    ib_feed(m, rows, [], has_more=true)
+    t.run_for(30.0)
+    if i == 19 {
+      t.run_for(500.0)
+      debug_assert(m.inbox_more.get() == 20, "bounded automatic reads")
+      t.click(view::Role::Button, label=msg("common_load_more"))
+      t.run_for(50.0)
+    }
+  }
+  debug_assert(m.inbox_more.get() == 26, "read on after resume")
+  ib_feed(m, [ib_row("found", "Found", comma_app_state::TaskState::NeedsReview, 120000L)], [], has_more=false)
+  t.run_for(400.0)
+  debug_assert(shows(t, "Found") && m.inbox_more.get() == 26, "finished")
+  t.dispose()
+}
+
+test "S4 request rows contract and return without a jump" {
+  let present = signals::signal(true)
+  let read = signals::ref_new(fn() { 0.0 })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(row : view::View) { read.v = request_motion(row, fn() { present.get() }, false) })
+  }, w=400.0, h=400.0)
+  t.run_for(300.0)
+  comma_ui::cause(fn() { present.set(false) })
+  t.run_for(40.0)
+  debug_assert((read.v)() > 0.0 && (read.v)() < 1.0, "exiting")
+  t.run_for(300.0)
+  debug_assert((read.v)() == 0.0, "gone")
+  comma_ui::cause(fn() { present.set(true) })
+  t.run_for(40.0)
+  debug_assert((read.v)() > 0.0 && (read.v)() < 1.0, "entering")
+  t.dispose()
+}
+
+test "S4 Inbox retains a resolved request through exit only" {
+  let feed = rp_feed(false, "pending_review")
+  let (m, _, t) = rp_inbox(feed)
+  let a = feed.incoming_requests.unwrap_or([])[0]
+  let resolved = comma_app_state::SettingsFeed::{ ..feed, incoming_requests: Some([comma_app_state::IncomingRequestRow::{ ..a, status: "declined" }, feed.incoming_requests.unwrap_or([])[1]]) }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(resolved)))
+  t.run_for(20.0)
+  debug_assert(shows(t, a.title), "request remains during exit")
+  t.run_for(400.0)
+  debug_assert(!shows(t, a.title), "resolved request left")
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  t.run_for(300.0)
+  debug_assert(shows(t, a.title), "arrived")
+  t.dispose()
+}
+
+test "S4 changing a filter rearms a paused Tasks list without scrolling" {
+  let rows = [ib_row("done", "Done", comma_app_state::TaskState::Done, 60000L)]
+  let m = ib_model(rows, [], has_more=true)
+  let filter = fn(key : String) { m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some([key])))) }
+  filter("needs_review")
+  let t = page(m)
+  t.run_for(300.0)
+  for _i in 0..<20 {
+    ib_feed(m, rows, [], has_more=true, loading_more=true)
+    t.run_for(30.0)
+    ib_feed(m, rows, [], has_more=true)
+    t.run_for(30.0)
+  }
+  debug_assert(m.inbox_more.get() == 20, "paused")
+  filter("in_progress")
+  t.run_for(400.0)
+  let more = shows(t, msg("common_load_more"))
+  debug_assert(m.inbox_more.get() == 21 && !more, "new list asked once: \{m.inbox_more.get()} paused \{more}")
+  t.dispose()
+}
+
+test "S4 changing Inbox filters hides requests immediately and restores them without entry" {
+  let (m, _, t) = rp_inbox(rp_feed(false, "pending_review"))
+  let title = "Audit release notes"
+  let before = t.find(title)
+  debug_assert(before is Some(_), "initial request")
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_platform, Some(["slack"]))))
+  t.run_for(20.0)
+  debug_assert(!shows(t, title), "no exiting request after filtering")
+  m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered()))
+  t.run_for(32.0)
+  debug_assert(t.find(title) == before, "restored at full size")
+  t.dispose()
+}
+
+test "S4 a declined page request remains manually retryable without spinning" {
+  let rows = [ib_row("done", "Done", comma_app_state::TaskState::Done, 60000L)]
+  let m = ib_model(rows, [], has_more=true)
+  let t = page(m)
+  t.run_for(300.0)
+  for _i in 0..<20 {
+    ib_feed(m, rows, [], has_more=true, loading_more=true)
+    t.run_for(30.0)
+    ib_feed(m, rows, [], has_more=true)
+    t.run_for(30.0)
+  }
+  for i in 1..<3 {
+    t.click(view::Role::Button, label=msg("common_load_more"))
+    t.run_for(500.0)
+    debug_assert(m.inbox_more.get() == 20 + i, "one manual request per press")
+  }
+  t.dispose()
+}
+
+test "S4 Threads to Tasks restores requests at full size" {
+  let m = itu_model()
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(rp_feed(false, "pending_review"))))
+  let tab = fn(s : comma_app_state::InboxSection) { m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxSection(s))) }
+  tab(comma_app_state::InboxSection::InboxTasks)
+  let t = page(m)
+  t.run_for(500.0)
+  let p = t.find("Refund question")
+  debug_assert(p is Some(_), "request initially in Tasks")
+  tab(comma_app_state::InboxSection::InboxThreads)
+  t.run_for(400.0)
+  debug_assert(!shows(t, "Refund question"), "threads only")
+  tab(comma_app_state::InboxSection::InboxTasks)
+  t.run_for(32.0)
+  debug_assert(t.find("Refund question") == p, "no entry replay")
+  t.dispose()
+}

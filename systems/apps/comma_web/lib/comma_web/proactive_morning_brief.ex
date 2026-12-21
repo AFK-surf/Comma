@@ -143,7 +143,8 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
   @doc false
   def perform_job(
-        %Oban.Job{args: %{"profile_id" => profile_id, "local_date" => local_date_iso} = args},
+        %Oban.Job{args: %{"profile_id" => profile_id, "local_date" => local_date_iso} = args} =
+          job,
         opts \\ []
       )
       when is_binary(profile_id) and is_binary(local_date_iso) do
@@ -160,8 +161,46 @@ defmodule CommaWeb.ProactiveMorningBrief do
              profile,
              run,
              locale,
-             Keyword.put(opts, :local_date, local_date_iso)
+             opts
+             |> Keyword.put(:local_date, local_date_iso)
+             |> Keyword.put(:include_defer_ctx, true)
            ) do
+        {:ok, {:deferred, until_ms, defer_ctx}} when is_integer(until_ms) ->
+          now_ms =
+            opts
+            |> Keyword.get_lazy(:now, &SystemsClock.utc_now/0)
+            |> DateTime.to_unix(:millisecond)
+
+          Logger.info(
+            "proactive_morning_brief run_id=#{args["run_id"]} outcome={:deferred, #{until_ms}}"
+          )
+
+          ProactiveCheck.QuietHours.snooze_job(job, until_ms, now_ms, fn ->
+            case Conversations.get_group_conversation_record(
+                   defer_ctx.group_id,
+                   defer_ctx.home_id
+                 ) do
+              {:ok, fresh_conv} ->
+                case MailInteraction.quiet_window(fresh_conv, defer_ctx.owner_id, now_ms) do
+                  %{} = latest_qw ->
+                    case quiet_window_brief_outcome(
+                           latest_qw,
+                           defer_ctx.local_date_iso,
+                           defer_ctx.timezone
+                         ) do
+                      {:ok, {:deferred, latest_until_ms}} -> latest_until_ms
+                      {:ok, :skipped} -> :skip
+                    end
+
+                  nil ->
+                    nil
+                end
+
+              {:error, reason} ->
+                {:error, reason}
+            end
+          end)
+
         {:ok, outcome} ->
           Logger.info(
             "proactive_morning_brief run_id=#{args["run_id"]} outcome=#{inspect(outcome)}"
@@ -276,58 +315,73 @@ defmodule CommaWeb.ProactiveMorningBrief do
              opts
            ) do
         :proceed ->
-          if local_date_iso != current_local_date_iso do
-            {:ok, :stale_date}
-          else
-            sections =
-              gather_sections(fresh_profile, conversation, now, now_ms, local_now, timezone)
+          cond do
+            local_date_iso != current_local_date_iso ->
+              {:ok, :stale_date}
 
-            if empty_sections?(sections) do
-              {:ok, :empty}
-            else
-              allowed_urls = collect_allowed_urls(sections)
-              used_source_ids = collect_used_source_ids(sections)
-              zh? = zh_locale?(locale)
+            is_map(qw = MailInteraction.quiet_window(conversation, fresh_profile.user_id, now_ms)) ->
+              wrap_brief_defer_outcome(
+                quiet_window_brief_outcome(qw, local_date_iso, timezone),
+                %{
+                  group_id: group,
+                  home_id: home,
+                  owner_id: fresh_profile.user_id,
+                  local_date_iso: local_date_iso,
+                  timezone: timezone
+                },
+                opts
+              )
 
-              case render_deterministic(sections, local_date_iso, zh?) do
-                :empty ->
-                  {:ok, :empty}
+            true ->
+              sections =
+                gather_sections(fresh_profile, conversation, now, now_ms, local_now, timezone)
 
-                {:ok, deterministic_text} ->
-                  text =
-                    choose_brief_text(
-                      fresh_ws,
-                      fresh_profile,
-                      sections,
-                      deterministic_text,
-                      allowed_urls,
-                      locale,
-                      now,
-                      opts
-                    )
+              if empty_sections?(sections) do
+                {:ok, :empty}
+              else
+                allowed_urls = collect_allowed_urls(sections)
+                used_source_ids = collect_used_source_ids(sections)
+                zh? = zh_locale?(locale)
 
-                  with :ok <- verify_brief_text(text, allowed_urls) do
-                    post_home_brief(
-                      user,
-                      ctx,
-                      home,
-                      pg_scope,
-                      fresh_profile,
-                      run,
-                      sections,
-                      used_source_ids,
-                      text,
-                      client_request_id,
-                      ctx_request_id,
-                      req_identity,
-                      local_date_iso,
-                      timezone,
-                      locale,
-                      opts
-                    )
-                  end
+                case render_deterministic(sections, local_date_iso, zh?) do
+                  :empty ->
+                    {:ok, :empty}
+
+                  {:ok, deterministic_text} ->
+                    text =
+                      choose_brief_text(
+                        fresh_ws,
+                        fresh_profile,
+                        sections,
+                        deterministic_text,
+                        allowed_urls,
+                        locale,
+                        now,
+                        opts
+                      )
+
+                    with :ok <- verify_brief_text(text, allowed_urls) do
+                      post_home_brief(
+                        user,
+                        ctx,
+                        home,
+                        pg_scope,
+                        fresh_profile,
+                        run,
+                        sections,
+                        used_source_ids,
+                        text,
+                        client_request_id,
+                        ctx_request_id,
+                        req_identity,
+                        local_date_iso,
+                        timezone,
+                        locale,
+                        opts
+                      )
+                    end
+                end
               end
-            end
           end
 
         other ->
@@ -408,7 +462,13 @@ defmodule CommaWeb.ProactiveMorningBrief do
             case meta["proactive_used_source_ids"] do
               ids when is_list(ids) and ids != [] ->
                 if Enum.all?(ids, &is_binary/1) do
-                  case still_deliverable?(user, group, profile, MapSet.new(ids), opts) do
+                  case still_deliverable?(
+                         user,
+                         group,
+                         profile,
+                         MapSet.new(ids),
+                         Keyword.put(opts, :check_quiet_window?, false)
+                       ) do
                     :ok ->
                       case ensure_router_context(
                              pg_scope,
@@ -947,6 +1007,19 @@ defmodule CommaWeb.ProactiveMorningBrief do
             {:error, reason}
         end
 
+      {:quiet_window, qw} ->
+        wrap_brief_defer_outcome(
+          quiet_window_brief_outcome(qw, local_date_iso, timezone),
+          %{
+            group_id: ctx.group_id,
+            home_id: home,
+            owner_id: profile.user_id,
+            local_date_iso: local_date_iso,
+            timezone: timezone
+          },
+          opts
+        )
+
       :skip ->
         {:ok, :skipped}
 
@@ -1061,15 +1134,26 @@ defmodule CommaWeb.ProactiveMorningBrief do
 
   defp still_deliverable?(user, group_id, profile, used_source_ids, opts) do
     automatic_fn = Keyword.get(opts, :automatic_fn, &Proactive.automatic?/2)
+    check_quiet_window? = Keyword.get(opts, :check_quiet_window?, true) == true
+
+    now_ms =
+      opts
+      |> Keyword.get_lazy(:now, &SystemsClock.utc_now/0)
+      |> DateTime.to_unix(:millisecond)
 
     with {:ok, true} <- automatic_fn.(group_id, profile.user_id),
          %RecommendationProfile{} = latest_profile <- Repo.get(RecommendationProfile, profile.id),
          enabled_set = MapSet.new(MemberSourceItems.enabled_source_ids(latest_profile)),
          true <- MapSet.subset?(used_source_ids, enabled_set),
-         {:ok, latest_ws, _ctx, _home} <- HomeMail.context(user, %{}, group_id),
+         {:ok, latest_ws, _ctx, latest_home} <- HomeMail.context(user, %{}, group_id),
          true <- latest_ws["owner_user_id"] == profile.user_id,
-         true <- ProactiveNotebook.private?(latest_ws, profile.user_id) do
-      :ok
+         true <- ProactiveNotebook.private?(latest_ws, profile.user_id),
+         {:ok, latest_conv} <- Conversations.get_group_conversation_record(group_id, latest_home) do
+      case check_quiet_window? &&
+             MailInteraction.quiet_window(latest_conv, profile.user_id, now_ms) do
+        %{} = qw -> {:quiet_window, qw}
+        _ -> :ok
+      end
     else
       other ->
         case classify_precondition_error(other) do
@@ -1078,6 +1162,34 @@ defmodule CommaWeb.ProactiveMorningBrief do
         end
     end
   end
+
+  defp quiet_window_brief_outcome(%{"until_ms" => until_ms}, local_date_iso, timezone)
+       when is_integer(until_ms) do
+    until_date_iso =
+      until_ms
+      |> DateTime.from_unix!(:millisecond)
+      |> shift_to_zone(timezone)
+      |> DateTime.to_date()
+      |> Date.to_iso8601()
+
+    if until_date_iso == local_date_iso do
+      {:ok, {:deferred, until_ms}}
+    else
+      {:ok, :skipped}
+    end
+  end
+
+  defp quiet_window_brief_outcome(_, _local_date_iso, _timezone), do: {:ok, :skipped}
+
+  defp wrap_brief_defer_outcome({:ok, {:deferred, until_ms}}, defer_ctx, opts) do
+    if Keyword.get(opts, :include_defer_ctx, false) == true do
+      {:ok, {:deferred, until_ms, defer_ctx}}
+    else
+      {:ok, {:deferred, until_ms}}
+    end
+  end
+
+  defp wrap_brief_defer_outcome(other, _defer_ctx, _opts), do: other
 
   defp classify_precondition_error({:error, reason})
        when reason not in [:not_found, :forbidden, :unauthorized, :invalid_workspace],

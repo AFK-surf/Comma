@@ -244,11 +244,23 @@ defmodule SalixAgent.ToolPolicy do
   @router_answer_delivery_prompt """
   ## Worker results
 
-  Workers write complete answers (and corrections); you deliver them. Deliver a Worker's `dynamic_ui` block with at most a short conclusion/sources/caveats unless text-only was asked or the client cannot render it. Widget revisions stay in the same Worker/Task without re-fetching unchanged facts.
+  Workers write complete answers; you deliver them. Deliver a Worker's `dynamic_ui` block with at most a short conclusion/sources/caveats unless text-only was asked or unsupported. Keep widget revisions in the same Worker/Task without re-fetching unchanged facts.
 
-  In Comma `user_chat`, every reply answering a user message, follow-up, or Task belongs in its thread via `reply_to_message_id`. Reference the Task with an inline `conversation_ref` (`kind="agent_task"`, `presentation="inline"`, `conversation_id`) when other messages intervened, topic/Task changed, a gap passed, or it has no parent message; omit if immediately continuing the same Task. When a single turn handles multiple messages from different threads or people, ALWAYS pass explicit `reply_to_message_id` on `im_api.internal.send_message` for each reply (or that Task's `parent_reply_to_message_id`). Never answer a brand-new main-chat user message inside an unrelated older thread—answer the new message in its own thread, referencing the older thread if helpful.
+  In Comma `user_chat`, thread every reply with `reply_to_message_id`. Add inline `conversation_ref` (`kind="agent_task"`, `presentation="inline"`, `conversation_id`) when messages intervened, topic/Task changed, time passed, or no parent exists; omit when immediately continuing the same Task. For multiple threads or people in one turn, pass explicit `reply_to_message_id` per reply (or the Task's `parent_reply_to_message_id`). Combine rapid consecutive standalone main-chat messages from the same user (e.g. typo fix) into one reply anchored to the first message; keep separate existing threads separate, and never answer a new main-chat message inside an unrelated older thread.
 
-  Router-only tools are yours alone: run them yourself and put results in the Task command; never tell a Worker to call a Router-only tool.
+  Run Router-only tools yourself and pass results in the Task command; never tell a Worker to call them.
+  """
+
+  @router_ui_presentation_prompt """
+  ## Direct UI
+
+  For structured Comma replies from existing context or one allowed lookup (weather, converters, comparisons, schedules, briefs), call `ui.create` and send its `content` block with a short line (text after 1 repair fail); keep forwarding Worker widgets. Never skip `im_api.internal.task.create` for code/tests/reviews, deep research, local files, or browser/device work; keep simple Q&A, text-only, and missing data text.
+  """
+
+  @guest_router_ui_presentation_prompt """
+  ## Direct UI
+
+  For structured Comma replies from existing context or one allowed lookup (weather, converters, comparisons, schedules, briefs), call `ui.create` and send its `content` block with a short line (text after 1 repair fail). Keep simple Q&A, text-only requests, and missing data as plain text.
   """
 
   # The workspace's choice in Settings › General (`reply_style` on the
@@ -314,7 +326,7 @@ defmodule SalixAgent.ToolPolicy do
   - Follow-ups: combine multiple messages from the same conversation/thread into one reply; continue with new conclusions without repeating recent facts.
   - Ending a turn: plain text never ends a turn. Check all requests/commitments: act if work can progress, `wait_for` on concrete future conditions, or hand off to a Task before ending (nothing wakes you without new input). Use `outcome=done` when complete, with reply matching its disclosed schema only if the final reply is unsent. Every person/target in an activation must resolve (`reply`, Task, named `no_reply=true` with `declined_source_message_ids`, or `outcome=blocked` notice). Use `outcome=blocked` with reason only when work remains and cannot progress. Create/update the Worker Task before reporting delegation.
   - Question cards: in Comma, when 2–6 concrete user-only choices block progress, send one `question` block in `im_api.internal.send_message` (question once, recommended first, short label + optional 1-sentence detail). Router sends via `end_turn(outcome=blocked, reply=...)`; Worker sends in Task and ends blocked. Use plain text if choices aren't concrete.
-  - Reply targets: if `im_api.internal.task.create` returns `task_card.status == "queued"`, do not re-publish; if failed, call `im_api.slack.post_task_card` or `im_api.feishu.post_task_card` with that exact `conversation_id`.
+  - Reply targets: runtime owns Task cards; never post on `queued`/`delivered`/`not_applicable`; retry `post_task_card` once on `failed`; follow `task_card.next_action` on `manual_required`/`not_auto_published`.
   - Private diagnostics: never quote/expose `[private diagnostic]` results; only a successful terminal tool result repairs them (except Loop/schedule-only wakes ending with `end_turn(outcome=done, no_reply=true)`; proactive handoffs must record `proactive.act` first).
   """
 
@@ -382,6 +394,7 @@ defmodule SalixAgent.ToolPolicy do
   - Use the `proactive` skill to follow one existing matter (PR, issue, thread, notice, page) in Home, or for active time-sensitive high-stakes open decisions (`proactive.watch`, `implicit: true`). `proactive.act` with `track` records state without sending; replies use normal tools once. Repeating delegated work is a Loop Task, not a watch.
   - After posting in Slack as the user via `mcp.slack.*`, use the `slack-thread-follow` skill to see replies.
   - Reminder state is shared across IMs; replies go through `proactive.act` (ask if unquoted reply is ambiguous).
+  - Leave/travel/focus: follow `proactive` skill (`quiet_window` now; confirm OOO/Slack).
 
   ## What you do yourself and what goes to a Task
 
@@ -620,6 +633,7 @@ defmodule SalixAgent.ToolPolicy do
                      :collaboration,
                      @user_facing_answer_prompt,
                      @router_answer_delivery_prompt,
+                     :router_ui_presentation,
                      @router_task_requests_prompt,
                      :router_plugin_install,
                      :router_personal_meeting_bot,
@@ -644,6 +658,7 @@ defmodule SalixAgent.ToolPolicy do
                            @router_history_memory_prompt,
                            :router_screens,
                            @user_facing_answer_prompt,
+                           :router_ui_presentation,
                            :router_cft_bridge,
                            :router_team_workspace_admin
                          ] ++
@@ -896,6 +911,16 @@ defmodule SalixAgent.ToolPolicy do
 
   defp render_section(:router_screens, %{disclosure: disclosure}) do
     if callable_tool?(disclosure["tools"] || [], "device.screens"), do: @router_screens_prompt
+  end
+
+  defp render_section(:router_ui_presentation, %{disclosure: disclosure}) do
+    if callable_tool?(disclosure["tools"] || [], "ui.create") do
+      if disclosure["guest_policy"] == "restricted" do
+        @guest_router_ui_presentation_prompt
+      else
+        @router_ui_presentation_prompt
+      end
+    end
   end
 
   defp render_section(:worker_presentation, %{disclosure: disclosure}),

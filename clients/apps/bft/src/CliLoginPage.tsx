@@ -99,7 +99,7 @@ function CodeForm({ notFound = false }: { notFound?: boolean }) {
         {...(error ? { errorMessage: error } : {})}
       />
       <div className="bft-form-actions">
-        <Button hierarchy="primary" size="sm" type="submit">
+        <Button hierarchy="primary" size="medium" type="submit">
           {t.continue}
         </Button>
       </div>
@@ -200,7 +200,7 @@ function Request({ code }: { code: string }) {
               hierarchy="secondary-gray"
               disabled={write.busy}
               onPress={() => run(() => api.denyCliLogin(code))}
-              size="sm"
+              size="medium"
             >
               {t.deny}
             </Button>
@@ -208,7 +208,7 @@ function Request({ code }: { code: string }) {
               hierarchy="primary"
               disabled={write.busy || selected.length === 0}
               onPress={() => run(() => api.approveCliLogin(code, selected))}
-              size="sm"
+              size="medium"
             >
               {write.busy ? messages.common.working : t.approve}
             </Button>

@@ -304,6 +304,7 @@ export type ChatImagePreviewRef =
   | MessageImagePreviewRef;
 
 export type LocalFilePreview = {
+  isThumbnail?: boolean;
   release(): void;
   url: string;
 };

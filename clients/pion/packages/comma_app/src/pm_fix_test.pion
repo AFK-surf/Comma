@@ -10,7 +10,7 @@ test "D-17: Windows Debug QCC defaults to Skydive, disables Live Control, and al
     error: "token expired",
   }))))
   let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Debug))
-  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=840.0)
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1280.0, h=840.0, theme=comma_ui::ui_theme, words_over_held=false)
   t.run_for(400.0)
   let eng_label = msg("settings_debug_quick_control_computer_engine") + ": " + msg("settings_debug_quick_control_computer_engine_skydive")
   debug_assert(t.query(view::Role::Button, label=eng_label) is Some(_), "Windows defaults fallback engine to Skydive")
@@ -91,7 +91,7 @@ test "D-19: Layer::holder inside Settings, New Task, and Palette mounts on modal
       root_ref.v = Some(root)
       comma_ui::layer_node(root, outer)
       app_root(root, m)
-    }, w=1280.0, h=840.0)
+    }, w=1280.0, h=840.0, theme=comma_ui::ui_theme, words_over_held=false)
     t.run_for(200.0)
     let dlg = match t.query(view::Role::Dialog) {
       Some(d) => d

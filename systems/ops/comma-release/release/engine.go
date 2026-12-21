@@ -56,17 +56,6 @@ type Engine struct {
 }
 
 func (e Engine) Prepare(ctx context.Context, environment, releaseID, image string, bundle []byte) (State, error) {
-	return e.prepare(ctx, false, environment, releaseID, image, bundle)
-}
-
-func (e Engine) PrepareLegacyUpgrade(ctx context.Context, environment, releaseID, image string, bundle []byte) (State, error) {
-	if e.RequireLifecycleWriterEpoch {
-		return State{}, errors.New("legacy upgrade cannot be combined with the Session lifecycle hard cut")
-	}
-	return e.prepare(ctx, true, environment, releaseID, image, bundle)
-}
-
-func (e Engine) prepare(ctx context.Context, legacyUpgrade bool, environment, releaseID, image string, bundle []byte) (State, error) {
 	if environment == "" || releaseID == "" || image == "" {
 		return State{}, errors.New("environment, release id, and image are required")
 	}
@@ -82,18 +71,13 @@ func (e Engine) prepare(ctx context.Context, legacyUpgrade bool, environment, re
 	if loadErr == nil && existing.State.Phase == PhaseForwardOnly {
 		return existing.State, errors.New("release requires explicit phase-specific --resume-forward repair before a new prepare")
 	}
-	existingLegacyUpgrade := loadErr == nil && existing.State.RequiredMode == ModeBlockedLegacy
-	legacyContinuation := existingLegacyUpgrade && existing.State.Phase == PhaseForwardOnly
-	if loadErr == nil && existingLegacyUpgrade == legacyUpgrade && existing.State.ReleaseID == releaseID && existing.State.Environment == environment && existing.State.Image == image && replaceableTerminal(existing.State) {
+	if loadErr == nil && existing.State.ReleaseID == releaseID && existing.State.Environment == environment && existing.State.Image == image && replaceableTerminal(existing.State) {
 		if existing.State.Artifacts.ChartReference != e.ChartReference || existing.State.Artifacts.ChartDigest != e.ChartDigest {
 			return State{}, errors.New("immutable chart identity drift for completed release")
 		}
 		return existing.State, nil
 	}
 	if loadErr == nil && !replaceableTerminal(existing.State) {
-		if existingLegacyUpgrade != legacyUpgrade {
-			return State{}, fmt.Errorf("active release legacy-upgrade mode does not match the requested operation")
-		}
 		if existing.State.ReleaseID != releaseID || existing.State.Environment != environment || existing.State.Image != image {
 			return State{}, fmt.Errorf("active release %q already owns %s", existing.State.ReleaseID, environment)
 		}
@@ -124,9 +108,6 @@ func (e Engine) prepare(ctx context.Context, legacyUpgrade bool, environment, re
 		if err != nil {
 			return State{}, err
 		}
-		if err = validateLegacyUpgradeEntry(record.State, plan, legacyContinuation); err != nil {
-			return State{}, err
-		}
 		next, err := Reduce(record.State, EventPlan, &plan, e.now())
 		if err != nil {
 			return State{}, err
@@ -146,9 +127,6 @@ func (e Engine) prepare(ctx context.Context, legacyUpgrade bool, environment, re
 		return State{}, errors.New("content-addressed bundle name mismatch")
 	}
 	state := NewState(environment, releaseID, image, snapshotRevision, e.now())
-	if legacyUpgrade {
-		state = NewLegacyUpgradeState(environment, releaseID, image, snapshotRevision, e.now())
-	}
 	if e.RequireLifecycleWriterEpoch {
 		state.LifecycleWriterEpoch = &LifecycleWriterEpochFacts{Required: true}
 	}
@@ -171,9 +149,6 @@ func (e Engine) prepare(ctx context.Context, legacyUpgrade bool, environment, re
 	if err != nil {
 		return State{}, err
 	}
-	if err = validateLegacyUpgradeEntry(record.State, plan, legacyContinuation); err != nil {
-		return State{}, err
-	}
 	next, err := Reduce(record.State, EventPlan, &plan, e.now())
 	if err != nil {
 		return State{}, err
@@ -181,16 +156,6 @@ func (e Engine) prepare(ctx context.Context, legacyUpgrade bool, environment, re
 	record.State = next
 	updated, err := e.Store.Update(ctx, record)
 	return updated.State, err
-}
-
-func validateLegacyUpgradeEntry(state State, plan Plan, continuation bool) error {
-	if state.RequiredMode != ModeBlockedLegacy || state.ManifestDigest != "" {
-		return nil
-	}
-	if len(plan.PendingLegacyUpgradeIDs()) == 0 && !continuation {
-		return errors.New("legacy upgrade requires at least one pending audited Salix legacy step")
-	}
-	return nil
 }
 
 func BundleName(bundle []byte) string {
@@ -248,11 +213,7 @@ func (e Engine) Migrate(ctx context.Context) (State, error) {
 	}
 	if record.State.Phase == PhaseOnline {
 		onlineIDs := plan.PendingMigrationPhases("expand", "local_seed")
-		onlineStage := "online"
-		if record.State.RequiredMode == ModeBlockedLegacy {
-			onlineStage = "legacy-online"
-		}
-		if err = e.runStage(ctx, &record, onlineStage, onlineIDs, plan); err != nil {
+		if err = e.runStage(ctx, &record, "online", onlineIDs, plan); err != nil {
 			return record.State, err
 		}
 		record.State.CurrentPending = without(record.State.CurrentPending, onlineIDs)
@@ -305,14 +266,8 @@ func (e Engine) Migrate(ctx context.Context) (State, error) {
 				return State{}, err
 			}
 		}
-		cutoverPhases := []string{"exclusive"}
-		cutoverStage := "cutover"
-		if record.State.RequiredMode == ModeBlockedLegacy {
-			cutoverPhases = []string{"legacy", "exclusive"}
-			cutoverStage = "legacy-cutover"
-		}
-		cutoverIDs := plan.PendingMigrationPhases(cutoverPhases...)
-		if err = e.runStage(ctx, &record, cutoverStage, cutoverIDs, plan); err != nil {
+		cutoverIDs := plan.PendingMigrationPhases("exclusive")
+		if err = e.runStage(ctx, &record, "cutover", cutoverIDs, plan); err != nil {
 			return record.State, err
 		}
 		record.State.CurrentPending = without(record.State.CurrentPending, cutoverIDs)
@@ -716,9 +671,6 @@ func (e Engine) ResumeForward(ctx context.Context, expectedReleaseID string, exp
 	stage := ""
 	if expectedPhase == PhaseCutover {
 		stage = "cutover"
-		if record.State.RequiredMode == ModeBlockedLegacy {
-			stage = "legacy-cutover"
-		}
 	}
 	if stage != "" {
 		for i := len(record.State.Attempts) - 1; i >= 0; i-- {

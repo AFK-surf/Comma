@@ -412,7 +412,7 @@ function SwarmsTable({
                   <Button
                     hierarchy="secondary-gray"
                     onPress={() => onSelect(project.project_id)}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_manage()}
                   </Button>
@@ -533,7 +533,7 @@ function SwarmDetailDrawerBody({
                 iconLeading={<ReloadIcon />}
                 iconOnly
                 onPress={() => run(model.refresh)}
-                size="sm"
+                size="medium"
               />
               <ModePill mode="cloud" />
             </div>
@@ -565,7 +565,7 @@ function SwarmDetailDrawerBody({
                             )
                           )
                         }
-                        size="sm"
+                        size="medium"
                       >
                         {messages.admin_cmft_create_machine()}
                       </Button>
@@ -657,7 +657,7 @@ function SwarmDetailDrawerBody({
                         onPress={() => {
                           if (targetSandbox) onOpenAssignExisting(targetSandbox.id);
                         }}
-                        size="sm"
+                        size="medium"
                       >
                         {messages.admin_cmft_assign_existing()}
                       </Button>
@@ -668,7 +668,7 @@ function SwarmDetailDrawerBody({
                         onPress={() => {
                           if (targetSandbox) onOpenAddAccount(targetSandbox.id);
                         }}
-                        size="sm"
+                        size="medium"
                       >
                         {messages.admin_cmft_add_and_assign()}
                       </Button>
@@ -704,7 +704,7 @@ function SwarmDetailDrawerBody({
                       hierarchy="primary"
                       isDisabled={!project.ready_for_cmft}
                       onPress={() => run(model.requestSetMode(project, "cmft", false))}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.admin_cmft_switch_to_cmft()}
                     </Button>
@@ -755,7 +755,7 @@ function SwarmDetailDrawerBody({
                   iconLeading={<ReloadIcon />}
                   iconOnly
                   onPress={() => run(model.refresh)}
-                  size="sm"
+                  size="medium"
                 />
                 {isCmftDegraded ? (
                   <Badge color="error" size="sm" type="pill-color">
@@ -771,7 +771,7 @@ function SwarmDetailDrawerBody({
               <Button
                 hierarchy={isCmftDegraded ? "destructive" : "secondary-gray"}
                 onPress={() => run(model.requestSetMode(project, "cloud", false))}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_cmft_rollback_to_cloud()}
               </Button>
@@ -794,7 +794,7 @@ function SwarmDetailDrawerBody({
                       )
                     )
                   }
-                  size="sm"
+                  size="medium"
                 >
                   {messages.admin_cmft_create_machine()}
                 </Button>
@@ -992,11 +992,11 @@ function SwarmDetailDrawerBody({
                     <Button
                       hierarchy="secondary-gray"
                       onPress={() => setShowAddMachine(false)}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.admin_cancel()}
                     </Button>
-                    <Button size="sm" type="submit">
+                    <Button size="medium" type="submit">
                       {messages.admin_cmft_create_machine()}
                     </Button>
                   </div>
@@ -1007,7 +1007,7 @@ function SwarmDetailDrawerBody({
                     hierarchy="secondary-gray"
                     iconLeading={<PlusIcon />}
                     onPress={() => setShowAddMachine(true)}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_cmft_add_machine()}
                   </Button>
@@ -1034,7 +1034,7 @@ function SwarmDetailDrawerBody({
                       hierarchy="destructive"
                       isDisabled={!forceChecked}
                       onPress={() => run(model.requestSetMode(project, "cmft", true))}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.admin_cmft_force_switch_to_cmft()}
                     </Button>
@@ -1070,7 +1070,7 @@ function AssignAccountMenuButton({
 }) {
   return (
     <MenuTrigger>
-      <Button hierarchy="secondary-gray" iconLeading={<PlusIcon />} size="sm">
+      <Button hierarchy="secondary-gray" iconLeading={<PlusIcon />} size="medium">
         {messages.admin_cmft_assign_more()}
       </Button>
       <MenuPopover placement="bottom end">
@@ -1118,7 +1118,7 @@ function MachineRow({
               hierarchy="secondary-gray"
               isDisabled={isDeleting || isTransitioning}
               onPress={() => onAction("start")}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cmft_sandbox_start()}
             </Button>
@@ -1127,7 +1127,7 @@ function MachineRow({
               hierarchy="secondary-gray"
               isDisabled={isDeleting || isTransitioning}
               onPress={() => onAction("restart")}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cmft_sandbox_restart()}
             </Button>
@@ -1140,7 +1140,7 @@ function MachineRow({
               iconLeading={<MoreHorizontalIcon />}
               iconOnly
               isDisabled={isDeleting}
-              size="sm"
+              size="medium"
             />
             <MenuPopover placement="bottom end">
               <Menu
@@ -1227,7 +1227,7 @@ function DrawerAccountRow({
           hierarchy="tertiary-gray"
           iconLeading={<MoreHorizontalIcon />}
           iconOnly
-          size="sm"
+          size="medium"
         />
         <MenuPopover placement="bottom end">
           <Menu

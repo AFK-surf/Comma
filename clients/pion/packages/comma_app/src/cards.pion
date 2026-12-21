@@ -247,7 +247,7 @@ fn other_row(parent : view::View, m : comma_app_state::AppModel, id : String, mu
         if open() {
           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickCardImages(id))))
         }
-      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { !open() })
+      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { !open() })
     })
     card_images(v, m, id, images)
   })
@@ -479,6 +479,7 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
         submit()
       }
     }, at_start=false)
+    let slot = agent_morph(slot, open)
     slot.show(open, fn(card : view::View) -> Unit {
       agent_card_face(card)
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=prompt))))
@@ -627,7 +628,7 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = words_node(w, fn() { msg("chat_question_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
         })
-        let _ = comma_ui::button_node(e, fn() { msg("chat_question_retry") }, submit, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(e, fn() { msg("chat_question_retry") }, submit, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
       })
       // (`.comma-agent-card-note`, an `<output>`: no room while empty)
       let _ = card.box(fn(n : view::View) -> Unit {
@@ -639,8 +640,8 @@ pub fn question_card(parent : view::View, m : comma_app_state::AppModel, c : com
         let _ = comma_ui::button_node(f, fn() { msg(if meta.dismiss { "chat_question_dismiss" } else { "chat_question_skip" }) }, fn() {
           clear_note()
           m.act(comma_app_state::AppAction::CardSkip(id))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
-        let _ = comma_ui::button_node(f, fn() { msg("chat_question_send") }, submit, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, adornment=fn(a : view::View) { send_key(a, m.platform == comma_app_state::Platform::MacOS) })
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
+        let _ = comma_ui::button_node(f, fn() { msg("chat_question_send") }, submit, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, adornment=fn(a : view::View) { send_key(a, m.platform == comma_app_state::Platform::MacOS) })
       })
       // (taken once its rows are there: the next frame, while the composer has the keyboard, empty — including when a
       // floating Router window just opened and focused its composer in the same mount; one frame's hook, gone at once
@@ -821,7 +822,7 @@ pub fn options_card(parent : view::View, m : comma_app_state::AppModel, c : comm
           let _ = words_node(src, fn() { said }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
         })
         if s.answer == comma_app_state::CardAnswer::Open {
-          let _ = comma_ui::button_node(f, fn() { msg("chat_ui_card_choose") }, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+          let _ = comma_ui::button_node(f, fn() { msg("chat_ui_card_choose") }, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         }
       })
     })
@@ -1019,6 +1020,7 @@ pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comm
   let open = fn() { state().answer == comma_app_state::CardAnswer::Open }
   parent.box(fn(slot : view::View) -> Unit {
     let _ = slot.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    let slot = agent_morph(slot, open)
     slot.show(open, fn(card : view::View) -> Unit {
       agent_card_face(card)
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
@@ -1092,10 +1094,10 @@ pub fn request_card(parent : view::View, m : comma_app_state::AppModel, c : comm
           }
           version.set(signals::untracked(fn() { version.get() }) + 1)
           m.act(comma_app_state::AppAction::CardSkip(id))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         let _ = comma_ui::button_node(f, fn() { msg("chat_question_send") }, fn() {
           submit()
-        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { !local_ready() })
+        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { !local_ready() })
       })
     })
     slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
@@ -1381,6 +1383,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
       if a.status == "pending" && seconds.get() == 0 { comma_app_state::AskEnd::AskExpired } else { a.end(0L) }
     }
     let open = fn() { end() == comma_app_state::AskEnd::AskOpen }
+    let slot = agent_morph(slot, open)
     slot.show(fn() { !open() }, fn(r : view::View) -> Unit {
       let (words, note, icon, muted) = ask_receipt_words(a, signals::untracked(end))
       match a.kind {
@@ -1393,15 +1396,6 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             }
           })
         }
-        comma_app_state::AskKind::AskPersonalIm(im) => {
-          let ended = signals::untracked(end)
-          let (words, note, icon, muted) = personal_im_receipt_words(im, ended)
-          let node = receipt_node(r, a.title, words, muted, icon~, note~)
-          // (a message sent: its id as the receipt's `title`)
-          if ended == comma_app_state::AskEnd::AskDone {
-            im_hint(node, layer_over(node, chat_layer()), words, im.message_id)
-          }
-        }
         _ => { let _ = receipt_node(r, a.title, words, muted, icon~, note~) }
       }
     })
@@ -1409,7 +1403,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
       agent_card_face(card)
       let _ = card.says(view::Live::Is(Some(view::said(view::Role::Group, label=a.title))))
       let decline = fn(f : view::View, hierarchy : comma_ui::Hierarchy, words : String) {
-        let _ = comma_ui::button_node(f, fn() { words }, fn() { ask(comma_app_state::AskAct::AskDecline(a)) }, hierarchy~, size=comma_ui::Size::Xs, disabled=fn() { a.busy })
+        let _ = comma_ui::button_node(f, fn() { words }, fn() { ask(comma_app_state::AskAct::AskDecline(a)) }, hierarchy~, size=comma_ui::Size::Small, disabled=fn() { a.busy })
       }
       let decline_failed = fn() { refused && local().last == "decline" }
       match a.kind {
@@ -1455,7 +1449,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             l.show(checking, fn(v : view::View) -> Unit { ask_status(v, msg("agent_request_login_checking")) })
           }, fn(f : view::View) {
             decline(f, comma_ui::Hierarchy::SecondaryGray, msg("agent_request_decline"))
-            let _ = comma_ui::button_node(f, fn() { msg(if paste { "agent_request_login_submit" } else if app { "agent_request_next" } else { "agent_request_save" }) }, submit, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { !ready() })
+            let _ = comma_ui::button_node(f, fn() { msg(if paste { "agent_request_login_submit" } else if app { "agent_request_next" } else { "agent_request_save" }) }, submit, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { !ready() })
           })
         }
         comma_app_state::AskKind::AskPage(form, code) => {
@@ -1499,12 +1493,12 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
               let press = fn() { ask(comma_app_state::AskAct::AskOpenPage(a)) }
               let off = fn() { a.page == "" }
               if on {
-                let _ = comma_ui::button_node(f, fn() { msg("agent_request_reopen") }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, trailing=ic("ArrowUpRightIcon"), disabled=off)
+                let _ = comma_ui::button_node(f, fn() { msg("agent_request_reopen") }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, trailing=ic("ArrowUpRightIcon"), disabled=off)
               } else if code != "" {
                 // (a device code is copied with the press that opens its page)
-                let _ = comma_ui::button_node(f, fn() { msg("agent_request_login_copy_open") }, press, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("CopyIcon"), disabled=off)
+                let _ = comma_ui::button_node(f, fn() { msg("agent_request_login_copy_open") }, press, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading=ic("CopyIcon"), disabled=off)
               } else {
-                let _ = comma_ui::button_node(f, fn() { msg(if form { "agent_request_open_form" } else { "agent_request_authorize" }) }, press, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, trailing=ic("ArrowUpRightIcon"), disabled=off)
+                let _ = comma_ui::button_node(f, fn() { msg(if form { "agent_request_open_form" } else { "agent_request_authorize" }) }, press, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, trailing=ic("ArrowUpRightIcon"), disabled=off)
               }
             })
           })
@@ -1529,9 +1523,9 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             l.show(locating, fn(v : view::View) -> Unit { ask_status(v, msg("agent_request_location_locating")) })
             l.show(fn() { !locating() }, fn(v : view::View) -> Unit { ask_time(v, seconds) })
           }, fn(f : view::View) {
-            let _ = comma_ui::button_node(f, fn() { msg("agent_request_decline") }, fn() { ask(comma_app_state::AskAct::AskDecline(a)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=off)
-            let _ = comma_ui::button_node(f, fn() { msg("agent_request_location_share_once") }, fn() { ask(comma_app_state::AskAct::AskShare(a, false)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=off)
-            let _ = comma_ui::button_node(f, fn() { msg("agent_request_location_share_always") }, fn() { ask(comma_app_state::AskAct::AskShare(a, true)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=off)
+            let _ = comma_ui::button_node(f, fn() { msg("agent_request_decline") }, fn() { ask(comma_app_state::AskAct::AskDecline(a)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=off)
+            let _ = comma_ui::button_node(f, fn() { msg("agent_request_location_share_once") }, fn() { ask(comma_app_state::AskAct::AskShare(a, false)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=off)
+            let _ = comma_ui::button_node(f, fn() { msg("agent_request_location_share_always") }, fn() { ask(comma_app_state::AskAct::AskShare(a, true)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=off)
           })
         }
         comma_app_state::AskKind::AskPhone(simulator) => {
@@ -1546,12 +1540,11 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             }
           })
           ask_foot(card, fn(l : view::View) { ask_time(l, seconds) }, fn(f : view::View) {
-            let _ = comma_ui::button_node(f, fn() { msg("agent_request_phone_deny") }, fn() { ask(comma_app_state::AskAct::AskDecide(a, false)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=fn() { a.busy })
-            let _ = comma_ui::button_node(f, fn() { msg("agent_request_phone_allow") }, fn() { ask(comma_app_state::AskAct::AskDecide(a, true)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { a.busy })
+            let _ = comma_ui::button_node(f, fn() { msg("agent_request_phone_deny") }, fn() { ask(comma_app_state::AskAct::AskDecide(a, false)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=fn() { a.busy })
+            let _ = comma_ui::button_node(f, fn() { msg("agent_request_phone_allow") }, fn() { ask(comma_app_state::AskAct::AskDecide(a, true)) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { a.busy })
           })
         }
         comma_app_state::AskKind::AskTaskCreate(_, _, _) => task_create_card(card, m, a, decline_failed)
-        comma_app_state::AskKind::AskPersonalIm(im) => personal_im_card(card, m, a, im, seconds, local)
         comma_app_state::AskKind::AskPlugin(_, _) => {
           ask_head(card, a, a.reason)
           // (as on the Plugins page: an authorization waiting on the browser can be started again)
@@ -1573,7 +1566,7 @@ pub fn agent_request_card(parent : view::View, m : comma_app_state::AppModel, a 
             }
           }, fn(f : view::View) {
             decline(f, comma_ui::Hierarchy::SecondaryGray, msg("agent_request_decline"))
-            let _ = comma_ui::button_node(f, fn() { msg(if browser { "agent_request_reopen" } else { "plugins_add_to_comma" }) }, fn() { ask(comma_app_state::AskAct::AskInstall(a)) }, hierarchy=if browser { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Xs, disabled=fn() { a.busy || (a.activity != "idle" && !browser) })
+            let _ = comma_ui::button_node(f, fn() { msg(if browser { "agent_request_reopen" } else { "plugins_add_to_comma" }) }, fn() { ask(comma_app_state::AskAct::AskInstall(a)) }, hierarchy=if browser { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::Primary }, size=comma_ui::Size::Small, disabled=fn() { a.busy || (a.activity != "idle" && !browser) })
           })
         }
       }
@@ -1654,7 +1647,7 @@ fn mini_app_gone_card(parent : view::View, kind : String, name : String) -> view
     comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
     let _ = card.box(fn(ic_box : view::View) -> Unit {
       let _ = ic_box.width(view::Live::Is(Some(comma_ui::tw(8.0)))).height(view::Live::Is(Some(comma_ui::tw(8.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_lg)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
-      let _ = comma_ui::icon_node(ic_box, ic("SquareGridCircleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_quaternary })
+      let _ = comma_ui::icon_node(ic_box, ic("SquareGridCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
     })
     let _ = card.box(fn(col : view::View) -> Unit {
       let _ = col.gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -1778,7 +1771,7 @@ fn mini_app_message_card(parent : view::View, m : comma_app_state::AppModel, car
           let menu_open = signals::signal(false)
           let more = comma_ui::icon_button_node(foot, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() {
             comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
-          }, size=comma_ui::Size::Xs)
+          }, size=comma_ui::Size::Small)
           let author = fn() { app_author(card.app_id) }
           comma_ui::menu_node(menu_layer, more, menu_open, fn() {
             let rows : Array[comma_ui::MenuRow] = []
@@ -1869,10 +1862,10 @@ pub fn publish_mini_app_dialog(owner : view::View, layer : comma_ui::Layer, m : 
     actions=fn(acts : view::View) -> Unit {
       let _ = comma_ui::button_node(acts, fn() { msg("mini_app_cancel") }, fn() {
         m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ClosePublishDialog))
-      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
       let _ = comma_ui::button_node(acts, fn() { msg("mini_app_publish") }, fn() {
         m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::ConfirmPublish))
-      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { m.publish_dialog_now().is_none() })
+      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { m.publish_dialog_now().is_none() })
     },
   )
 }
@@ -1954,6 +1947,9 @@ fn parse_dec_slice(s : String, from : Int, len : Int) -> Option[Int] {
 }
 
 fn weekday_of(year : Int, month : Int, day : Int) -> Int {
+  if month < 1 || month > 12 || day < 1 || day > 31 {
+    return 0
+  }
   let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
   let y = if month < 3 { year - 1 } else { year }
   let w = (y + y / 4 - y / 100 + y / 400 + t[month - 1] + day) % 7
@@ -2176,7 +2172,7 @@ fn mac_app_item_card(parent : view::View, m : comma_app_state::AppModel, item : 
       if on_mac {
         let _ = comma_ui::button_node(head, fn() { msg("chat_mac_item_open", args=[("app", app_label)]) }, fn() {
           m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::OpenMacAppItem(item)))
-        }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+        }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
       }
     })
     // Body
@@ -2631,7 +2627,7 @@ pub fn send_to_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) ->
               })
               let _ = comma_ui::button_node(w, fn() { msg("collab_forward_retry") }, fn() {
                 m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForwardTargets(signals::untracked(fn() { send_to_message.get() })))))
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
             })
           } else if list.length() == 0 && !can_new {
             // (nowhere to send it: `gap-xxs rounded-lg bg-secondary px-lg py-md`, its title and what to do)
@@ -2838,7 +2834,7 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
     // in from the body's corner)
     let _ = b.box(fn(cb : view::View) -> Unit {
       let _ = cb.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md - comma_tokens::space_xl), Some(comma_tokens::space_md - comma_tokens::space_xl), None))
-      let _ = comma_ui::icon_button_node(cb, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Md)
+      let _ = comma_ui::icon_button_node(cb, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Normal)
     })
     let _ = b.box(fn(slot : view::View) -> Unit {
       let _ = slot.gap(view::Live::Is(comma_tokens::space_xl)).min_width(view::Live::Is(Some(0.0)))
@@ -2916,7 +2912,7 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                 let _ = comma_ui::button_node(r, fn() { msg("task_share_create") }, fn() {
                   share_creating.v = (t, f)
                   more(comma_app_state::MoreCmd::PublishShare(t, f))
-                }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("ChainLinkIcon"), disabled=fn() { busy })
+                }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("ChainLinkIcon"), disabled=fn() { busy })
               })
             }
             comma_app_state::LinkState::LinkShared(url, _, newer) => {
@@ -2931,7 +2927,7 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                     let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                     let _ = words_node(w, fn() { msg("task_share_newer") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
                   })
-                  let _ = comma_ui::button_node(r, fn() { msg("task_share_update") }, fn() { more(comma_app_state::MoreCmd::PublishShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { busy })
+                  let _ = comma_ui::button_node(r, fn() { msg("task_share_update") }, fn() { more(comma_app_state::MoreCmd::PublishShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { busy })
                 })
               }
               // (`flex items-center gap-sm`: the link, the link's less frequent actions one press away in its menu, and
@@ -2945,7 +2941,7 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                   let _ = grow_slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
                   let _ = comma_ui::input_node(grow_slot, field, label=msg("task_share_link_label"), size=comma_ui::ControlSize::ControlSm, leading=ic("GlobeIcon"))
                 })
-                let actions = comma_ui::button_node(r, fn() { msg("task_share_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=fn() { busy })
+                let actions = comma_ui::button_node(r, fn() { msg("task_share_actions") }, fn() { comma_ui::cause(fn() { actions_open.set(!signals::untracked(fn() { actions_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=fn() { busy })
                 // (Open link; Reset link, `taskShare.reset`: the old link stops working and a new one is issued; then
                 // Stop sharing, destructive, under a separator; made the first time it opens, the dialog's layer made by then)
                 let made = [false]
@@ -2965,13 +2961,13 @@ pub fn share_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel) -> U
                 // copied)
                 r.switch_by(fn() { share_copied.get() == url }, fn(cs : view::View, copied : Bool) -> Unit {
                   let _ = cs.shrink(view::Live::Is(0.0))
-                  let _ = comma_ui::button_node(cs, fn() { msg(if copied { "task_share_copied" } else { "task_share_copy" }) }, fn() { copy_share(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic(if copied { "CheckIcon" } else { "ChainLinkIcon" }))
+                  let _ = comma_ui::button_node(cs, fn() { msg(if copied { "task_share_copied" } else { "task_share_copy" }) }, fn() { copy_share(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic(if copied { "CheckIcon" } else { "ChainLinkIcon" }))
                 })
               })
             }
             comma_app_state::LinkState::LinkRefused(_) => {
               link_row(fn() { msg("task_share_load_failed") }, fn() { comma_ui::colors().text_error_primary }, fn(r : view::View) {
-                let _ = comma_ui::button_node(r, fn() { msg("share_view_retry") }, fn() { more(comma_app_state::MoreCmd::ReadShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+                let _ = comma_ui::button_node(r, fn() { msg("share_view_retry") }, fn() { more(comma_app_state::MoreCmd::ReadShare(t, f)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
               })
             }
           }
@@ -3048,4 +3044,72 @@ fn forward_people_picker(parent : view::View, layer : comma_ui::Layer, m : comma
       rows
     }, label=msg("people_add_people"), width=comma_ui::tw(60.0), side=view::Side::Top, ground_first=true)
   })
+}
+
+// AgentCard.tsx: measure the new shape independently of the clipping viewport.
+// Swap the text in one tree; a receipt never paints over a live question.
+fn agent_morph(slot : view::View, open : () -> Bool) -> view::View {
+  let body = slot.box(fn(_v : view::View) { () })
+  let _ = body.shrink(view::Live::Is(0.0))
+  let last = signals::ref_new(0.0)
+  let pending = signals::ref_new(false)
+  let moving = signals::signal(false)
+  let height = signals::ref_new(comma_ui::Eased::new(0.0))
+  let fade = signals::ref_new(comma_ui::Eased::new(1.0))
+  let changes = signals::signal(0)
+  let cancel = signals::ref_new(fn() { () })
+  slot.owns(fn() { (cancel.v)() })
+  let _ = slot.clips(view::Live::By(fn() { moving.get() })).height(view::Live::By(fn() {
+    let _ = changes.get()
+    if !moving.get() || ui::reduced_motion() { None } else { Some(height.v.shown(slot)) }
+  }))
+  // Only the first measurement after an open/receipt change may animate.
+  // Reflow, validation errors and attachments retain natural height.
+  body.reacts(fn() { body.laid_size_told() }, fn(size : Option[(Double, Double)]) {
+    let h = match size { Some((_, h)) => h; None => return }
+    let before = last.v
+    last.v = h
+    let morph = pending.v
+    pending.v = false
+    if !morph || before <= 0.0 || h <= 0.0 || h == before || ui::reduced_motion() {
+      if h != before { moving.set(false) }
+      return
+    }
+    (cancel.v)()
+    let gen = signals::untracked(fn() { changes.get() })
+    if !signals::untracked(fn() { moving.get() }) { height.v = comma_ui::Eased::new(before) }
+    comma_ui::cause(fn() {
+      height.v.go(slot, h, 240.0, comma_tokens::Bezier::{ x1: 0.32, y1: 0.72, x2: 0.0, y2: 1.0 })
+      moving.set(true)
+    })
+    cancel.v = slot.at_moment(height.v.end(), fn() {
+      if signals::untracked(fn() { changes.get() }) == gen { moving.set(false) }
+    })
+  })
+  slot.reacts(open, fn(_now : Bool) {
+    (cancel.v)()
+    let gen = signals::untracked(fn() { changes.get() }) + 1
+    pending.v = !ui::reduced_motion()
+    if !pending.v {
+      moving.set(false)
+      fade.v = comma_ui::Eased::new(1.0)
+      changes.set(gen)
+      return
+    }
+    // Equal-sized shapes may never report a changed size. Expire the pending
+    // measurement when the incoming content starts to appear (AgentCard.tsx).
+    cancel.v = slot.at_moment(slot.cause_at() + 35.0, fn() {
+      if signals::untracked(fn() { changes.get() }) == gen && pending.v {
+        pending.v = false
+        moving.set(false)
+      }
+    })
+    fade.v = comma_ui::Eased::new(0.0)
+    comma_ui::cause(fn() {
+      fade.v.go(slot, 1.0, 205.0, comma_tokens::Bezier::{ x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 }, delay=35.0)
+      changes.set(gen)
+    })
+  }, at_start=false)
+  let _ = body.group_alpha(view::Live::By(fn() { let _ = changes.get(); fade.v.shown(slot) }))
+  body
 }

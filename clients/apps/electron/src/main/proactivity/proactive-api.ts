@@ -26,16 +26,50 @@ import {
   ANCHOR_TYPES,
   anchorTriggerBody,
   claimBody,
+  LOCAL_WRITING_INTENTS,
   type AnchorTriggerBody,
   type AnchorType,
   type ClaimBody,
+  type LocalWritingIntent,
 } from "./anchor-trigger";
+import { normalizeSiteHost } from "./scope-and-veto";
 
 export const PROACTIVE_API_PREFIX = "/v1/comma/proactive";
 export const CLIENT_CAPABILITIES_HEADER = "x-comma-client-capabilities";
 export const PROACTIVE_IMAGE_CAPABILITY = "proactive-image";
 export const PROACTIVE_DEMO_CAPABILITY = "proactive-demo";
 export const MAX_PREVIEW_ANSWER_BYTES = 3_355_443;
+export const SSE_MAX_FRAME_BYTES = 65_536;
+
+export function normalizeDraftTitle(raw: string): string | null {
+  if (Buffer.byteLength(raw, "utf8") > 2_048) return null;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return null;
+  }
+  let out = "";
+  let scalars = 0;
+  let bytes = 0;
+  for (const ch of raw) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (scalars >= 160 || bytes + chBytes > 640) break;
+    out += ch;
+    scalars += 1;
+    bytes += chBytes;
+  }
+  return out;
+}
+
+const draftTitleSchema = z.string().transform((raw, ctx) => {
+  const normalized = normalizeDraftTitle(raw);
+  if (normalized === null) {
+    ctx.addIssue({ code: "custom", message: "invalid_title" });
+    return z.NEVER;
+  }
+  return normalized;
+});
+
+const nonEmptyDraftTitleSchema = draftTitleSchema.refine((s) => s.length > 0);
 
 export function mergeClientCapabilities(
   existing: string | readonly string[] | null | undefined,
@@ -71,9 +105,12 @@ const proposalWireSchema = z.looseObject({
   root_key: z.string().min(1).max(160),
   intent_epoch: z.string().min(1).max(128),
   draft_id: z.string().min(1).max(256).nullable().optional(),
-  draft_rev: z.number().int().positive().nullable().optional(),
+  draft_rev: z.number().int().nonnegative().nullable().optional(),
   artifact_kind: z.enum(["prd", "image", "demo"]).nullable().optional(),
-  title: z.string().min(1).max(160),
+  deliverable_format: z.enum(LOCAL_WRITING_INTENTS).nullable().optional(),
+  intent_only: z.boolean().optional(),
+  site_host: z.string().max(160).nullable().optional(),
+  title: nonEmptyDraftTitleSchema,
   source_kind: z.enum(ANCHOR_TYPES).optional(),
   source_url: z.string().max(2_048).nullable().optional(),
   evidence_rev: z.string().max(128).optional(),
@@ -91,6 +128,9 @@ export interface ProposalWire {
   draftId: string | null;
   draftRev: number | null;
   artifactKind?: "prd" | "image" | "demo";
+  deliverableFormat?: LocalWritingIntent;
+  intentOnly?: boolean;
+  siteHost?: string;
   title: string;
   sourceKind?: AnchorType;
   expiresAtMs: number;
@@ -128,7 +168,7 @@ const previewWireSchema = z.looseObject({
   root_key: z.string().min(1).max(160),
   mail_key: z.string().min(1).max(256),
   intent_epoch: z.string().min(1).max(128),
-  title: z.string().max(160),
+  title: draftTitleSchema,
   body_markdown: z.string(),
   artifact_kind: z.enum(["prd", "image", "demo"]).optional(),
   artifact_mime: z.union([proactiveImageMimeSchema, z.literal("text/html")]).optional(),
@@ -205,19 +245,16 @@ const applyTaskSchema = z.looseObject({
   recovered: z.boolean().optional(),
 });
 const okSchema = z.looseObject({ ok: z.literal(true) });
+const draftHandleItemSchema = z.looseObject({
+  draft_id: z.string().min(1).max(256),
+  draft_rev: z.number().int().positive(),
+  root_key: z.string().min(1).max(160),
+  mail_key: z.string().min(1).max(256),
+  title: draftTitleSchema,
+  expires_at_ms: z.number().int().nonnegative(),
+});
 const draftHandlesSchema = z.looseObject({
-  drafts: z
-    .array(
-      z.looseObject({
-        draft_id: z.string().min(1).max(256),
-        draft_rev: z.number().int().positive(),
-        root_key: z.string().min(1).max(160),
-        mail_key: z.string().min(1).max(256),
-        title: z.string().max(160),
-        expires_at_ms: z.number().int().nonnegative(),
-      })
-    )
-    .max(64),
+  drafts: z.array(z.unknown()).max(64),
 });
 
 export interface DraftHandle {
@@ -235,7 +272,7 @@ const draftReadyEventSchema = z.looseObject({
   draft_id: z.string().min(1).max(256),
   draft_rev: z.number().int().positive(),
   artifact_kind: z.enum(["prd", "image", "demo"]).nullable().optional(),
-  title: z.string().max(160),
+  title: draftTitleSchema,
   expires_at_ms: z.number().int().nonnegative(),
 });
 
@@ -260,14 +297,40 @@ export interface SseFrame {
   data: string;
 }
 
+class SseProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SseProtocolError";
+  }
+}
+
 /**
  * Pure incremental Server-Sent Events parser. Handles partial UTF-8 chunks,
  * CRLF/LF line endings, multi-line `data:` fields, and `: keepalive` comments.
  */
 export class SseFrameParser {
+  readonly #maxFrameBytes: number;
+  readonly #maxDoneFrameBytes: number;
   #buffer = "";
   #event = "message";
+  #eventSeen = false;
   #dataLines: string[] = [];
+  #dataBytes = 0;
+
+  constructor(options?: { maxFrameBytes?: number; maxDoneFrameBytes?: number }) {
+    this.#maxFrameBytes = options?.maxFrameBytes ?? SSE_MAX_FRAME_BYTES;
+    this.#maxDoneFrameBytes = options?.maxDoneFrameBytes ?? MAX_PREVIEW_ANSWER_BYTES;
+  }
+
+  #activeCap(): number {
+    return this.#event === "done" ? this.#maxDoneFrameBytes : this.#maxFrameBytes;
+  }
+
+  #streamingCap(): number {
+    return this.#eventSeen && this.#event !== "done"
+      ? this.#maxFrameBytes
+      : this.#maxDoneFrameBytes;
+  }
 
   feed(chunk: string): SseFrame[] {
     if (!chunk) return [];
@@ -275,19 +338,38 @@ export class SseFrameParser {
     const frames: SseFrame[] = [];
     for (;;) {
       const nl = this.#buffer.indexOf("\n");
-      if (nl === -1) break;
+      if (nl === -1) {
+        const cap = this.#streamingCap();
+        const bufBytes = Buffer.byteLength(this.#buffer, "utf8");
+        if (this.#buffer.startsWith("data:")) {
+          const prefixBytes = this.#buffer.startsWith("data: ") ? 6 : 5;
+          const pendingDataBytes = Math.max(0, bufBytes - prefixBytes);
+          const sepBytes = this.#dataLines.length > 0 ? 1 : 0;
+          if (this.#dataBytes + sepBytes + pendingDataBytes > cap) {
+            throw new SseProtocolError("sse frame too large");
+          }
+        } else if (bufBytes > this.#maxDoneFrameBytes + 64) {
+          throw new SseProtocolError("sse frame too large");
+        }
+        break;
+      }
       let line = this.#buffer.slice(0, nl);
       this.#buffer = this.#buffer.slice(nl + 1);
       if (line.endsWith("\r")) line = line.slice(0, -1);
       if (line === "") {
         if (this.#dataLines.length > 0) {
+          if (this.#dataBytes > this.#activeCap()) {
+            throw new SseProtocolError("sse frame too large");
+          }
           frames.push({
             event: this.#event,
             data: this.#dataLines.join("\n"),
           });
         }
         this.#event = "message";
+        this.#eventSeen = false;
         this.#dataLines = [];
+        this.#dataBytes = 0;
         continue;
       }
       if (line.startsWith(":")) continue;
@@ -295,8 +377,20 @@ export class SseFrameParser {
       const field = colon === -1 ? line : line.slice(0, colon);
       let value = colon === -1 ? "" : line.slice(colon + 1);
       if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "event") this.#event = value || "message";
-      else if (field === "data") this.#dataLines.push(value);
+      if (field === "event") {
+        this.#event = value || "message";
+        this.#eventSeen = true;
+        if (this.#dataBytes > this.#activeCap()) {
+          throw new SseProtocolError("sse frame too large");
+        }
+      } else if (field === "data") {
+        this.#dataBytes +=
+          Buffer.byteLength(value, "utf8") + (this.#dataLines.length > 0 ? 1 : 0);
+        if (this.#dataBytes > this.#streamingCap()) {
+          throw new SseProtocolError("sse frame too large");
+        }
+        this.#dataLines.push(value);
+      }
     }
     return frames;
   }
@@ -308,9 +402,14 @@ export class SseFrameParser {
       return this.feed(`${rest}\n\n`);
     }
     if (this.#dataLines.length > 0) {
+      if (this.#dataBytes > this.#activeCap()) {
+        throw new SseProtocolError("sse frame too large");
+      }
       const frame = { event: this.#event, data: this.#dataLines.join("\n") };
       this.#event = "message";
+      this.#eventSeen = false;
       this.#dataLines = [];
+      this.#dataBytes = 0;
       return [frame];
     }
     return [];
@@ -348,14 +447,18 @@ export type ApplyTargetWire =
     };
 
 function proposalOf(wire: z.infer<typeof proposalWireSchema>): ProposalWire {
+  const siteHost = normalizeSiteHost(wire.site_host);
   return {
     key: wire.key,
     lane: wire.lane,
     rootKey: wire.root_key,
     intentEpoch: wire.intent_epoch,
     draftId: wire.draft_id ?? null,
-    draftRev: wire.draft_rev ?? null,
+    draftRev: wire.draft_rev && wire.draft_rev > 0 ? wire.draft_rev : null,
     ...(wire.artifact_kind ? { artifactKind: wire.artifact_kind } : {}),
+    ...(wire.deliverable_format ? { deliverableFormat: wire.deliverable_format } : {}),
+    ...(wire.intent_only ? { intentOnly: true } : {}),
+    ...(siteHost ? { siteHost } : {}),
     title: wire.title,
     ...(wire.source_kind ? { sourceKind: wire.source_kind } : {}),
     expiresAtMs: wire.expires_at_ms,
@@ -870,32 +973,56 @@ export function createProactiveApi(
   const readSseStream = async (
     response: Response,
     maxBytes: number,
-    onFrame: (frame: SseFrame) => void
+    onFrame: (frame: SseFrame) => boolean | void
   ): Promise<void> => {
-    const parser = new SseFrameParser();
+    const parser = new SseFrameParser({
+      maxFrameBytes: SSE_MAX_FRAME_BYTES,
+      maxDoneFrameBytes: maxBytes,
+    });
     const decoder = new TextDecoder("utf-8");
     const reader = response.body?.getReader();
     if (!reader) {
       const text = await response.text();
-      if (Buffer.byteLength(text, "utf8") > maxBytes) throw new Error("too large");
-      for (const frame of parser.feed(text)) onFrame(frame);
-      for (const frame of parser.flush()) onFrame(frame);
+      if (Buffer.byteLength(text, "utf8") > maxBytes)
+        throw new SseProtocolError("too large");
+      for (const frame of parser.feed(text)) {
+        if (onFrame(frame) === true) return;
+      }
+      for (const frame of parser.flush()) {
+        if (onFrame(frame) === true) return;
+      }
       return;
     }
     let total = 0;
+    let streamDone = false;
     try {
-      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      for (;;) {
+        const next = await reader.read();
+        if (next.done) {
+          streamDone = true;
+          break;
+        }
         if ((total += next.value.byteLength) > maxBytes) {
-          await reader.cancel().catch(() => undefined);
-          throw new Error("too large");
+          throw new SseProtocolError("too large");
         }
         const chunk = decoder.decode(next.value, { stream: true });
-        for (const frame of parser.feed(chunk)) onFrame(frame);
+        for (const frame of parser.feed(chunk)) {
+          if (onFrame(frame) === true) return;
+        }
       }
       const tail = decoder.decode();
-      if (tail) for (const frame of parser.feed(tail)) onFrame(frame);
-      for (const frame of parser.flush()) onFrame(frame);
+      if (tail) {
+        for (const frame of parser.feed(tail)) {
+          if (onFrame(frame) === true) return;
+        }
+      }
+      for (const frame of parser.flush()) {
+        if (onFrame(frame) === true) return;
+      }
     } finally {
+      if (!streamDone) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
   };
@@ -906,6 +1033,7 @@ export function createProactiveApi(
     signal: AbortSignal
   ): Promise<ApiResult<ProactiveDraftPreview>> => {
     let preview: ProactiveDraftPreview | null = null;
+    let streamError: ApiResult<ProactiveDraftPreview> | null = null;
     try {
       await readSseStream(response, MAX_PREVIEW_ANSWER_BYTES, (frame) => {
         if (frame.event === "chunk") {
@@ -921,14 +1049,43 @@ export function createProactiveApi(
           } catch {
             preview = null;
           }
+          return true;
+        } else if (frame.event === "error") {
+          let code = "stream_error";
+          let retryable = false;
+          try {
+            const raw = JSON.parse(frame.data) as Record<string, unknown> | null;
+            const parsed = errorSchema.safeParse(raw);
+            if (parsed.success) {
+              code = parsed.data.error;
+              retryable = parsed.data.retryable ?? false;
+            } else if (raw && typeof raw.error_code === "string" && raw.error_code) {
+              code = raw.error_code;
+              retryable = raw.retryable === true;
+            }
+          } catch {
+            // fallback to stream_error
+          }
+          streamError = {
+            ok: false,
+            status: response.status,
+            errorCode: code,
+            retryable,
+            noEffect: false,
+          };
+          return true;
         }
+        return false;
       });
-    } catch {
-      return signal.aborted ? failure("aborted") : failure("network", response.status);
+    } catch (err) {
+      if (signal.aborted) return failure("aborted");
+      if (err instanceof SseProtocolError)
+        return failure("bad_answer", response.status);
+      return failure("network", response.status);
     }
-    return preview
-      ? { ok: true, value: preview }
-      : failure("bad_answer", response.status);
+    if (preview) return { ok: true, value: preview };
+    if (streamError) return streamError;
+    return failure("bad_answer", response.status);
   };
 
   return {
@@ -953,7 +1110,7 @@ export function createProactiveApi(
         "GET",
         `${draftPath(draftId, "preview")}?${new URLSearchParams({
           workspace_id: workspaceId,
-          ...(expectedDraftRev === undefined
+          ...(expectedDraftRev === undefined || expectedDraftRev <= 0
             ? {}
             : { expected_draft_rev: String(expectedDraftRev) }),
         })}`,
@@ -1059,16 +1216,21 @@ export function createProactiveApi(
         signal,
         (json) => {
           const parsed = draftHandlesSchema.safeParse(json);
-          return parsed.success
-            ? parsed.data.drafts.map((draft) => ({
-                draftId: draft.draft_id,
-                draftRev: draft.draft_rev,
-                rootKey: draft.root_key,
-                mailKey: draft.mail_key,
-                title: draft.title,
-                expiresAtMs: draft.expires_at_ms,
-              }))
-            : null;
+          if (!parsed.success) return null;
+          const out: DraftHandle[] = [];
+          for (const raw of parsed.data.drafts) {
+            const item = draftHandleItemSchema.safeParse(raw);
+            if (!item.success) continue;
+            out.push({
+              draftId: item.data.draft_id,
+              draftRev: item.data.draft_rev,
+              rootKey: item.data.root_key,
+              mailKey: item.data.mail_key,
+              title: item.data.title,
+              expiresAtMs: item.data.expires_at_ms,
+            });
+          }
+          return out;
         }
       ),
     subscribeEvents: async (workspaceId, handlers, signal) => {
@@ -1101,7 +1263,7 @@ export function createProactiveApi(
         "GET",
         `${draftPath(params.draftId, "stream")}?${new URLSearchParams({
           workspace_id: params.workspaceId,
-          ...(params.expectedDraftRev === undefined
+          ...(params.expectedDraftRev === undefined || params.expectedDraftRev <= 0
             ? {}
             : { expected_draft_rev: String(params.expectedDraftRev) }),
         })}`,

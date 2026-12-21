@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import type { SessionBridge } from "@comma/native-bridge";
-import { build } from "vite";
+import { ensureChatRuntimeFixtureBuilt } from "./build-chat-runtime";
 import { getCommaReleaseConfig } from "../src/release-config";
 import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
 import { findElectronWindowByRole } from "../src/test-support/electron-window";
@@ -42,8 +42,6 @@ import { waitForImageDimensions } from "./e2e-wait-helpers";
 const clientsRoot = resolve(process.cwd());
 const electronAppDir = resolve(clientsRoot, "apps/electron");
 const electronMain = resolve(electronAppDir, ".vite/build/main.js");
-const rendererOutDir = resolve(electronAppDir, ".vite/renderer/main_window");
-const fixtureRoot = resolve(electronAppDir, "e2e/fixtures/chat-runtime");
 const fixtureUrl = "assets://./chat-runtime-fixture.html";
 const electronProductName = getCommaReleaseConfig().productName;
 const onePixelPng = Buffer.from(
@@ -473,18 +471,14 @@ test(
 
 test(
   "the configured CAPTCHA iframe has no native bridge or account credential",
-  { tag: "@mac" },
-  async () => {
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }) => {
     const trusted = await startChatRuntimeStub();
     const other = await startChatRuntimeStub();
-    const launched = await launchRuntimeApp({
-      baseUrl: trusted.baseUrl,
-      email: runtimeAccountB.email,
-      token: runtimeAccountB.token,
-    });
     try {
-      const page = await loadedMainWindow(launched.app);
-      const url = `${trusted.baseUrl}/v1/comma/auth/captcha?challenge_id=public_fixture&action=email_login`;
+      await signInShared(sharedElectron, trusted.server, runtimeAccountB);
+      const page = sharedElectron.mainWindow;
+      const url = `${sharedElectron.apiBaseUrl}/v1/comma/auth/captcha?challenge_id=public_fixture&action=email_login`;
       await page.evaluate((src) => {
         const frame = document.createElement("iframe");
         frame.title = "CAPTCHA isolation fixture";
@@ -539,110 +533,108 @@ test(
       expect(blocked).toContain(other.baseUrl);
       expect(other.requests).toHaveLength(0);
     } finally {
-      await closeElectronTestApp(launched.app);
       await trusted.close();
       await other.close();
-      await rm(launched.userDataDir, { recursive: true, force: true });
     }
   }
 );
 
-test("Google login uses the Main-owned auth origin", { tag: "@mac" }, async () => {
-  const trustedStub = await startChatRuntimeStub();
-  const rendererTarget = await startChatRuntimeStub();
-  const launched = await launchRuntimeApp({
-    baseUrl: trustedStub.baseUrl,
-    email: runtimeAccountB.email,
-    googleIdToken: "runtime-google-id-token",
-  });
+const googleTest = test.extend({
+  sharedElectronEnv: { COMMA_ELECTRON_E2E_GOOGLE_ID_TOKEN: "runtime-google-id-token" },
+});
+googleTest(
+  "Google login uses the Main-owned auth origin",
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }) => {
+    const trustedStub = await startChatRuntimeStub();
+    const rendererTarget = await startChatRuntimeStub();
+    try {
+      sharedElectron.useApi(trustedStub.server);
+      const appWindow = sharedElectron.mainWindow;
+      await appWindow.evaluate((apiBaseUrl) => {
+        localStorage.setItem("comma.apiBaseUrl", apiBaseUrl);
+      }, rendererTarget.baseUrl);
+      await appWindow.reload();
+      await expect(
+        appWindow.getByRole("heading", { name: "Welcome to Comma" })
+      ).toBeVisible();
 
-  try {
-    const appWindow = await loadedMainWindow(launched.app);
-    await appWindow.evaluate((apiBaseUrl) => {
-      localStorage.setItem("comma.apiBaseUrl", apiBaseUrl);
-    }, rendererTarget.baseUrl);
-    await appWindow.reload();
-    await expect(
-      appWindow.getByRole("heading", { name: "Welcome to Comma" })
-    ).toBeVisible();
+      const rendererAuthBypass = await attemptRendererAuthBypass(appWindow);
+      expect(rendererAuthBypass).toEqual({
+        body: { error: "not_found" },
+        status: 404,
+      });
+      expect(
+        trustedStub.requests.filter(
+          (request) =>
+            request.method === "POST" && request.path === "/v1/comma/auth/email/verify"
+        )
+      ).toEqual([]);
+      expect((await waitForSessionState(appWindow, { signedIn: false })).signedIn).toBe(
+        false
+      );
 
-    const rendererAuthBypass = await attemptRendererAuthBypass(appWindow);
-    expect(rendererAuthBypass).toEqual({
-      body: { error: "not_found" },
-      status: 404,
-    });
-    expect(
-      trustedStub.requests.filter(
-        (request) =>
-          request.method === "POST" && request.path === "/v1/comma/auth/email/verify"
-      )
-    ).toEqual([]);
-    expect((await waitForSessionState(appWindow, { signedIn: false })).signedIn).toBe(
-      false
-    );
+      // A failed Google start and its retry are the core's (electron-session.test.ts) and the login screen's
+      // (LoginScreen.test.tsx); here the sign-in goes through Main's origin only.
+      await appWindow.getByRole("button", { name: "Sign in with Google" }).click();
+      expect((await waitForSessionState(appWindow, { signedIn: true })).signedIn).toBe(
+        true
+      );
 
-    // A failed Google start and its retry are the core's (electron-session.test.ts) and the login screen's
-    // (LoginScreen.test.tsx); here the sign-in goes through Main's origin only.
-    await appWindow.getByRole("button", { name: "Sign in with Google" }).click();
-    expect((await waitForSessionState(appWindow, { signedIn: true })).signedIn).toBe(
-      true
-    );
+      expect(rendererTarget.requests).toEqual([]);
+      await trustedStub.waitForGoogleAttempts(1);
+      expect(trustedStub.googleAttempts).toEqual([{ platform: "electron" }]);
+      await trustedStub.waitForGoogleCompletions(1);
+      expect(trustedStub.googleCompletions).toEqual([
+        expect.objectContaining({
+          attempt_id: "runtime-google-attempt",
+          authorization_code: "runtime-google-id-token",
+          client_kind: "electron",
+          client_platform: "macos",
+          code_verifier: "runtime-google-code-verifier-01234567890123456789",
+          nonce: "runtime-google-nonce",
+          redirect_uri: "http://127.0.0.1:43123/oauth2/callback",
+        }),
+      ]);
+      await expect(
+        appWindow.getByRole("complementary", { name: "App sidebar" })
+      ).toBeVisible();
+      await expectSignedInShellAs(appWindow, runtimeAccountB.email);
 
-    expect(rendererTarget.requests).toEqual([]);
-    await trustedStub.waitForGoogleAttempts(1);
-    expect(trustedStub.googleAttempts).toEqual([{ platform: "electron" }]);
-    await trustedStub.waitForGoogleCompletions(1);
-    expect(trustedStub.googleCompletions).toEqual([
-      expect.objectContaining({
-        attempt_id: "runtime-google-attempt",
-        authorization_code: "runtime-google-id-token",
-        client_kind: "electron",
-        client_platform: "macos",
-        code_verifier: "runtime-google-code-verifier-01234567890123456789",
-        nonce: "runtime-google-nonce",
-        redirect_uri: "http://127.0.0.1:43123/oauth2/callback",
-      }),
-    ]);
-    await expect(
-      appWindow.getByRole("complementary", { name: "App sidebar" })
-    ).toBeVisible();
-    await expectSignedInShellAs(appWindow, runtimeAccountB.email);
-
-    const rendererSession = await appWindow.evaluate(async () =>
-      (
-        window as unknown as {
-          commaNative: { session: { state: { get: () => Promise<unknown> } } };
-        }
-      ).commaNative.session.state.get()
-    );
-    expect(rendererSession).toMatchObject({
-      phase: "signed_in",
-      principal: { email: runtimeAccountB.email },
-      session: { audience: trustedStub.baseUrl },
-    });
-    expect(JSON.stringify(rendererSession)).not.toContain(runtimeAccountB.token);
-    await trustedStub.waitForRequest(
-      (request) =>
-        request.method === "POST" &&
-        request.path === "/v1/comma/me/bootstrap" &&
-        request.token === runtimeAccountB.token
-    );
-    expect(
-      trustedStub.requests.filter(
+      const rendererSession = await appWindow.evaluate(async () =>
+        (
+          window as unknown as {
+            commaNative: { session: { state: { get: () => Promise<unknown> } } };
+          }
+        ).commaNative.session.state.get()
+      );
+      expect(rendererSession).toMatchObject({
+        phase: "signed_in",
+        principal: { email: runtimeAccountB.email },
+        session: { audience: sharedElectron.apiBaseUrl },
+      });
+      expect(JSON.stringify(rendererSession)).not.toContain(runtimeAccountB.token);
+      await trustedStub.waitForRequest(
         (request) =>
           request.method === "POST" &&
           request.path === "/v1/comma/me/bootstrap" &&
           request.token === runtimeAccountB.token
-      ).length
-    ).toBeGreaterThan(0);
-    expect(rendererTarget.requests).toEqual([]);
-  } finally {
-    await closeElectronTestApp(launched.app);
-    await rendererTarget.close();
-    await trustedStub.close();
-    await rm(launched.userDataDir, { force: true, recursive: true });
+      );
+      expect(
+        trustedStub.requests.filter(
+          (request) =>
+            request.method === "POST" &&
+            request.path === "/v1/comma/me/bootstrap" &&
+            request.token === runtimeAccountB.token
+        ).length
+      ).toBeGreaterThan(0);
+      expect(rendererTarget.requests).toEqual([]);
+    } finally {
+      await rendererTarget.close();
+      await trustedStub.close();
+    }
   }
-});
+);
 
 test(
   "unsafe quit is vetoed until unresolved issued cleanup becomes durable",
@@ -1111,40 +1103,6 @@ test(
     }
   }
 );
-
-let chatRuntimeFixtureBuild: Promise<void> | undefined;
-
-function ensureChatRuntimeFixtureBuilt() {
-  chatRuntimeFixtureBuild ??= build({
-    base: "./",
-    build: {
-      emptyOutDir: false,
-      outDir: rendererOutDir,
-      rolldownOptions: {
-        input: resolve(fixtureRoot, "chat-runtime-fixture.html"),
-      },
-    },
-    configFile: false,
-    define: {
-      "process.env.NODE_ENV": JSON.stringify("test"),
-    },
-    logLevel: "error",
-    resolve: {
-      alias: {
-        "@comma/chat-contract": resolve(
-          clientsRoot,
-          "packages/chat-contract/src/index.ts"
-        ),
-        "@comma/native-bridge": resolve(
-          clientsRoot,
-          "packages/native-bridge/src/index.ts"
-        ),
-      },
-    },
-    root: fixtureRoot,
-  }).then(() => undefined);
-  return chatRuntimeFixtureBuild;
-}
 
 // protocol.test.ts and electron-session.test.ts cover each endpoint and status on controlled inputs.
 // This case keeps the real Main -> utility core -> window handoff.
@@ -1883,7 +1841,6 @@ test(
 async function launchRuntimeApp({
   baseUrl,
   email,
-  googleIdToken,
   rendererUrl,
   secureSessionFilePath,
   token,
@@ -1891,7 +1848,6 @@ async function launchRuntimeApp({
 }: {
   baseUrl: string;
   email: string;
-  googleIdToken?: string;
   rendererUrl?: string;
   secureSessionFilePath?: string;
   token?: string;
@@ -1913,7 +1869,6 @@ async function launchRuntimeApp({
       ...env,
       COMMA_API_BASE_URL: baseUrl,
       COMMA_ELECTRON_STARTUP_SESSION_EMAIL: email,
-      ...(googleIdToken ? { COMMA_ELECTRON_E2E_GOOGLE_ID_TOKEN: googleIdToken } : {}),
       ...(secureSessionFilePath
         ? { COMMA_ELECTRON_E2E_SECURE_SESSION_FILE_PATH: secureSessionFilePath }
         : {}),

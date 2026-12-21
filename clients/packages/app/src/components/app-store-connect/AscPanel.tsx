@@ -219,7 +219,7 @@ export function AscPanel({
             <Button
               hierarchy="secondary-gray"
               onPress={() => void navigate({ to: "/plugins" })}
-              size="sm"
+              size="medium"
             >
               {messages.asc_shell_open_plugins()}
             </Button>
@@ -230,7 +230,7 @@ export function AscPanel({
       ) : (
         <AscStateMessage
           action={
-            <Button hierarchy="secondary-gray" onPress={refresh} size="sm">
+            <Button hierarchy="secondary-gray" onPress={refresh} size="medium">
               {messages.asc_retry()}
             </Button>
           }

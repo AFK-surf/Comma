@@ -5,7 +5,11 @@ defmodule CommaWeb.ProactiveDirectHome do
 
   Routine screened matters (`ordinary`, `reserve`, `signal`, and `prep`) post
   directly to Home as the Router with a compact `no_wake` context note instead
-  of waking the Home Router LLM just to rephrase screening's text. Any dynamic
+  of waking the Home Router LLM just to rephrase screening's text. Direct Home
+  attaches an independent `ConversationQuestion` card ONLY for server-grounded
+  reply drafts (`reply_slack` / `draft_gmail`) or `ask` ownership confirmation
+  (never for `signal`, non-`act` roles, or speculative `sandbox_pr` /
+  `sandbox_repo` / `new_station_task` / `draft_task` actions). Any dynamic
   or safety-sensitive case escalates back to the canonical Router handoff path:
 
   - kill switch disabled (`:proactive_direct_home_enabled` set to `false`)
@@ -117,8 +121,9 @@ defmodule CommaWeb.ProactiveDirectHome do
   @doc """
   Builds the `direct_home` payload for a routine Arm-C direct delivery,
   including shortened source link, optional native independent
-  `ConversationQuestion` card for grounded execution targets (`sandbox_pr`,
-  `sandbox_repo`, or `new_station_task`), and bounded `router_context`.
+  `ConversationQuestion` card (strictly limited to server-grounded reply drafts
+  `reply_slack`/`draft_gmail` or `ask` ownership confirmation), and bounded
+  `router_context`.
   """
   @spec build(map()) :: map()
   def build(
@@ -292,8 +297,9 @@ defmodule CommaWeb.ProactiveDirectHome do
   @doc """
   Whether a proactive matter is eligible to carry a direct-delivery question
   card. Blocks untrusted/junk items, verification codes, pre-meeting prep,
-  Gmail promotions rescues (`mentions_your_work`), `someday` items, and
-  non-deliverable decisions.
+  Gmail promotions rescues (`mentions_your_work`), `signal` items, non-action
+  roles (`reference`, `someday`, `calendar`, `waiting`), and non-deliverable
+  decisions.
   """
   @spec card_allowed?(term()) :: boolean()
   def card_allowed?(item) when is_map(item) do
@@ -305,8 +311,9 @@ defmodule CommaWeb.ProactiveDirectHome do
       not Enum.any?(members, &code_pool?/1) and
       not Enum.any?(members, &prep_item?/1) and
       not Enum.any?(members, &(is_map(&1) and &1["relationship"] == "mentions_your_work")) and
-      role != "someday" and
-      decision in [nil, "interrupt", "ask", "signal"]
+      decision != "signal" and
+      role not in ~w(reference someday calendar waiting) and
+      decision in [nil, "interrupt", "ask"]
   end
 
   def card_allowed?(_item), do: false
@@ -330,8 +337,35 @@ defmodule CommaWeb.ProactiveDirectHome do
     if pool in ~w(code prep) or not card_allowed?(item) do
       nil
     else
-      build_grounded_question(execution, zh?)
+      case build_grounded_question(execution, zh?) do
+        %{} = question ->
+          question
+
+        nil ->
+          if item["decision"] == "ask", do: build_ownership_question(zh?), else: nil
+      end
     end
+  end
+
+  defp build_ownership_question(zh?) do
+    %{
+      "type" => "question",
+      "prompt" => if(zh?, do: "这件事归你跟进吗？", else: "Is this yours to handle?"),
+      "choices" => [
+        %{
+          "id" => "action_1",
+          "label" => if(zh?, do: "是我的，帮我跟进", else: "Yes, help me follow up")
+        },
+        %{
+          "id" => "dismiss",
+          "label" => if(zh?, do: "不是我的", else: "Not mine"),
+          "action" => "close"
+        }
+      ],
+      "multi_select" => false,
+      "allow_other" => true,
+      "skip_behavior" => "dismiss"
+    }
   end
 
   defp build_grounded_question(%{"actionable" => true, "suggested_actions" => actions}, zh?)
@@ -399,64 +433,14 @@ defmodule CommaWeb.ProactiveDirectHome do
     }
   end
 
-  # Only grounded execution targets become direct-delivery buttons. The generic
-  # `draft_task` fallback stays in `router_context.execution` for the Router
-  # when the owner replies, instead of slapping a "Draft and follow up" card
-  # onto monitoring alerts, invites, or non-draftable reminders.
+  # Only server-grounded reply drafts (`reply_slack` / `draft_gmail`) become
+  # direct-delivery action buttons. Coding targets (`sandbox_pr`, `sandbox_repo`,
+  # `new_station_task`) and generic `draft_task` stay in `router_context.execution`
+  # for follow-ups when the owner explicitly replies, instead of auto-attaching
+  # speculative execution cards onto routine notifications.
   defp grounded_choice_parts(%{"kind" => kind} = suggestion, zh?) do
     {label, description} =
       case kind do
-        "sandbox_pr" ->
-          case suggestion["repo"] do
-            %{"pull_request" => pr} = repo when is_integer(pr) and pr > 0 ->
-              case format_repo_name(repo) do
-                "" ->
-                  {nil, nil}
-
-                repo_name ->
-                  if zh? do
-                    {"云端 Sandbox 处理 PR ##{pr}", "拉取 #{repo_name} PR ##{pr} 分支排查或评审"}
-                  else
-                    {"Work on PR ##{pr} in Sandbox", "Inspect or review #{repo_name} PR ##{pr}"}
-                  end
-              end
-
-            _ ->
-              {nil, nil}
-          end
-
-        "sandbox_repo" ->
-          case format_repo_name(suggestion["repo"]) do
-            "" ->
-              {nil, nil}
-
-            repo_name ->
-              if zh? do
-                {"云端 Sandbox 查看 #{repo_name}", nil}
-              else
-                {"Inspect #{repo_name} in Sandbox", nil}
-              end
-          end
-
-        "new_station_task" ->
-          device_id =
-            case suggestion["runs_on"] do
-              %{"device_id" => id} when is_binary(id) -> String.trim(id)
-              _ -> ""
-            end
-
-          station = clip_text(suggestion["station"], 40)
-
-          if device_id != "" and is_binary(station) do
-            if zh? do
-              {"在 #{station} 上开任务处理", nil}
-            else
-              {"Start task on #{station}", nil}
-            end
-          else
-            {nil, nil}
-          end
-
         "reply_slack" ->
           body =
             case suggestion["body"] do
@@ -515,15 +499,6 @@ defmodule CommaWeb.ProactiveDirectHome do
   end
 
   defp grounded_choice_parts(_suggestion, _zh?), do: []
-
-  defp format_repo_name(%{"owner" => owner, "name" => name})
-       when is_binary(owner) and is_binary(name) do
-    owner = String.trim(owner)
-    name = String.trim(name)
-    if owner != "" and name != "", do: "#{owner}/#{name}", else: ""
-  end
-
-  defp format_repo_name(_repo), do: ""
 
   defp router_instruction(timezone) do
     tz = if is_binary(timezone) and timezone != "", do: timezone, else: "unknown"

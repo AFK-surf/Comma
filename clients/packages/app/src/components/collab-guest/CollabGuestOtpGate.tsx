@@ -50,14 +50,14 @@ export function CollabGuestStatusScreen({
       <h1 className="text-md font-semibold text-primary">{title}</h1>
       <p className="max-w-(--container-xs) text-sm text-tertiary">{body}</p>
       {kind === "unavailable" && onRetry ? (
-        <Button hierarchy="secondary-gray" onPress={onRetry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={onRetry} size="medium">
           {messages.collab_guest_retry()}
         </Button>
       ) : (
         <Button
           hierarchy="secondary-gray"
           onPress={() => window.location.assign(FULL_COMMA_HREF)}
-          size="sm"
+          size="medium"
         >
           {messages.collab_guest_use_full_comma()}
         </Button>

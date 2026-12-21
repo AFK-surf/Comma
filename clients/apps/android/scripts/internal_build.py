@@ -161,6 +161,11 @@ def app_version():
 def version():
     if git('rev-parse', '--is-shallow-repository') == 'true':
         raise ValueError('A complete Git history is required for the changelog; use a full local checkout.')
+    return build_version()
+
+
+def build_version():
+    # CI only needs the current commit. Local changelogs also need its ancestors.
     head = git('rev-parse', 'HEAD')
     code, base = app_version()
     # Only this Android project counts; changes elsewhere in the repository do not.

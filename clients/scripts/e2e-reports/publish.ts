@@ -1000,75 +1000,7 @@ class R2Client {
   }
 }
 
-export async function publishToR2({
-  metadata,
-  files,
-  env = process.env,
-  fetchImpl = fetch,
-}: {
-  metadata: GithubMetadata;
-  files: ArtifactFile[];
-  env?: NodeJS.ProcessEnv;
-  fetchImpl?: typeof fetch;
-}): Promise<
-  | { skipped: true; missing: string[] }
-  | {
-      skipped: false;
-      run: ReturnType<typeof mergeRunRecord>;
-      keys: { run: string; index: string; manifest: string };
-      uploadedFiles: number;
-    }
-> {
-  const missing = missingR2Config(env);
-  if (missing.length > 0) {
-    console.log(`E2E reports R2 upload skipped: missing ${missing.join(", ")}.`);
-    return { skipped: true, missing };
-  }
-
-  const config = completeR2Config(r2Config(env));
-  const manifest = buildTargetManifest({
-    metadata,
-    files,
-    prefix: config.prefix,
-  });
-  const plan = buildR2ObjectPlan({ manifest, files, prefix: config.prefix });
-  const client = new R2Client(config, fetchImpl);
-  const existingRun = await client.getJson(plan.runKey);
-  const run = mergeRunRecord(existingRun, manifest);
-  const index = {
-    ...run,
-    runKey: plan.runKey,
-    indexKey: plan.indexKey,
-  };
-
-  for (const upload of plan.fileUploads) {
-    await client.putObject(
-      upload.key,
-      await readFile(upload.absolutePath),
-      upload.contentType
-    );
-  }
-
-  await client.putJson(plan.targetManifestKey, manifest);
-  await client.putJson(plan.runKey, run);
-  await client.putJson(plan.indexKey, index);
-
-  return {
-    skipped: false,
-    run,
-    keys: {
-      run: plan.runKey,
-      index: plan.indexKey,
-      manifest: plan.targetManifestKey,
-    },
-    uploadedFiles: plan.fileUploads.length,
-  };
-}
-
-export async function main(
-  argv = process.argv.slice(2),
-  env = process.env
-): ReturnType<typeof publishToR2> {
+async function prepareTarget(argv: string[], env: NodeJS.ProcessEnv) {
   const args = parseArgs(argv);
   const target = args.target;
   const status = mapOutcomeToStatus(args.status ?? env.COMMA_E2E_REPORT_STATUS);
@@ -1099,15 +1031,73 @@ export async function main(
     env,
     event,
   });
-  const result = await publishToR2({ metadata, files, env });
+  return { metadata, files };
+}
 
-  if (!result.skipped) {
-    console.log(
-      `Published ${files.length} E2E report files for ${target} ${status}: ${result.keys.run}`
-    );
+export async function main(
+  argv = process.argv.slice(2),
+  env = process.env,
+  fetchImpl = fetch
+) {
+  const groups: string[][] = [[]];
+  for (const arg of argv) {
+    if (arg === "--target" && groups.at(-1)!.includes("--target")) groups.push([]);
+    groups.at(-1)!.push(arg);
+  }
+  if (!argv.includes("--target")) throw new Error("--target is required");
+  const missing = missingR2Config(env);
+  if (missing.length > 0) {
+    console.log(`E2E reports R2 upload skipped: missing ${missing.join(", ")}.`);
+    return { skipped: true, missing };
   }
 
-  return result;
+  const config = completeR2Config(r2Config(env));
+  const client = new R2Client(config, fetchImpl);
+  const errors: unknown[] = [];
+  const published: TargetManifest[] = [];
+  let keys: { run: string; index: string; manifest: string } | undefined;
+  let uploadedFiles = 0;
+  for (const group of groups) {
+    try {
+      const { metadata, files } = await prepareTarget(group, env);
+      const manifest = buildTargetManifest({ metadata, files, prefix: config.prefix });
+      const plan = buildR2ObjectPlan({ manifest, files, prefix: config.prefix });
+      const pending = plan.fileUploads.values();
+      const workers = Array.from(
+        { length: Math.min(16, plan.fileUploads.length) },
+        async () => {
+          for (const upload of pending) {
+            await client.putObject(
+              upload.key,
+              await readFile(upload.absolutePath),
+              upload.contentType
+            );
+          }
+        }
+      );
+      const results = await Promise.allSettled(workers);
+      for (const result of results)
+        if (result.status === "rejected") throw result.reason;
+      await client.putJson(plan.targetManifestKey, manifest);
+      keys = {
+        run: plan.runKey,
+        index: plan.indexKey,
+        manifest: plan.targetManifestKey,
+      };
+      published.push(manifest);
+      uploadedFiles += files.length;
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (!keys) throw new AggregateError(errors, "No E2E reports published");
+  let run = mergeRunRecord(await client.getJson(keys.run), published[0]!);
+  for (const manifest of published.slice(1)) run = mergeRunRecord(run, manifest);
+  await client.putJson(keys.run, run);
+  await client.putJson(keys.index, { ...run, runKey: keys.run, indexKey: keys.index });
+  console.log(`Published ${uploadedFiles} E2E report files: ${keys.run}`);
+  if (errors.length) throw new AggregateError(errors, "Some E2E reports failed");
+  return { skipped: false, run, keys, uploadedFiles };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

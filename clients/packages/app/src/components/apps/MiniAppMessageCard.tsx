@@ -312,7 +312,7 @@ function GoneMiniAppCard({
         aria-hidden
         className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-tertiary"
       >
-        <SquareGridCircleIcon className="size-5 text-fg-quaternary" />
+        <SquareGridCircleIcon className="size-4 text-fg-quaternary" />
       </span>
       <span className="flex min-w-0 flex-col gap-xxs">
         <span className="text-sm font-medium text-secondary">

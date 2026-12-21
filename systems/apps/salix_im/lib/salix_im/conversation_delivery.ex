@@ -1740,7 +1740,7 @@ defmodule SalixIM.ConversationDelivery do
     [
       "This is a Lark provider message. For a visible reply, call im_api.lark.send_message with connect_id=#{connect_id}, chat_id=#{chat_id}, reply_to=#{message_id}, and the reply text; do not use im_api.internal.send_message for the external reply.",
       thread_instruction,
-      "If this human request creates a Task with im_api.internal.task.create, the runtime publishes its live Task card as a reply to this source. Check task_card.status in the result; do not publish again when it is queued. If publication failed, retry only im_api.lark.post_task_card with connect_id=#{connect_id}, the existing conversation_id, chat_id=#{chat_id}, message_id=#{card_message_id} and chat_type=#{chat_type}; never create another Task to repair the card.",
+      "Task cards are runtime-owned; never publish manually when task_card.status is queued, delivered, or not_applicable, and only retry im_api.lark.post_task_card once in place with connect_id=#{connect_id}, the existing conversation_id, chat_id=#{chat_id}, message_id=#{card_message_id} and chat_type=#{chat_type} when task_card.status is failed (never create another Task to repair the card).",
       "When the request depends on earlier messages, read them with im_api.lark.get_chat_history, a thread with im_api.lark.get_thread_replies, or search with im_api.lark.search_messages. Read help for im_api.lark operations before their first call.",
       Lark.RouterGuidance.meetings_and_calendar(metadata),
       "Plain assistant text is only a runtime transcript entry and is not visible in Lark. A requested reply is incomplete until the Lark tool call succeeds. It is valid to stay silent when no reply is needed."
@@ -1865,7 +1865,7 @@ defmodule SalixIM.ConversationDelivery do
           if(sibs != [], do: ["siblings:" | Enum.map(sibs, &("- " <> escape_xml(&1)))], else: []) ++
           [
             "</screen_context>",
-            "- For short questions with <screen_context>, prefer a direct, concise answer first; use existing tools or create a Task only when needed."
+            "- For short questions with <screen_context>, answer directly and concisely from the provided context and any attached screenshot. Do not run remote screen capture or shell screenshot commands to re-read the user's screen (the window may already have changed); use other tools or create a Task only when the question genuinely requires external work."
           ]
 
       _ ->

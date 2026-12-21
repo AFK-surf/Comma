@@ -103,7 +103,11 @@ export function ScrollAreaLoadMore({
       {quiet ? null : loading ? (
         <LoadingIndicator label={messages.common_loading_more()} />
       ) : failed ? (
-        <Button hierarchy="link-gray" onPress={() => onLoadMoreRef.current()} size="sm">
+        <Button
+          hierarchy="link-gray"
+          onPress={() => onLoadMoreRef.current()}
+          size="medium"
+        >
           {messages.common_retry()}
         </Button>
       ) : null}

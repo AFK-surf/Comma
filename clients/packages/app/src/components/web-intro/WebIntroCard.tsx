@@ -234,7 +234,7 @@ export function WebIntroCard({ userId }: { userId: string }) {
                   <Button
                     hierarchy="secondary-gray"
                     onPress={() => runAction(run)}
-                    size="xs"
+                    size="small"
                   >
                     {label(m)}
                   </Button>
@@ -245,7 +245,7 @@ export function WebIntroCard({ userId }: { userId: string }) {
           <Button
             hierarchy="primary"
             onPress={last ? close : () => setIndex(index + 1)}
-            size="xs"
+            size="small"
           >
             <OnboardingSwap
               className="justify-items-center"

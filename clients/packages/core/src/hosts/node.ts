@@ -60,6 +60,7 @@ export {
   type CoreToMain,
   type MainToCore,
 };
+import { MEDIA_TOO_LARGE_ERROR } from "../host.ts";
 import type {
   ApiRequest,
   ApiResponse,
@@ -80,6 +81,7 @@ import type {
   ResetPorts,
   StreamResponse,
   ImageBytes,
+  MediaReadRequest,
   NamedImageBytes,
   ProviderRequest,
   StationMeshPorts,
@@ -502,6 +504,11 @@ class UtilityHost implements Host {
         this.#answered(id);
       });
     });
+  }
+
+  /** A direct credential-free GET of a signed media URL (`files.read` / `files.readRange`), bounded to `maxBytes`. */
+  readMediaUrl(request: MediaReadRequest): Effect.Effect<ApiResponse, HostError> {
+    return mediaFetch(request);
   }
 
   /** A workspace image drawn again by Main (Electron's nativeImage): the preview a window may show. */
@@ -940,6 +947,58 @@ function nativeStations(
         )
       ),
   };
+}
+
+/** A direct credential-free GET of a signed media URL (no cookie, no redirect), bounded to `maxBytes`. */
+export function mediaFetch(
+  request: MediaReadRequest
+): Effect.Effect<ApiResponse, HostError> {
+  return Effect.tryPromise({
+    try: async (signal) => {
+      const response = await fetch(request.url, {
+        method: "GET",
+        headers: request.headers,
+        credentials: "omit",
+        redirect: "error",
+        signal,
+      });
+      if (response.status !== 200 && response.status !== 206) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          status: response.status,
+          headers: [...response.headers],
+          body: new Uint8Array(),
+        };
+      }
+      const rawLength = response.headers.get("content-length");
+      const contentLength = rawLength === null ? Number.NaN : Number(rawLength);
+      if (Number.isFinite(contentLength) && contentLength > request.maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(MEDIA_TOO_LARGE_ERROR);
+      }
+      const reader = response.body?.getReader();
+      const parts: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          if (!reader) break;
+          const next = await reader.read();
+          if (next.done) break;
+          size += next.value.byteLength;
+          if (size > request.maxBytes) throw new Error(MEDIA_TOO_LARGE_ERROR);
+          parts.push(next.value);
+        }
+      } finally {
+        await reader?.cancel().catch(() => undefined);
+      }
+      return {
+        status: response.status,
+        headers: [...response.headers],
+        body: concat(parts),
+      };
+    },
+    catch: (e) => new HostError(e instanceof Error ? e.message : String(e)),
+  });
 }
 
 /** A provider's request from this process (no cookie, no redirect), its answer read up to `maxBytes`. */

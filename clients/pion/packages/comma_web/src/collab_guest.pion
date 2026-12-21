@@ -1722,9 +1722,9 @@ fn cg_render_status(parent : view::View, app : CollabGuestApp, reason : CollabGu
       let _ = b.max_width(view::Live::Is(Some(comma_ui::tw(96.0))), within=true).words(view::Live::Is(comma_app::msg(body_key)), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
     })
     if reason == CollabGuestStatusReason::StatusUnavailable {
-      let _ = comma_ui::button_node(s, fn() { comma_app::msg("collab_guest_retry") }, fn() { app.bootstrap() }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("collab_guest_retry") }, fn() { app.bootstrap() }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
     } else {
-      let _ = comma_ui::button_node(s, fn() { comma_app::msg("collab_guest_use_full_comma") }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("collab_guest_use_full_comma") }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
     }
   })
 }
@@ -1793,7 +1793,7 @@ fn cg_render_otp_gate(parent : view::View, app : CollabGuestApp, invite : Collab
             fn() { if app.otp_submitting.get() { comma_app::msg("collab_guest_otp_sending") } else { comma_app::msg("collab_guest_otp_send_code") } },
             fn() { app.request_otp() },
             hierarchy=comma_ui::Hierarchy::Primary,
-            size=comma_ui::Size::Md,
+            size=comma_ui::Size::Normal,
             full_width=true,
             disabled=fn() { app.otp_submitting.get() },
           )
@@ -1802,7 +1802,7 @@ fn cg_render_otp_gate(parent : view::View, app : CollabGuestApp, invite : Collab
             fn() { comma_app::msg("collab_guest_use_full_comma") },
             fn() { (app.host.navigate)(full_comma_href) },
             hierarchy=comma_ui::Hierarchy::LinkGray,
-            size=comma_ui::Size::Sm,
+            size=comma_ui::Size::Medium,
             full_width=true,
           )
         } else {
@@ -1850,7 +1850,7 @@ fn cg_render_otp_gate(parent : view::View, app : CollabGuestApp, invite : Collab
             fn() { comma_app::msg("auth_continue_email") },
             fn() { app.verify_otp() },
             hierarchy=comma_ui::Hierarchy::Primary,
-            size=comma_ui::Size::Md,
+            size=comma_ui::Size::Normal,
             full_width=true,
             disabled=fn() { app.otp_submitting.get() || app.otp_code.get().trim(" ").to_string().length() < 6 },
           )
@@ -1871,7 +1871,7 @@ fn cg_render_otp_gate(parent : view::View, app : CollabGuestApp, invite : Collab
               },
               fn() { app.request_otp() },
               hierarchy=comma_ui::Hierarchy::LinkGray,
-              size=comma_ui::Size::Sm,
+              size=comma_ui::Size::Medium,
               disabled=fn() { app.otp_submitting.get() || app.resend_seconds.get() > 0 },
             )
           })
@@ -1911,7 +1911,7 @@ fn cg_render_details_sidebar(parent : view::View, app : CollabGuestApp) -> Unit 
                   })
                 }
                 if is_self {
-                  let _ = comma_ui::button_node(row, fn() { comma_app::msg("people_member_leave") }, fn() { app.leave_open.set(true) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+                  let _ = comma_ui::button_node(row, fn() { comma_app::msg("people_member_leave") }, fn() { app.leave_open.set(true) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
                 }
               })
             }
@@ -1942,7 +1942,7 @@ fn cg_render_details_sidebar(parent : view::View, app : CollabGuestApp) -> Unit 
               fn() { btn_label },
               fn() { app.download_file(path, name) },
               hierarchy=comma_ui::Hierarchy::SecondaryGray,
-              size=comma_ui::Size::Xs,
+              size=comma_ui::Size::Small,
               full_width=true,
             )
           }
@@ -1995,7 +1995,7 @@ fn cg_render_workspace(parent : view::View, app : CollabGuestApp) -> Unit {
           }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
         })
       })
-      let _ = comma_ui::button_node(hdr, fn() { comma_app::msg("people_member_leave") }, fn() { app.leave_open.set(true) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+      let _ = comma_ui::button_node(hdr, fn() { comma_app::msg("people_member_leave") }, fn() { app.leave_open.set(true) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
     })
     // Main body: thread + right sidebar
     let _ = ws.box(fn(body : view::View) -> Unit {
@@ -2053,13 +2053,13 @@ fn cg_render_workspace(parent : view::View, app : CollabGuestApp) -> Unit {
                     }
                     for ma in m.mini_apps {
                       let href = "/#/collaborations/" + comma_protocol::enc(gid) + "/" + comma_protocol::enc(cid) + "/apps/" + comma_protocol::enc(ma.app_id)
-                      let _ = comma_ui::button_node(bubble, fn() { ma.name }, fn() { (app.host.navigate)(href) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Xs)
+                      let _ = comma_ui::button_node(bubble, fn() { ma.name }, fn() { (app.host.navigate)(href) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Small)
                     }
                     for att in m.attachments {
                       let fname = att.file_name
                       match att.path {
                         Some(p) => {
-                          let _ = comma_ui::button_node(bubble, fn() { fname }, fn() { app.download_file(p, fname) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                          let _ = comma_ui::button_node(bubble, fn() { fname }, fn() { app.download_file(p, fname) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                         }
                         None => {
                           let _ = bubble.box(fn(a : view::View) -> Unit {
@@ -2095,7 +2095,7 @@ fn cg_render_workspace(parent : view::View, app : CollabGuestApp) -> Unit {
               fn() { comma_app::msg("collab_guest_composer_attach") },
               fn() { app.trigger_upload() },
               hierarchy=comma_ui::Hierarchy::SecondaryGray,
-              size=comma_ui::Size::Sm,
+              size=comma_ui::Size::Medium,
               disabled=fn() { app.uploading.get() },
             )
             let _ = bar.box(fn(inp : view::View) -> Unit {
@@ -2115,7 +2115,7 @@ fn cg_render_workspace(parent : view::View, app : CollabGuestApp) -> Unit {
               fn() { comma_app::msg("chat_send_message") },
               fn() { app.send_message() },
               hierarchy=comma_ui::Hierarchy::Primary,
-              size=comma_ui::Size::Sm,
+              size=comma_ui::Size::Medium,
               disabled=fn() { app.sending.get() || app.draft.get().trim(" ").to_string() == "" },
             )
           })
@@ -2149,11 +2149,11 @@ pub fn render_collab_guest(root : view::View, app : CollabGuestApp) -> Unit {
             let _ = top.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_ui::tw(10.0)))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
             let _ = top.box(fn(brand : view::View) -> Unit {
               let _ = brand.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
-              let _ = comma_ui::button_node(brand, fn() { "Comma" }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+              let _ = comma_ui::button_node(brand, fn() { "Comma" }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
             })
             match sc {
               CollabGuestScreen::ScreenActive(_) => {
-                let _ = comma_ui::button_node(top, fn() { comma_app::msg("collab_guest_use_full_comma") }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                let _ = comma_ui::button_node(top, fn() { comma_app::msg("collab_guest_use_full_comma") }, fn() { (app.host.navigate)(full_comma_href) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
               }
               _ => ()
             }
@@ -2192,8 +2192,8 @@ pub fn render_collab_guest(root : view::View, app : CollabGuestApp) -> Unit {
       })
       let _ = dlg.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_sm))
-        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_cancel") }, fn() { if !app.leaving.get() { app.leave_open.set(false) } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_leave_confirm_action") }, fn() { app.confirm_leave() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { app.leaving.get() })
+        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_cancel") }, fn() { if !app.leaving.get() { app.leave_open.set(false) } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+        let _ = comma_ui::button_node(acts, fn() { comma_app::msg("collab_guest_leave_confirm_action") }, fn() { app.confirm_leave() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { app.leaving.get() })
       })
     })
   })

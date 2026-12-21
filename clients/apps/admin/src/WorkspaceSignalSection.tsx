@@ -39,7 +39,7 @@ export function WorkspaceSignalSection({ model }: { model: WorkspaceSignalModel 
               aria-label={messages.admin_change_signal_number()}
               hierarchy="secondary-gray"
               onPress={() => run(model.edit)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_change()}
             </Button>
@@ -77,11 +77,11 @@ export function WorkspaceSignalSection({ model }: { model: WorkspaceSignalModel 
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={() => run(model.cancelEdit)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cancel()}
             </Button>
-            <Button isDisabled={!canReview} size="sm" type="submit">
+            <Button isDisabled={!canReview} size="medium" type="submit">
               {messages.admin_save_signal_number()}
             </Button>
           </div>

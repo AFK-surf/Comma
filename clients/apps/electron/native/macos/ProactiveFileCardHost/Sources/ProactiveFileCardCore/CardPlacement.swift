@@ -174,7 +174,7 @@ public enum CardPlacementSolver {
     }
 
     /// The display holding most of the box; the nearest one when the box is on none.
-    static func screen(
+    public static func screen(
         for anchor: CGRect,
         among screens: [(frame: CGRect, visibleFrame: CGRect)]
     ) -> (frame: CGRect, visibleFrame: CGRect)? {

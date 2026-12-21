@@ -695,6 +695,8 @@ export class FakeHost implements Host {
   emitted: [ClientId, CoreMessage][] = [];
   /** The lists a host kept before the core: a fake host has none unless a test gives them. */
   legacyTasks?: NonNullable<Host["legacyTasks"]>;
+  /** Direct credential-free signed media URL reader: a fake host has none unless a test gives it. */
+  readMediaUrl?: NonNullable<Host["readMediaUrl"]>;
   /** Main's meeting recorder parts: a fake host has none unless a test gives them (`FakeMeetingMain`). */
   meeting?: MeetingPorts;
   /** Main's voice call socket: a fake host has none unless a test gives it. */

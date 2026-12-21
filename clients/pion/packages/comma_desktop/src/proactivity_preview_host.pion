@@ -493,6 +493,13 @@ pub fn ProactivityHost::sync_undo_to_window(self : ProactivityHost) -> Unit {
       let left = b.expires_at_ms - (self.wall_ms)()
       let secs = if left > 0L { ((left + 999L) / 1000L).to_int() } else { 0 }
       self.preview_window_model.undo_state.set(Some(comma_app::ProactivePreviewUndoState::{ draft_id: b.draft_id, seconds_left: secs }))
+      let key = (b.draft_id, b.draft_rev, b.row_generation)
+      if self.last_synced_undo_key != Some(key) {
+        self.last_synced_undo_key = Some(key)
+        if left > 0L {
+          self.apply_service_effects(self.service.on_draft_discarded(b.draft_id, b.draft_rev, b.row_generation, left, (self.now_ms)()))
+        }
+      }
       if left > 0L {
         let step = if left % 1000L == 0L { 1000L } else { left % 1000L }
         self.undo_tick = Some(self.preview_timers.set(step, fn() {
@@ -501,7 +508,16 @@ pub fn ProactivityHost::sync_undo_to_window(self : ProactivityHost) -> Unit {
         }))
       }
     }
-    None => self.preview_window_model.undo_state.set(None)
+    None => {
+      let prev = self.last_synced_undo_key
+      self.last_synced_undo_key = None
+      self.preview_window_model.undo_state.set(None)
+      match prev {
+        Some((did, _drev, rg)) =>
+          self.apply_service_effects(self.service.clear_undo_banner_if(did, rg, (self.now_ms)()))
+        None => ()
+      }
+    }
   }
 }
 

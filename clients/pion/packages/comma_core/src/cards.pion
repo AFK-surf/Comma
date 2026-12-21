@@ -64,47 +64,15 @@ fn raw_blocks(m : comma_protocol::SalixMessage) -> Array[json::Json] {
   }
 }
 
-// The person's answer to `question` among the canonical messages, if any.
-fn answered_in(c : ChatState, question : String) -> Option[comma_protocol::QuestionAnswer] {
-  for m in c.messages {
-    if !m.is_user() {
-      continue
-    }
-    for b in raw_blocks(m) {
-      match comma_protocol::decode_question_answer(b) {
-        Some(a) => if a.question_message_id == question { return Some(a) }
-        None => ()
-      }
-    }
-  }
-  None
-}
-
+// What became of question `question` of the chat on its card (`questionStates`'s answer-side states): answered,
+// on its way or failed, as its best decider among the chat's messages, `scope=main`'s folded deciders and the sends
+// says; Open otherwise (a reply in words or a later question leaves a card open to its own answer). The chat's own
+// deciders only: a Router thread's detail decides its questions apart (`router_thread_questions`).
 fn Core::card_state(self : Core, c : ChatState, question : String) -> CardState {
-  match answered_in(c, question) {
-    Some(a) => return CardState::Answered(a)
-    None => ()
+  match self.settled_questions(c).get(question) {
+    Some(CardState::Replied) | Some(CardState::Replaced) | None => CardState::Open
+    Some(s) => s
   }
-  // (a question in a folded Router thread, answered in it)
-  match self.rt_answered(c.conversation_id, question) {
-    Some(a) => return CardState::Answered(a)
-    None => ()
-  }
-  let crid = comma_protocol::question_answer_request_id(question)
-  for s in c.sends {
-    if s.client_request_id == crid {
-      return match s.status {
-        SendStatus::Sending => CardState::Sending
-        SendStatus::Accepted(_) =>
-        match self.live.card_answers.get(crid) {
-          Some(a) => CardState::Answered(a)
-          None => CardState::Sending
-        }
-        SendStatus::Failed(code) => CardState::AnswerFailed(code)
-      }
-    }
-  }
-  CardState::Open
 }
 
 fn feed_key(group : String, conv : String) -> String {
@@ -141,45 +109,63 @@ fn question_of(m : comma_protocol::SalixMessage) -> Option[comma_protocol::Quest
 // on their way count as theirs. Read over the transcript a person sees (`inTranscript`): a message hidden from it (an
 // Agent's input, a runtime note, an internal event, the client's context) is none of these, and a platform's message
 // is the person's or an Agent's as its platform says (`platform_message.role`).
-fn settled_questions(c : ChatState) -> Map[String, CardState] {
+fn Core::settled_questions(self : Core, c : ChatState) -> Map[String, CardState] {
+  let fold = should_fold_thread_replies(c)
   let mut sending = false
+  let external : Array[comma_protocol::SalixMessage] = []
+  for d in deciders_of(c) {
+    external.push(d)
+  }
   for s in c.sends {
-    let plain = !s.client_request_id.starts_with("question-answer:")
+    // (a reply `scope=main` folds into a thread is that thread's words, no words of the chat's: visibleMainPending)
+    let plain = !s.client_request_id.starts_with("question-answer:") && !(fold && c.reply_for.contains(s.client_request_id))
     // (one accepted is among the messages, or soon is: it is read there, where it stands)
     match s.status {
       SendStatus::Sending => if plain { sending = true }
       _ => ()
     }
+    if !plain {
+      match self.send_decider(c, s) {
+        Some(d) => external.push(d)
+        None => ()
+      }
+    }
   }
-  settled_questions_in(c.messages, sending)
+  settled_questions_in(c.messages, sending, external)
 }
 
 // (what the conversation after each question says became of it, read over `msgs` in order (a chat's, or one thread's
 // root and replies): answered on its card, replied to, or replaced by a later one; `sending`: a person's words on their
-// way after the last of them)
-fn settled_questions_in(msgs : Array[comma_protocol::SalixMessage], sending : Bool) -> Map[String, CardState] {
+// way after the last of them; `external`: the person's messages that decide questions of `msgs` but are not among them
+// (replies `scope=main` folds out, a thread's answers past its page, sends on their way: questionStates.ts
+// `externalDeciders`), each question's best decider winning (`preferDecider`))
+fn settled_questions_in(msgs : Array[comma_protocol::SalixMessage], sending : Bool, external : Array[comma_protocol::SalixMessage]) -> Map[String, CardState] {
   let out : Map[String, CardState] = Map::new()
-  let answered : Map[String, Bool] = Map::new()
-  let replied_to : Map[String, Bool] = Map::new()
+  let answered : Map[String, comma_protocol::SalixMessage] = Map::new()
+  let replied_to : Map[String, comma_protocol::SalixMessage] = Map::new()
+  let register = fn(m : comma_protocol::SalixMessage) {
+    match any_answer_of(m) {
+      Some(a) => answered.set(a.question_message_id, prefer_decider(answered.get(a.question_message_id), m))
+      None =>
+        match m.reply_to_message_id {
+          Some(r) => replied_to.set(r, prefer_decider(replied_to.get(r), m))
+          None => ()
+        }
+    }
+  }
   for m in msgs {
     if m.is_hidden_in_chat() || !m.is_effective_user() {
+      // (an answer on a card decides it wherever the person's message stands)
+      if m.is_user() && has_answer(m) {
+        register(m)
+      }
       continue
     }
-    let mut explicit = false
-    for b in raw_blocks(m) {
-      match comma_protocol::decode_question_answer(b) {
-        Some(a) => {
-          answered.set(a.question_message_id, true)
-          explicit = true
-        }
-        None => ()
-      }
-    }
-    if !explicit {
-      match m.reply_to_message_id {
-        Some(r) => replied_to.set(r, true)
-        None => ()
-      }
+    register(m)
+  }
+  for m in external {
+    if m.is_user() {
+      register(m)
     }
   }
   let mut person = sending
@@ -194,13 +180,21 @@ fn settled_questions_in(msgs : Array[comma_protocol::SalixMessage], sending : Bo
     let person_said = m.is_effective_user()
     match (if person_said { None } else { question_of(m) }) {
       Some(q) =>
-      if !q.independent {
-        if !answered.contains(q.message_id) {
-          if replied_to.contains(q.message_id) || person {
-            out.set(q.message_id, CardState::Replied)
-          } else if later {
-            out.set(q.message_id, CardState::Replaced)
-          }
+      if q.independent {
+        // (decided only by its own answer)
+        match answered.get(q.message_id) {
+          Some(d) => out.set(q.message_id, decided_state(d, q.message_id))
+          None => ()
+        }
+      } else {
+        match answered.get(q.message_id) {
+          Some(d) => out.set(q.message_id, decided_state(d, q.message_id))
+          None =>
+            if replied_to.contains(q.message_id) || person {
+              out.set(q.message_id, CardState::Replied)
+            } else if later {
+              out.set(q.message_id, CardState::Replaced)
+            }
         }
         later = true
         person = false
@@ -226,6 +220,161 @@ fn settled_questions_in(msgs : Array[comma_protocol::SalixMessage], sending : Bo
   out
 }
 
+// --- Question deciders (questionStates.ts `preferDecider`, `questionDeciderTargetId`) --------------------------------
+
+// The answer a person's message carries, if any (`anyAnswerOf`).
+fn any_answer_of(m : comma_protocol::SalixMessage) -> Option[comma_protocol::QuestionAnswer] {
+  for b in raw_blocks(m) {
+    match comma_protocol::decode_question_answer(b) {
+      Some(a) => return Some(a)
+      None => ()
+    }
+  }
+  None
+}
+
+// How far a decider went (`delivery`): 1 a send that failed, 2 one on its way, 3 a message of the conversation.
+fn decider_delivery(m : comma_protocol::SalixMessage) -> Int {
+  match m.raw.get_str("delivery") {
+    Some("failed") => 1
+    Some("sending") => 2
+    _ => 3
+  }
+}
+
+// (`deciderRank`: how far it went, an answer on its card above any reply)
+fn decider_rank(m : comma_protocol::SalixMessage) -> Int {
+  decider_delivery(m) + (if any_answer_of(m) is Some(_) { 3 } else { 0 })
+}
+
+// The question a person's message decides: the one it answers on its card, else the message it replies to.
+fn decider_target_id(m : comma_protocol::SalixMessage) -> Option[String] {
+  match any_answer_of(m) {
+    Some(a) => Some(a.question_message_id)
+    None => m.reply_to_message_id
+  }
+}
+
+// Of two deciders of one question the one that decides it: the higher rank; of two in the conversation the earlier
+// (smaller seq, `a` when either has none); of two on their way the newer (`b` when made at once).
+fn prefer_decider(a : Option[comma_protocol::SalixMessage], b : comma_protocol::SalixMessage) -> comma_protocol::SalixMessage {
+  let a = match a {
+    Some(x) => x
+    None => return b
+  }
+  let ra = decider_rank(a)
+  let rb = decider_rank(b)
+  if rb != ra {
+    return if rb > ra { b } else { a }
+  }
+  if rb % 3 == 0 {
+    // (a message of the conversation over a send taken but not yet seen in it, `pending:` as `send_decider` makes it)
+    return match (a.seq, b.seq) {
+      (Some(x), Some(y)) if y < x => b
+      (None, Some(_)) if a.message_id.starts_with("pending:") => b
+      _ => a
+    }
+  }
+  if b.created_at.unwrap_or(0.0) >= a.created_at.unwrap_or(0.0) { b } else { a }
+}
+
+// (what a decider makes of its question, `stateFor`: answered on its card as far as it went, else replied to)
+fn decided_state(d : comma_protocol::SalixMessage, question : String) -> CardState {
+  match any_answer_of(d) {
+    Some(a) if a.question_message_id == question =>
+      match decider_delivery(d) {
+        1 => CardState::AnswerFailed(d.raw.get_str("error").unwrap_or("failed"))
+        2 => CardState::Sending
+        _ => CardState::Answered(a)
+      }
+    _ => CardState::Replied
+  }
+}
+
+// A send still in `c.sends` as the decider it is (`combineMessages`): a card's answer (its picks as sent) or, where
+// `scope=main` folds it, a reply; `sending` or `failed` as the send stands, taken (`Accepted`) as delivered (a
+// message of the conversation with a seq is preferred to it). An answer whose picks this run never knew (kept from
+// before a restart) is one with none, and never counts as delivered. None for any other send.
+fn Core::send_decider(self : Core, c : ChatState, s : PendingSend) -> Option[comma_protocol::SalixMessage] {
+  let content : Array[json::Json] = []
+  let mut reply_to : Option[String] = None
+  let mut known = true
+  if s.client_request_id.starts_with("question-answer:") {
+    let a = match self.live.card_answers.get(s.client_request_id) {
+      Some(a) => a
+      None => {
+        known = false
+        let q = s.client_request_id.slice("question-answer:".length(), s.client_request_id.length()).to_string()
+        comma_protocol::QuestionAnswer::{ question_message_id: q, choice_ids: [], other: None, skipped: false }
+      }
+    }
+    let ids : Array[json::Json] = []
+    for id in a.choice_ids {
+      ids.push(comma_protocol::jstr(id))
+    }
+    let block : Array[(String, json::Json)] = [
+      ("type", comma_protocol::jstr("question_answer")),
+      ("question_message_id", comma_protocol::jstr(a.question_message_id)),
+      ("choice_ids", json::Json::Array(ids)),
+    ]
+    match a.other {
+      Some(o) => block.push(("other", comma_protocol::jstr(o)))
+      None => ()
+    }
+    if a.skipped {
+      block.push(("skipped", json::Json::Bool(true)))
+    }
+    content.push(comma_protocol::jobj(block))
+    reply_to = Some(a.question_message_id)
+  } else if should_fold_thread_replies(c) {
+    match c.reply_for.get(s.client_request_id) {
+      Some(r) if r != "" => reply_to = Some(r)
+      _ => return None
+    }
+    content.push(comma_protocol::jobj([("type", comma_protocol::jstr("text")), ("text", comma_protocol::jstr(s.text))]))
+  } else {
+    return None
+  }
+  let pairs : Array[(String, json::Json)] = [
+    ("message_id", comma_protocol::jstr("pending:" + s.client_request_id)),
+    ("kind", comma_protocol::jstr("message")),
+    ("actor_type", comma_protocol::jstr("user")),
+    ("content", json::Json::Array(content)),
+    ("client_request_id", comma_protocol::jstr(s.client_request_id)),
+    ("created_at", comma_protocol::jint(s.created_at)),
+  ]
+  match reply_to {
+    Some(r) => pairs.push(("reply_to_message_id", comma_protocol::jstr(r)))
+    None => ()
+  }
+  match s.status {
+    SendStatus::Failed(code) => {
+      pairs.push(("delivery", comma_protocol::jstr("failed")))
+      pairs.push(("error", comma_protocol::jstr(code)))
+    }
+    SendStatus::Accepted(_) if known => ()
+    _ => pairs.push(("delivery", comma_protocol::jstr("sending")))
+  }
+  match comma_protocol::decode_message(comma_protocol::jobj(pairs), "$") {
+    Ok(m) => Some(m)
+    Err(_) => None
+  }
+}
+
+///|
+/// Whether the person answered question `question` of chat `conv` on its card where the chat does not show it (a reply
+/// `scope=main` folds into a thread, as the server or the stream told it: `hasQuestionAnswerPart(qd.get(id))`).
+pub fn Core::chat_question_decided(self : Core, conv : String, question : String) -> Bool {
+  match self.chats.get(conv) {
+    Some(c) =>
+      match c.question_deciders.get(question) {
+        Some(d) => any_answer_of(d) is Some(_)
+        None => false
+      }
+    None => false
+  }
+}
+
 pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
   let questions : Array[QuestionCardView] = []
   let uis : Array[comma_protocol::DynamicUiBlock] = []
@@ -233,10 +382,12 @@ pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
   match self.chats.get(conv) {
     Some(c) => {
       group = c.group_id
+      // (each card as the chat's deciders, one best per question, say: `inTranscript`)
+      let settled = self.settled_questions(c)
       for m in c.messages {
         for i, b in raw_blocks(m) {
           match comma_protocol::decode_question(b, m.message_id) {
-            Some(q) => questions.push(QuestionCardView::{ card: q, state: self.card_state(c, q.message_id) })
+            Some(q) => questions.push(QuestionCardView::{ card: q, state: settled.get(q.message_id).unwrap_or(CardState::Open) })
             None => ()
           }
           match comma_protocol::decode_dynamic_ui(b, m, i) {
@@ -247,25 +398,6 @@ pub fn Core::chat_cards(self : Core, conv : String) -> ChatCards {
       }
     }
     None => ()
-  }
-  // (a question nothing was done to on its card: what the conversation after it says became of it)
-  if questions.length() > 0 {
-    match self.chats.get(conv) {
-      Some(c) => {
-        let settled = settled_questions(c)
-        for i, q in questions {
-          match q.state {
-            CardState::Open =>
-            match settled.get(q.card.message_id) {
-              Some(s) => questions[i] = QuestionCardView::{ card: q.card, state: s }
-              None => ()
-            }
-            _ => ()
-          }
-        }
-      }
-      None => ()
-    }
   }
   match self.live.feeds.get(feed_key(group, conv)) {
     Some(f) => {
@@ -362,7 +494,13 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
       }
   }
   let crid = comma_protocol::question_answer_request_id(card.message_id)
-  match self.card_state(c, card.message_id) {
+  // (decided where it is shown: the chat's card by the chat's deciders, a thread's by its thread's)
+  let state = if holds_question(c.messages, card.message_id) {
+    self.card_state(c, card.message_id)
+  } else {
+    self.rt_card_state(c, card.message_id)
+  }
+  match state {
     CardState::Open => ()
     CardState::AnswerFailed(_) => ()
     // One answer per card: under way or answered, nothing more goes.

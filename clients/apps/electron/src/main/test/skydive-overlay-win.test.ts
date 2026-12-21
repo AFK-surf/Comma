@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
 import { runInNewContext } from "node:vm";
 import { expect, it, vi } from "vitest";
-import { buildSkydiveOverlayHtml } from "../skydive-overlay-win";
+import { buildSkydiveOverlayHtml, skydiveOverlayOptions } from "../skydive-overlay-win";
 
 vi.mock("electron", () => ({}));
+
+it("identifies the QCC window to the Windows capture host", () => {
+  const options = skydiveOverlayOptions({ x: 0, y: 0, width: 480, height: 540 });
+  expect(options.title).toBe("Quick Control Computer");
+});
 
 it("leaves bare Escape to the host and ignores modified confirmation keys", () => {
   const doc = new DOMParser().parseFromString(buildSkydiveOverlayHtml(), "text/html");

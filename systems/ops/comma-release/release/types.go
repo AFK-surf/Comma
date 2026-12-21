@@ -17,12 +17,6 @@ const (
 	ModeBlockedLegacy Mode = "blocked_legacy"
 )
 
-var legacyUpgradeStepIDs = []string{
-	"salix-20260728000103",
-	"salix-20260729000001",
-	"salix-20260729000002",
-}
-
 type Plan struct {
 	SchemaVersion      int               `json:"schemaVersion"`
 	ManifestDigest     string            `json:"manifestDigest"`
@@ -77,36 +71,21 @@ type MigrationSafetyFacts struct {
 }
 
 func (p Plan) Validate() error {
-	return p.validate(false)
-}
-
-// ValidateLegacyUpgrade is intentionally separate from Validate: only the
-// dedicated command may persist blocked_legacy and accept the three frozen
-// Salix steps. Ordinary releases continue to reject blocked_legacy before any
-// executor or workload mutation.
-// TLA: tla/salix/SalixLegacyUpgrade.tla::RunMigration.
-func (p Plan) ValidateLegacyUpgrade() error {
-	return p.validate(true)
-}
-
-func (p Plan) validate(legacyUpgrade bool) error {
 	if p.SchemaVersion != 2 {
 		return fmt.Errorf("unsupported plan schema %d", p.SchemaVersion)
 	}
 	if !validSHA256Digest(p.ManifestDigest) {
 		return errors.New("valid migration manifest V2 digest is required")
 	}
-	if p.RequiredMode == ModeBlockedLegacy && !legacyUpgrade {
+	if p.RequiredMode == ModeBlockedLegacy {
 		// TLA: tla/salix/SalixLegacyMigrationRelease.tla::RejectLegacyPlan.
 		return errors.New("pending legacy migration requires an explicit audited upgrade; automatic zero-replica cutover is forbidden")
 	}
-	if p.RequiredMode != ModeOnline && p.RequiredMode != ModeExclusive &&
-		(!legacyUpgrade || p.RequiredMode != ModeBlockedLegacy) {
+	if p.RequiredMode != ModeOnline && p.RequiredMode != ModeExclusive {
 		return fmt.Errorf("unsupported V2 required mode %q", p.RequiredMode)
 	}
 	seen := map[string]bool{}
 	derivedMode := ModeOnline
-	legacyPending := false
 	for _, step := range p.PendingSteps {
 		if step.ID == "" || step.Owner == "" || step.Store == "" || step.Version <= 0 || step.Source == "" || step.Checksum == "" || seen[step.ID] || step.Repair == "" || len(step.Postconditions) == 0 {
 			return fmt.Errorf("invalid migration V2 pending step %q", step.ID)
@@ -115,22 +94,8 @@ func (p Plan) validate(legacyUpgrade bool) error {
 			return fmt.Errorf("migration V2 step %q has unsupported store %q", step.ID, step.Store)
 		}
 		seen[step.ID] = true
-		if step.Phase != "expand" && step.Phase != "exclusive" && step.Phase != "local_seed" &&
-			(!legacyUpgrade || step.Phase != "legacy") {
+		if step.Phase != "expand" && step.Phase != "exclusive" && step.Phase != "local_seed" {
 			return fmt.Errorf("migration V2 phase %q cannot execute in a core release", step.Phase)
-		}
-		if step.Phase == "legacy" {
-			if !slices.Contains(legacyUpgradeStepIDs, step.ID) {
-				return fmt.Errorf("migration V2 legacy step %q is outside the audited upgrade scope", step.ID)
-			}
-			if step.Owner != "salix_store" || step.Store != "postgres" {
-				return fmt.Errorf("migration V2 legacy step %q has drifted from its Salix/Postgres owner", step.ID)
-			}
-			if step.Compatibility["oldRuntimeRead"] && step.Compatibility["oldRuntimeWrite"] &&
-				step.Compatibility["newRuntimeRead"] && step.Compatibility["newRuntimeWrite"] {
-				return fmt.Errorf("migration V2 legacy step %q no longer declares an incompatible runtime boundary", step.ID)
-			}
-			legacyPending = true
 		}
 		for _, key := range []string{"oldRuntimeRead", "oldRuntimeWrite", "newRuntimeRead", "newRuntimeWrite"} {
 			if _, ok := step.Compatibility[key]; !ok {
@@ -170,9 +135,6 @@ func (p Plan) validate(legacyUpgrade bool) error {
 		if step.Phase == "expand" && step.Safety.RollbackStrategy != "none" {
 			return fmt.Errorf("expand migration V2 step %q cannot declare rollback", step.ID)
 		}
-	}
-	if legacyPending {
-		derivedMode = ModeBlockedLegacy
 	}
 	if p.RequiredMode != derivedMode {
 		return fmt.Errorf("requiredMode %q does not match derived %q", p.RequiredMode, derivedMode)
@@ -220,10 +182,6 @@ func (p Plan) PendingMigrationPhases(phases ...string) []string {
 	return ids
 }
 
-func (p Plan) PendingLegacyUpgradeIDs() []string {
-	return p.PendingMigrationPhases("legacy")
-}
-
 type Phase string
 
 const (
@@ -243,9 +201,6 @@ const (
 func (s State) validatePhaseFacts() error {
 	if s.SchemaVersion != CurrentStateSchemaVersion {
 		return fmt.Errorf("unsupported release state schema %d", s.SchemaVersion)
-	}
-	if s.RequiredMode == ModeBlockedLegacy && s.LifecycleWriterEpoch != nil {
-		return errors.New("legacy upgrade cannot be combined with the Session lifecycle hard cut")
 	}
 	if s.Helm.SnapshotRevision <= 0 || s.Helm.ServingRevision <= 0 {
 		return errors.New("release state V4 requires durable Helm snapshot and serving revisions")
@@ -439,7 +394,7 @@ type State struct {
 }
 
 func (s State) RequiresExclusiveDeployment() bool {
-	return s.RequiredMode == ModeBlockedLegacy || s.RequiredMode == ModeExclusive ||
+	return s.RequiredMode == ModeExclusive ||
 		(s.LifecycleWriterEpoch != nil && s.LifecycleWriterEpoch.Required)
 }
 
@@ -451,23 +406,11 @@ func NewState(environment, releaseID, image string, snapshotRevision int, now ti
 		UpdatedAt: now.UTC()}
 }
 
-func NewLegacyUpgradeState(environment, releaseID, image string, snapshotRevision int, now time.Time) State {
-	state := NewState(environment, releaseID, image, snapshotRevision, now)
-	state.RequiredMode = ModeBlockedLegacy
-	return state
-}
-
 func (s State) ValidatePlan(plan Plan) error {
 	if s.RepairFrom != "" && plan.RequiredMode != ModeOnline {
 		return errors.New("pre-cutover repair requires an online migration plan")
 	}
-	var err error
-	if s.RequiredMode == ModeBlockedLegacy {
-		err = plan.ValidateLegacyUpgrade()
-	} else {
-		err = plan.Validate()
-	}
-	if err != nil {
+	if err := plan.Validate(); err != nil {
 		return err
 	}
 	pending := plan.CorePending()

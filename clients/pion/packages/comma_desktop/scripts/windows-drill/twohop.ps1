@@ -61,6 +61,10 @@ param(
   # to -RealWaitSeconds; when that is a Pion build, T6 and hop 2 from the Pion build's own address follow, else the
   # drill ends after hop 1 (a dry run before a release: an Electron version))
   [switch]$Real,
+  # (the steps whose build logs its cache, "cache: on the device" (comma_host's cache_said), e.g. T6,T7, or none: that
+  # line must come within 60 s of its launch; a step not named is only looked at for the fallback lines. Not given:
+  # T7, but for the production builds released before the line (settings-check.ps1 Cache-LogRequired))
+  [ValidateSet("T6", "T7", "none")][string[]]$RequireCacheLog = @(),
   [int]$RealWaitSeconds = 1800,
   # (realhop: the whole drill's limit from its start; every realhop wait ends by it, less 3 minutes kept for the end's
   # log collection, so a run that does not finish still says what it saw and uploads its logs)
@@ -157,6 +161,7 @@ function Channel-Paths([string]$Channel) {
   }
 }
 $Paths = Channel-Paths $Channel
+$CacheLogNamed = $PSBoundParameters.ContainsKey("RequireCacheLog")
 $AppId = $Paths.AppId
 $ExeName = $Paths.ExeName
 $FeedFile = $Paths.FeedFile
@@ -1206,6 +1211,7 @@ try {
     while ((Get-Date) -lt $d -and -not (Test-Path -LiteralPath (Join-Path $Logs "T5-hold.txt"))) { Start-Sleep -Milliseconds 100 }
   }
   Settings-Rebase "T5"
+  Log-Mark "T6"
   $Hop1At = Get-Date
   Add-Content -LiteralPath $WatchLog -Value "hop 1 restart (the stub started) at $($Hop1At.ToString('HH:mm:ss.fff'))"
   $null = Run-Bounded "T5-stub-start" (Join-Path $InstallRoot $ExeName) @() 20
@@ -1274,6 +1280,7 @@ try {
   Check-Drive "T6"
   Check-Shortcuts "T6"
   Check-Station "T6" $Hop1At
+  Check-CacheOpened "T6" (Cache-LogRequired "T6")
   if (-not $Real) { Check-Settings "T6" }
   $TakeoverPid = if ($HoldSeconds -gt 0) { $r = Hop2-Json "running.json"; if ($r) { "$($r.pid)" } else { "" } } else { "" }
   if ($Lent) { Check-Lent "L" }
@@ -1338,6 +1345,7 @@ try {
     foreach ($p in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path -ieq (Join-Path $InstallRoot "current\$ExeName") })) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 2
     $Hops.hop2.before = Sq-Version
+    Log-Mark "T7"
     $Hop2At = Get-Date
     $null = Start-Process -FilePath (Join-Path $InstallRoot $ExeName) -PassThru
     $Hops.hop2.applied = Wait-Sq $FixPkg.version 240
@@ -1358,6 +1366,7 @@ try {
     Check-Drive "T7"
     Check-Shortcuts "T7"
     Check-Station "T7" $Hop2At
+    Check-CacheOpened "T7" (Cache-LogRequired "T7")
     if (-not $Real) { Check-Settings "T7" }
     # (the final version told the same by the install, the running process and the build itself)
     $bj = Join-Path $InstallRoot "current\resources\build.json"

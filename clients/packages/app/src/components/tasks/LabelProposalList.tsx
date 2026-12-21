@@ -133,7 +133,7 @@ export function LabelProposalList({
                 hierarchy="secondary-gray"
                 isDisabled={busy !== undefined}
                 onPress={() => onResolve(proposal.id, "reject")}
-                size="sm"
+                size="medium"
               >
                 {messages.settings_labels_proposal_reject()}
               </Button>
@@ -141,7 +141,7 @@ export function LabelProposalList({
                 hierarchy="primary"
                 isDisabled={busy !== undefined}
                 onPress={() => onResolve(proposal.id, "approve")}
-                size="sm"
+                size="medium"
               >
                 {messages.settings_labels_proposal_approve()}
               </Button>
@@ -151,7 +151,7 @@ export function LabelProposalList({
               hierarchy="secondary-gray"
               isDisabled={busy !== undefined}
               onPress={() => onResolve(proposal.id, "approve")}
-              size="sm"
+              size="medium"
             >
               {messages.chat_label_proposal_retry_application()}
             </Button>

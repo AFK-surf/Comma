@@ -462,8 +462,6 @@ pub enum AgentRequestKind {
   PluginInstall(String, String, String, String)
   // A New task card (`task_create`, agentRequests.ts:173): the prompt, the title ("" none) and what was made once it was
   TaskCreate(String, String, Option[TaskCreateResult])
-  // A Feishu or Lark message to send as the owner's own account (`personal_im_send`, agentRequests.ts:203)
-  PersonalImSend(PersonalImSend)
 }
 
 ///|
@@ -519,11 +517,6 @@ fn secs_ms(v : json::Json, key : String) -> Option[Int64] {
 
 fn status_ok(s : String) -> Bool {
   s == "pending" || s == "completed" || s == "expired" || s == "cancelled" || s == "failed"
-}
-
-// (`executing`: only a personal IM send's (agentRequests.ts:207); every other request's schema refuses it)
-fn status_ok_for(s : String, ty : String) -> Bool {
-  status_ok(s) || (s == "executing" && ty == "personal_im_send")
 }
 
 // `text` (agentRequests.ts:40): a string of at most 4,096 characters.
@@ -643,7 +636,7 @@ pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
   }
   let ty = v.get_str("type")?
   let status = v.get_str("status")?
-  if !status_ok_for(status, ty) {
+  if !status_ok(status) {
     return None
   }
   let kind = if ty == "location" {
@@ -706,11 +699,6 @@ pub fn decode_agent_request(v : json::Json) -> Option[AgentRequest] {
       }
     }
     AgentRequestKind::TaskCreate(prompt, title, result)
-  } else if ty == "personal_im_send" {
-    if !outcome_ok(v, ["sent", "declined", "failed"]) {
-      return None
-    }
-    AgentRequestKind::PersonalImSend(decode_personal_im_send(v.get("personal_im_send")?)?)
   } else if ty == "oauth_authorization" {
     if !outcome_ok(v, ["connected", "declined"]) {
       return None

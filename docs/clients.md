@@ -118,10 +118,14 @@ Windows uses Skydive. On macOS, select Skydive in Debug > Quick Control Computer
 `SkydiveHost` uses `skydive-rtc` to connect directly to ChatGPT at `chatgpt.com/realtime/sd`.
 Set `quickControlComputerDryRun` and `quickControlComputerReasoning` (low, medium by default, high) there for the next session.
 Takeover pauses input. Resume captures a fresh frame and preserves Dry Run.
-You can confirm actions, mute, clear annotations and send follow-ups (8192 UTF-8 bytes each).
+You can confirm actions, mute and send follow-ups (8192 UTF-8 bytes each).
 Ctrl+Alt+End stops control. Injected Escape does not.
 Skydive bypasses LiveControl Station and daemon isolation for capture and input.
-macOS uses `SCContentFilter` with `excludingWindows:@[]` and `CGEventPost(kCGHIDEventTap)`. Windows uses GDI and `SendInput`.
+On macOS, `SCContentFilter` excludes SkydiveHost overlays and Comma Quick Control Computer panels from capture.
+macOS uses VideoToolbox for hardware encoding and `CGEventPost(kCGHIDEventTap)` for input.
+Windows uses DXGI for capture, Media Foundation for hardware encoding and `SendInput` for input.
+Windows uses Magnification (`MagSetWindowFilterList`) to exclude panels and overlays. GDI fallback can include them.
+These filters do not affect system screenshots.
 
 ### Voice call file delivery
 
@@ -129,11 +133,11 @@ Desktop voice calls send the caller's verified `local_device_id` on `session.sta
 
 ## Chat dynamic UI
 
-`dynamic_ui` is immutable Message content under [tool rules](../systems/apps/salix_agent/lib/salix_agent/tools/dynamic_ui.ex); reads need Conversation authorization.
-- Iframe: `comma-ui://runtime/`, `sandbox="allow-scripts"`, no preload, credentials, or same-origin. CSP blocks connections, nested frames, and forms; HTTPS images, styles, fonts, and scripts are allowed, so resource URLs must not carry private data. Request hooks: `main/security.ts`.
-- Electron strips Cookie, Authorization, and Referer and allows 8 concurrent and 128 requests per 10 s per window. No byte or memory quotas exist.
-- `comma.card` is checked against the [card contract](../clients/packages/chat-contract/src/dynamic-ui/cardContract.ts). Mac and web run at most 3 frames.
-- `comma.request` only proposes composer text; the user must send it. Widgets never poll business APIs or create reminders; countdown zero does not prove delivery.
+`dynamic_ui` is immutable Message content under [tool rules](../systems/apps/salix_agent/lib/salix_agent/tools/dynamic_ui.ex); reads need Conversation authorization. Routers emit declarative `view` widgets directly; Workers keep full `ui.create`.
+- Iframe: `comma-ui://runtime/`, `sandbox="allow-scripts"`, no preload, credentials, or same-origin. CSP blocks connections, nested frames, and forms; HTTPS images, styles, fonts, and scripts are allowed (no private data in URLs). Request hooks: `main/security.ts`.
+- Electron strips Cookie, Authorization, and Referer (8 concurrent, 128 req/10 s per window; no byte/memory quotas).
+- `comma.card` uses [card contract](../clients/packages/chat-contract/src/dynamic-ui/cardContract.ts). Mac and web run at most 3 frames.
+- `comma.request` only proposes composer text; the user must send it. Widgets never poll APIs or create reminders; countdown zero does not prove delivery.
 
 ## Mini-app runtime
 

@@ -649,7 +649,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
             {onOpenFullTask ? (
               <button
                 aria-label={messages.task_feed_open_full_task()}
-                className="comma-task-feed-icon-action -mr-sm -mt-xxs inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-transparent text-tertiary focus-visible:shadow-focus-gray focus-visible:outline-none"
+                className="comma-task-feed-icon-action -mr-sm -mt-xxs inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-transparent text-tertiary focus-visible:shadow-focus-gray focus-visible:outline-none"
                 data-no-press-feedback=""
                 data-slot="task-feed-open-full-action"
                 onClick={() => onOpenFullTask(entry)}
@@ -924,7 +924,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
                       aria-expanded={replyOpen}
                       aria-label={messages.task_feed_reply()}
                       className={cx(
-                        "comma-task-feed-icon-action inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-transparent focus-visible:outline-none focus-visible:shadow-focus-gray",
+                        "comma-task-feed-icon-action inline-flex size-6 cursor-pointer items-center justify-center rounded-full bg-transparent focus-visible:outline-none focus-visible:shadow-focus-gray",
                         replyOpen ? "text-primary" : "text-tertiary"
                       )}
                       data-active={replyOpen ? "true" : "false"}
@@ -935,7 +935,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
                       title={messages.task_feed_reply()}
                       type="button"
                     >
-                      <ChatBubbleIcon aria-hidden className="size-5" />
+                      <ChatBubbleIcon aria-hidden className="size-3.5" />
                     </button>
                   ) : null}
 
@@ -985,7 +985,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
                       }
                       type="button"
                     >
-                      <HistoryIcon aria-hidden className="size-5" />
+                      <HistoryIcon aria-hidden className="size-3.5" />
                       <span>{formatNumber(entry.milestoneCount, locale)}</span>
                     </button>
                   ) : null}
@@ -998,7 +998,7 @@ export const TaskFeedEntryRow = memo(function TaskFeedEntryRow({
                     hierarchy="secondary-gray"
                     isDisabled={approvePending}
                     onPress={() => void handleApprove()}
-                    size="xs"
+                    size="small"
                   >
                     {messages.task_feed_approve()}
                   </Button>

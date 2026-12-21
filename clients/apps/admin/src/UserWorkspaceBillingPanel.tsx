@@ -113,7 +113,7 @@ function WorkspaceBillingContent({
     <>
       <AdminSection
         action={
-          <Button hierarchy="link-gray" onPress={() => run(model.reload)} size="sm">
+          <Button hierarchy="link-gray" onPress={() => run(model.reload)} size="medium">
             {messages.admin_refresh()}
           </Button>
         }
@@ -186,7 +186,7 @@ function WorkspaceBillingContent({
               hierarchy="secondary-gray"
               isDisabled={!canApply}
               onPress={() => run(model.applyRedeemCode)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_apply_redeem_code()}
             </Button>
@@ -251,7 +251,7 @@ function WorkspaceAgentModelsSection({ model }: { model: WorkspaceAgentModelsMod
             hierarchy="link-gray"
             isDisabled={models.status === "loading"}
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -268,7 +268,7 @@ function WorkspaceAgentModelsSection({ model }: { model: WorkspaceAgentModelsMod
             <Button
               hierarchy="secondary-gray"
               onPress={() => run(model.reload)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_retry()}
             </Button>
@@ -300,7 +300,7 @@ function WorkspaceAgentModelsSection({ model }: { model: WorkspaceAgentModelsMod
                     })}
                     hierarchy="secondary-gray"
                     onPress={() => run(model.edit(role))}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_change()}
                   </Button>

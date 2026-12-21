@@ -243,7 +243,7 @@ export function ModelPicker({
             )
           }
           isDisabled={disabled ?? false}
-          size="sm"
+          size="medium"
         >
           {trigger.label}
         </Button>

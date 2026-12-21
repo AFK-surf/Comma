@@ -951,7 +951,7 @@ export function AscAsoView({
             className="w-full dark:bg-[color:var(--comma-asc-well)] [&>button]:flex-1"
             items={parts}
             onChange={setPart}
-            size="sm"
+            size="medium"
             value={shownPart}
             variant="segmented"
           />

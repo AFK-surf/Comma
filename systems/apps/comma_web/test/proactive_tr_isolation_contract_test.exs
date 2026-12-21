@@ -77,6 +77,7 @@ defmodule CommaWeb.ProactiveTrIsolationContractTest do
     |> tr!("tr_observe", "claimed", @now_ms - 90)
     |> tr!("tr_draft", "claimed", @now_ms - 90, %{"draft_id" => "d-claimed", "draft_rev" => 1})
     |> tr!("tr_claim", "claimed", @now_ms + 31 * 60_000, %{
+      "draft_id" => "d-claimed",
       "draft_rev" => 1,
       "device_id" => "mac-a"
     })

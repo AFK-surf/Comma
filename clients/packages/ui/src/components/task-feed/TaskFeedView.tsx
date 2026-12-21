@@ -695,7 +695,7 @@ export function TaskFeedView({
               onPress={() => {
                 void Promise.resolve(onRetry()).catch(() => undefined);
               }}
-              size="sm"
+              size="medium"
             >
               {messages.common_retry()}
             </Button>

@@ -128,7 +128,7 @@ export function OnboardingNamePanel({
                 className="comma-onboarding-name__skip"
                 hierarchy="tertiary-gray"
                 onPress={onSkip}
-                size="md"
+                size="normal"
               >
                 {messages.onboarding_name_skip()}
               </Button>

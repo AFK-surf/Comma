@@ -223,7 +223,7 @@ export function useLinearIntegration(
             disabled={busy}
             hierarchy="secondary-gray"
             onPress={() => setDialog("uninstall")}
-            size="sm"
+            size="medium"
           >
             {m.settings_linear_uninstall()}
           </Button>

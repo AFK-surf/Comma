@@ -28,6 +28,8 @@ export interface ChatPanelImageCompareImage {
   alt: string;
   /** In bytes. */
   fileSize?: number;
+  /** Full-resolution loader for modal display when `src` is a thumbnail. Omit to fall back to `read`; pass `undefined` when `src` is already original. */
+  loadFullImage?: ((signal?: AbortSignal) => Promise<Blob>) | undefined;
   onContextMenu?: MouseEventHandler<HTMLImageElement>;
   /** The image's bytes, for the pixel difference. `src` loads again when absent. */
   read?: (signal?: AbortSignal) => Promise<Blob>;
@@ -225,6 +227,7 @@ export const ChatPanelImageComparisons = ({
           before={shown.before}
           comparisonId={shown.id}
           count={count}
+          isOpen={open}
           mode={mode}
           onLoad={noteSize(shown.id)}
           onModeChange={setMode}
@@ -246,6 +249,7 @@ export const ChatPanelImageComparisons = ({
 const CompareLayer = ({
   image,
   natural,
+  onError,
   onLoad,
   role,
   size,
@@ -253,6 +257,7 @@ const CompareLayer = ({
 }: {
   image: ChatPanelImageCompareImage;
   natural: Size | undefined;
+  onError?: (() => void) | undefined;
   onLoad: (event: SyntheticEvent<HTMLImageElement>) => void;
   role: CompareRole;
   size: Size | undefined;
@@ -265,6 +270,7 @@ const CompareLayer = ({
       data-media-context-menu={image.onContextMenu ? "true" : undefined}
       draggable={false}
       onContextMenu={image.onContextMenu}
+      onError={onError}
       onLoad={onLoad}
       src={image.src}
       style={
@@ -324,7 +330,7 @@ const ComparePager = ({
         iconLeading={<ChevronLeftSmallIcon />}
         iconOnly
         onPress={() => onStep(-1)}
-        size="xs"
+        size="small"
       />
       <span aria-hidden="true" className="chat-panel-image-compare-position">
         {position} / {count}
@@ -335,7 +341,7 @@ const ComparePager = ({
         iconLeading={<ChevronRightSmallIcon />}
         iconOnly
         onPress={() => onStep(1)}
-        size="xs"
+        size="small"
       />
       <output aria-live="polite" className="sr-only">
         {messages.chat_image_compare_position({ count, position, title })}
@@ -349,6 +355,7 @@ const CompareViewer = ({
   before,
   comparisonId,
   count,
+  isOpen,
   mode,
   onLoad,
   onModeChange,
@@ -366,6 +373,7 @@ const CompareViewer = ({
   /** How many comparisons the message has, and which of them this one is, from 1. */
   count: number;
   comparisonId: string;
+  isOpen: boolean;
   mode: ChatPanelImageCompareMode;
   onLoad: (role: CompareRole) => (event: SyntheticEvent<HTMLImageElement>) => void;
   onModeChange: (mode: ChatPanelImageCompareMode) => void;
@@ -382,7 +390,19 @@ const CompareViewer = ({
   const messages = useCommaMessages();
   const [opacity, setOpacity] = useState(50);
   const panes = useRef<Partial<Record<CompareRole, HTMLDivElement | null>>>({});
-  const difference = useImageDifference(before, after, mode === "difference");
+  const loadSharedBlob = useSharedCompareBlobs(before.src, after.src, isOpen);
+  const { fullUrls, onFullImageError } = useCompareFullImages(
+    before,
+    after,
+    isOpen,
+    loadSharedBlob
+  );
+  const difference = useImageDifference(
+    before,
+    after,
+    mode === "difference",
+    loadSharedBlob
+  );
 
   // Side by side, the two panes show the same part of their pictures: the pane the reader
   // scrolls moves by the browser, and the other one follows it.
@@ -408,16 +428,21 @@ const CompareViewer = ({
           }
         : undefined,
   };
-  const layer = (role: CompareRole, style?: CSSProperties) => (
-    <CompareLayer
-      image={role === "before" ? before : after}
-      natural={natural}
-      onLoad={onLoad(role)}
-      role={role}
-      size={sizes[role]}
-      style={style}
-    />
-  );
+  const layer = (role: CompareRole, style?: CSSProperties) => {
+    const baseImage = role === "before" ? before : after;
+    const upgradedSrc = fullUrls.get(baseImage.src);
+    return (
+      <CompareLayer
+        image={upgradedSrc ? { ...baseImage, src: upgradedSrc } : baseImage}
+        natural={natural}
+        onError={() => onFullImageError(baseImage.src)}
+        onLoad={onLoad(role)}
+        role={role}
+        size={sizes[role]}
+        style={style}
+      />
+    );
+  };
   const caption = (role: CompareRole) => (
     <CompareCaption
       fileSize={(role === "before" ? before : after).fileSize}
@@ -568,7 +593,7 @@ const CompareViewer = ({
             },
           ]}
           onChange={(id) => onModeChange(id as ChatPanelImageCompareMode)}
-          size="sm"
+          size="medium"
           value={mode}
           variant="segmented"
         />
@@ -580,7 +605,7 @@ const CompareViewer = ({
             { id: "200", label: "200%" },
           ]}
           onChange={(id) => onZoomChange(id as CompareZoom)}
-          size="sm"
+          size="medium"
           value={zoom}
           variant="segmented"
         />
@@ -751,11 +776,208 @@ type DifferenceState =
 
 const differenceLoading: DifferenceState = { status: "loading" };
 
+type SharedBlobLoader = (
+  image: ChatPanelImageCompareImage,
+  loader: (signal?: AbortSignal) => Promise<Blob>,
+  signal?: AbortSignal
+) => Promise<Blob>;
+
+/** Shares in-flight and resolved full-image blob reads between modal display and pixel difference. */
+function useSharedCompareBlobs(
+  beforeSrc: string,
+  afterSrc: string,
+  isOpen: boolean
+): SharedBlobLoader {
+  const cacheRef = useRef(
+    new Map<string, { controller: AbortController; promise: Promise<Blob> }>()
+  );
+
+  useEffect(() => {
+    if (!isOpen) {
+      for (const entry of cacheRef.current.values()) entry.controller.abort();
+      cacheRef.current.clear();
+      return;
+    }
+    const activeSrcs = new Set([beforeSrc, afterSrc]);
+    for (const [src, entry] of cacheRef.current) {
+      if (!activeSrcs.has(src)) {
+        entry.controller.abort();
+        cacheRef.current.delete(src);
+      }
+    }
+  }, [afterSrc, beforeSrc, isOpen]);
+
+  useEffect(
+    () => () => {
+      for (const entry of cacheRef.current.values()) entry.controller.abort();
+      cacheRef.current.clear();
+    },
+    []
+  );
+
+  return useCallback((image, loader, signal) => {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+    let entry = cacheRef.current.get(image.src);
+    if (!entry) {
+      const controller = new AbortController();
+      const promise = loader(controller.signal).catch((error) => {
+        if (cacheRef.current.get(image.src)?.promise === promise) {
+          cacheRef.current.delete(image.src);
+        }
+        throw error;
+      });
+      entry = { controller, promise };
+      cacheRef.current.set(image.src, entry);
+    }
+    if (!signal) return entry.promise;
+    const sharedPromise = entry.promise;
+    return new Promise<Blob>((resolve, reject) => {
+      const onAbort = () =>
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      void sharedPromise.then(
+        (blob) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(blob);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(error);
+        }
+      );
+    });
+  }, []);
+}
+
+/** Loads full-resolution original bytes on demand while the compare modal is open. */
+function useCompareFullImages(
+  before: ChatPanelImageCompareImage,
+  after: ChatPanelImageCompareImage,
+  isOpen: boolean,
+  loadSharedBlob: SharedBlobLoader
+) {
+  const [fullUrls, setFullUrls] = useState<ReadonlyMap<string, string>>(
+    () => new Map()
+  );
+  const fullUrlsRef = useRef(new Map<string, string>());
+  const failedSrcsRef = useRef(new Set<string>());
+  const beforeDisplayLoader =
+    "loadFullImage" in before ? before.loadFullImage : before.read;
+  const afterDisplayLoader =
+    "loadFullImage" in after ? after.loadFullImage : after.read;
+  const imagesRef = useRef({
+    after,
+    afterLoader: afterDisplayLoader,
+    before,
+    beforeLoader: beforeDisplayLoader,
+  });
+  imagesRef.current = {
+    after,
+    afterLoader: afterDisplayLoader,
+    before,
+    beforeLoader: beforeDisplayLoader,
+  };
+
+  const beforeSrc = before.src;
+  const afterSrc = after.src;
+  const hasBeforeLoader = beforeDisplayLoader !== undefined;
+  const hasAfterLoader = afterDisplayLoader !== undefined;
+
+  useEffect(() => {
+    if (!isOpen) {
+      if (fullUrlsRef.current.size > 0) {
+        for (const url of fullUrlsRef.current.values()) URL.revokeObjectURL(url);
+        fullUrlsRef.current.clear();
+        setFullUrls(new Map());
+      }
+      failedSrcsRef.current.clear();
+      return undefined;
+    }
+
+    const activeSrcs = new Set([beforeSrc, afterSrc]);
+    let pruned = false;
+    for (const [src, url] of fullUrlsRef.current) {
+      if (!activeSrcs.has(src)) {
+        URL.revokeObjectURL(url);
+        fullUrlsRef.current.delete(src);
+        pruned = true;
+      }
+    }
+    for (const src of failedSrcsRef.current) {
+      if (!activeSrcs.has(src)) failedSrcsRef.current.delete(src);
+    }
+    if (pruned) setFullUrls(new Map(fullUrlsRef.current));
+
+    const controller = new AbortController();
+    const loadRole = (
+      image: ChatPanelImageCompareImage,
+      reader: ((signal?: AbortSignal) => Promise<Blob>) | undefined
+    ) => {
+      const { src } = image;
+      if (
+        !src ||
+        !reader ||
+        fullUrlsRef.current.has(src) ||
+        failedSrcsRef.current.has(src)
+      ) {
+        return;
+      }
+      void loadSharedBlob(image, reader, controller.signal).then(
+        (blob) => {
+          if (controller.signal.aborted || !blob) return;
+          const objectUrl = URL.createObjectURL(blob);
+          if (fullUrlsRef.current.has(src)) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          fullUrlsRef.current.set(src, objectUrl);
+          setFullUrls(new Map(fullUrlsRef.current));
+        },
+        () => undefined
+      );
+    };
+
+    if (hasBeforeLoader) {
+      loadRole(imagesRef.current.before, imagesRef.current.beforeLoader);
+    }
+    if (hasAfterLoader) {
+      loadRole(imagesRef.current.after, imagesRef.current.afterLoader);
+    }
+
+    return () => {
+      controller.abort();
+    };
+  }, [afterSrc, beforeSrc, hasAfterLoader, hasBeforeLoader, isOpen, loadSharedBlob]);
+
+  useEffect(
+    () => () => {
+      for (const url of fullUrlsRef.current.values()) URL.revokeObjectURL(url);
+      fullUrlsRef.current.clear();
+      failedSrcsRef.current.clear();
+    },
+    []
+  );
+
+  const onFullImageError = useCallback((src: string) => {
+    const failedUrl = fullUrlsRef.current.get(src);
+    if (!failedUrl) return;
+    URL.revokeObjectURL(failedUrl);
+    fullUrlsRef.current.delete(src);
+    failedSrcsRef.current.add(src);
+    setFullUrls(new Map(fullUrlsRef.current));
+  }, []);
+
+  return { fullUrls, onFullImageError };
+}
+
 /** Compares the two images' pixels the first time the reader asks for the difference. */
 function useImageDifference(
   before: ChatPanelImageCompareImage,
   after: ChatPanelImageCompareImage,
-  enabled: boolean
+  enabled: boolean,
+  loadSharedBlob: SharedBlobLoader
 ): DifferenceState {
   const key = `${before.src}\n${after.src}`;
   const [settled, setSettled] = useState<{ key: string; state: DifferenceState }>();
@@ -773,8 +995,8 @@ function useImageDifference(
       if (!signal.aborted) setSettled({ key, state });
     };
     void Promise.all([
-      decodedImage(sources.current.before, signal),
-      decodedImage(sources.current.after, signal),
+      decodedImage(sources.current.before, loadSharedBlob, signal),
+      decodedImage(sources.current.after, loadSharedBlob, signal),
     ])
       .then(([beforeImage, afterImage]) => {
         const area =
@@ -791,25 +1013,29 @@ function useImageDifference(
       })
       .catch(() => settle({ status: "unavailable" }));
     return () => controller.abort();
-  }, [done, enabled, key]);
+  }, [done, enabled, key, loadSharedBlob]);
 
   return done ? settled.state : differenceLoading;
 }
 
 async function decodedImage(
-  { read, src }: ChatPanelImageCompareImage,
+  image: ChatPanelImageCompareImage,
+  loadSharedBlob: SharedBlobLoader,
   signal: AbortSignal
 ) {
+  const loader = image.read ?? image.loadFullImage;
   // Its bytes are read through an address of their own, so the canvas the image is drawn on stays readable.
-  const address = read ? URL.createObjectURL(await read(signal)) : undefined;
+  const address = loader
+    ? URL.createObjectURL(await loadSharedBlob(image, loader, signal))
+    : undefined;
   try {
-    const image = new Image();
+    const element = new Image();
     // Without its bytes the image loads again, with leave to read its pixels.
-    if (!address) image.crossOrigin = "anonymous";
-    image.src = address ?? src;
-    await image.decode();
+    if (!address) element.crossOrigin = "anonymous";
+    element.src = address ?? image.src;
+    await element.decode();
     signal.throwIfAborted();
-    return image;
+    return element;
   } finally {
     if (address) URL.revokeObjectURL(address);
   }

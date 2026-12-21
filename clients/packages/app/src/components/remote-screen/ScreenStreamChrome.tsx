@@ -161,7 +161,7 @@ export function ScreenControlChoice({
           hierarchy="tertiary-gray"
           key={label}
           onPress={() => onChoose(value)}
-          size="xs"
+          size="small"
         >
           {label}
         </Button>
@@ -279,7 +279,7 @@ export function ScreenQualityMenu({
           data-testid="remote-screen-quality"
           hierarchy="tertiary-gray"
           iconTrailing={<ChevronDownSmallIcon aria-hidden />}
-          size="xs"
+          size="small"
         >
           {name(now)}
         </Button>

@@ -8,7 +8,7 @@ defmodule SalixAgent.VisibleReplyScope do
   conversation state before any transient Participant draft is published.
   Canonical egress is a separate explicit `im_api.internal.send_message` call.
 
-  Lean owns derivation, validation, and identity allocation decisions.
+  The kernel owns derivation, validation, and identity allocation decisions.
   This facade retains the external key codecs and consumer projections.
 
   The current transient lifecycle is modeled in

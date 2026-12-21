@@ -120,23 +120,25 @@ defmodule CommaWeb.CollaborationNotice do
     end
   end
 
-  def perform(%Oban.Job{args: %{"op" => "tell", "to" => to} = args}) do
+  def perform(%Oban.Job{args: %{"op" => "tell", "to" => to} = args} = job) do
     with {:ok, task} <- status_task(args),
          [%TaskCollaborator{} = row | _] = rows <- seats(args["group_id"], args["task_id"]),
          true <- to == "host" or Enum.any?(rows, &(&1.status == "active" and &1.user_id == to)) do
       key = "collaboration-status:#{row.conversation_id}:#{args["status"]}:#{args["version"]}"
 
       if to == "host",
-        do: tell(:host, row, task, args["status"], nil, key),
-        else: tell({:member, to}, row, task, args["status"], nil, key <> ":" <> to)
+        do: tell(:host, row, task, args["status"], nil, key, job),
+        else: tell({:member, to}, row, task, args["status"], nil, key <> ":" <> to, job)
     else
       _ -> :ok
     end
   end
 
-  def perform(%Oban.Job{
-        args: %{"op" => "member", "collaborator_id" => id, "status" => status} = args
-      }) do
+  def perform(
+        %Oban.Job{
+          args: %{"op" => "member", "collaborator_id" => id, "status" => status} = args
+        } = job
+      ) do
     with %TaskCollaborator{status: ^status} = row <- Repo.get(TaskCollaborator, id),
          {:ok, task} <-
            Conversations.get_group_conversation_record(row.group_id, row.conversation_id),
@@ -144,7 +146,7 @@ defmodule CommaWeb.CollaborationNotice do
       key =
         "collaboration-member:#{id}:#{status}" <> if(args["at"], do: ":#{args["at"]}", else: "")
 
-      tell(:host, row, task, status, member_name, key)
+      tell(:host, row, task, status, member_name, key, job)
     else
       _ -> :ok
     end
@@ -247,7 +249,7 @@ defmodule CommaWeb.CollaborationNotice do
     end
   end
 
-  defp tell(audience, row, task, status, member, key) do
+  defp tell(audience, row, task, status, member, key, job) do
     title = title(row, task)
     role = if audience == :host, do: :host, else: :member
 
@@ -259,10 +261,20 @@ defmodule CommaWeb.CollaborationNotice do
              recipient_user_id,
              %{},
              "ordinary",
-             now_ms
+             now_ms,
+             group_id: group
            ) do
         quiet_until_ms when is_integer(quiet_until_ms) ->
-          {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+          CommaWeb.ProactiveCheck.QuietHours.snooze_job(job, quiet_until_ms, now_ms, fn ->
+            CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+              workspace_id,
+              recipient_user_id,
+              %{},
+              "ordinary",
+              now_ms,
+              group_id: group
+            )
+          end)
 
         nil ->
           with {:ok, home} <- RouterConversationInput.ensure(group),

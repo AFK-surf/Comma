@@ -547,45 +547,31 @@ defmodule SalixAgent.StandingMemory.Consolidator do
   end
 
   defp verify_owner_origin(origin, uid, router_conv_id, group_id, workspace_kind, cache) do
-    cache_ref = :erlang.make_ref()
-    Process.put(cache_ref, cache)
+    if OwnerOrigin.direct_owner_origin?(origin, uid, router_conv_id) do
+      {true, cache}
+    else
+      case OwnerOrigin.personal_dm_principal(origin, workspace_kind) do
+        {:ok, {connect_id, subject_id} = pair} ->
+          case Map.fetch(cache, pair) do
+            {:ok, allowed?} ->
+              {allowed?, cache}
 
-    verify_fn = fn connect_id, subject_id ->
-      cur = Process.get(cache_ref, %{})
-      pair = {connect_id, subject_id}
+            :error ->
+              allowed? =
+                is_binary(group_id) and group_id != "" and
+                  StandingMemoryPort.personal_provider_user_owner?(
+                    group_id,
+                    connect_id,
+                    subject_id,
+                    uid
+                  )
 
-      case Map.fetch(cur, pair) do
-        {:ok, allowed?} ->
-          allowed?
+              {allowed?, Map.put(cache, pair, allowed?)}
+          end
 
         :error ->
-          allowed? =
-            is_binary(group_id) and group_id != "" and
-              StandingMemoryPort.personal_provider_user_owner?(
-                group_id,
-                connect_id,
-                subject_id,
-                uid
-              )
-
-          Process.put(cache_ref, Map.put(cur, pair, allowed?))
-          allowed?
+          {false, cache}
       end
-    end
-
-    try do
-      allowed? =
-        OwnerOrigin.standing_memory_owner_origin?(
-          origin,
-          uid,
-          router_conv_id,
-          workspace_kind,
-          verify_fn
-        )
-
-      {allowed?, Process.get(cache_ref, cache)}
-    after
-      Process.delete(cache_ref)
     end
   end
 

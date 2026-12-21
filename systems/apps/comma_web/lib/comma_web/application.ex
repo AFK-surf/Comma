@@ -34,6 +34,8 @@ defmodule CommaWeb.Application do
       CommaWeb.TeamOrganizationDriveAccess
     )
 
+    SystemsRuntime.put_env(:salix_web, :drive_binding_healer, Comma.Synchronicity)
+
     unless SystemsRuntime.get_env(:comma_core, :cft_bridge_mod) do
       SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, Comma.Ports.CftBridge.Erpc)
     end

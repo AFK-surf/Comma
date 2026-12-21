@@ -137,7 +137,7 @@ function RunRow({
                 () => undefined
               )
             }
-            size="sm"
+            size="medium"
           >
             {write.saved ? t.requested : t.sendAgain}
           </Button>

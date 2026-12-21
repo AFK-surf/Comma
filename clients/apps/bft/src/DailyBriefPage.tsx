@@ -513,7 +513,7 @@ function Members({
           disabled={!configured || write.busy}
           hierarchy="secondary-gray"
           onPress={sync}
-          size="sm"
+          size="medium"
         >
           {write.busy ? t.syncing : t.sync}
         </Button>
@@ -681,7 +681,7 @@ function MemberRow({
                 () => undefined
               )
             }
-            size="sm"
+            size="medium"
           >
             {requested ? t.requested : t.sendNow}
           </Button>

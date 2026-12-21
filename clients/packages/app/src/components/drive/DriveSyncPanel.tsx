@@ -92,7 +92,7 @@ export function DriveSyncPanel({
             </p>
           </div>
           <div className="flex items-center gap-lg rounded-md bg-quaternary px-lg py-md">
-            <span className="comma-icon-slot flex size-2xl shrink-0 items-center justify-center text-quaternary [&_svg]:size-full">
+            <span className="comma-icon-slot flex size-xl shrink-0 items-center justify-center text-quaternary [&_svg]:size-full">
               {enabled ? <CloudCheckIcon /> : <CloudOffIcon />}
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
@@ -118,7 +118,7 @@ export function DriveSyncPanel({
             />
           </div>
           <div className="flex items-center gap-lg px-lg">
-            <span className="comma-icon-slot flex size-2xl shrink-0 items-center justify-center text-quaternary [&_svg]:size-full">
+            <span className="comma-icon-slot flex size-xl shrink-0 items-center justify-center text-quaternary [&_svg]:size-full">
               <FolderOpenIcon />
             </span>
             <span className="flex min-w-0 flex-1 flex-col">
@@ -133,13 +133,13 @@ export function DriveSyncPanel({
               data-testid="drive-sync-open-locally"
               hierarchy="secondary-gray"
               onPress={onOpenLocally}
-              size="xs"
+              size="small"
             >
               {messages.drive_sync_location_open()}
             </Button>
           </div>
           <div className="flex items-center gap-lg px-lg">
-            <span className="comma-icon-slot flex size-2xl shrink-0 items-center justify-center text-quaternary [&_svg]:size-full">
+            <span className="comma-icon-slot flex size-xl shrink-0 items-center justify-center text-quaternary [&_svg]:size-full">
               <HistoryIcon />
             </span>
             <span className="min-w-0 flex-1 text-sm font-medium text-primary">
@@ -152,7 +152,7 @@ export function DriveSyncPanel({
                 setOpen(false);
                 onOpenHistory();
               }}
-              size="xs"
+              size="small"
             >
               {messages.drive_sync_history_view()}
             </Button>

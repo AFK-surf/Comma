@@ -50,7 +50,7 @@ pub fn local_hold_notice(parent : view::View, m : comma_app_state::AppModel, dri
                 let (station, drive_code, at) = signals::untracked(fn() { m.local_hold.get() })
                 ui::clipboard_set(comma_app_state::local_hold_diagnostics(station, drive_code, m.version, at))
                 comma_ui::cause(fn() { copied.set(true) })
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
             })
           })
         })

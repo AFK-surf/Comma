@@ -194,7 +194,7 @@ pub fn screen_phones_dialog(f : Frame, owner : view::View, asks : ScreenAsks, de
         let _ = comma_ui::button_node(line, fn() { msg("remote_screen_phones_connect") }, fn() {
           let at = address.text().trim().to_string()
           if at != "" { change(comma_app_state::PhoneChange::PhoneConnect(at)) }
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { busy.get() || address.text().trim() == "" })
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { busy.get() || address.text().trim() == "" })
       })
       let _ = words_node(wifi, fn() { msg("remote_screen_phones_wifi_hint") }, comma_tokens::type_small, tertiary, wrap=true)
     })

@@ -490,3 +490,7 @@ test "page: leaving recovery lets it go: what it found or asked never comes back
   set_compute_port(None)
   set_compute_recovery_port(None)
 }
+
+test "compute settings: unknown node problems have localized copy" {
+  debug_assert(compute_problem_message("future_state_xyz", node("failed")) == msg("compute_setup_unknown"), "unknown problem")
+}

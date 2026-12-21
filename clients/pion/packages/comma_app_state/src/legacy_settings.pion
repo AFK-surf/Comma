@@ -344,7 +344,7 @@ fn ls_appearance(v : Option[json::Json], partial~ : Bool = false) -> Bool {
     Some(json::Json::Str(s)) => ls_js_length(s) >= 1 && ls_js_length(s) <= 256
     _ => false
   }) &&
-  ls_enum(a.get("fontSize"), ["small", "default", "large"], required~) &&
+  ls_enum(a.get("fontSize"), ["smaller", "small", "default", "large", "larger"], required~) &&
   ls_bool(a.get("pointerCursors"), required~) &&
   ls_bool(a.get("reducedMotion"), required~) &&
   ls_enum(a.get("theme"), ["default", "light", "dark", "signal-light", "signal-dark", "custom"], required~) &&

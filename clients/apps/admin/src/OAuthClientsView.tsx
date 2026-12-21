@@ -69,7 +69,7 @@ export function OAuthClientsView({ model }: { model: OAuthClientsModel }) {
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -178,7 +178,7 @@ function ClientCatalog({
                   <Button
                     hierarchy="secondary-gray"
                     onPress={() => onSelect(client)}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_manage()}
                   </Button>

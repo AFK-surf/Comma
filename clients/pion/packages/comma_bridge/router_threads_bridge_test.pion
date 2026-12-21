@@ -541,3 +541,19 @@ test "router threads e2e: a folded thread's open question is in the dock; answer
   let card = comma_app_state::Card::Question("a-2", "Which week?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: false, dismiss: false })
   debug_assert(m.card_state(card).answer != comma_app_state::CardAnswer::Open, "answered")
 }
+
+test "router threads e2e (#8327): a question the chat shows is marked as the chat decides it, never as its thread does" {
+  let sum = rtb_sum("q-1", 1, "u-2", 2)
+  let root = rtb_msg("q-1", 1, "agent", "Pick one", summary=sum, more=",{\"type\":\"question\",\"prompt\":\"Which?\",\"allow_other\":true,\"choices\":[{\"id\":\"c1\",\"label\":\"One\"},{\"id\":\"c2\",\"label\":\"Two\"}]}")
+  let r = rtb_home([root])
+  let m = r.b.model
+  // (an image held under the chat's card)
+  r.b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(comma_app_state::card_thread("q-1"), [("paste-1", "shot.png", "PNG".to_bytes())], true))))
+  r.app.settle()
+  debug_assert(m.card_images("q-1").items.length() == 1, "held under the card")
+  // (its thread holds an answer the chat was never told of: the thread's say, not the chat's)
+  rtb_open(r, "q-1", root, [rtb_msg("u-2", 2, "user", "One", root="q-1", more=",{\"type\":\"question_answer\",\"question_message_id\":\"q-1\",\"choice_ids\":[\"c1\"]}")], sum)
+  let card = comma_app_state::Card::Question("q-1", "Which?", [], comma_app_state::QuestionMeta::{ multi: false, allow_other: true, dismiss: false })
+  debug_assert(m.card_state(card).answer == comma_app_state::CardAnswer::Open, "the chat's card stays as the chat decides it")
+  debug_assert(m.card_images("q-1").items.length() == 1, "its images kept")
+}

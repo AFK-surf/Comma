@@ -55,7 +55,7 @@ const act = (
     ].join(" ")}
     isDisabled={disabled}
     onPress={onPress}
-    size="sm"
+    size="medium"
   >
     {label}
   </Button>
@@ -733,7 +733,7 @@ export function ComputeSettingsView({
           <Button
             className={deviceSettingsButtonClassName}
             hierarchy="primary"
-            size="sm"
+            size="medium"
             type="submit"
             isDisabled={w.pending || !w.name.trim()}
           >
@@ -892,7 +892,7 @@ export function ComputeSettingsView({
                 }
                 isDisabled={w.pending}
                 onPress={w.refreshDetail}
-                size="sm"
+                size="medium"
               >
                 {m.compute_check_status()}
               </Button>

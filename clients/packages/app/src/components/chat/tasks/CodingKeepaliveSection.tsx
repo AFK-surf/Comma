@@ -185,7 +185,7 @@ export function CodingKeepaliveSection({
           data-testid="task-panel-coding-keepalive-active"
         >
           <span className="comma-task-panel-pill min-w-0">
-            <CloudIcon className="size-5 shrink-0 text-quaternary" />
+            <CloudIcon className="size-4 shrink-0 text-quaternary" />
             <span className="truncate">
               {messages.sandbox_keepalive_until_label({ date: untilDate })}
             </span>
@@ -196,7 +196,7 @@ export function CodingKeepaliveSection({
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={openDialog}
-              size="xs"
+              size="small"
             >
               {messages.sandbox_keepalive_renew()}
             </Button>
@@ -205,7 +205,7 @@ export function CodingKeepaliveSection({
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={handleRelease}
-              size="xs"
+              size="small"
             >
               {messages.sandbox_keepalive_release()}
             </Button>
@@ -223,7 +223,7 @@ export function CodingKeepaliveSection({
               disabled
               type="button"
             >
-              <CloudIcon className="size-5 shrink-0 text-quaternary" />
+              <CloudIcon className="size-4 shrink-0 text-quaternary" />
               <span className="truncate">
                 {messages.sandbox_keepalive_toggle_label()}
               </span>
@@ -246,7 +246,7 @@ export function CodingKeepaliveSection({
             onClick={openDialog}
             type="button"
           >
-            <CloudIcon className="size-5 shrink-0 text-quaternary" />
+            <CloudIcon className="size-4 shrink-0 text-quaternary" />
             <span className="truncate">
               {messages.sandbox_keepalive_toggle_label()}
             </span>

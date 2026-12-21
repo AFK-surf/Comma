@@ -384,6 +384,7 @@ export class ChatViews {
         session: host.identity(),
         revision: hosted.revision(),
         draftEpoch: shown ? hosted.draftEpoch(target) : null,
+        hosted: true,
         lease: shown
           ? { leaseId: view.lease.leaseId, subscriberId: subscriberOf(target) }
           : null,

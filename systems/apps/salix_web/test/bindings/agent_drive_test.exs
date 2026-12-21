@@ -97,4 +97,103 @@ defmodule Salix.Bindings.AgentDriveTest do
     assert {:ok, %{size: 3, root: "r2"}} = AgentDrive.write(group_id, "docs/b.md", "abc", 3)
     assert {:ok, %{withdrawn: true}} = AgentDrive.delete(group_id, "docs/a.md")
   end
+
+  defmodule FakeHealer do
+    def ensure_enqueued_for_group(group_id) do
+      if pid = SystemsRuntime.get_env(:salix_web, :test_healer_pid) do
+        SystemsRuntime.Proc.send(pid, {:heal, group_id})
+      end
+
+      SystemsRuntime.get_env(:salix_web, :test_healer_result, {:ok, :skipped})
+    end
+  end
+
+  defmodule RaisingHealer do
+    def ensure_enqueued_for_group(_group_id), do: raise("boom")
+  end
+
+  defmodule ExitingHealer do
+    def ensure_enqueued_for_group(_group_id), do: exit(:timeout)
+  end
+
+  test "missing binding triggers configured healer and reports provisioning only for active jobs",
+       %{group_id: group_id} do
+    DriveBindings.delete(group_id)
+    previous_healer = SystemsRuntime.get_env(:salix_web, :drive_binding_healer)
+
+    on_exit(fn ->
+      case previous_healer do
+        nil -> SystemsRuntime.delete_env(:salix_web, :drive_binding_healer)
+        value -> SystemsRuntime.put_env(:salix_web, :drive_binding_healer, value)
+      end
+
+      SystemsRuntime.delete_env(:salix_web, :test_healer_pid)
+      SystemsRuntime.delete_env(:salix_web, :test_healer_result)
+    end)
+
+    SystemsRuntime.put_env(:salix_web, :drive_binding_healer, FakeHealer)
+    SystemsRuntime.put_env(:salix_web, :test_healer_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_web, :test_healer_result, {:ok, %{state: "available"}})
+
+    assert {:ok, %{available: false, writable: false, detail: detail}} =
+             AgentDrive.status(group_id)
+
+    assert_received {:heal, ^group_id}
+    assert detail == SalixAgent.DriveMount.describe(:not_provisioned)
+
+    # Cooldown-conflicted terminal jobs (cancelled/discarded) must not report provisioning.
+    for terminal_state <- ["cancelled", "discarded", "completed"] do
+      SystemsRuntime.put_env(:salix_web, :test_healer_result, {:ok, %{state: terminal_state}})
+
+      assert {:ok, %{available: false, writable: false, detail: terminal_detail}} =
+               AgentDrive.status(group_id)
+
+      assert_received {:heal, ^group_id}
+      assert terminal_detail =~ "no Drive binding"
+    end
+
+    # When healer skips, status stays not_configured.
+    SystemsRuntime.put_env(:salix_web, :test_healer_result, {:ok, :skipped})
+
+    assert {:ok, %{available: false, writable: false, detail: skipped_detail}} =
+             AgentDrive.status(group_id)
+
+    assert_received {:heal, ^group_id}
+    assert skipped_detail =~ "no Drive binding"
+
+    # File operations also trigger the healer on missing binding.
+    assert {:error, :not_configured} = AgentDrive.list(group_id, "")
+    assert_received {:heal, ^group_id}
+
+    # Healer raises and exits never crash status checks.
+    for failing_healer <- [RaisingHealer, ExitingHealer] do
+      SystemsRuntime.put_env(:salix_web, :drive_binding_healer, failing_healer)
+
+      assert {:ok, %{available: false, writable: false, detail: error_detail}} =
+               AgentDrive.status(group_id)
+
+      assert error_detail =~ "no Drive binding"
+    end
+
+    # An existing disabled operator binding never invokes the healer.
+    SystemsRuntime.put_env(:salix_web, :drive_binding_healer, FakeHealer)
+    SystemsRuntime.put_env(:salix_web, :test_healer_result, {:ok, %{state: "available"}})
+
+    assert {:ok, _} =
+             DriveBindings.put(group_id, %{
+               "org_slug" => "manual-org",
+               "api_key" => "synch_operator",
+               "source" => "manual",
+               "enabled" => false
+             })
+
+    assert {:ok, %{available: false, writable: false, detail: disabled_detail}} =
+             AgentDrive.status(group_id)
+
+    assert disabled_detail =~ "no Drive binding"
+    refute_received {:heal, ^group_id}
+
+    assert {:error, :not_configured} = AgentDrive.list(group_id, "")
+    refute_received {:heal, ^group_id}
+  end
 end

@@ -129,9 +129,9 @@ test("a Linux runner restores and saves path snapshots through its gateway", asy
       join(main, "workspace", "systems", "deps", "lib"),
       "deps of main",
     );
-    mkdirSync(join(main, "home", ".elan"), { recursive: true });
-    writeFileSync(join(main, "home", ".elan", "lean"), "toolchain");
-    const paths = "systems/deps\n~/.elan";
+    mkdirSync(join(main, "home", ".tool-cache"), { recursive: true });
+    writeFileSync(join(main, "home", ".tool-cache", "tool"), "toolchain");
+    const paths = "systems/deps\n~/.tool-cache";
     for (const key of ["mix-abc-1", "mix-abc-2"]) {
       const saved = await job("main", {
         MODE: "save",
@@ -150,7 +150,7 @@ test("a Linux runner restores and saves path snapshots through its gateway", asy
     assert.match(again.stdout, /a peer already published mix-abc-2/);
 
     rmSync(join(main, "workspace", "systems"), { recursive: true });
-    rmSync(join(main, "home", ".elan"), { recursive: true });
+    rmSync(join(main, "home", ".tool-cache"), { recursive: true });
     // A pull request misses its exact key and takes the newest build of its prefix.
     const pr = await job("pr", {
       MODE: "restore",
@@ -167,7 +167,7 @@ test("a Linux runner restores and saves path snapshots through its gateway", asy
       "deps of main",
     );
     assert.equal(
-      readFileSync(join(main, "home", ".elan", "lean"), "utf8"),
+      readFileSync(join(main, "home", ".tool-cache", "tool"), "utf8"),
       "toolchain",
     );
 

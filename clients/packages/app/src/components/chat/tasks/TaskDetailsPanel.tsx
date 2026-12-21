@@ -151,7 +151,7 @@ const PLATFORM_ICONS: Record<PlatformKey, typeof MacbookIcon> = {
 
 function PlatformIcon({ platform }: { platform: PlatformKey }) {
   const Icon = PLATFORM_ICONS[platform];
-  return <Icon className="size-5 text-quaternary" />;
+  return <Icon className="size-4 text-quaternary" />;
 }
 
 const manualStatusTargets: ReadonlyArray<{
@@ -321,7 +321,7 @@ export function TaskDetailsPanel({
   // A status change swaps the pill at once, with no exit or enter motion.
   const statusPill = (
     <>
-      <span aria-hidden className="comma-icon-slot size-5 shrink-0 [&_svg]:size-5">
+      <span aria-hidden className="comma-icon-slot size-4 shrink-0 [&_svg]:size-4">
         {taskStatusIcon(bucket, {
           loopStop: taskLoopStop(bucket, loop, messages),
           loopStanding: taskLoopStanding(bucket, loop, messages, locale),
@@ -576,12 +576,12 @@ export function TaskDetailsPanel({
                 <span className="comma-task-panel-pill min-w-0">
                   {run.place.kind === "station" ? (
                     conversation.runs_on?.kind === "stillfail" ? (
-                      <TaskOriginIcon className="size-5 shrink-0" origin="monoid" />
+                      <TaskOriginIcon className="size-4 shrink-0" origin="monoid" />
                     ) : (
-                      <MacbookIcon className="size-5 shrink-0 text-quaternary" />
+                      <MacbookIcon className="size-4 shrink-0 text-quaternary" />
                     )
                   ) : (
-                    <CloudIcon className="size-5 shrink-0 text-quaternary" />
+                    <CloudIcon className="size-4 shrink-0 text-quaternary" />
                   )}
                   <span className="truncate">{taskRunPlace(messages, run.place)}</span>
                 </span>
@@ -600,16 +600,16 @@ export function TaskDetailsPanel({
                     title={messages.task_run_switch()}
                     type="button"
                   >
-                    <span className="flex size-5 shrink-0 items-center justify-center">
+                    <span className="flex size-4 shrink-0 items-center justify-center">
                       <WorkerModelMark className="size-4" vendor={run.vendor} />
                     </span>
                     <span className="truncate">{shownRunModel}</span>
                   </button>
                 ) : (
                   <span className="comma-task-panel-pill min-w-0">
-                    {/* The mark sits in the glyphs' 20px slot at their 16px optical
+                    {/* The mark sits in the glyphs' 16px slot at their 16px optical
                         size, so it and its text line up with the row above. */}
-                    <span className="flex size-5 shrink-0 items-center justify-center">
+                    <span className="flex size-4 shrink-0 items-center justify-center">
                       <WorkerModelMark className="size-4" vendor={run.vendor} />
                     </span>
                     <span className="truncate">{runModel}</span>

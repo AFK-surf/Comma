@@ -107,7 +107,7 @@ export function SearchSelect({
           >
             {display}
           </span>
-          <ChevronDownIcon className="size-5 shrink-0 text-quaternary" />
+          <ChevronDownIcon className="size-4 shrink-0 text-quaternary" />
         </AriaButton>
         {/* The panel stays below its trigger while its list shrinks to the search. */}
         <MenuPopover offset={spacing.xs} placement="bottom start" shouldFlip={false}>
@@ -163,7 +163,7 @@ export function SearchSelect({
                         <CheckIcon
                           aria-hidden="true"
                           className={cx(
-                            "ml-auto size-5 shrink-0 text-fg-brand-primary",
+                            "ml-auto size-4 shrink-0 text-fg-brand-primary",
                             selected ? "opacity-100" : "opacity-0"
                           )}
                         />

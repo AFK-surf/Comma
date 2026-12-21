@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
@@ -50,8 +51,22 @@ public enum ProactivitySensor {
     /// Roles the sensor treats as text input (never AXComboBox: address bars and autocomplete fields).
     public static let editableRoles: Set<String> = ["AXTextField", "AXTextArea"]
     /// A WebKit editing view (Apple Mail's message body is an `AXWebArea`, measured on a real Mac): text input only in
-    /// the apps Main names in `webAreaComposerBundleIds`, never in a browser.
+    /// the apps Main names in `webAreaComposerBundleIds`, or in an allowlisted browser document origin.
     public static let webAreaRole = "AXWebArea"
+    /// Document-content roles unlocked in browsers ONLY on verified `isAllowedBrowserOrigin` document pages
+    /// (Notion / Feishu Docs / Google Docs). Never includes `AXSecureTextField`, `AXSearchField`, or `AXComboBox`.
+    public static let allowedBrowserDocumentRoles: Set<String> = [
+        "AXTextArea", "AXWebArea", "AXGroup", "AXStaticText", "AXTextField",
+        "AXCell", "AXRow", "AXTable", "AXHeading", "AXList",
+    ]
+    /// Table roles that may trigger bounded `AXTable` Markdown extraction on allowlisted browser document origins.
+    public static let browserTableRoles: Set<String> = ["AXTable", "AXRow", "AXCell"]
+    /// Chrome/button label markers identifying a browser private/incognito window when its title omits them.
+    /// Excludes bare "隐私"/"隱私" to avoid false positives on normal browser settings/privacy badges.
+    public static let privateChromeMarkers: [String] = [
+        "incognito", "inprivate", "private browsing", "private window",
+        "无痕", "無痕", "隐私浏览", "隐私窗口", "隱私瀏覽", "隱私視窗", "シークレット",
+    ]
 }
 
 public enum ProactivitySensorVeto: String, Sendable, Equatable {
@@ -116,34 +131,73 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         "/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/minutes/", "/mindnotes/",
     ]
 
+    /// Feishu / Lark document path prefixes allowed in full-screen browser Spaces (excludes `/minutes/` playback pages).
+    public static let suiteFullscreenDocPathPrefixes: [String] = [
+        "/docx/", "/docs/", "/wiki/", "/sheets/", "/base/", "/mindnotes/",
+    ]
+
     static func isSuiteHost(_ host: String) -> Bool {
         host == "feishu.cn" || host.hasSuffix(".feishu.cn")
             || host == "larksuite.com" || host.hasSuffix(".larksuite.com")
     }
 
-    static func isAllowedSuiteDocURL(_ anchorUrl: String?) -> Bool {
-        guard let anchorUrl, !anchorUrl.contains("@"),
+    /// Rejects raw percent-encoded path separators, dot-traversal, or NUL bytes (`%2f`, `%2e`, `%00`,
+    /// case-insensitive) in the path component before `URLComponents.path` decodes percent escapes, keeping
+    /// Swift 1:1 symmetric with Pion's URL path validation. Also rejects literal `..` path segments.
+    /// Does not inspect query or fragment strings (e.g. `?next=a%2Fb` remains valid).
+    public static func hasForbiddenEncodedPath(_ components: URLComponents) -> Bool {
+        let rawPath = components.percentEncodedPath.lowercased()
+        if rawPath.contains("%2f") || rawPath.contains("%2e") || rawPath.contains("%00") {
+            return true
+        }
+        return components.path.split(separator: "/").contains("..")
+    }
+
+    static func isAllowedSuiteDocURL(_ anchorUrl: String?, expectedHost: String? = nil) -> Bool {
+        guard let anchorUrl, !ProactivityWindowDocument.authorityContainsUserinfo(anchorUrl),
               let components = URLComponents(string: anchorUrl),
               components.scheme?.lowercased() == "https",
               components.user == nil, components.password == nil,
-              let host = components.host?.lowercased(), isSuiteHost(host)
+              let host = components.host?.lowercased(), isSuiteHost(host),
+              !hasForbiddenEncodedPath(components)
         else { return false }
+        if let expectedHost, host != expectedHost { return false }
         let path = components.path.lowercased()
         return suiteDocPathPrefixes.contains { path.hasPrefix($0) }
+    }
+
+    static func isAllowedSuiteFullscreenURL(_ anchorUrl: String?, expectedHost: String) -> Bool {
+        guard let anchorUrl, !ProactivityWindowDocument.authorityContainsUserinfo(anchorUrl),
+              let components = URLComponents(string: anchorUrl),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              let host = components.host?.lowercased(), isSuiteHost(host),
+              host == expectedHost,
+              !hasForbiddenEncodedPath(components)
+        else { return false }
+        let path = components.path.lowercased()
+        return suiteFullscreenDocPathPrefixes.contains { path.hasPrefix($0) }
     }
 
     /// Whether `pageOrigin` (and `anchorUrl` for Feishu/Lark suite hosts) is a credential-free HTTPS origin belonging
     /// to an allowlisted browser document host.
     public func isAllowedBrowserOrigin(_ pageOrigin: String?, anchorUrl: String? = nil) -> Bool {
-        guard let pageOrigin, !pageOrigin.contains("@"),
+        guard let pageOrigin, !ProactivityWindowDocument.authorityContainsUserinfo(pageOrigin),
               let components = URLComponents(string: pageOrigin),
               components.scheme?.lowercased() == "https",
               components.user == nil, components.password == nil,
               let host = components.host?.lowercased(), !host.isEmpty,
+              !Self.hasForbiddenEncodedPath(components),
               Self.host(host, isIn: allowedBrowserOriginHosts)
         else { return false }
+        if let anchorUrl {
+            guard !ProactivityWindowDocument.authorityContainsUserinfo(anchorUrl),
+                  let anchorComponents = URLComponents(string: anchorUrl),
+                  !Self.hasForbiddenEncodedPath(anchorComponents)
+            else { return false }
+        }
         if Self.isSuiteHost(host) {
-            return Self.isAllowedSuiteDocURL(anchorUrl)
+            return Self.isAllowedSuiteDocURL(anchorUrl, expectedHost: host)
         }
         return true
     }
@@ -166,11 +220,63 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         bundleId.map { browserBundleIds.contains($0) } ?? false
     }
 
-    /// Supported chat/mail/issue/writing apps may stay active in macOS full-screen Spaces; browsers, video players,
-    /// presentations, games and unknown apps are still strictly vetoed.
-    public func allowsFullscreen(_ bundleId: String?) -> Bool {
-        guard configured, let bundleId, !ProactivitySensor.isBuiltInBlocked(bundleId), !isBrowser(bundleId) else {
+    /// Whether `pageOrigin` (and `anchorUrl`) is eligible to stay active in macOS full-screen browser Spaces.
+    /// Explicit allowlist (1:1 with Pion `proactivity_veto.pion`):
+    /// - `notion.so` / `www.notion.so` (matching `anchorUrl` host if present)
+    /// - `docs.google.com` (`/document/`, `/spreadsheets/`, or `/presentation/` without
+    ///   `present`/`htmlpresent`/`preview`/`pub`/`pubhtml`/`htmlview`/`embed`)
+    /// - Feishu / Lark suite hosts (`/docx/`, `/docs/`, `/wiki/`, `/sheets/`, `/base/`, `/mindnotes/`, excluding `/minutes/`)
+    /// Everything else (`drive.google.com`, `sub.notion.so`, other hosts) returns `false`.
+    public func isAllowedFullscreenBrowserOrigin(
+        _ pageOrigin: String?, anchorUrl: String? = nil
+    ) -> Bool {
+        guard isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl),
+              let pageOrigin,
+              let host = Self.host(of: pageOrigin)
+        else { return false }
+        if let anchorUrl, Self.host(of: anchorUrl) != host { return false }
+        if host == "notion.so" || host == "www.notion.so" {
+            return true
+        }
+        if host == "docs.google.com" {
+            return Self.isAllowedGoogleDocsFullscreenURL(anchorUrl)
+        }
+        if Self.isSuiteHost(host) {
+            return Self.isAllowedSuiteFullscreenURL(anchorUrl, expectedHost: host)
+        }
+        return false
+    }
+
+    private static let blockedGoogleDocsFullscreenSegments: Set<String> = [
+        "present", "htmlpresent", "preview", "pub", "pubhtml", "htmlview", "embed",
+    ]
+
+    static func isAllowedGoogleDocsFullscreenURL(_ anchorUrl: String?) -> Bool {
+        guard let anchorUrl, !ProactivityWindowDocument.authorityContainsUserinfo(anchorUrl),
+              let components = URLComponents(string: anchorUrl),
+              components.scheme?.lowercased() == "https",
+              components.user == nil, components.password == nil,
+              components.host?.lowercased() == "docs.google.com",
+              !hasForbiddenEncodedPath(components)
+        else { return false }
+        let path = components.path.lowercased()
+        guard path.hasPrefix("/document/") || path.hasPrefix("/spreadsheets/") || path.hasPrefix("/presentation/")
+        else { return false }
+        let segments = path.split(separator: "/")
+        return !segments.contains(where: { blockedGoogleDocsFullscreenSegments.contains(String($0)) })
+    }
+
+    /// Supported chat/mail/issue/writing apps may stay active in macOS full-screen Spaces; browsers are allowed ONLY
+    /// when their verified origin and route pass `isAllowedFullscreenBrowserOrigin`. Video players, presentations,
+    /// Drive previews, games, non-allowlisted web pages and unknown apps remain strictly vetoed.
+    public func allowsFullscreen(
+        _ bundleId: String?, pageOrigin: String? = nil, anchorUrl: String? = nil
+    ) -> Bool {
+        guard configured, let bundleId, !ProactivitySensor.isBuiltInBlocked(bundleId) else {
             return false
+        }
+        if isBrowser(bundleId) {
+            return isAllowedFullscreenBrowserOrigin(pageOrigin, anchorUrl: anchorUrl)
         }
         return allowedBundleIds.contains(bundleId)
             || ((allowAllApps || allowedBundleIds.contains(bundleId)) && webAreaComposerBundleIds.contains(bundleId))
@@ -188,20 +294,31 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         list.contains { host == $0 || host.hasSuffix(".\($0)") }
     }
 
-    /// The person excluded this window: its title or page origin contains a pattern, or the origin's host is (a
-    /// subdomain of) the pattern's host. Main's `windowExcluded` applies the same rule.
-    public func excludes(windowTitle: String?, pageOrigin: String?) -> Bool {
+    /// The person excluded this window: its title, page origin, or any window-level exclusion origin contains a
+    /// pattern, or any origin's host is (a subdomain of) the pattern's host. Main's `windowExcluded` applies the
+    /// same rule.
+    public func excludes(
+        windowTitle: String?, pageOrigin: String?, extraExclusionOrigins: [String] = []
+    ) -> Bool {
         let title = (windowTitle ?? "").lowercased()
-        let origin = pageOrigin?.lowercased()
-        let host = Self.host(of: origin)
+        var candidateOrigins: [(lower: String, host: String?)] = []
+        if let pageOrigin, !pageOrigin.isEmpty {
+            let lower = pageOrigin.lowercased()
+            candidateOrigins.append((lower, Self.host(of: lower)))
+        }
+        for extra in extraExclusionOrigins where !extra.isEmpty {
+            let lower = extra.lowercased()
+            candidateOrigins.append((lower, Self.host(of: lower)))
+        }
         return blockedWindowPatterns.contains { raw in
             let pattern = raw.trimmingCharacters(in: .whitespaces).lowercased()
             if pattern.isEmpty { return false }
             if title.contains(pattern) { return true }
-            guard let origin else { return false }
-            if origin.contains(pattern) { return true }
             let patternHost = Self.host(of: pattern) ?? String(pattern.split(separator: "/").first ?? "")
-            return host.map { Self.host($0, isIn: [patternHost]) } ?? false
+            return candidateOrigins.contains { origin in
+                if origin.lower.contains(pattern) { return true }
+                return origin.host.map { Self.host($0, isIn: [patternHost]) } ?? false
+            }
         }
     }
 
@@ -209,7 +326,8 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
     /// an app that is neither an allowlisted composer nor a browser, or a browser page whose origin is missing or not
     /// an allowed composer site.
     public func preElementVeto(
-        bundleId: String?, windowTitle: String?, pageOrigin: String?, anchorUrl: String? = nil
+        bundleId: String?, windowTitle: String?, pageOrigin: String?, anchorUrl: String? = nil,
+        extraExclusionOrigins: [String] = []
     ) -> ProactivitySensorVeto? {
         let title = (windowTitle ?? "").lowercased()
         if ProactivitySensor.privateWindowTitleMarkers.contains(where: { title.contains($0) }) {
@@ -217,7 +335,9 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         }
         guard configured, let bundleId else { return .notAllowlisted }
         if ProactivitySensor.isBuiltInBlocked(bundleId) { return .blockedApp }
-        if excludes(windowTitle: windowTitle, pageOrigin: pageOrigin) { return .blockedWindow }
+        if excludes(windowTitle: windowTitle, pageOrigin: pageOrigin, extraExclusionOrigins: extraExclusionOrigins) {
+            return .blockedWindow
+        }
         if allowAllApps { return nil }
         if allowedBundleIds.contains(bundleId) { return nil }
         if browserBundleIds.contains(bundleId), isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl) {
@@ -226,22 +346,32 @@ public struct ProactivityComposerPolicy: Sendable, Equatable {
         return .notAllowlisted
     }
 
-    /// The veto that applies once the role is known, still before the value: search fields, and in a browser any
-    /// field that is not a multiline text area (or an `AXWebArea` on an allowlisted document origin).
+    /// The veto that applies once the role is known, still before the value: blocked input controls (search fields,
+    /// combo boxes), and in a browser any field that is not a multiline `AXTextArea` unless the page is on an
+    /// allowlisted document origin (which unlocks non-secure, non-search document content roles).
     public func roleVeto(
         bundleId: String?, role: String, subrole: String?, pageOrigin: String? = nil, anchorUrl: String? = nil
     ) -> ProactivitySensorVeto? {
-        if subrole == "AXSearchField" { return .notAllowlisted }
+        if ProactivitySafeReadOrder.isBlockedInputControl(role: role, subrole: subrole) { return .notAllowlisted }
         if isBrowser(bundleId) {
-            if role == "AXTextArea" { return nil }
-            if role == ProactivitySensor.webAreaRole, configured,
-               isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl)
-            {
-                return nil
+            if configured, isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl) {
+                return ProactivitySensor.allowedBrowserDocumentRoles.contains(role) ? nil : .notAllowlisted
             }
+            if role == "AXTextArea" { return nil }
             return .notAllowlisted
         }
         return nil
+    }
+
+    /// Whether selection (`AXSelectedText`) may be read for `bundleId` on the given page. Non-allowlisted browser
+    /// pages never allow selection reads, even when `allowAllApps` is enabled for Lane F `AXTextArea` matching.
+    public func allowsSelectionRead(
+        bundleId: String?, pageOrigin: String? = nil, anchorUrl: String? = nil
+    ) -> Bool {
+        if isBrowser(bundleId) {
+            return configured && isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl)
+        }
+        return true
     }
 }
 
@@ -273,6 +403,25 @@ public enum ProactivityAXBatch {
         (code == -25205 || code == -25208 || code == -25212) ? .absent : .error
     }
 
+    /// Decodes one element from `AXUIElementCopyMultipleAttributeValues`:
+    /// - `kCFNull` -> `(.absent, nil)` (missing/unsupported attribute)
+    /// - `AXValue` of type `.axError` -> `(attribute(forAXError:), nil)`
+    /// - anything else -> `(.value, raw)`
+    public static func decodeBatchValue(_ raw: Any) -> (status: ProactivityAXAttribute, value: Any?) {
+        let cf = raw as CFTypeRef
+        if CFGetTypeID(cf) == CFNullGetTypeID() {
+            return (.absent, nil)
+        }
+        if CFGetTypeID(cf) == AXValueGetTypeID(),
+           AXValueGetType(cf as! AXValue) == .axError
+        {
+            var code = AXError.success
+            _ = AXValueGetValue(cf as! AXValue, .axError, &code)
+            return (attribute(forAXError: code.rawValue), nil)
+        }
+        return (.value, raw)
+    }
+
     /// A batch counts only when no attribute failed for another reason than being absent.
     public static func trustworthy(_ attributes: [ProactivityAXAttribute]) -> Bool {
         !attributes.contains(.error)
@@ -294,18 +443,58 @@ public enum ProactivityAXActivationPolicy {
     /// Electron writing apps contracted for local-writing Phase A `AXManualAccessibility` when `allowAllApps` is enabled.
     public static let electronWritingBundleIds: Set<String> = ["notion.id", "md.obsidian"]
 
+    /// URL-independent safety gate evaluated before Phase A `AXManualAccessibility` activation.
+    /// Does not veto fullscreen for browsers so that Chromium AX can activate and resolve the tab URL before
+    /// `allowsFullscreen(bundleId, pageOrigin:anchorUrl:)` decides.
+    public static func preActivationVeto(
+        context: ProactivitySampleContext, policy: ProactivityComposerPolicy,
+        bundleId: String?, windowTitle: String?, isPrivateWindow: Bool = false,
+        extraExclusionOrigins: [String] = []
+    ) -> ProactivitySensorVeto? {
+        guard policy.configured, let bundleId, !bundleId.isEmpty else { return .notAllowlisted }
+        if ProactivitySensor.isBuiltInBlocked(bundleId) || context.blockedBundleIds.contains(bundleId) {
+            return .blockedApp
+        }
+        if context.screenLocked || !context.sessionActive { return .screenLocked }
+        if context.screenSharing { return .screenSharing }
+        if !context.accessibilityTrusted { return .axDenied }
+        if !context.windowMetadataTrusted { return .unknownPrivacy }
+        if context.secureEventInput { return .unknownPrivacy }
+        let titleLower = (windowTitle ?? "").lowercased()
+        if isPrivateWindow || context.isPrivateWindow
+            || ProactivitySensor.privateWindowTitleMarkers.contains(where: { titleLower.contains($0) })
+        {
+            return .unknownPrivacy
+        }
+        if policy.excludes(windowTitle: windowTitle, pageOrigin: nil, extraExclusionOrigins: extraExclusionOrigins) {
+            return .blockedWindow
+        }
+        return nil
+    }
+
     public static func shouldActivate(
         context: ProactivitySampleContext, policy: ProactivityComposerPolicy,
-        bundleId: String?, windowTitle: String?, pageOrigin: String? = nil
+        bundleId: String?, windowTitle: String?, pageOrigin: String? = nil, isPrivateWindow: Bool = false,
+        extraExclusionOrigins: [String] = []
     ) -> Bool {
-        guard policy.configured, let bundleId, !bundleId.isEmpty,
-              policy.allowedBundleIds.contains(bundleId)
+        guard let bundleId,
+              preActivationVeto(
+                context: context, policy: policy, bundleId: bundleId,
+                windowTitle: windowTitle, isPrivateWindow: isPrivateWindow,
+                extraExclusionOrigins: extraExclusionOrigins
+              ) == nil
+        else { return false }
+        if policy.excludes(windowTitle: windowTitle, pageOrigin: pageOrigin, extraExclusionOrigins: extraExclusionOrigins) {
+            return false
+        }
+        if policy.isBrowser(bundleId) {
+            // Non-private, non-blocked browsers activate Phase A (`AXManualAccessibility` only, never
+            // `AXEnhancedUserInterface`) so Chromium builds its AX tree and exposes `AXWebArea` URLs.
+            return true
+        }
+        guard policy.allowedBundleIds.contains(bundleId)
                 || (policy.allowAllApps && electronWritingBundleIds.contains(bundleId)),
-              !policy.isBrowser(bundleId), !ProactivitySensor.isBuiltInBlocked(bundleId),
-              !context.blockedBundleIds.contains(bundleId), context.windowMetadataTrusted,
-              !context.windowFullscreen || policy.allowsFullscreen(bundleId),
-              ProactivitySafeReadOrder.contextVeto(context, policy: policy) == nil,
-              policy.preElementVeto(bundleId: bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin) == nil
+              !context.windowFullscreen || policy.allowsFullscreen(bundleId)
         else { return false }
         return true
     }
@@ -316,15 +505,37 @@ public enum ProactivityAXActivationPolicy {
     }
 
     public static func shouldPollFocusedInput(
-        veto: ProactivitySensorVeto?, editable: Bool, axEnabled: Bool
+        veto: ProactivitySensorVeto?, editable: Bool, axEnabled: Bool,
+        isBrowser: Bool = false, isAllowedBrowserOrigin: Bool = false
     ) -> Bool {
-        switch veto {
+        if isBrowser && !isAllowedBrowserOrigin { return false }
+        return switch veto {
         case nil, .imeComposing: editable || axEnabled
         case .noFocus: axEnabled
         case .secureField, .unknownPrivacy, .blockedApp, .fullscreen, .screenLocked, .screenSharing,
              .axTimeout, .axDenied, .notAllowlisted, .blockedWindow:
             false
         }
+    }
+
+    public enum ManualAccessibilityProbeAction: Sendable, Equatable {
+        case alreadyEnabled
+        case attemptEnable
+        case retryLater
+    }
+
+    /// Decides Phase A `AXManualAccessibility` action from the getter result.
+    /// Does not permanently mark unsupported on getter `.attributeUnsupported` (-25205) / `.notImplemented` (-25208) /
+    /// `.noValue` (-25212) before trying the setter, because Chromium/Electron apps may accept setting
+    /// `AXManualAccessibility = true` even when the getter is unsupported.
+    public static func manualAccessibilityAction(
+        readError: Int32, currentValue: Bool?
+    ) -> ManualAccessibilityProbeAction {
+        if readError == 0, currentValue == true { return .alreadyEnabled }
+        if readError == -25204 { return .retryLater }
+        if readError == 0, currentValue == false { return .attemptEnable }
+        if ProactivityAXBatch.attribute(forAXError: readError) == .absent { return .attemptEnable }
+        return .retryLater
     }
 
     /// Pure state transition for per-PID AX activation attempt flags: only transient `kAXErrorCannotComplete` (-25204)
@@ -344,9 +555,436 @@ public enum ProactivityAXActivationPolicy {
 public struct ProactivityRoleRead: Sendable, Equatable {
     public var role: String?
     public var subrole: String?
-    public init(role: String?, subrole: String?) {
+    /// Explicit writability (`AXEditable` if present, otherwise `AXUIElementIsAttributeSettable(kAXValueAttribute)`).
+    /// `nil` when absent/unsupported (defaults to editable for `ProactivitySensor.editableRoles`).
+    public var editable: Bool?
+    public init(role: String?, subrole: String?, editable: Bool? = nil) {
         self.role = role
         self.subrole = subrole
+        self.editable = editable
+    }
+
+    /// Resolves role editability from `AXEditable` and, only when absent on a non-secure/non-blocked editable role,
+    /// probes `kAXValueAttribute` settability. Hard errors propagate verbatim; `.missing` keeps `editable == nil`.
+    public static func resolve(
+        role: String?,
+        subrole: String?,
+        axEditable: Bool?,
+        probeValueSettable: () -> ProactivityAXRead<Bool>
+    ) -> ProactivityAXRead<ProactivityRoleRead> {
+        var editable = axEditable
+        if editable == nil,
+           let role,
+           ProactivitySensor.editableRoles.contains(role),
+           !ProactivitySafeReadOrder.isSecure(role: role, subrole: subrole),
+           !ProactivitySafeReadOrder.isBlockedInputControl(role: role, subrole: subrole)
+        {
+            switch probeValueSettable() {
+            case let .value(settable):
+                editable = settable
+            case .missing:
+                break
+            case .timedOut:
+                return .timedOut
+            case .denied:
+                return .denied
+            case .failed:
+                return .failed
+            }
+        }
+        return .value(ProactivityRoleRead(role: role, subrole: subrole, editable: editable))
+    }
+}
+
+/// Caret-anchored chunked text window and bounded AX value reader.
+/// Eliminates MB-level `kAXValueAttribute` IPC copies on large `AXTextArea`s (Terminal/Xcode), keeps CJK windows
+/// within Pion's 2,000-byte UTF-8 prefix budget, and suppresses cursor-only (e.g. arrow key) false triggers.
+/// Window parameters were intentionally tightened from 1,500/500 to `650` window / `450` lookback / `200` step
+/// so 650 BMP CJK characters (1,950 UTF-8 bytes) always fit inside Pion's 2,000-byte prefix without truncation.
+public enum ProactivityBoundedText {
+    /// Maximum characters read in a single bounded range window (650 BMP CJK chars = 1,950 UTF-8 bytes <= 2,000B).
+    public static let maxWindowChars = 650
+    public static let caretLookbackChars = 450
+    public static let chunkStepChars = 200
+    /// Absolute character ceiling for falling back to a single `kAXValueAttribute` read when `AXStringForRange`
+    /// is explicitly unsupported (`.missing`). Above this threshold (or on any hard error), `readFullValue` is NEVER called.
+    public static let maxFullValueChars = ProactivitySensor.maxValueChars
+    /// Hard UTF-8 byte ceiling aligned with Pion's 2,000-byte prefix budget (trimmed from the left so the caret end survives).
+    public static let maxWindowUTF8Bytes = 2_000
+
+    /// Single-slot bounded state tracking the last long-document range read for the focused element.
+    /// Cleared on focus move, app switch/deactivation, or policy reconfiguration.
+    public struct LastRangeWindow: Equatable {
+        public var elementKey: AnyHashable?
+        public var totalCharacters: Int
+        public var start: Int
+        public var end: Int
+
+        public init(elementKey: AnyHashable? = nil, totalCharacters: Int = 0, start: Int = 0, end: Int = 0) {
+            self.elementKey = elementKey
+            self.totalCharacters = totalCharacters
+            self.start = start
+            self.end = end
+        }
+
+        public mutating func clear() {
+            elementKey = nil
+            totalCharacters = 0
+            start = 0
+            end = 0
+        }
+    }
+
+    /// Computes the caret-anchored chunked `CFRange` for `AXStringForRange`:
+    /// - When `totalCharacters <= maxChars`: `[0 .. totalCharacters]`
+    /// - When `caretLocation` is present and clamps to `> 0`:
+    ///   `start = clamped > 450 ? ((clamped - 450) / 200) * 200 : 0`
+    ///   `length = min(maxChars, clamped - start, totalCharacters - start)`
+    /// - Otherwise (`caretLocation == nil` or `clamped == 0`):
+    ///   `start = 0`, `length = min(maxChars, totalCharacters)`
+    public static func boundedRange(
+        totalCharacters: Int,
+        caretLocation: Int?,
+        maxChars: Int = maxWindowChars
+    ) -> CFRange? {
+        guard totalCharacters > 0, maxChars > 0 else { return nil }
+        if totalCharacters <= maxChars {
+            return CFRange(location: 0, length: totalCharacters)
+        }
+        if let rawCaret = caretLocation {
+            let clamped = min(max(0, rawCaret), totalCharacters)
+            if clamped > 0 {
+                let start = clamped > caretLookbackChars
+                    ? ((clamped - caretLookbackChars) / chunkStepChars) * chunkStepChars
+                    : 0
+                let length = min(maxChars, clamped - start, totalCharacters - start)
+                return length > 0 ? CFRange(location: start, length: length) : nil
+            }
+        }
+        return CFRange(location: 0, length: min(maxChars, totalCharacters))
+    }
+
+    /// Resolves the next range to read, suppressing cursor-only drift when `totalCharacters` is unchanged
+    /// and the caret moved within `chunkStepChars` of the previous window end on the same focused element.
+    public static func resolvedRange(
+        totalCharacters: Int,
+        caretLocation: Int?,
+        elementKey: AnyHashable?,
+        lastWindow: inout LastRangeWindow,
+        maxChars: Int = maxWindowChars
+    ) -> CFRange? {
+        guard totalCharacters > 0, maxChars > 0 else { return nil }
+        if totalCharacters <= maxChars {
+            if let elementKey {
+                lastWindow = LastRangeWindow(
+                    elementKey: elementKey, totalCharacters: totalCharacters, start: 0, end: totalCharacters
+                )
+            }
+            return CFRange(location: 0, length: totalCharacters)
+        }
+        let sameElement = elementKey != nil && lastWindow.elementKey == elementKey
+        if sameElement,
+           totalCharacters == lastWindow.totalCharacters,
+           lastWindow.end > lastWindow.start,
+           lastWindow.end <= totalCharacters
+        {
+            if let rawCaret = caretLocation {
+                let clamped = min(max(0, rawCaret), totalCharacters)
+                if abs(clamped - lastWindow.end) <= chunkStepChars {
+                    return CFRange(location: lastWindow.start, length: lastWindow.end - lastWindow.start)
+                }
+            } else {
+                return CFRange(location: lastWindow.start, length: lastWindow.end - lastWindow.start)
+            }
+        }
+        guard let range = boundedRange(
+            totalCharacters: totalCharacters, caretLocation: caretLocation, maxChars: maxChars
+        ) else { return nil }
+        if let elementKey {
+            lastWindow = LastRangeWindow(
+                elementKey: elementKey,
+                totalCharacters: totalCharacters,
+                start: range.location,
+                end: range.location + range.length
+            )
+        }
+        return range
+    }
+
+    /// Trims from the left on valid Unicode scalar boundaries so `utf8.count <= maxBytes`,
+    /// preserving the caret's trailing text (important for 4-byte emoji sequences).
+    public static func trimLeftToUTF8Budget(_ value: String, maxBytes: Int = maxWindowUTF8Bytes) -> String {
+        guard maxBytes > 0 else { return "" }
+        if value.utf8.count <= maxBytes { return value }
+        var bytes = 0
+        var scalars: [Unicode.Scalar] = []
+        for scalar in value.unicodeScalars.reversed() {
+            let width = scalar.utf8.count
+            if bytes + width > maxBytes { break }
+            bytes += width
+            scalars.append(scalar)
+        }
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: scalars.reversed())
+        return String(view)
+    }
+
+    /// Safely slices `value` by a UTF-16 `CFRange` aligned to valid Unicode scalar boundaries without splitting
+    /// surrogate pairs. If `value` shrank below `range.location`, returns the trailing `min(maxChars, utf16.count)`
+    /// UTF-16 units safely without crashing.
+    public static func sliceUTF16(_ value: String, range: CFRange, maxChars: Int = maxWindowChars) -> String {
+        let totalUnits = value.utf16.count
+        guard totalUnits > 0, maxChars > 0 else { return "" }
+        let startUnit: Int
+        let endUnit: Int
+        if range.location >= totalUnits {
+            endUnit = totalUnits
+            startUnit = max(0, totalUnits - maxChars)
+        } else {
+            startUnit = max(0, range.location)
+            endUnit = min(totalUnits, startUnit + max(0, range.length))
+        }
+        guard endUnit > startUnit else { return "" }
+        var units = 0
+        var scalars = String.UnicodeScalarView()
+        for scalar in value.unicodeScalars {
+            let width = scalar.utf16.count
+            let nextUnits = units + width
+            if nextUnits > startUnit && units < endUnit {
+                scalars.append(scalar)
+            }
+            units = nextUnits
+            if units >= endUnit { break }
+        }
+        return String(scalars)
+    }
+
+    /// Reads text from an AX element:
+    /// - `count == 0`: returns `.value(nil)` immediately (0 `readFullValue`, 0 `readRange`).
+    /// - `1 <= count <= maxChars (650)`: reads `readFullValue` first, falling back to `readBounded` on `.missing`/empty.
+    /// - `maxChars (650) < count <= maxFullChars (2,000)`: reads `readBounded` first; ONLY if `readRange` returns `.missing`
+    ///   (unsupported parameterized range, never hard errors) falls back to 1 `readFullValue` sliced safely to the same `CFRange`.
+    /// - `count > maxFullChars (2,000)`: strictly 0 calls to `readFullValue` even if `readRange` returns `.missing`.
+    /// - Hard errors (`.timedOut`/`.denied`/`.failed`) from any step propagate immediately with 0 fallback.
+    public static func readValue(
+        characterCount: () -> ProactivityAXRead<Int>,
+        selectedRangeLocation: () -> ProactivityAXRead<Int>,
+        readFullValue: () -> ProactivityAXRead<String?>,
+        readRange: (CFRange) -> ProactivityAXRead<String?>,
+        lastWindow: inout LastRangeWindow,
+        elementKey: AnyHashable? = nil,
+        maxChars: Int = maxWindowChars,
+        maxFullChars: Int = maxFullValueChars,
+        maxUTF8Bytes: Int = maxWindowUTF8Bytes
+    ) -> ProactivityAXRead<String?> {
+        let count: Int?
+        switch characterCount() {
+        case let .value(n): count = n
+        case .missing: count = nil
+        case .timedOut: return .timedOut
+        case .denied: return .denied
+        case .failed: return .failed
+        }
+
+        func readBounded(total: Int, allowFullFallback: Bool) -> ProactivityAXRead<String?> {
+            let caret: Int?
+            switch selectedRangeLocation() {
+            case let .value(loc): caret = loc
+            case .missing: caret = nil
+            case .timedOut: return .timedOut
+            case .denied: return .denied
+            case .failed: return .failed
+            }
+            guard let range = resolvedRange(
+                totalCharacters: total,
+                caretLocation: caret,
+                elementKey: elementKey,
+                lastWindow: &lastWindow,
+                maxChars: maxChars
+            ) else { return .value(nil) }
+            switch readRange(range) {
+            case let .value(raw):
+                guard let raw, !raw.isEmpty else { return .value(nil) }
+                return .value(trimLeftToUTF8Budget(raw, maxBytes: maxUTF8Bytes))
+            case .missing:
+                guard allowFullFallback else { return .value(nil) }
+                switch readFullValue() {
+                case .timedOut: return .timedOut
+                case .denied: return .denied
+                case .failed: return .failed
+                case .missing: return .value(nil)
+                case let .value(full):
+                    guard let full, !full.isEmpty else { return .value(nil) }
+                    let sliced = sliceUTF16(full, range: range, maxChars: maxChars)
+                    guard !sliced.isEmpty else { return .value(nil) }
+                    return .value(trimLeftToUTF8Budget(sliced, maxBytes: maxUTF8Bytes))
+                }
+            case .timedOut:
+                return .timedOut
+            case .denied:
+                return .denied
+            case .failed:
+                return .failed
+            }
+        }
+
+        if let count, count == 0 {
+            return .value(nil)
+        }
+        if let count, count > maxFullChars {
+            return readBounded(total: count, allowFullFallback: false)
+        }
+        if let count, count > maxChars {
+            return readBounded(total: count, allowFullFallback: true)
+        }
+        switch readFullValue() {
+        case .timedOut: return .timedOut
+        case .denied: return .denied
+        case .failed: return .failed
+        case .missing:
+            if let count, count > 0 {
+                return readBounded(total: count, allowFullFallback: false)
+            }
+            return .value(nil)
+        case let .value(full):
+            if let full, !full.isEmpty {
+                if let count, let elementKey {
+                    lastWindow = LastRangeWindow(
+                        elementKey: elementKey, totalCharacters: count, start: 0, end: count
+                    )
+                }
+                return .value(count != nil ? trimLeftToUTF8Budget(full, maxBytes: maxUTF8Bytes) : full)
+            }
+            if let count, count > 0 {
+                return readBounded(total: count, allowFullFallback: false)
+            }
+            return .value(full)
+        }
+    }
+
+    /// Production Phase 2 table cell text reader: runs `readValue` (never copying oversized `AXValue`, failing closed
+    /// on hard errors without falling back to `AXTitle`), and falls back to `readTitle()` only when empty/missing and unexpired.
+    public static func readTableCellText(
+        characterCount: () -> ProactivityAXRead<Int>,
+        selectedRangeLocation: () -> ProactivityAXRead<Int>,
+        readFullValue: () -> ProactivityAXRead<String?>,
+        readRange: (CFRange) -> ProactivityAXRead<String?>,
+        readTitle: () -> String?,
+        isExpired: () -> Bool = { false },
+        maxChars: Int = maxWindowChars,
+        maxFullChars: Int = maxFullValueChars,
+        maxUTF8Bytes: Int = maxWindowUTF8Bytes
+    ) -> String? {
+        guard !isExpired() else { return nil }
+        var localWindow = LastRangeWindow()
+        let valRead = readValue(
+            characterCount: characterCount,
+            selectedRangeLocation: selectedRangeLocation,
+            readFullValue: readFullValue,
+            readRange: readRange,
+            lastWindow: &localWindow,
+            maxChars: maxChars,
+            maxFullChars: maxFullChars,
+            maxUTF8Bytes: maxUTF8Bytes
+        )
+        switch valRead {
+        case let .value(val):
+            if let val, !val.isEmpty { return val }
+        case .timedOut, .denied, .failed:
+            return nil
+        case .missing:
+            break
+        }
+        guard !isExpired() else { return nil }
+        let title = readTitle()
+        return title.flatMap { $0.isEmpty ? nil : $0 }
+    }
+}
+
+/// Tracks the current frontmost PID's monotonic activation time so `recentKeyDown` only counts keystrokes
+/// occurring at or after the active app was confirmed activated — preventing pre-switch or deactivated-panel
+/// typing from leaking into read-only documents.
+/// Uses only `CGEventSource.secondsSinceLastEventType` + monotonic timestamps; never requests Input Monitoring.
+public struct ProactivityRecentKeyDown: Sendable, Equatable {
+    public static let maxAgeSeconds: Double = 5.0
+
+    public private(set) var frontmostPid: pid_t?
+    public private(set) var frontmostActivatedAtNs: UInt64?
+
+    public init(frontmostPid: pid_t? = nil, frontmostActivatedAtNs: UInt64? = nil) {
+        self.frontmostPid = frontmostPid
+        self.frontmostActivatedAtNs = frontmostActivatedAtNs
+    }
+
+    /// Called on `NSWorkspace.didActivateApplicationNotification`: unconditionally resets activation time even
+    /// when `pid` matches the previous `frontmostPid` (closes same-PID deactivate -> panel typing -> reactivate).
+    public mutating func noteActivated(pid: pid_t, nowUptimeNs: UInt64) {
+        guard pid > 0 else {
+            frontmostPid = nil
+            frontmostActivatedAtNs = nil
+            return
+        }
+        frontmostPid = pid
+        frontmostActivatedAtNs = nowUptimeNs
+    }
+
+    /// Called on `NSWorkspace.didDeactivateApplicationNotification`: clears active state when the deactivated PID
+    /// matches `frontmostPid` (or unconditionally when `pid == nil`).
+    public mutating func noteDeactivated(pid: pid_t? = nil) {
+        if pid == nil || pid == frontmostPid {
+            frontmostPid = nil
+            frontmostActivatedAtNs = nil
+        }
+    }
+
+    /// Called on startup/observer sync: preserves timestamp when `pid` is already confirmed active; resets on PID change.
+    public mutating func noteObserved(pid: pid_t, nowUptimeNs: UInt64) {
+        guard pid > 0 else {
+            frontmostPid = nil
+            frontmostActivatedAtNs = nil
+            return
+        }
+        if frontmostPid != pid {
+            frontmostPid = pid
+            frontmostActivatedAtNs = nowUptimeNs
+        }
+    }
+
+    public static func isRecent(
+        secondsSinceKeyDown: Double,
+        nowUptimeNs: UInt64,
+        frontmostActivatedAtNs: UInt64,
+        maxAgeSeconds: Double = maxAgeSeconds
+    ) -> Bool {
+        guard secondsSinceKeyDown.isFinite,
+              secondsSinceKeyDown >= 0,
+              secondsSinceKeyDown <= maxAgeSeconds,
+              nowUptimeNs >= frontmostActivatedAtNs
+        else { return false }
+        let elapsedSinceActivationSec = Double(nowUptimeNs - frontmostActivatedAtNs) / 1_000_000_000.0
+        // lastKeyDownAt >= frontmostActivatedAt  <==>  secondsSinceKeyDown <= elapsedSinceActivationSec
+        return secondsSinceKeyDown <= elapsedSinceActivationSec
+    }
+
+    /// Returns `true` iff `pid` matches the confirmed active `frontmostPid` and `lastKeyDownAt >= frontmostActivatedAt`.
+    /// Fails closed (`false`) when uninitialized, deactivated, or when the activation notification lags behind `pid`.
+    public func evaluate(
+        pid: pid_t,
+        secondsSinceKeyDown: Double,
+        nowUptimeNs: UInt64,
+        maxAgeSeconds: Double = Self.maxAgeSeconds
+    ) -> Bool {
+        guard pid > 0,
+              let activePid = frontmostPid,
+              activePid == pid,
+              let activatedAt = frontmostActivatedAtNs
+        else { return false }
+        return Self.isRecent(
+            secondsSinceKeyDown: secondsSinceKeyDown,
+            nowUptimeNs: nowUptimeNs,
+            frontmostActivatedAtNs: activatedAt,
+            maxAgeSeconds: maxAgeSeconds
+        )
     }
 }
 
@@ -378,19 +1016,21 @@ public struct ProactivityValueRead: Sendable, Equatable {
     }
 }
 
-/// The three Accessibility IPCs of one sample, in the order the planner asks for them. A reader is never asked for
+/// The Accessibility reads of one sample, in the safe order the planner asks for them. A reader is never asked for
 /// values before the role read proved the element is not secure.
 public protocol ProactivityElementReader {
-    /// IPC 1: the focused element of the app.
+    /// Step 1: the focused element of the app.
     mutating func readFocusedElement() -> ProactivityAXRead<Void>
-    /// IPC 2: `AXRole` and `AXSubrole` in one batched call.
+    /// Step 2: `AXRole`, `AXSubrole`, and optional `AXEditable` (plus `AXValue` settable probe for non-secure
+    /// editable roles when `AXEditable` is absent).
     mutating func readRoles() -> ProactivityAXRead<ProactivityRoleRead>
-    /// IPC 3: `AXValue`, `AXPosition`, `AXSize` and `AXMarkedTextRange` in one batched call.
+    /// Step 3: `AXNumberOfCharacters`, `AXPosition`, `AXSize`, and `AXMarkedTextRange`, followed by bounded text
+    /// (`AXStringForRange` for long documents or `AXValue` for short ones) and optional selection.
     mutating func readValues() -> ProactivityAXRead<ProactivityValueRead>
-    /// IPC 3 for an `AXWebArea`: whether the person can edit it (its `AXValue` is settable). A mail app's message
-    /// you are reading is a web area too (measured in Apple Mail: settable only in the compose body).
+    /// Step 3 for an `AXWebArea`: whether the person can edit it (`AXValue` settable or `AXEditable`). A mail app's
+    /// message you are reading is a web area too (measured in Apple Mail: settable only in the compose body).
     mutating func readWebAreaEditable() -> ProactivityAXRead<Bool>
-    /// IPC 4 for an editable `AXWebArea`: its frame and marked text, at most `maxValueChars` before the caret (never
+    /// Step 4 for an editable or browser `AXWebArea`: its frame, marked text, bounded text before the caret (never
     /// the whole document), and where its text is on screen (bounds only, so the card can keep clear of it).
     mutating func readWebAreaValues() -> ProactivityAXRead<ProactivityValueRead>
 }
@@ -412,8 +1052,13 @@ public struct ProactivitySampleContext: Sendable, Equatable {
     public var windowFullscreen: Bool
     /// The focused window's title and full-screen state read cleanly; false (an AX error) is privacy unknown.
     public var windowMetadataTrusted: Bool = true
+    /// Detected as a private/incognito window via title or bounded browser chrome inspection.
+    public var isPrivateWindow: Bool = false
     /// Some process holds secure keyboard input (a password field has focus somewhere): privacy cannot be judged.
     public var secureEventInput: Bool
+    /// Local HID idle timer positive typing evidence (`CGEventSource.secondsSinceLastEventType(.hidSystemState, .keyDown) <= 5.0`);
+    /// fail-closed (`false`) so read-only Chromium `.missing`-editable `AXWebArea` pages never emit `value` without recent typing.
+    public var recentKeyDown: Bool = false
 
     public init(
         bundleId: String?,
@@ -423,7 +1068,9 @@ public struct ProactivitySampleContext: Sendable, Equatable {
         sessionActive: Bool = true,
         screenSharing: Bool = false,
         windowFullscreen: Bool = false,
-        secureEventInput: Bool = false
+        secureEventInput: Bool = false,
+        isPrivateWindow: Bool = false,
+        recentKeyDown: Bool = false
     ) {
         self.bundleId = bundleId
         self.blockedBundleIds = blockedBundleIds
@@ -433,6 +1080,8 @@ public struct ProactivitySampleContext: Sendable, Equatable {
         self.screenSharing = screenSharing
         self.windowFullscreen = windowFullscreen
         self.secureEventInput = secureEventInput
+        self.isPrivateWindow = isPrivateWindow
+        self.recentKeyDown = recentKeyDown
     }
 }
 
@@ -476,7 +1125,7 @@ public struct ProactivityElementSample: Sendable, Equatable {
 public struct ProactivitySampleResult: Sendable, Equatable {
     public var element: ProactivityElementSample?
     public var veto: ProactivitySensorVeto?
-    /// Accessibility IPCs this sample made (at most 3).
+    /// Logical reader steps completed by `ProactivitySafeReadOrder.sample` (up to 3 for normal elements, 4 for web areas).
     public var axCalls: Int
 
     public init(element: ProactivityElementSample?, veto: ProactivitySensorVeto?, axCalls: Int) {
@@ -490,7 +1139,9 @@ public enum ProactivitySafeReadOrder {
     /// Vetoes that need no Accessibility call: checked first, so a blocked app or a locked screen costs no IPC.
     public static func contextVeto(
         _ context: ProactivitySampleContext,
-        policy: ProactivityComposerPolicy? = nil
+        policy: ProactivityComposerPolicy? = nil,
+        pageOrigin: String? = nil,
+        anchorUrl: String? = nil
     ) -> ProactivitySensorVeto? {
         if let bundleId = context.bundleId,
            ProactivitySensor.isBuiltInBlocked(bundleId)
@@ -502,7 +1153,10 @@ public enum ProactivitySafeReadOrder {
         if context.screenSharing { return .screenSharing }
         if !context.accessibilityTrusted { return .axDenied }
         if !context.windowMetadataTrusted { return .unknownPrivacy }
-        if context.windowFullscreen, !(policy?.allowsFullscreen(context.bundleId) ?? false) {
+        if context.isPrivateWindow { return .unknownPrivacy }
+        if context.windowFullscreen,
+           !(policy?.allowsFullscreen(context.bundleId, pageOrigin: pageOrigin, anchorUrl: anchorUrl) ?? false)
+        {
             return .fullscreen
         }
         if context.secureEventInput { return .unknownPrivacy }
@@ -518,13 +1172,15 @@ public enum ProactivitySafeReadOrder {
         windowTitle: String?,
         pageOrigin: String? = nil,
         anchorUrl: String? = nil,
+        extraExclusionOrigins: [String] = [],
         reader: inout Reader
     ) -> ProactivitySampleResult {
-        if let veto = contextVeto(context, policy: policy) {
+        if let veto = contextVeto(context, policy: policy, pageOrigin: pageOrigin, anchorUrl: anchorUrl) {
             return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
         }
         if let veto = policy.preElementVeto(
-            bundleId: context.bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin, anchorUrl: anchorUrl
+            bundleId: context.bundleId, windowTitle: windowTitle, pageOrigin: pageOrigin, anchorUrl: anchorUrl,
+            extraExclusionOrigins: extraExclusionOrigins
         ) {
             return ProactivitySampleResult(element: nil, veto: veto, axCalls: 0)
         }
@@ -563,15 +1219,19 @@ public enum ProactivitySafeReadOrder {
                 axCalls: 2
             )
         }
+        let allowedBrowserDoc = policy.isBrowser(context.bundleId)
+            && policy.configured
+            && policy.isAllowedBrowserOrigin(pageOrigin, anchorUrl: anchorUrl)
         let webArea = policy.readsWebArea(
             bundleId: context.bundleId, role: role, pageOrigin: pageOrigin, anchorUrl: anchorUrl
         )
         let browserWebArea = webArea && policy.isBrowser(context.bundleId)
         var webAreaEditable = true
+        var browserWebAreaAbsentEditable = false
         if webArea {
             // A received message is a web area that cannot be edited: never read. Unknown is never read either.
             // Allowlisted browser document web areas may still expose selected text or document text even when
-            // AXValue is not settable.
+            // AXValue is not settable or the attribute is absent (Chromium AXWebArea).
             switch reader.readWebAreaEditable() {
             case .value(true): webAreaEditable = true
             case .value(false):
@@ -583,11 +1243,21 @@ public enum ProactivitySafeReadOrder {
                     )
                 }
                 webAreaEditable = false
+            case .missing:
+                if !browserWebArea {
+                    return ProactivitySampleResult(
+                        element: ProactivityElementSample(role: role, subrole: roles.subrole),
+                        veto: .unknownPrivacy,
+                        axCalls: 3
+                    )
+                }
+                webAreaEditable = false
+                browserWebAreaAbsentEditable = true
             case .timedOut:
                 return ProactivitySampleResult(
                     element: ProactivityElementSample(role: role, subrole: roles.subrole), veto: .axTimeout, axCalls: 3
                 )
-            case .missing, .denied, .failed:
+            case .denied, .failed:
                 return ProactivitySampleResult(
                     element: ProactivityElementSample(role: role, subrole: roles.subrole),
                     veto: .unknownPrivacy,
@@ -595,9 +1265,13 @@ public enum ProactivitySafeReadOrder {
                 )
             }
         }
-        let editable = (webArea && webAreaEditable) || ProactivitySensor.editableRoles.contains(role)
+        let roleIsEditable = ProactivitySensor.editableRoles.contains(role) && (roles.editable ?? true)
+        let editable = (webArea && webAreaEditable) || roleIsEditable
+        let browserDocContentRole = allowedBrowserDoc
+            && !webArea
+            && ProactivitySensor.allowedBrowserDocumentRoles.contains(role)
         let valueCall = webArea ? 4 : 3
-        guard editable || browserWebArea else {
+        guard editable || browserWebArea || browserDocContentRole else {
             return ProactivitySampleResult(
                 element: ProactivityElementSample(role: role, subrole: roles.subrole, editable: false),
                 veto: nil,
@@ -621,16 +1295,20 @@ public enum ProactivitySafeReadOrder {
                 axCalls: valueCall
             )
         }
+        let allowSelection = policy.allowsSelectionRead(
+            bundleId: context.bundleId, pageOrigin: pageOrigin, anchorUrl: anchorUrl
+        )
+        let keepValue = editable || (browserWebAreaAbsentEditable && context.recentKeyDown) || browserDocContentRole
         var element = ProactivityElementSample(
             role: role,
             subrole: roles.subrole,
             editable: editable,
-            value: editable ? values.value.map(truncated) : nil,
+            value: keepValue ? values.value.map(truncated) : nil,
             frame: values.frame,
             markedTextLength: values.markedTextLength,
             textBounds: values.textBounds,
-            selectedText: cleanedSelectedText(values.selectedText),
-            selectionBounds: values.selectionBounds
+            selectedText: allowSelection ? cleanedSelectedText(values.selectedText) : nil,
+            selectionBounds: allowSelection ? values.selectionBounds : nil
         )
         if let marked = values.markedTextLength, marked > 0 {
             // Mid-composition text is not what the person means yet.
@@ -642,24 +1320,60 @@ public enum ProactivitySafeReadOrder {
         return ProactivitySampleResult(element: element, veto: nil, axCalls: valueCall)
     }
 
-    public static func isSecure(role: String, subrole: String?) -> Bool {
-        role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    /// Single source of truth for secure/password controls shared across direct-focus sampling and table traversal.
+    public static func isSecure(role: String?, subrole: String?) -> Bool {
+        if role == "AXSecureTextField" { return true }
+        if let sub = subrole?.lowercased(),
+           sub == "axsecuretextfield" || sub.contains("password") || sub.contains("secure")
+        {
+            return true
+        }
+        return false
     }
 
-    /// Strips C0 control characters (normalizing CR/LF/TAB to spaces), trims, and truncates to `maxValueChars`.
+    /// Single source of truth for blocked non-composer input controls (search fields, combo boxes) shared across
+    /// direct-focus `roleVeto` and table traversal.
+    public static func isBlockedInputControl(role: String?, subrole: String?) -> Bool {
+        if role == "AXSearchField" || role == "AXComboBox" { return true }
+        if subrole?.lowercased() == "axsearchfield" { return true }
+        return false
+    }
+
+    /// Decodes `AXMarkedTextRange`: absent (`present == false`) is `.none`; a present value whose `CFRange` could not
+    /// be decoded (or has a negative length) is `.unknown` (fail-closed: never emit text or selection).
+    public static func decodeMarkedRange(present: Bool, decodedLength: Int?) -> ProactivityMarkedText {
+        guard present else { return .none }
+        guard let len = decodedLength, len >= 0 else { return .unknown }
+        return .length(len)
+    }
+
+    /// Strips C0 control characters while preserving `\t` (`0x09`) and `\n` (`0x0A`), normalizing `\r\n` and
+    /// standalone `\r` (`0x0D`) to `\n`, trims outer whitespace, and truncates to `maxValueChars`.
     /// Returns nil when empty so wire JSON omits empty selections.
     public static func cleanedSelectedText(_ value: String?) -> String? {
         guard let value, !value.isEmpty else { return nil }
         var scalars = String.UnicodeScalarView()
         scalars.reserveCapacity(min(value.unicodeScalars.count, ProactivitySensor.maxValueChars))
+        var prevWasCR = false
         for scalar in value.unicodeScalars {
             let v = scalar.value
-            if v == 0x09 || v == 0x0A || v == 0x0D {
-                scalars.append(" ")
-            } else if v < 0x20 || v == 0x7F {
-                continue
+            if v == 0x0D {
+                scalars.append("\n")
+                prevWasCR = true
+            } else if v == 0x0A {
+                if !prevWasCR {
+                    scalars.append("\n")
+                }
+                prevWasCR = false
             } else {
-                scalars.append(scalar)
+                prevWasCR = false
+                if v == 0x09 {
+                    scalars.append("\t")
+                } else if v < 0x20 || v == 0x7F {
+                    continue
+                } else {
+                    scalars.append(scalar)
+                }
             }
         }
         let trimmed = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -949,16 +1663,645 @@ public enum ProactivityPageOrigin {
     }
 }
 
-/// What a window's `AXDocument` says, by kind: a local file's path; or, in a browser, its page's origin (for the
-/// person's exclusions) and, on allowed anchor hosts, its URL (for lanes T and R). Nothing is read of the page itself.
+/// What a window's `AXDocument` (or resolved browser `AXWebArea` `AXURL`) says, by kind: a local file's path; or,
+/// in a browser, its page's origin (for the person's exclusions) and, on allowed anchor hosts, its URL (for lanes T
+/// and R). Rejects control characters BEFORE trimming, uniformly rejects userinfo (`@` in authority) on both ASCII
+/// and non-ASCII paths, and safely percent-encodes non-ASCII path/query/fragment scalars on valid `https://` URLs.
 public enum ProactivityWindowDocument {
     public static func read(
         _ document: String?, isBrowser: Bool
     ) -> (documentPath: String?, pageOrigin: String?, anchorUrl: String?) {
-        guard let document, let url = URL(string: document) else { return (nil, nil, nil) }
-        if url.isFileURL { return (url.path, nil, nil) }
-        guard isBrowser else { return (nil, nil, nil) }
-        return (nil, ProactivityPageOrigin.normalize(document), ProactivityAnchorURL.normalize(document))
+        let parsed = readWithExclusion(document, isBrowser: isBrowser)
+        return (parsed.documentPath, parsed.pageOrigin, parsed.anchorUrl)
+    }
+
+    /// Parses a window's `AXDocument` or browser `AXWebArea` `AXURL`, checking raw `percentEncodedPath` BEFORE
+    /// `anchorUrl` normalization/dropping so explicit-port or overlong URLs with forbidden path encodings (`%2f`,
+    /// `%2e`, `%00`) or `..` segments NEVER downgrade to an authorized `pageOrigin` with `anchorUrl == nil`, while
+    /// still preserving `exclusionOrigin` for deny-only site-exclusion checks.
+    public static func readWithExclusion(
+        _ document: String?, isBrowser: Bool
+    ) -> (documentPath: String?, pageOrigin: String?, anchorUrl: String?, exclusionOrigin: String?) {
+        guard let document, !containsControlChar(document) else { return (nil, nil, nil, nil) }
+        let trimmed = document.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return (nil, nil, nil, nil) }
+        if let url = URL(string: trimmed), url.isFileURL {
+            return (url.path, nil, nil, nil)
+        }
+        guard isBrowser else { return (nil, nil, nil, nil) }
+        guard !authorityContainsUserinfo(trimmed) else { return (nil, nil, nil, nil) }
+        let candidate: String
+        if !trimmed.allSatisfy(\.isASCII) || URL(string: trimmed) == nil || URLComponents(string: trimmed) == nil {
+            guard let escaped = sanitizeNonASCIIHttpsURL(trimmed) else { return (nil, nil, nil, nil) }
+            candidate = escaped
+        } else {
+            candidate = trimmed
+        }
+        let origin = ProactivityPageOrigin.normalize(candidate)
+        if let components = URLComponents(string: candidate),
+           ProactivityComposerPolicy.hasForbiddenEncodedPath(components)
+        {
+            return (nil, nil, nil, origin)
+        }
+        return (nil, origin, ProactivityAnchorURL.normalize(candidate), origin)
+    }
+
+    private static func containsControlChar(_ s: String) -> Bool {
+        s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    internal static func authorityContainsUserinfo(_ raw: String) -> Bool {
+        guard let schemeRange = raw.range(of: "://") else { return false }
+        let afterScheme = raw[schemeRange.upperBound...]
+        let splitIdx = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        return afterScheme[..<splitIdx].contains("@")
+    }
+
+    /// Safely percent-encodes non-ASCII scalars in the path/query/fragment of a credential-free `https://` URL.
+    /// Rejects non-https schemes, userinfo (`@` in authority), non-ASCII hosts, control characters, and overlong URLs.
+    static func sanitizeNonASCIIHttpsURL(_ raw: String) -> String? {
+        guard raw.utf8.count <= ProactivityAnchorURL.maxBytes, !containsControlChar(raw) else { return nil }
+        let schemeLen = "https://".count
+        guard raw.count > schemeLen, raw.prefix(schemeLen).lowercased() == "https://" else { return nil }
+        let afterScheme = raw.dropFirst(schemeLen)
+        let splitIdx = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<splitIdx]
+        guard !authority.isEmpty,
+              authority.allSatisfy({ $0.isASCII && !$0.isWhitespace }),
+              !authority.contains("@")
+        else { return nil }
+        let rest = afterScheme[splitIdx...]
+        var out = "https://" + authority
+        out.reserveCapacity(raw.utf8.count + 32)
+        for scalar in rest.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F { return nil }
+            if scalar.isASCII && scalar != " " {
+                out.unicodeScalars.append(scalar)
+            } else {
+                for byte in String(scalar).utf8 {
+                    out.append(String(format: "%%%02X", byte))
+                }
+            }
+            if out.utf8.count > ProactivityAnchorURL.maxBytes { return nil }
+        }
+        guard URLComponents(string: out) != nil else { return nil }
+        return out
+    }
+}
+
+// MARK: - Bounded Browser Privacy, URL Resolution, and Table Reading
+
+/// Tri-state outcome of bounded browser private-window chrome inspection: `.indeterminate` fails closed.
+public enum ProactivityPrivacyCheckResult: Sendable, Equatable {
+    case normal
+    case privateWindow
+    case indeterminate
+}
+
+/// Bounded cache (max 16 entries) for immutable browser private/incognito window verdicts, matched by caller-supplied
+/// `sameWindow` (e.g. `CFEqual` for `AXUIElement`).
+/// - Caches ONLY definite `.privateWindow` or non-empty-tree `.normal` outcomes.
+/// - Cold trees (`cacheNormal == false`, e.g. 0 inspected children before AX activation) are NEVER cached as `.normal`.
+/// - `.indeterminate` (error/timeout/truncation) is NEVER cached and invalidates any prior entry for that window.
+/// - `bypassCache == true` forces a live scan.
+/// - Never caches `documentURL`, `focusedElement`, or `allowSelection`.
+/// - Cleared on PID switch, app deactivation, AX activation, or policy reset.
+public struct ProactivityPrivateWindowCache<Window> {
+    public static var maxEntries: Int { 16 }
+    private var pid: pid_t = 0
+    private var entries: [(window: Window, isPrivate: Bool)] = []
+
+    public init() {}
+
+    public var count: Int { entries.count }
+
+    public mutating func clear() {
+        pid = 0
+        entries.removeAll()
+    }
+
+    public mutating func syncPid(_ currentPid: pid_t) {
+        if pid != currentPid {
+            pid = currentPid
+            entries.removeAll()
+        }
+    }
+
+    public func lookup(
+        _ window: Window, pid currentPid: pid_t, sameWindow: (Window, Window) -> Bool
+    ) -> Bool? {
+        guard pid == currentPid else { return nil }
+        return entries.first(where: { sameWindow($0.window, window) })?.isPrivate
+    }
+
+    public mutating func invalidate(
+        _ window: Window, pid currentPid: pid_t, sameWindow: (Window, Window) -> Bool
+    ) {
+        guard pid == currentPid else { return }
+        entries.removeAll(where: { sameWindow($0.window, window) })
+    }
+
+    public mutating func record(
+        _ window: Window, pid currentPid: pid_t, result: ProactivityPrivacyCheckResult,
+        cacheNormal: Bool = true,
+        sameWindow: (Window, Window) -> Bool
+    ) {
+        syncPid(currentPid)
+        // Monotonic privacy invariant: once a window is confirmed .privateWindow for this PID, never downgrade or invalidate it.
+        if let existing = lookup(window, pid: currentPid, sameWindow: sameWindow), existing {
+            return
+        }
+        let isPrivate: Bool
+        switch result {
+        case .normal:
+            guard cacheNormal else {
+                invalidate(window, pid: currentPid, sameWindow: sameWindow)
+                return
+            }
+            isPrivate = false
+        case .privateWindow:
+            isPrivate = true
+        case .indeterminate:
+            invalidate(window, pid: currentPid, sameWindow: sameWindow)
+            return
+        }
+        if let idx = entries.firstIndex(where: { sameWindow($0.window, window) }) {
+            entries[idx].isPrivate = isPrivate
+            return
+        }
+        if entries.count >= Self.maxEntries {
+            entries.removeFirst()
+        }
+        entries.append((window: window, isPrivate: isPrivate))
+    }
+
+    public mutating func check(
+        _ window: Window, pid currentPid: pid_t,
+        bypassCache: Bool = false,
+        sameWindow: (Window, Window) -> Bool,
+        scan: () -> (result: ProactivityPrivacyCheckResult, inspectedChildren: Int)
+    ) -> ProactivityPrivacyCheckResult {
+        syncPid(currentPid)
+        let prior = lookup(window, pid: currentPid, sameWindow: sameWindow)
+        if !bypassCache, let prior {
+            return prior ? .privateWindow : .normal
+        }
+        let outcome = scan()
+        // Monotonic privacy invariant: a confirmed .privateWindow for this PID + CFEqual window is immutable
+        // and cannot be downgraded by weak/empty/indeterminate rescan evidence even under bypassCache.
+        if prior == true {
+            return .privateWindow
+        }
+        record(
+            window,
+            pid: currentPid,
+            result: outcome.result,
+            cacheNormal: outcome.inspectedChildren > 0,
+            sameWindow: sameWindow
+        )
+        return outcome.result
+    }
+}
+
+/// Role and chrome labels read from a single browser chrome AX node.
+public struct ProactivityBrowserChromeNode: Sendable, Equatable {
+    public var role: String?
+    public var labels: [String]
+    public init(role: String?, labels: [String] = []) {
+        self.role = role
+        self.labels = labels
+    }
+}
+
+/// Pure, bounded tree traversals for Chromium browser privacy detection and `AXWebArea` URL resolution.
+public enum ProactivityBrowserPrivacy {
+    public static let privateChromeMaxDepth = 3
+    public static let privateChromeMaxVisited = 128
+    public static let privateChromeMaxChildren = 64
+
+    public static let urlAncestorMaxDepth = 12
+    public static let urlBfsMaxDepth = 6
+    public static let urlBfsMaxVisited = 48
+    public static let urlBfsMaxChildren = 16
+    public static let urlBfsBudgetSeconds = 0.1
+
+    public static func isPrivateTitle(_ title: String?) -> Bool {
+        let lower = (title ?? "").lowercased()
+        return ProactivitySensor.privateWindowTitleMarkers.contains(where: { lower.contains($0) })
+    }
+
+    public static func matchesPrivateChromeLabel(_ text: String?) -> Bool {
+        guard let text, !text.isEmpty else { return false }
+        let lower = text.lowercased()
+        return ProactivitySensor.privateChromeMarkers.contains(where: { lower.contains($0) })
+    }
+
+    /// Roles skipped during private-chrome inspection because they hold untrusted page content, tab titles,
+    /// bookmark/sidebar lists, or menus.
+    public static let privateChromeSkippedRoles: Set<String> = [
+        ProactivitySensor.webAreaRole, "AXTabGroup", "AXTab", "AXRadioButton",
+        "AXMenuBar", "AXMenu", "AXScrollArea", "AXList", "AXOutline",
+    ]
+
+    /// Bounded shallow BFS over browser window chrome (`depth <= 3`, `visited <= 128`, max 64 children per container)
+    /// to detect incognito/private windows even when macOS Chrome omits "Incognito" from the window title.
+    /// Returns `.indeterminate` (fail-closed) on timeout, AX read error, or incomplete scan truncation.
+    /// Never descends into `AXWebArea`, tab bars (`AXTabGroup`/`AXTab`/`AXRadioButton`), menus (`AXMenuBar`/`AXMenu`),
+    /// or scrollable bookmark/sidebar containers (`AXScrollArea`/`AXList`/`AXOutline`).
+    public static func detectPrivateChrome<Node>(
+        root: Node,
+        inspect: (Node) -> ProactivityBrowserChromeNode?,
+        children: (Node) -> [Node]?,
+        maxDepth: Int = privateChromeMaxDepth,
+        maxVisited: Int = privateChromeMaxVisited,
+        maxChildren: Int = privateChromeMaxChildren,
+        isExpired: () -> Bool = { false }
+    ) -> ProactivityPrivacyCheckResult {
+        detectPrivateChromeWithEvidence(
+            root: root,
+            inspect: inspect,
+            children: children,
+            maxDepth: maxDepth,
+            maxVisited: maxVisited,
+            maxChildren: maxChildren,
+            isExpired: isExpired
+        ).result
+    }
+
+    /// Same bounded BFS as `detectPrivateChrome`, also returning `inspectedChildren` (number of non-root chrome
+    /// nodes inspected) so callers never cache `.normal` for a cold/empty AX tree (`inspectedChildren == 0`).
+    public static func detectPrivateChromeWithEvidence<Node>(
+        root: Node,
+        inspect: (Node) -> ProactivityBrowserChromeNode?,
+        children: (Node) -> [Node]?,
+        maxDepth: Int = privateChromeMaxDepth,
+        maxVisited: Int = privateChromeMaxVisited,
+        maxChildren: Int = privateChromeMaxChildren,
+        isExpired: () -> Bool = { false }
+    ) -> (result: ProactivityPrivacyCheckResult, inspectedChildren: Int) {
+        var queue: [(Node, Int)] = [(root, 0)]
+        var idx = 0
+        var truncated = false
+        var inspectedChildren = 0
+        while idx < queue.count {
+            if isExpired() { return (.indeterminate, inspectedChildren) }
+            if idx >= maxVisited { return (.indeterminate, inspectedChildren) }
+            let (node, depth) = queue[idx]
+            idx += 1
+            guard let info = inspect(node) else { return (.indeterminate, inspectedChildren) }
+            if isExpired() { return (.indeterminate, inspectedChildren) }
+            guard let nodeRole = info.role, !nodeRole.isEmpty else { return (.indeterminate, inspectedChildren) }
+            if privateChromeSkippedRoles.contains(nodeRole) { continue }
+            if depth > 0 { inspectedChildren += 1 }
+            if depth > 0, info.labels.contains(where: matchesPrivateChromeLabel) {
+                return (.privateWindow, inspectedChildren)
+            }
+            if depth < maxDepth {
+                guard let kids = children(node) else { return (.indeterminate, inspectedChildren) }
+                if isExpired() { return (.indeterminate, inspectedChildren) }
+                if kids.count > maxChildren { truncated = true }
+                for kid in kids.prefix(maxChildren) {
+                    if queue.count >= maxVisited {
+                        truncated = true
+                        break
+                    }
+                    queue.append((kid, depth + 1))
+                }
+            }
+        }
+        return (truncated ? .indeterminate : .normal, inspectedChildren)
+    }
+
+    /// Resolves the active `AXWebArea` URL strictly bound to `focused` for positive document authorization:
+    /// Walks up from `focused` (`0...urlAncestorMaxDepth`), checking `isExpired()` at every step.
+    /// Fails closed (`nil`) on missing/empty role, missing parent, depth overflow, missing/mismatched `ownerWindow`,
+    /// or empty/unreadable `AXURL`. NEVER falls back to `windowDocument` or BFS.
+    public static func resolveBoundFocusWebAreaURL<Node>(
+        focused: Node,
+        window: Node,
+        role: (Node) -> String?,
+        parent: (Node) -> Node?,
+        url: (Node) -> String?,
+        ownerWindow: (Node) -> Node?,
+        sameWindow: (Node, Node) -> Bool,
+        isExpired: () -> Bool = { false }
+    ) -> String? {
+        var cur = focused
+        for _ in 0...urlAncestorMaxDepth {
+            if isExpired() { return nil }
+            guard let r = role(cur), !r.isEmpty else { return nil }
+            if r == ProactivitySensor.webAreaRole {
+                if isExpired() { return nil }
+                guard let owner = ownerWindow(cur), sameWindow(owner, window) else { return nil }
+                if isExpired() { return nil }
+                let found = url(cur)
+                return (found?.isEmpty == false) ? found : nil
+            }
+            if isExpired() { return nil }
+            guard let next = parent(cur) else { return nil }
+            cur = next
+        }
+        return nil
+    }
+
+    /// Resolves a window-level browser URL strictly for exclusion evidence and `focused == nil` non-content metadata.
+    /// NEVER used to authorize document roles, values, selections, or fullscreen reading.
+    /// In BFS, any candidate `AXWebArea` MUST have a non-nil `ownerWindow` matching `window` (`owner == nil` is skipped).
+    public static func resolveWindowMetadataURL<Node>(
+        window: Node,
+        windowDocument: String? = nil,
+        role: (Node) -> String?,
+        url: (Node) -> String?,
+        children: (Node) -> [Node],
+        ownerWindow: (Node) -> Node?,
+        sameWindow: (Node, Node) -> Bool,
+        isExpired: () -> Bool = { false }
+    ) -> String? {
+        if let windowDocument, !windowDocument.isEmpty {
+            return windowDocument
+        }
+        var queue: [(Node, Int)] = [(window, 0)]
+        var idx = 0
+        while idx < queue.count, idx < urlBfsMaxVisited {
+            if isExpired() { return nil }
+            let (node, depth) = queue[idx]
+            idx += 1
+            if role(node) == ProactivitySensor.webAreaRole {
+                if isExpired() { return nil }
+                guard let owner = ownerWindow(node), sameWindow(owner, window) else { continue }
+                if isExpired() { return nil }
+                if let found = url(node), !found.isEmpty { return found }
+                continue
+            }
+            if depth < urlBfsMaxDepth {
+                if isExpired() { return nil }
+                for kid in children(node).prefix(urlBfsMaxChildren) where queue.count < urlBfsMaxVisited {
+                    queue.append((kid, depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+}
+
+/// Bounded, two-phase `AXTable` -> Markdown pipe-table extractor for verified allowlisted browser document pages.
+/// Phase 1 reads ONLY role/subrole; blocked or unknown subtrees are pruned with ZERO text/value reads.
+public enum ProactivityTableReader {
+    public static let maxRows = 12
+    public static let maxCols = 8
+    public static let maxUTF8Bytes = 2_000
+    public static let maxAncestorDepth = 6
+    public static let maxCellDepth = 4
+    public static let maxCellNodes = 8
+    public static let maxTotalNodes = 128
+    public static let budgetSeconds = 0.1
+
+    /// Explicit allowlist of roles permitted during table traversal.
+    public static let allowedRoles: Set<String> = [
+        "AXTable", "AXRow", "AXCell", "AXStaticText", "AXTextArea",
+        "AXTextField", "AXGroup", "AXHeading", "AXLink", "AXList",
+    ]
+    /// Explicitly blocked roles whose subtrees are pruned immediately with zero text reads.
+    public static let blockedRoles: Set<String> = [
+        "AXSecureTextField", "AXSearchField", "AXComboBox",
+    ]
+    /// Subset of `allowedRoles` eligible for Phase 2 text/value extraction.
+    public static let textReadableRoles: Set<String> = [
+        "AXStaticText", "AXTextArea", "AXTextField", "AXHeading", "AXLink", "AXCell",
+    ]
+
+    public static func isAllowedRole(_ role: String?, subrole: String?) -> Bool {
+        guard let role, !role.isEmpty else { return false }
+        if ProactivitySafeReadOrder.isSecure(role: role, subrole: subrole) { return false }
+        if ProactivitySafeReadOrder.isBlockedInputControl(role: role, subrole: subrole) { return false }
+        return allowedRoles.contains(role)
+    }
+
+    public static func isTextReadableRole(_ role: String?) -> Bool {
+        guard let role else { return false }
+        return textReadableRoles.contains(role)
+    }
+
+    /// Returns true when `node` or an ancestor within `maxDepth` hops has a table role (`AXCell`/`AXRow`/`AXTable`).
+    /// Checks `isExpired()` before every AX callback.
+    public static func hasTableAncestor<Node>(
+        from node: Node,
+        maxDepth: Int = 2,
+        role: (Node) -> String?,
+        parent: (Node) -> Node?,
+        isExpired: () -> Bool = { false }
+    ) -> Bool {
+        var cur: Node? = node
+        for _ in 0...maxDepth {
+            if isExpired() { return false }
+            guard let candidate = cur else { return false }
+            if let r = role(candidate), ProactivitySensor.browserTableRoles.contains(r) {
+                return true
+            }
+            if isExpired() { return false }
+            cur = parent(candidate)
+        }
+        return false
+    }
+
+    /// Two-phase bounded table read:
+    /// - Phase 1 (`readRole`): reads ONLY `[AXRole, AXSubrole]`. Any blocked/unknown role immediately prunes its
+    ///   entire subtree without calling `readText` or `children`.
+    /// - Phase 2 (`readText`): called ONLY for nodes that passed `isAllowedRole` AND `isTextReadableRole`.
+    public static func readMarkdownTable<Node>(
+        from focused: Node,
+        readRole: (Node) -> ProactivityRoleRead?,
+        readText: (Node) -> String?,
+        parent: (Node) -> Node?,
+        rows: (Node) -> [Node],
+        children: (Node) -> [Node],
+        maxTotalNodes: Int = maxTotalNodes,
+        isExpired: () -> Bool = { false }
+    ) -> String? {
+        guard !isExpired() else { return nil }
+        var visitedNodes = 0
+        func inspectRole(_ node: Node) -> ProactivityRoleRead? {
+            guard !isExpired(), visitedNodes < maxTotalNodes else { return nil }
+            visitedNodes += 1
+            return readRole(node)
+        }
+
+        var tableNode: Node?
+        var focusedRole: String?
+        var cur: Node? = focused
+        for hop in 0...maxAncestorDepth {
+            guard let node = cur, let roleInfo = inspectRole(node) else { break }
+            guard isAllowedRole(roleInfo.role, subrole: roleInfo.subrole) else { return nil }
+            if hop == 0 { focusedRole = roleInfo.role }
+            if roleInfo.role == "AXTable" {
+                tableNode = node
+                break
+            }
+            if isExpired() { return nil }
+            cur = parent(node)
+        }
+        guard !isExpired(), visitedNodes < maxTotalNodes else { return nil }
+
+        let rowNodes: [Node]
+        if let table = tableNode {
+            if isExpired() { return nil }
+            let direct = rows(table)
+            if !direct.isEmpty {
+                rowNodes = Array(direct.prefix(maxRows))
+            } else {
+                if isExpired() { return nil }
+                var foundRows: [Node] = []
+                for child in children(table) {
+                    guard let roleInfo = inspectRole(child) else { break }
+                    if roleInfo.role == "AXRow" && isAllowedRole(roleInfo.role, subrole: roleInfo.subrole) {
+                        foundRows.append(child)
+                        if foundRows.count >= maxRows { break }
+                    }
+                }
+                rowNodes = foundRows
+            }
+        } else if focusedRole == "AXRow" || focusedRole == "AXCell" {
+            rowNodes = [focused]
+        } else {
+            return nil
+        }
+
+        var lines: [String] = []
+        var totalBytes = 0
+        var headerEmitted = false
+
+        for row in rowNodes {
+            guard !isExpired(), visitedNodes < maxTotalNodes, let rowRole = inspectRole(row) else { break }
+            guard isAllowedRole(rowRole.role, subrole: rowRole.subrole) else { continue }
+            let rawCells: [(Node, ProactivityRoleRead)]
+            if rowRole.role == "AXCell" {
+                rawCells = [(row, rowRole)]
+            } else {
+                if isExpired() { break }
+                var cellEntries: [(Node, ProactivityRoleRead)] = []
+                var fallbackEntries: [(Node, ProactivityRoleRead)] = []
+                for kid in children(row) {
+                    guard !isExpired(), visitedNodes < maxTotalNodes, let kidRole = inspectRole(kid) else { break }
+                    guard isAllowedRole(kidRole.role, subrole: kidRole.subrole) else { continue }
+                    if kidRole.role == "AXCell" {
+                        cellEntries.append((kid, kidRole))
+                        if cellEntries.count >= maxCols { break }
+                    } else if fallbackEntries.count < maxCols {
+                        fallbackEntries.append((kid, kidRole))
+                    }
+                }
+                rawCells = cellEntries.isEmpty ? fallbackEntries : cellEntries
+            }
+            guard !rawCells.isEmpty else { continue }
+            var formattedCells: [String] = []
+            formattedCells.reserveCapacity(rawCells.count)
+            var interrupted = false
+            for (cell, cellRole) in rawCells {
+                if isExpired() || visitedNodes >= maxTotalNodes {
+                    interrupted = true
+                    break
+                }
+                formattedCells.append(extractCellText(
+                    cell, rootRole: cellRole, inspectRole: inspectRole, readText: readText,
+                    children: children, isExpired: isExpired
+                ))
+            }
+            if interrupted && formattedCells.count < rawCells.count { break }
+            guard formattedCells.contains(where: { !$0.isEmpty }) else { continue }
+            let line = "| " + formattedCells.joined(separator: " | ") + " |"
+            let needed = line.utf8.count + (lines.isEmpty ? 0 : 1)
+            if totalBytes + needed > maxUTF8Bytes {
+                if lines.isEmpty {
+                    let clipped = truncateUTF8(line, maxBytes: maxUTF8Bytes)
+                    return clipped.isEmpty ? nil : clipped
+                }
+                break
+            }
+            lines.append(line)
+            totalBytes += needed
+            if !headerEmitted {
+                headerEmitted = true
+                let sep = "| " + Array(repeating: "---", count: formattedCells.count).joined(separator: " | ") + " |"
+                let sepNeeded = sep.utf8.count + 1
+                if totalBytes + sepNeeded <= maxUTF8Bytes {
+                    lines.append(sep)
+                    totalBytes += sepNeeded
+                }
+            }
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private static func extractCellText<Node>(
+        _ root: Node,
+        rootRole: ProactivityRoleRead,
+        inspectRole: (Node) -> ProactivityRoleRead?,
+        readText: (Node) -> String?,
+        children: (Node) -> [Node],
+        isExpired: () -> Bool
+    ) -> String {
+        guard isAllowedRole(rootRole.role, subrole: rootRole.subrole) else { return "" }
+        var parts: [String] = []
+        if isTextReadableRole(rootRole.role), !isExpired(), let t = readText(root), !t.isEmpty {
+            let cleaned = cleanCellFragment(t)
+            if !cleaned.isEmpty { parts.append(cleaned) }
+        }
+        if isExpired() { return parts.joined(separator: " ") }
+        var queue: [(Node, Int)] = []
+        for kid in children(root).prefix(maxCellNodes) {
+            queue.append((kid, 1))
+        }
+        var idx = 0
+        var cellVisited = 1
+        while idx < queue.count, cellVisited < maxCellNodes {
+            if isExpired() { break }
+            let (node, depth) = queue[idx]
+            idx += 1
+            guard let roleInfo = inspectRole(node) else { break }
+            cellVisited += 1
+            // Phase 1 gate: prune blocked or unknown role subtrees with ZERO text or children reads.
+            guard isAllowedRole(roleInfo.role, subrole: roleInfo.subrole) else { continue }
+            if isTextReadableRole(roleInfo.role), !isExpired(), let t = readText(node), !t.isEmpty {
+                let cleaned = cleanCellFragment(t)
+                if !cleaned.isEmpty { parts.append(cleaned) }
+            }
+            if depth < maxCellDepth, !isExpired() {
+                for kid in children(node) where queue.count < maxCellNodes {
+                    queue.append((kid, depth + 1))
+                }
+            }
+        }
+        return parts.joined(separator: " ")
+    }
+
+    private static func cleanCellFragment(_ raw: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 || v == 0x0A || v == 0x0D {
+                scalars.append(" ")
+            } else if v < 0x20 || v == 0x7F {
+                continue
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        return String(scalars)
+            .replacingOccurrences(of: "|", with: "\\|")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func truncateUTF8(_ value: String, maxBytes: Int) -> String {
+        if value.utf8.count <= maxBytes { return value }
+        var bytes = 0
+        var scalars = String.UnicodeScalarView()
+        for scalar in value.unicodeScalars {
+            let w = scalar.utf8.count
+            if bytes + w > maxBytes { break }
+            bytes += w
+            scalars.append(scalar)
+        }
+        return String(scalars)
     }
 }
 
@@ -1056,9 +2399,22 @@ public enum ProactivityClipboardSnapshot {
 
 public enum ProactivityWindowCachePolicy {
     public static let ttlNanoseconds: UInt64 = 1_000_000_000
-    public static func shouldCache(_ info: ProactivityWindowInfo) -> Bool { info.windowId != nil && info.frame != nil }
+    /// Notifications that must invalidate `windowCache` immediately (including `AXTitleChanged` on browser tab switch).
+    public static let invalidatingNotifications: Set<String> = [
+        "AXTitleChanged", "AXFocusedWindowChanged", "AXMainWindowChanged",
+        "AXWindowMoved", "AXWindowResized", "AXFocusedUIElementChanged",
+    ]
+    /// Browsers NEVER reuse cached `windowCache` metadata (title/URL/origin/frame) to eliminate cross-tab TOCTOU.
+    /// Immutable window-level private/incognito chrome verdicts are cached separately in `ProactivityPrivateWindowCache`.
+    public static func shouldCache(_ info: ProactivityWindowInfo, isBrowser: Bool = false) -> Bool {
+        if isBrowser { return false }
+        return info.windowId != nil && info.frame != nil
+    }
     public static func shouldReuse(cachedPid: pid_t, requestPid: pid_t, cachedAtUptimeNs: UInt64, nowUptimeNs: UInt64) -> Bool {
         cachedPid == requestPid && nowUptimeNs >= cachedAtUptimeNs && (nowUptimeNs - cachedAtUptimeNs) < ttlNanoseconds
+    }
+    public static func shouldInvalidate(forNotification notification: String) -> Bool {
+        invalidatingNotifications.contains(notification)
     }
 }
 
@@ -1075,11 +2431,19 @@ public struct ProactivityWindowInfo: Sendable, Equatable {
     /// The window's title and full-screen state were read without an Accessibility error. When false nothing about
     /// the window can be judged, so no value is read (never sent).
     public var metadataTrusted: Bool = true
+    /// Detected as a private/incognito window via title or bounded browser chrome inspection (never sent).
+    public var isPrivateWindow: Bool = false
+    /// Internal-only deny evidence (e.g., window `AXDocument` origin and bound focus origin) used exclusively for
+    /// site-exclusion checks; never serialized on the wire and never used to authorize reads.
+    public var exclusionOrigins: [String] = []
     public init(
         windowId: Int?, title: String?, frame: CGRect?, documentPath: String?, pageOrigin: String? = nil,
-        anchorUrl: String? = nil, fullscreen: Bool, metadataTrusted: Bool = true
+        anchorUrl: String? = nil, fullscreen: Bool, metadataTrusted: Bool = true, isPrivateWindow: Bool = false,
+        exclusionOrigins: [String] = []
     ) {
         self.metadataTrusted = metadataTrusted
+        self.isPrivateWindow = isPrivateWindow
+        self.exclusionOrigins = exclusionOrigins
         self.anchorUrl = anchorUrl
         self.windowId = windowId
         self.title = title
@@ -1559,18 +2923,45 @@ public enum ProactivityClipboardScreenshot {
         }
     }
 
+    /// Window-aware clipboard screenshot gate: rejects `window == nil`, untrusted metadata (including `.indeterminate`
+    /// private-chrome scans), and private/incognito windows.
+    public static func canCaptureWindow(
+        _ window: ProactivityWindowInfo?,
+        bundleId: String?,
+        policy: ProactivityComposerPolicy,
+        blockedBundleIds: Set<String>,
+        locked: Bool,
+        sessionActive: Bool,
+        screenSharing: Bool,
+        secureEventInput: Bool
+    ) -> Bool {
+        guard let window, window.metadataTrusted, !window.isPrivateWindow else { return false }
+        return canCapture(
+            bundleId: bundleId, windowTitle: window.title, pageOrigin: window.pageOrigin,
+            policy: policy, blockedBundleIds: blockedBundleIds, locked: locked,
+            sessionActive: sessionActive, screenSharing: screenSharing,
+            secureEventInput: secureEventInput, isPrivateWindow: window.isPrivateWindow,
+            extraExclusionOrigins: window.exclusionOrigins
+        )
+    }
+
+    public static func changeCountStable(before: Int, after: Int) -> Bool {
+        before == after
+    }
+
     public static func canCapture(
         bundleId: String?, windowTitle: String?, pageOrigin: String? = nil,
         policy: ProactivityComposerPolicy, blockedBundleIds: Set<String>,
-        locked: Bool, sessionActive: Bool, screenSharing: Bool, secureEventInput: Bool
+        locked: Bool, sessionActive: Bool, screenSharing: Bool, secureEventInput: Bool,
+        isPrivateWindow: Bool = false, extraExclusionOrigins: [String] = []
     ) -> Bool {
-        guard policy.configured, !locked, sessionActive, !screenSharing, !secureEventInput,
+        guard policy.configured, !locked, sessionActive, !screenSharing, !secureEventInput, !isPrivateWindow,
               let bundleId, !bundleId.isEmpty, !ProactivitySensor.isBuiltInBlocked(bundleId),
               !blockedBundleIds.contains(bundleId)
         else { return false }
         let lower = (windowTitle ?? "").lowercased()
         return !ProactivitySensor.privateWindowTitleMarkers.contains(where: { lower.contains($0) })
-            && !policy.excludes(windowTitle: windowTitle, pageOrigin: pageOrigin)
+            && !policy.excludes(windowTitle: windowTitle, pageOrigin: pageOrigin, extraExclusionOrigins: extraExclusionOrigins)
     }
 
     public static func writePrivatePNG(_ data: Data, toDir dir: String, fileName: String) -> String? {

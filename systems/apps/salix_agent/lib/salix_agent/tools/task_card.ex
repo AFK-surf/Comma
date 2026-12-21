@@ -3,14 +3,6 @@ defmodule SalixAgent.Tools.TaskCard do
 
   @moduledoc false
 
-  # A Slack bot or app, a Worker report and a schedule get no Slack card. The
-  # kernel adds no card obligation for this status, so a person's Slack reply
-  # target that arrives later is not turned into a card that nobody publishes.
-  @no_slack_card %{
-    "status" => "not_applicable",
-    "next_action" => "No Slack Task card is published or required for this Task's source."
-  }
-
   # The current turn source is the activation's last person, even after the
   # Router answered that person and a schedule, a loop or a Worker report woke
   # a later round. A Router that waits keeps one activation open, so a Task
@@ -28,20 +20,51 @@ defmodule SalixAgent.Tools.TaskCard do
   def after_create(result, ctx, params \\ %{}) do
     cond do
       own_work?(params) ->
-        no_card(result)
+        no_card(result, "own_work")
 
       person_superseded?(ctx) ->
-        reply_source_card(result, ctx) || no_card(result)
+        reply_source_card(result, ctx) || no_card(result, "person_superseded")
 
       true ->
         publish_card(result, ctx, SalixStore.ActingPerson.origin(ctx))
     end
   end
 
-  defp no_card(result) do
-    if result["created"] == true,
-      do: Map.put(result, "task_card", @no_slack_card),
-      else: result
+  defp no_card(result, reason) do
+    if result["created"] == true do
+      Map.put(result, "task_card", %{
+        "status" => "not_applicable",
+        "reason" => reason,
+        "next_action" => "No Task card is published or required for this Task's source."
+      })
+    else
+      result
+    end
+  end
+
+  defp not_auto_published(result, reason) do
+    if result["created"] == true do
+      Map.put(result, "task_card", %{
+        "status" => "not_auto_published",
+        "reason" => reason,
+        "next_action" =>
+          "No automatic Task card was published for this source. Only call a provider's post_task_card if this Task serves a pending external Slack thread with known coordinates that requires one."
+      })
+    else
+      result
+    end
+  end
+
+  defp manual_required(result, reason, next_action) do
+    if result["created"] == true do
+      Map.put(result, "task_card", %{
+        "status" => "manual_required",
+        "reason" => reason,
+        "next_action" => next_action
+      })
+    else
+      result
+    end
   end
 
   # The card call for the server-written reply source of the created Task,
@@ -117,7 +140,7 @@ defmodule SalixAgent.Tools.TaskCard do
   # target for the thread is pending. Without that state a person stays current.
   defp answered?(%{"provider" => "slack"} = origin, targets) when is_list(targets) do
     context = origin["provider_context"] || %{}
-    thread = context["thread_ts"] || context["message_ts"]
+    thread = slack_thread_ts(context)
 
     not Enum.any?(targets, fn target ->
       target["kind"] != "task_card" and target["connect_id"] == context["connect_id"] and
@@ -172,9 +195,11 @@ defmodule SalixAgent.Tools.TaskCard do
             ),
           else: receipt
 
-      Map.put(result, "task_topic", receipt)
-    else
       result
+      |> Map.put("task_topic", receipt)
+      |> no_card("telegram_uses_task_topic")
+    else
+      not_auto_published(result, "telegram_topic_not_applicable")
     end
   end
 
@@ -199,7 +224,7 @@ defmodule SalixAgent.Tools.TaskCard do
 
       Map.put(result, "task_card", publish_with_budget(call, ctx))
     else
-      result
+      skipped_provider_card(result, origin, target, ctx, [target["chat_id"]])
     end
   end
 
@@ -230,7 +255,7 @@ defmodule SalixAgent.Tools.TaskCard do
 
       Map.put(result, "task_card", publish_with_budget(call, ctx))
     else
-      result
+      skipped_provider_card(result, origin, target, ctx, [target["chat_id"], reply_to])
     end
   end
 
@@ -263,7 +288,7 @@ defmodule SalixAgent.Tools.TaskCard do
 
       Map.put(result, "task_card", publish_with_budget(call, ctx))
     else
-      result
+      skipped_provider_card(result, origin, target, ctx, [target["chat_id"], reply_to])
     end
   end
 
@@ -274,9 +299,16 @@ defmodule SalixAgent.Tools.TaskCard do
 
       origin ->
         cond do
-          not no_person?(origin) -> result
-          card = reply_source_card(result, ctx) -> card
-          true -> no_card(result)
+          not no_person?(origin) ->
+            if origin["provider"] == "internal",
+              do: not_auto_published(result, "internal_person_source"),
+              else: not_auto_published(result, "unsupported_provider")
+
+          card = reply_source_card(result, ctx) ->
+            card
+
+          true ->
+            no_card(result, "no_person_source")
         end
     end
   end
@@ -292,41 +324,99 @@ defmodule SalixAgent.Tools.TaskCard do
   defp no_person?(%{} = origin), do: Map.get(origin, "provider") in [nil, "internal"]
 
   defp after_slack_create(result, origin, ctx) do
-    with true <- result["created"] == true,
-         nil <- origin["triage_delegation"],
-         true <- origin["agent_group_id"] == ctx[:group_id],
-         source when is_binary(source) <- origin["source_message_id"],
-         true <- source == SalixStore.ActingPerson.source_message_id(ctx),
-         %{} = target <- origin["provider_context"] do
-      if origin["source_actor_type"] == "provider_user" and target["app_authored"] != true,
-        do: publish_slack_card(result, target, ctx),
-        else: Map.put(result, "task_card", @no_slack_card)
-    else
-      _ -> result
+    cond do
+      result["created"] != true ->
+        result
+
+      not is_nil(origin["triage_delegation"]) ->
+        no_card(result, "triage_delegation")
+
+      origin["agent_group_id"] != ctx[:group_id] or not present?(origin["source_message_id"]) or
+          origin["source_message_id"] != SalixStore.ActingPerson.source_message_id(ctx) ->
+        manual_required(
+          result,
+          "unverified_source",
+          "The Task exists, but automatic Slack card publication could not verify the source context. Only call im_api.slack.post_task_card with this conversation_id if this Task serves a pending Slack thread."
+        )
+
+      not is_map(origin["provider_context"]) ->
+        manual_required(
+          result,
+          "missing_provider_context",
+          "The Task exists, but automatic Slack card publication is missing source provider context. Only call im_api.slack.post_task_card with this conversation_id if this Task serves a pending Slack thread."
+        )
+
+      origin["source_actor_type"] != "provider_user" or
+          origin["provider_context"]["app_authored"] == true ->
+        no_card(result, "non_human_source")
+
+      true ->
+        publish_slack_card(result, origin["provider_context"], ctx)
     end
   end
 
   defp publish_slack_card(result, target, ctx) do
-    with connect when is_binary(connect) and connect != "" <- target["connect_id"],
-         channel when is_binary(channel) and channel != "" <- target["channel_id"],
-         thread when is_binary(thread) and thread != "" <-
-           target["thread_ts"] || target["message_ts"] do
-      call = %{
-        id: to_string(ctx[:tool_call_id]) <> ":task-card",
-        name: "im_api.slack.post_task_card",
-        # The card projects the created Task, not unrelated session history.
-        # Keep the create call's dependencies, including private ones.
-        args: %{
-          "connect_id" => connect,
-          "conversation_id" => result["conversation_id"],
-          "channel" => channel,
-          "thread_ts" => thread
-        }
-      }
+    connect = target["connect_id"]
+    channel = target["channel_id"]
+    thread = slack_thread_ts(target)
 
-      Map.put(result, "task_card", publish_with_budget(call, ctx))
-    else
-      _ -> result
+    cond do
+      not present?(connect) ->
+        manual_required(
+          result,
+          "missing_connect",
+          "The Task exists, but automatic Slack card publication is missing a connect_id. Only call im_api.slack.post_task_card with this conversation_id if this Task serves a pending Slack thread."
+        )
+
+      not present?(channel) or not present?(thread) ->
+        next_action =
+          if target["event_type"] == "slash_command" and present?(channel) and
+               not present?(thread) do
+            "The Task exists, but this Slack source has no thread coordinates for automatic card publication. First post a channel message, then call im_api.slack.post_task_card with its returned ts as thread_ts and this conversation_id."
+          else
+            "The Task exists, but this Slack source is missing channel or thread coordinates for automatic card publication. Call im_api.slack.post_task_card with this conversation_id only if this Task serves a pending Slack thread with known coordinates."
+          end
+
+        manual_required(result, "missing_slack_thread_coordinates", next_action)
+
+      true ->
+        call = %{
+          id: to_string(ctx[:tool_call_id]) <> ":task-card",
+          name: "im_api.slack.post_task_card",
+          # The card projects the created Task, not unrelated session history.
+          # Keep the create call's dependencies, including private ones.
+          args: %{
+            "connect_id" => connect,
+            "conversation_id" => result["conversation_id"],
+            "channel" => channel,
+            "thread_ts" => thread
+          }
+        }
+
+        Map.put(result, "task_card", publish_with_budget(call, ctx))
+    end
+  end
+
+  defp skipped_provider_card(result, origin, target, ctx, required_coords) do
+    cond do
+      not is_nil(origin["triage_delegation"]) ->
+        no_card(result, "triage_delegation")
+
+      origin["source_actor_type"] != "provider_user" or target["app_authored"] == true ->
+        no_card(result, "non_human_source")
+
+      origin["agent_group_id"] != ctx[:group_id] or not present?(origin["source_message_id"]) or
+          origin["source_message_id"] != SalixStore.ActingPerson.source_message_id(ctx) ->
+        not_auto_published(result, "unverified_source")
+
+      not present?(target["connect_id"]) ->
+        not_auto_published(result, "missing_connect")
+
+      not Enum.all?(required_coords, &present?/1) ->
+        not_auto_published(result, "missing_source_coordinates")
+
+      true ->
+        not_auto_published(result, "unsupported_provider")
     end
   end
 
@@ -361,11 +451,24 @@ defmodule SalixAgent.Tools.TaskCard do
     end
   end
 
-  defp present?(value), do: is_binary(value) and value != ""
+  defp slack_thread_ts(target),
+    do: nonblank(target["thread_ts"]) || nonblank(target["message_ts"])
+
+  defp present?(value), do: nonblank(value) != nil
+
+  defp nonblank(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      text -> text
+    end
+  end
+
+  defp nonblank(_value), do: nil
 
   defp failed_delivery do
     %{
       "status" => "failed",
+      "reason" => "delivery_budget_exhausted",
       "error" => "Task card delivery did not complete within the remaining create budget",
       "next_action" => "The Task exists. Retry only post_task_card with its conversation_id."
     }
@@ -393,6 +496,7 @@ defmodule SalixAgent.Tools.TaskCard do
           _ ->
             %{
               "status" => "failed",
+              "reason" => "provider_delivery_failed",
               "error" => receipt[:error_class] || content,
               "next_action" =>
                 "The Task exists. Retry only post_task_card with its conversation_id."
@@ -403,6 +507,7 @@ defmodule SalixAgent.Tools.TaskCard do
     error ->
       %{
         "status" => "failed",
+        "reason" => "delivery_exception",
         "error" => Exception.message(error),
         "next_action" => "The Task exists. Retry only post_task_card with its conversation_id."
       }
@@ -410,6 +515,7 @@ defmodule SalixAgent.Tools.TaskCard do
     :exit, _ ->
       %{
         "status" => "failed",
+        "reason" => "delivery_interrupted",
         "error" => "Task card delivery interrupted",
         "next_action" => "The Task exists. Retry only post_task_card with its conversation_id."
       }

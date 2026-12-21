@@ -26,63 +26,61 @@ fn conn_open(
   proxy : Option[ProxyServer],
   intr : comma_tls::Interrupt,
   verify_cert~ : Bool = true,
+  connect_timeout_ms~ : Int = 0,
 ) -> Result[(Conn, Bool), String] {
   if o.scheme != "https" && !is_loopback_host(o.host) {
     return Err("plain http is only for a loopback API, not " + o.host)
   }
-  let insecure_loopback = !verify_cert && is_loopback_host(o.host)
-  // (through the proxy when it answers; an unreachable one leaves the request direct)
+  // The proxy, direct fallback, CONNECT and TLS share one budget. Zero
+  // retains the default connect behavior for existing callers.
+  let deadline_us = clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
+  let remaining = fn() { ((deadline_us - clock_monotonic_us()) / 1000L).to_int() }
+  let connect = fn(host : String, port : Int) -> Result[Int, String] {
+    if connect_timeout_ms <= 0 { return comma_tls::plain_connect(w, host, port, intr) }
+    let left = remaining()
+    if left <= 0 { return Err("connect timed out") }
+    comma_tls::plain_connect_timeout(w, host, port, left, intr)
+  }
   let via = match proxy {
     Some(p) =>
-    match comma_tls::plain_connect(w, p.host, p.port, intr) {
+    match connect(p.host, p.port) {
       Ok(fd) => Some((p, fd))
       Err(_) => if intr.fired() { return Err("cancelled") } else { None }
     }
     None => None
   }
-  match via {
-    Some((p, fd)) =>
-    if o.scheme == "https" {
-      match tunnel_through(w, fd, p, o) {
-        Ok(_) => ()
-        Err(e) => {
-          comma_tls::plain_close(w, fd, intr)
-          return Err(if intr.fired() { "cancelled" } else { e })
-        }
-      }
-      let res = if insecure_loopback {
-        comma_tls::secure_over_insecure_for_test(w, fd, o.host, intr)
-      } else {
-        comma_tls::secure_over(w, fd, o.host, intr)
-      }
-      match res {
-        Ok(c) => Ok((Conn::Secure(c), false))
-        Err(e) => Err(e)
-      }
-    } else {
-      Ok((Conn::Plain(fd, intr), true))
-    }
-    None =>
-    if o.scheme == "https" {
-      let res = if insecure_loopback {
-        match comma_tls::plain_connect(w, o.host, o.port, intr) {
-          Ok(fd) => comma_tls::secure_over_insecure_for_test(w, fd, o.host, intr)
-          Err(e) => Err(e)
-        }
-      } else {
-        comma_tls::secure_connect(w, o.host, o.port, intr)
-      }
-      match res {
-        Ok(c) => Ok((Conn::Secure(c), false))
-        Err(e) => Err(e)
-      }
-    } else {
-      match comma_tls::plain_connect(w, o.host, o.port, intr) {
-        Ok(fd) => Ok((Conn::Plain(fd, intr), false))
-        Err(e) => Err(e)
-      }
+  let fd = match via {
+    Some((_, sock)) => sock
+    None => connect(o.host, o.port)?
+  }
+  let left = remaining()
+  if connect_timeout_ms > 0 && left <= 0 {
+    comma_tls::plain_close(w, fd, intr)
+    return Err("connect timed out")
+  }
+  if o.scheme != "https" {
+    return Ok((Conn::Plain(fd, intr), via.is_some()))
+  }
+  // Keep the same watchdog armed through the tunnel and TLS. On TLS
+  // failure secure_over_with_deadline disarms it before closing the socket.
+  let dl = if connect_timeout_ms > 0 {
+    comma_tls::SockDeadline::arm(fd, left)
+  } else {
+    comma_tls::SockDeadline::none()
+  }
+  if via is Some((p, _)) {
+    if tunnel_through(w, fd, p, o) is Err(e) {
+      let expired = dl.disarm()
+      comma_tls::plain_close(w, fd, intr)
+      return Err(if intr.fired() { "cancelled" } else if expired { "proxy tunnel timed out" } else { e })
     }
   }
+  let tls = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl, verify_cert=verify_cert || !is_loopback_host(o.host))?
+  if dl.disarm() {
+    comma_tls::secure_close(w, tls)
+    return Err("tls handshake timed out")
+  }
+  Ok((Conn::Secure(tls), false))
 }
 
 // `host:port` as a request target or Host header names it (an IPv6 address in brackets).
@@ -425,8 +423,9 @@ pub fn exchange(
   request : String,
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
+  connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  exchange_via(w, o, resolve_proxy_for_origin(w, o), request, intr, on_event)
+  exchange_via(w, o, resolve_proxy_for_origin(w, o), request, intr, on_event, connect_timeout_ms~)
 }
 
 ///|
@@ -450,8 +449,9 @@ pub fn exchange_via(
   request : String,
   intr : comma_tls::Interrupt,
   on_event : (ResponseEvent) -> Bool,
+  connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
-  exchange_via_inner(w, o, proxy, request, intr, on_event, false)
+  exchange_via_inner(w, o, proxy, request, intr, on_event, false, connect_timeout_ms~)
 }
 
 ///|
@@ -478,6 +478,7 @@ fn exchange_via_inner(
   on_event : (ResponseEvent) -> Bool,
   pool : Bool,
   verify_cert~ : Bool = true,
+  connect_timeout_ms~ : Int = 0,
 ) -> Result[Unit, String] {
   let key = if pool { pool_key(o, proxy) + (if verify_cert { "" } else { "|insecure_test" }) } else { "" }
   let mut attempt = 0
@@ -489,10 +490,10 @@ fn exchange_via_inner(
           from_pool = true
           (reused, false)
         }
-        None => conn_open(w, o, proxy, intr, verify_cert~)?
+        None => conn_open(w, o, proxy, intr, verify_cert~, connect_timeout_ms~)?
       }
     } else {
-      conn_open(w, o, proxy, intr, verify_cert~)?
+      conn_open(w, o, proxy, intr, verify_cert~, connect_timeout_ms~)?
     }
     let wire = match proxy {
       Some(p) if absolute => absolute_request(request, o, p)

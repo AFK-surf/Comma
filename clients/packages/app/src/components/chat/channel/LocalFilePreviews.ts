@@ -11,12 +11,15 @@ import {
 } from "@comma/core/chat";
 import type { CommaNativeBridge } from "@comma/native-bridge";
 import type { SessionProductLease } from "@comma/session-contract";
-import { LocalFilePreviewCache } from "./LocalFilePreviewCache";
+import {
+  LocalFilePreviewCache,
+  type LocalFilePreviewLoadResult,
+} from "./LocalFilePreviewCache";
 
 type LocalFilePreviewLoader = (
   previewRef: ChatImagePreviewRef,
   signal: AbortSignal
-) => Promise<Uint8Array | undefined>;
+) => Promise<LocalFilePreviewLoadResult | undefined>;
 
 /**
  * The channel's session-local image preview cache: replaced on every start,
@@ -34,8 +37,14 @@ export class LocalFilePreviews {
     {
       conversationId,
       groupId,
+      isHosted,
       session,
-    }: { conversationId: string; groupId: string; session: SessionProductLease }
+    }: {
+      conversationId: string;
+      groupId: string;
+      isHosted?: () => boolean;
+      session: SessionProductLease;
+    }
   ) {
     this.#load = async (previewRef, signal) => {
       // A read nobody waits for any more stops, giving its slot to the next.
@@ -48,8 +57,8 @@ export class LocalFilePreviews {
         ) as Promise<Uint8Array>;
       if (typeof previewRef !== "string") {
         // A message's image is read where its conversation keeps it.
-        if (previewRef.kind === "attachment")
-          return Uint8Array.from(
+        if (previewRef.kind === "attachment") {
+          const bytes = Uint8Array.from(
             await readGroupImage({
               conversationId,
               fileName: previewRef.fileName,
@@ -60,6 +69,8 @@ export class LocalFilePreviews {
               source: "attachment",
             })
           );
+          return isHosted?.() ? { bytes, isThumbnail: true } : bytes;
+        }
         return Uint8Array.from(
           await readGroupImage({
             agentId: previewRef.agentId,

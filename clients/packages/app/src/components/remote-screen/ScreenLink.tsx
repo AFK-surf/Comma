@@ -387,7 +387,7 @@ export function TaskScreenRows({ device }: { device: string }) {
         title={`${screen.title} · ${messages.remote_screen_device_running()}`}
         type="button"
       >
-        <PhoneDynamicIslandIcon className="size-5 shrink-0 text-quaternary" />
+        <PhoneDynamicIslandIcon className="size-4 shrink-0 text-quaternary" />
         <span className="truncate">{screenName(screen)}</span>
       </button>
     </div>

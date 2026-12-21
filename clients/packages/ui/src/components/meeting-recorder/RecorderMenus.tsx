@@ -164,7 +164,7 @@ export function RecorderStartMenu({
         hierarchy="secondary-gray"
         iconLeading={<ChevronDownSmallIcon />}
         iconOnly
-        size="xs"
+        size="small"
       />
       <MenuPopover placement="bottom end" className="comma-recorder-menu">
         <Menu

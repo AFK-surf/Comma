@@ -1249,7 +1249,7 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
       signals::untracked(fn() { fade.go(s, 1.0, comma_tokens::ms_dialog_enter, comma_tokens::ease_surface_smooth_out) })
       let _ = s.over(view::Live::Is(true)).modal(view::Live::By(fn() { sh_share_image_open.get() }))
       let _ = s.on_key(fn(k : view::Key) -> Bool {
-        if k.code == ui::key_escape {
+        if k.code == ui::key_escape && !ui::field_has_focus() {
           close()
           true
         } else {
@@ -1382,7 +1382,7 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
                     }
                   None => ()
                 }
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic(if on { "CheckIcon" } else { "CopyIcon" }))
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic(if on { "CheckIcon" } else { "CopyIcon" }))
             })
             let _ = comma_ui::button_node(ft, fn() { msg(if sh_share_image_saving.get() { "chat_share_image_saving" } else { "chat_share_image_save" }) }, fn() {
               if signals::untracked(fn() { sh_share_image_saving.get() }) {
@@ -1411,7 +1411,7 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
                   m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
                 }
               }
-            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("DownloadIcon"), disabled=fn() { sh_share_image_saving.get() })
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("DownloadIcon"), disabled=fn() { sh_share_image_saving.get() })
           })
         })
       }

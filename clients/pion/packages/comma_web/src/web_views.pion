@@ -266,7 +266,7 @@ pub fn WebViewsHost::mount(self : WebViewsHost, slot : view::View, what : comma_
     comma_app::WebSlot::CaptchaSlot => self.mount_captcha(slot)
     comma_app::WebSlot::MiniAppSlot(id) => self.mount_miniapp(slot, id)
     comma_app::WebSlot::DocumentSlot(id) => self.mount_document(slot, id)
-    comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => self.mount_html_preview(slot, id, bytes)
+    comma_app::WebSlot::HtmlPreviewSlot(id, bytes, _) => self.mount_html_preview(slot, id, bytes)
     // (the browser runs no generated UI: its summary shows)
     comma_app::WebSlot::DynamicUiSlot(_) => false
   }
@@ -414,10 +414,10 @@ fn WebViewsHost::mount_miniapp(self : WebViewsHost, slot : view::View, id : Stri
       if reason != "" {
         let _ = comma_app::words_node(s, fn() { reason }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
       }
-      let _ = comma_ui::button_node(s, fn() { comma_app::msg("mini_app_reload") }, fn() { self.bridge.mini_app_reload(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("mini_app_reload") }, fn() { self.bridge.mini_app_reload(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
     } else {
       let _ = comma_app::words_node(s, fn() { comma_app::msg("mini_app_stalled_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = comma_ui::button_node(s, fn() { comma_app::msg("mini_app_reload") }, fn() { self.bridge.mini_app_reload(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(s, fn() { comma_app::msg("mini_app_reload") }, fn() { self.bridge.mini_app_reload(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
     }
   })
   true

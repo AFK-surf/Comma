@@ -320,7 +320,7 @@ test "Drive P2-031: the pictures in sight ask for their thumbnails two at a time
   t.run_for(300.0)
   debug_assert(asked.length() == 3, "the next once one came: \{asked.join(",")}")
   let thumb = t.get(view::Role::Group, label="drive-thumbnail:" + asked[0]).rect
-  debug_assert(thumb.2 == 24.0 && thumb.3 == 24.0, "24 × 24: \{thumb.2}×\{thumb.3}")
+  debug_assert(thumb.2 == 16.0 && thumb.3 == 16.0, "16 × 16: \{thumb.2}×\{thumb.3}")
   let _ = images
   set_file_asker(None)
   set_file_reader(None)

@@ -29,9 +29,13 @@ pub struct Place {
 
 // Runs the host until the render thread sends `Quit`; `downloads` where a download is written ("" none), `mesh_lib`
 // where the clients' iroh is ("" none: no station is reached), `idle` how the system's idle seconds are read on this
-// thread (the core's presence, activity.pion; -1: not told, as the phones are).
-pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh_lib~ : String = "", idle~ : () -> Double = fn() { -1.0 }) -> Unit {
+// thread (the core's presence, activity.pion; -1: not told, as the phones are); `log` where the host's log is told
+// whether the cache opened on the device (`cache_said`).
+pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, place : Place, downloads~ : String = "", mesh_lib~ : String = "", idle~ : () -> Double = fn() { -1.0 }, log~ : (String) -> Unit = fn(_l : String) { () }) -> Unit {
   let (secrets, store) = open_stores(w, place)
+  if !place.memory {
+    log(cache_said(store))
+  }
   let host = comma_net::NetHost::new(calls, secrets, store)
   host.set_idle_reader(idle)
   host.set_downloads(downloads)
@@ -40,6 +44,7 @@ pub fn run_net(w : World, calls : Channel[comma_net::NetEvent], sink : Sink, pla
     sink.put(ev)
     true
   })
+  store.close()
 }
 
 ///|
@@ -53,6 +58,19 @@ pub fn open_secret_store(place : Place) -> dyn comma_net::SecretStore {
   }
 }
 
+///|
+/// The host log's line on the cache as it opened: on the device, or kept in memory for this run only and why (an old
+/// cache this build's SQLite does not open; the Windows drill reads it).
+pub fn cache_said(store : dyn comma_store::KvStore) -> String {
+  if store.on_device() {
+    return "cache: on the device"
+  }
+  match store.entries() {
+    Ok(_) => "cache: UnkeptStore, kept in memory for this run only"
+    Err(why) => "cache: UnkeptStore, kept in memory for this run only: " + why
+  }
+}
+
 fn open_stores(w : World, place : Place) -> (dyn comma_net::SecretStore, dyn comma_store::KvStore) {
   if place.memory {
     let s : dyn comma_net::SecretStore = comma_net::MemorySecretStore::new()
@@ -63,5 +81,5 @@ fn open_stores(w : World, place : Place) -> (dyn comma_net::SecretStore, dyn com
   let secrets = open_secret_store(place)
   // (a cache that does not open only costs the cold start: the app reads everything from the server again, and the core
   // is told its start is not the cache's whole and that no write was kept: `comma_store::open_cache`)
-  (secrets, comma_store::open_cache(place.dir + "/cache.sqlite"))
+  (secrets, comma_store::open_cache(w, place.dir + "/cache.sqlite"))
 }

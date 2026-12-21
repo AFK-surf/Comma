@@ -466,39 +466,6 @@ defmodule CommaWeb.StandingMemoryTest do
                )
     end
 
-    test "P1-5: updating PersonalIM settings does NOT overwrite standing_memory_enabled" do
-      prev_bridge = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
-      SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, AllowAllCftBridge)
-
-      on_exit(fn ->
-        if prev_bridge,
-          do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_bridge),
-          else: SystemsRuntime.delete_env(:comma_core, :cft_bridge_mod)
-      end)
-
-      {owner, owner_sess, owner_token} = create_user_and_token!("pim_isolated")
-      ws = insert_active_workspace!(owner, kind: "team")
-
-      toggle_conn =
-        authed_conn(
-          "PUT",
-          "/v1/comma/groups/#{ws.salix_group_id}/standing-memory/settings",
-          owner_token,
-          %{"enabled" => false}
-        )
-
-      assert toggle_conn.status == 200
-
-      # Updating PersonalIM settings rebuilds personal_im_settings map; Standing Memory toggle stays false!
-      assert {:ok, _pim} =
-               Comma.PersonalIM.update_settings(owner, owner_sess, ws.salix_group_id, %{
-                 "attribution_locale" => "en"
-               })
-
-      assert {:ok, %{eligible?: true, enabled?: false}} =
-               StandingMemoryAdapter.eligibility(ws.salix_tenant_id, ws.salix_group_id)
-    end
-
     test "P1-3 & P1-7: purge preserves workspace toggle and org standing_memory_enabled does not pollute IM capabilities" do
       {owner, _sess, _tok} = create_user_and_token!("purge_preserve")
       ws = insert_active_workspace!(owner, kind: "team", status: "suspended")

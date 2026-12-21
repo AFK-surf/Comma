@@ -1,0 +1,25 @@
+import "ui"
+import "view"
+
+test "CH1 before-frame work runs once and skips disposed owners even in the current snapshot" {
+  let t = ui::Tester::tree(fn(_root : view::View) {})
+  let calls = [0]
+  let owner = view::Tree::new(fn(_root : view::View) {})
+  let late = view::Tree::new(fn(_root : view::View) {})
+  before_frame_once(owner.root(), fn() {
+    calls[0] += 1
+    late.dispose()
+  })
+  before_frame_once(late.root(), fn() { calls[0] += 100 })
+  for i in 0..<16 {
+    let gone = view::Tree::new(fn(root : view::View) {
+      before_frame_once(root, fn() { calls[0] += 10 })
+    })
+    gone.dispose()
+  }
+  t.frame()
+  t.frame()
+  owner.dispose()
+  t.dispose()
+  debug_assert(calls[0] == 1, "expected one live callback, got \{calls[0]}")
+}

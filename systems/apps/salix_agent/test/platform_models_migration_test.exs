@@ -15,6 +15,7 @@ defmodule SalixAgent.PlatformModelsMigrationTest do
   setup do
     if SystemsRuntime.Proc.whereis(S3.Fake), do: S3.Fake.reset(), else: start_supervised!(S3.Fake)
     platform = AccountPool.platform_tenant()
+    Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [platform])
 
     on_exit(fn ->
       SalixAgent.TestSupport.stop_all_agents()

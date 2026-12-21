@@ -828,7 +828,7 @@ pub fn coding_changes_section(p : view::View, f : Frame, id : String) -> Unit {
             .margin(view::Live::Is((if glyph { -(comma_tokens::space_xs + comma_tokens::space_xxs) } else { 0.0 }, 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, if glyph { comma_tokens::space_md } else { comma_tokens::space_xs }, comma_tokens::space_xxs)))
             comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
             if glyph {
-              let _ = comma_ui::icon_node(b, ic("DifferenceModifiedIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+              let _ = comma_ui::icon_node(b, ic("DifferenceModifiedIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
             }
             line_counts(b, additions, deletions, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
           })
@@ -1170,7 +1170,7 @@ pub fn coding_changes_panel(parent : view::View, f : Frame, page : () -> comma_a
         } else if k.1 is None {
           let _ = s.box(fn(l : view::View) -> Unit {
             let _ = l.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading")))))
-            spins(comma_ui::icon_node(l, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary }))
+            spins(comma_ui::icon_node(l, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }))
           })
         }
       })

@@ -94,10 +94,8 @@ enum PublicReq {
 
 #derive(Eq)
 enum ChatXReq {
-  // (source key, optional (owner_prefix, rel_key) when this icon/avatar persists to store)
-  Media(String, Option[(String, String)])
-  // (source key, offset, length)
-  Span(String, Int64, Int64)
+  Mint(String)
+  Read(FileRead, String)
   // a picture of the web: (source key, the address read now, the redirects followed to it)
   Web(String, String, Int)
   Link(String)
@@ -281,6 +279,7 @@ struct ChatXState {
   mut spans_bytes : Int
   // The spans being read (`key@offset`).
   spans_loading : Array[String]
+  mut signed : SignedMedia
   links : Map[String, comma_protocol::MediaLink]
   // Downloads by the asker's key, and those under way by request id (the lease they went under, the key).
   downloads : Map[String, MediaDownload]
@@ -364,6 +363,7 @@ fn new_chatx_state() -> ChatXState {
     spans: [],
     spans_bytes: 0,
     spans_loading: [],
+    signed: signed_media(),
     links: Map::new(),
     downloads: Map::new(),
     download_ids: Map::new(),
@@ -1089,14 +1089,9 @@ fn Core::load_media(self : Core, src : comma_protocol::FileSource) -> Unit {
       x.failed.remove(key)
     }
     (_, Ok(p)) => {
-      // (asked as its span to one byte past the bound: a larger one fails without the rest)
-      let range = [("range", comma_protocol::range_header(0L, (comma_protocol::FILE_READ_MAX + 1).to_int64()))]
-      if self.chatx_request("GET", p, range, None, ChatXReq::Media(key, persisted_icon_spec(src)), comma_protocol::FILE_READ_TIMEOUT_MS) {
-        x.loading.push(key)
-        x.failed.remove(key)
-      } else {
-        x.failed.set(key, "signed_out")
-      }
+      x.loading.push(key)
+      x.failed.remove(key)
+      self.start_file_read(src, p, key, true, 0L, (comma_protocol::FILE_READ_MAX + 1).to_int64())
     }
   }
   self.bump_chatx()
@@ -1298,12 +1293,10 @@ fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64
   // `readAttachmentPart`): refused by `file_route`, never asked of the server's conversation)
   match self.file_route(src) {
     Err(why) => x.failed.set(k, why)
-    Ok(p) =>
-      if self.chatx_request("GET", p, [("range", comma_protocol::range_header(offset, length))], None, ChatXReq::Span(key, offset, length), comma_protocol::FILE_READ_TIMEOUT_MS) {
-        x.spans_loading.push(k)
-      } else {
-        x.failed.set(k, "signed_out")
-      }
+    Ok(p) => {
+      x.spans_loading.push(k)
+      self.start_file_read(src, p, key, false, offset, length)
+    }
   }
   self.bump_chatx()
 }
@@ -1311,10 +1304,9 @@ fn Core::load_span(self : Core, src : comma_protocol::FileSource, offset : Int64
 // (a file a station keeps has no link to it (files.ts `link`: `no_link`), as one that is no attachment nor upload)
 fn Core::media_link_ask(self : Core, src : comma_protocol::FileSource) -> Unit {
   let key = comma_protocol::file_source_key(src)
-  let path = match (src, self.file_route(src)) {
-    (comma_protocol::FileSource::Attachment(_, _, _, _), Ok(p)) => Some(p + "/media")
-    (comma_protocol::FileSource::GroupFile(_, _, _), Ok(_)) => comma_protocol::media_link_path(src, false)
-    _ => None
+  let path = match self.file_route(src) {
+    Ok(p) => file_mint_path(src, p)
+    Err(_) => None
   }
   match path {
     Some(p) => {
@@ -1931,7 +1923,8 @@ fn Core::on_chatx_http(self : Core, gen : Int, epoch : Int, req : ChatXReq, r : 
     return
   }
   match req {
-    ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) => self.on_chatx_raw(req, r, timed_out)
+    ChatXReq::Mint(path) => self.on_mint(path, r, timed_out)
+    ChatXReq::Read(q, url) => self.on_part(q, url, r, timed_out)
     ChatXReq::Web(key, url, hops) => self.on_web_image(key, url, hops, r, timed_out)
     _ =>
       self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_chatx_answer(req, Ok(v)) }, fn(e : comma_protocol::ApiError) {
@@ -1939,57 +1932,6 @@ fn Core::on_chatx_http(self : Core, gen : Int, epoch : Int, req : ChatXReq, r : 
       })
   }
   self.bump_chatx()
-}
-
-// A file's answer: its status and headers say whether it is the span asked or the whole file.
-fn Core::on_chatx_raw(self : Core, req : ChatXReq, r : HttpResult, timed_out : Bool) -> Unit {
-  let x = self.chatx
-  let result : Result[comma_protocol::FileSpan, String] = match r {
-    HttpResult::Failed(msg) => Err(if timed_out { "timeout" } else { comma_protocol::api_network_error(msg).code })
-    HttpResult::Answered(status, headers, body) =>
-      if (status >= 200 && status < 300) || status == 416 {
-        match req {
-          ChatXReq::Span(_, offset, length) => comma_protocol::span_of(status, headers, body, offset, length)
-          _ => comma_protocol::whole_of(status, headers, body)
-        }
-      } else {
-        let parsed = comma_protocol::parse_body(body)
-        match comma_protocol::session_refusal(status, parsed) {
-          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
-          comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
-          comma_protocol::SessionRefusal::NotSession => ()
-        }
-        Err(comma_protocol::api_refusal("GET", "", status, parsed).code)
-      }
-  }
-  match req {
-    ChatXReq::Media(key, persist) => {
-      drop_from(x.loading, key)
-      match r {
-        HttpResult::Answered(status, _, _) if !((status >= 200 && status < 300) || status == 416) => x.failed_status.set(key, status)
-        _ => x.failed_status.remove(key)
-      }
-      match result {
-        Ok(s) => {
-          self.cache_put(key, s)
-          match persist {
-            Some((owner_prefix, rel_key)) => self.persist_icon(owner_prefix, rel_key, s)
-            None => ()
-          }
-        }
-        Err(e) => x.failed.set(key, e)
-      }
-    }
-    ChatXReq::Span(key, offset, _) => {
-      let k = key + "@" + offset.to_string()
-      drop_from(x.spans_loading, k)
-      match result {
-        Ok(s) => self.span_put(k, s)
-        Err(e) => x.failed.set(k, e)
-      }
-    }
-    _ => ()
-  }
 }
 
 fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (String, Int)]) -> Unit {
@@ -2416,7 +2358,7 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
         }
       }
     }
-    ChatXReq::Media(_, _) | ChatXReq::Span(_, _, _) | ChatXReq::Web(_, _, _) => ()
+    ChatXReq::Mint(_) | ChatXReq::Read(_, _) | ChatXReq::Web(_, _, _) => ()
   }
 }
 

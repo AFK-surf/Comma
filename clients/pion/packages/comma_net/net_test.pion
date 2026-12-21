@@ -364,6 +364,10 @@ impl comma_store::KvStore for FailingDestKv {
     true
   }
 
+  fn close(self : FailingDestKv) -> Unit {
+    let _ = self
+  }
+
   fn get(self : FailingDestKv, key : String) -> Option[String] {
     self.data.get(key)
   }

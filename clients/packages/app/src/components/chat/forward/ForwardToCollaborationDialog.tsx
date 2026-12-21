@@ -329,7 +329,7 @@ export function ForwardToCollaborationDialog({
                 <Button
                   hierarchy="secondary-gray"
                   onPress={() => setAttempt((n) => n + 1)}
-                  size="xs"
+                  size="small"
                 >
                   {m.collab_forward_retry()}
                 </Button>

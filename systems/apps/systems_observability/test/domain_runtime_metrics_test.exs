@@ -210,6 +210,29 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
     refute scrape =~ "private-reason"
   end
 
+  test "team_memory_view metrics expose finite provider and variant labels with zero content" do
+    SalixIM.GroupTriage.Telemetry.emit_team_memory_view("slack", %{
+      bytes: 2_048,
+      organization: :topic_index
+    })
+
+    SalixIM.GroupTriage.Telemetry.emit_team_memory_view("feishu", %{
+      bytes: 512,
+      organization: "secret-variant-xyz"
+    })
+
+    scrape = TelemetryMetricsPrometheus.Core.scrape(@reporter)
+
+    assert scrape =~
+             ~s(salix_im_group_triage_team_memory_view_total{provider="slack",variant="topic_index"} 1)
+
+    assert scrape =~
+             ~s(salix_im_group_triage_team_memory_view_total{provider="feishu",variant="other"} 1)
+
+    assert scrape =~ "salix_im_group_triage_team_memory_view_bytes_bucket"
+    refute scrape =~ "secret-variant"
+  end
+
   test "Router post_message API admission and limiter outcomes are finite" do
     for outcome <- [:queued, :unauthorized, :rate_limited, "group-123?token=secret"] do
       SystemsRuntime.Telemetry.execute(

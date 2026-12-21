@@ -55,15 +55,22 @@ test "routerThreads: switches scope main <-> all without losing composer draft a
   debug_assert(h.core.chat_scope(CONV) == Some(comma_protocol::ThreadScope::Main), "scope set to main")
   debug_assert(match h.core.chat_view(CONV) { Some(v) => v.composer == "unsent draft text"; None => false }, "composer preserved on scope switch")
   let _ = h.stream_accept(ev_path + "?message_limit=24&scope=main", 200, "")
+  // (non-contiguous root seqs on a ready main scope: #8327 bridges them only where the server applied scope=main)
   let snap_main = "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" +
+    rt_msg_json("m_root", 1, "user", "Hello", summary_json=rt_sum_json("m_root", 1, 1, 2, 1000, true)) + "," +
+    rt_msg_json("m_root2", 5, "user", "Second root") +
+    "],\"unread_thread_count\":1,\"threads_indexed\":true,\"applied_scope\":\"main\"}"
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snap_main + "\n\n")
+  debug_assert(rt_req_count(h, "GET", "/messages?") == 0, "non-contiguous root seqs 1 & 5 in scope=main bridge without spurious fillGaps (P1-1)")
+  // (degraded applied_scope=all with a reply mixed in: main scope still folds the reply)
+  let snap_degraded = "{\"type\":\"snapshot\",\"conversation_id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"messages\":[" +
     rt_msg_json("m_root", 1, "user", "Hello", summary_json=rt_sum_json("m_root", 1, 1, 2, 1000, true)) + "," +
     rt_msg_json("m_reply", 2, "agent", "Thread reply", root="m_root") + "," +
     rt_msg_json("m_root2", 5, "user", "Second root") +
-    "],\"unread_thread_count\":1,\"threads_indexed\":true,\"applied_scope\":\"all\"}"
-  let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snap_main + "\n\n")
+    "],\"unread_thread_count\":1,\"threads_indexed\":false,\"applied_scope\":\"all\"}"
+  let _ = h.stream_push(ev_path, "event: snapshot\ndata: " + snap_degraded + "\n\n")
   let v_main = match h.core.chat_view(CONV) { Some(v) => v; None => panic() }
   debug_assert(v_main.rows.length() == 2, "main scope folds reply even when server says applied_scope=all (P1-2)")
-  debug_assert(rt_req_count(h, "GET", "/messages?") == 0, "non-contiguous root seqs 1 & 5 in scope=main bridge without spurious fillGaps (P1-1)")
 
   // Agent task refuses routerThreads calls and never folds.
   h.cmd(CoreCmd::OpenChat(GROUP, "t_task1"))

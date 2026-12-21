@@ -44,6 +44,8 @@ fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLe
     }
     None => ()
   }
+  self.reset_workspaces_retry()
+  self.reset_media_lease()
   self.reset_desktop_flags()
   self.feed_lease_changed()
   self.work_lease_changed()
@@ -116,6 +118,7 @@ fn Core::close_streams(self : Core) -> Unit {
 fn Core::forget_account_state(self : Core) -> Unit {
   // (the Account instance closes: what was asked in it is no one's any more)
   self.account_open = self.account_open + 1
+  self.direct_signed_out()
   self.profile = None
   self.profile_writing = false
   self.profile_writes.clear()
@@ -246,6 +249,7 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
     Ok(page) => {
       let restored = self.note_lost(v, page.data)
+      self.reset_workspaces_retry()
       self.workspaces = page.data
       self.workspaces_error = None
       self.workspaces_answered = self.lease_gen()
@@ -269,7 +273,15 @@ fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit 
   }
 }
 
-fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError, request~ : Int = 0) -> Unit {
+let WORKSPACES_MAX_RETRY_MS : Int64 = 60000L
+
+fn Core::reset_workspaces_retry(self : Core) -> Unit {
+  if self.workspaces_timer is Some(id) { self.cancel_timer(id) }
+  self.workspaces_timer = None
+  self.workspaces_retry = 0
+}
+
+fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError, request~ : Int = 0, retry_after~ : Option[String] = None) -> Unit {
   self.apply_desktop_flags(request, json::Json::Null)
   self.ver_account = self.ver_account + 1
   // (the Requests reads waiting for the list go on with what resolves now, task_requests.pion)
@@ -277,6 +289,28 @@ fn Core::on_workspaces_error(self : Core, e : comma_protocol::ApiError, request~
   // A failed read shows only when nothing was ever read (`listFailure`).
   if self.workspaces.length() == 0 {
     self.workspaces_error = Some(e.code)
+    // One timer per signed-in client, at most five retries per empty-list
+    // failure sequence. A new lease or a live answer resets the budget.
+    let retryable = match e.status {
+      Some(st) => st == 429 || (st >= 500 && st < 600) || (st >= 200 && st < 300 && e.code == "bad_response")
+      None => e.code == "network" || e.code == "timeout"
+    }
+    if !retryable {
+      self.reset_workspaces_retry()
+      return
+    }
+    let delays = [1000L, 2000L, 4000L, 8000L, 16000L]
+    if self.lease().is_none() || self.workspaces_timer.is_some() || self.workspaces_retry >= delays.length() { return }
+    let backoff = delays[self.workspaces_retry]
+    let seconds = retry_after.unwrap_or("").trim().to_double().unwrap_or(0.0)
+    // Clamp before converting so even an oversized header fits a web timer.
+    let server = if seconds >= WORKSPACES_MAX_RETRY_MS.to_double() / 1000.0 {
+      WORKSPACES_MAX_RETRY_MS
+    } else if seconds >= 1.0 {
+      (seconds * 1000.0).to_int64()
+    } else if seconds > 0.0 { 1000L } else { 0L }
+    self.workspaces_retry += 1
+    self.workspaces_timer = Some(self.set_timer(Timer::WorkspacesRetry(self.lease_gen()), if server > backoff { server } else { backoff }))
   }
 }
 

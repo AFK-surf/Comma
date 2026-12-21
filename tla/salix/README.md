@@ -10,14 +10,14 @@ following modules are retained.
 | `Lease`                 | At most one currently valid ETag token; live-object epochs do not regress                                                                             | `SalixStore.Lease`, `SalixCluster.S3Lease`, `SalixAgent.Tailnet.NodeRecord`                         |
 | `SessionEpochFence`     | No lower-epoch commit after a higher epoch lands; fenced runners stop dispatching                                                                     | InternalSessionStore.PG captured epoch and revision; runner fencing                                  |
 | `RpcDeliver`            | Per-id durable deduplication, ACK implies durable queue append, session admission authority                                                           | `SalixAgent.deliver/3`, `AgentActor.verify_rpc_delivery_owner/1`, internal session store           |
-| `SessionHotArchive`     | Archive chunk exists before hot-head advancement; ambiguous flush settlement; archived bytes agree with durable log                                   | Lean `Session.ArchivePublication` and `InternalSessionStore.PG` publication/settlement                               |
+| `SessionHotArchive`     | Archive chunk exists before hot-head advancement; ambiguous flush settlement; archived bytes agree with durable log                                   | `SalixVerifiedKernel.Session.ArchivePublication` and `InternalSessionStore.PG` publication/settlement                               |
 | `ArchiveAppend`         | A stale writer cannot roll back the archive below its committed watermark                                                                             | Conditional-publication abstraction; format-3 uses immutable create-only segment keys             |
 | `ComputeCapacityAction` | Guest storage-headroom failures do not enter a timer retry loop; a busy import slot retries the claim                                               | `SalixEnv.ComputeReconciler` claim settlement and candidate selection                              |
 
 ## Assumptions and honest limits
 
-Session event reducers execute in the Lean verified kernel. Pure reducer
-behavior is covered by implementation tests and Lean properties, not TLA+.
+Session event reducers execute in the pure-Elixir verified kernel (`salix_verified_kernel`).
+Pure reducer behavior is covered by implementation tests, not TLA+.
 
 Read each module header and configuration for the actual finite bounds. S3 is
 assumed linearizable per key, not globally transactional. Ambiguous replies can
@@ -127,8 +127,8 @@ message.
 The Worker-selected Triage path reuses `RpcDeliver` for bounded same-identity
 command retries and durable input deduplication. Its `no_wake` context append
 claims durable acceptance only, not the model's fair-execution witness. The
-Lean model's `Gates.commandScope` records the Task/source/Worker authority
-obligation. These models do not prove exactly-once Slack effects or end-to-end
+verified kernel and `SalixIM.TaskExecution` enforce the Task/source/Worker
+authority obligation. These models do not prove exactly-once Slack effects or end-to-end
 progress.
 
 ## Session body archival
@@ -142,7 +142,7 @@ The model's hot window represents the PG body range after its archive watermark.
 Runtime context can also contain cold records above the logical compaction watermark.
 `ArchiveAdvance` publishes the directory and removes that PG body range atomically.
 Reader tests check context restoration, fork, protected results, and paging. SQL failure and lost-reply tests check publication with deletion.
-The Lean archive-publication projection assumes every input message is above the captured archive watermark.
+The archive-publication projection (`SalixVerifiedKernel.Session.ArchivePublication`) assumes every input message is above the captured archive watermark.
 `PG.archive_window` supplies this physical-plan premise with its `seq > archived_through` query; the proof does not identify an older resident payload with an archived object.
 `ArchiveAppend` retains the conditional monotone-publication abstraction for the directory and watermark.
 Its separate publication steps admit more interleavings than the atomic PG publication transaction.
@@ -154,7 +154,7 @@ it does not cover permanent storage failure or the engineering microbatch and id
 Internal tool admission stores running records with the assistant intent before
 dispatch. Terminal results keep the owner CAS and durable prerequisite ordering.
 `HeadCommit` and `SessionEpochFence` model the committed boundaries and owner
-fences. The Lean AgentLoop bracket requires a successful intent commit before
+fences. The AgentLoop bracket (`SalixVerifiedKernel.AgentLoop`) requires a successful intent commit before
 execution. Runtime tests, not TLA+, check that the stored admission precedes
 dispatch.
 

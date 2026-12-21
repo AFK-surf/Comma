@@ -30,8 +30,8 @@ export interface TypeStyle {
  */
 export const compactTypeScale = {
   micro: { fontSize: 11, lineHeight: 16, letterSpacing: "0em" },
-  mini: { fontSize: 12, lineHeight: 18, letterSpacing: "0em" },
-  small: { fontSize: 13, lineHeight: 20, letterSpacing: "0em" },
+  mini: { fontSize: 12, lineHeight: 18, letterSpacing: "-0.01em" },
+  small: { fontSize: 13, lineHeight: 20, letterSpacing: "-0.01em" },
   regular: { fontSize: 15, lineHeight: 24, letterSpacing: "0em" },
   large: { fontSize: 18, lineHeight: 28, letterSpacing: "-0.01em" },
   title3: { fontSize: 20, lineHeight: 30, letterSpacing: "-0.01em" },

@@ -263,7 +263,7 @@ defmodule CommaWeb.ProactiveCheck.Closure do
          conversation,
          matter,
          assessment,
-         now_ms
+         _now_ms
        )
        when is_binary(group_id) and is_binary(agent_id) and is_binary(home) and is_binary(owner) and
               is_map(conversation) do
@@ -298,7 +298,14 @@ defmodule CommaWeb.ProactiveCheck.Closure do
       |> Map.new()
 
     quiet_until_ms =
-      QuietHours.quiet_hours_until_ms(Map.get(profile, :timezone), %{}, "ordinary", now_ms)
+      QuietHours.quiet_hours_until_ms(
+        Map.get(profile, :timezone),
+        %{},
+        "ordinary",
+        SystemsClock.system_time(:millisecond),
+        conversation: fresh_conversation,
+        owner_id: owner
+      )
 
     Enum.each(candidate_keys, fn key ->
       case entries[key] do
@@ -333,10 +340,10 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                   closure_text = closure_summary(matter, assessment, entry)
 
                   if is_integer(quiet_until_ms) do
-                    # Overnight closure: close MailInteraction atomically right now
-                    # (cancelling unread IM fallback and preventing stale follow-ups)
-                    # and deliver the pre-rendered closure note at 09:00 local with
-                    # zero LLM re-screening.
+                    # Overnight / quiet-window closure: close MailInteraction
+                    # atomically right now (cancelling unread IM fallback and
+                    # preventing stale follow-ups) and enqueue the pre-rendered
+                    # closure note with post-enqueue quiet-window reconciliation.
                     case ConversationServer.mail_interaction(group_id, home, owner, agent_id, %{
                            "action" => "handled",
                            "key" => key,
@@ -345,28 +352,35 @@ defmodule CommaWeb.ProactiveCheck.Closure do
                            "resolution" => Map.put(resolution, "advice_closed", true)
                          }) do
                       {:ok, _} ->
-                        _ =
-                          CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
-                            %{
-                              "workspace_id" => profile.workspace_id,
-                              "group_id" => group_id,
-                              "home_id" => home,
-                              "owner_id" => owner,
-                              "router_agent_id" => agent_id,
-                              "key" => key,
-                              "obs" => obs,
-                              "subject" => entry["subject"] || matter["title"] || "",
-                              "url" => matter["url"] || entry["source_url"],
-                              "closure_text" => closure_text,
-                              "prior_advice" => clip_resolution_text(prior_advice, 400),
-                              "resolution" => resolution
-                            },
-                            quiet_until_ms
-                          )
+                        payload = %{
+                          "workspace_id" => profile.workspace_id,
+                          "group_id" => group_id,
+                          "home_id" => home,
+                          "owner_id" => owner,
+                          "router_agent_id" => agent_id,
+                          "key" => key,
+                          "obs" => obs,
+                          "subject" => entry["subject"] || matter["title"] || "",
+                          "url" => matter["url"] || entry["source_url"],
+                          "closure_text" => closure_text,
+                          "prior_advice" => clip_resolution_text(prior_advice, 400),
+                          "resolution" => resolution
+                        }
 
-                        Logger.info(
-                          "proactive_check closed_advice_deferred key=#{key} generation=#{generation} deliver_at=#{quiet_until_ms}"
-                        )
+                        case CommaWeb.ProactiveDeferredDelivery.enqueue_close_advice(
+                               payload,
+                               quiet_until_ms
+                             ) do
+                          {:ok, _} ->
+                            Logger.info(
+                              "proactive_check closed_advice_deferred key=#{key} generation=#{generation} deliver_at=#{quiet_until_ms}"
+                            )
+
+                          {:error, reason} ->
+                            Logger.warning(
+                              "proactive_check close_advice_defer_enqueue_failed key=#{key} generation=#{generation} reason=#{inspect(reason)}"
+                            )
+                        end
 
                       _ ->
                         :ok
@@ -732,10 +746,20 @@ defmodule CommaWeb.ProactiveCheck.Closure do
           next_at = opts[:next_at] || now_ms + 300_000
           prep_cutoff = prep_window_cutoff(item)
 
-          if is_integer(prep_cutoff) and next_at > prep_cutoff do
-            CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)
-          else
-            CommaWeb.ProactiveMeetingPrep.mark_deferred(item, next_at, now_ms)
+          cond do
+            opts[:reason] == "quiet_hours" ->
+              CommaWeb.ProactiveMeetingPrep.mark_deferred(
+                item,
+                next_at,
+                now_ms,
+                reason: "quiet_hours"
+              )
+
+            is_integer(prep_cutoff) and next_at > prep_cutoff ->
+              CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)
+
+            true ->
+              CommaWeb.ProactiveMeetingPrep.mark_deferred(item, next_at, now_ms)
           end
         else
           CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)

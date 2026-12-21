@@ -323,7 +323,7 @@ fn pp_word_in(t : ui::Tester, text : String, within : (Double, Double, Double, D
 fn pp_row_icon_rect(t : ui::Tester, row : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
   let (rx, ry, _, rh) = row
   for d in t.drawn() {
-    if d.alpha > 0.5 && d.image is Some(_) && d.x >= rx && d.x <= rx + 32.0 && d.y >= ry - 1.0 && d.y + d.h <= ry + rh + 1.0 && (d.w - comma_tokens::space_2xl).abs() < 1.0 && (d.h - comma_tokens::space_2xl).abs() < 1.0 {
+    if d.alpha > 0.5 && d.image is Some(_) && d.x >= rx && d.x <= rx + 32.0 && d.y >= ry - 1.0 && d.y + d.h <= ry + rh + 1.0 && (d.w - comma_tokens::space_xl).abs() < 1.0 && (d.h - comma_tokens::space_xl).abs() < 1.0 {
       return (d.x, d.y, d.w, d.h)
     }
   }
@@ -481,7 +481,8 @@ test "palette pointer: crossing the 2 px between rows never gives the lit row ba
     debug_assert(pp_active(m) == 5, "in the gap at \{ms} ms: row 5 still lit, not \{pp_active(m)}")
     debug_assert(pp_ground(t, row0) == 0L, "in the gap at \{ms} ms: the previewed row never lit again")
   }
-  debug_assert(t.all(view::Role::Region, label="Row task 0").length() == 1 && t.all(view::Role::Region, label="Row task 5").length() == 0, "resting in the gap previews nothing new")
+  // (with compact 32px rows, Invar's 36px hit-target reach bridges the 2px gap so row 5 stays pointed without flashing back to row 0)
+  debug_assert(pp_active(m) == 5 && pp_ground(t, row0) == 0L, "crossing the gap never gives the lit row back to row 0")
   // (on into the next row, every frame)
   let mut y = gap
   while y < row6.1 + row6.3 * 0.5 {

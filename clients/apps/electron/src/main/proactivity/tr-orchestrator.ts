@@ -23,7 +23,11 @@ import {
   BROWSER_BUNDLE_IDS,
   isAllowedBrowserDocOrigin,
   MAIL_BUNDLE_IDS,
+  normalizeSiteHost,
+  pageOriginHost,
   redactSensitiveTextSafe,
+  siteMuteCovers,
+  windowSiteHost,
 } from "./scope-and-veto";
 import { CompanionHistory, type DocSource, type LocalDoc } from "./companion-context";
 import { withDeadline } from "./file-probes";
@@ -33,6 +37,7 @@ import type {
   ProactiveProposalFloatItem,
   ProactiveProposalsShow,
   ProposalActionEvent,
+  ProposalPreviewWire,
 } from "./file-card-host-bridge";
 import { EphemeralPreviewManager, type AtomicFs } from "./ephemeral-preview-manager";
 import {
@@ -59,12 +64,18 @@ export const LOCAL_WRITING_PAUSE_MS = 2_000;
 const SSE_HEALTHY_DURATION_MS = 10_000;
 const SSE_RECONNECT_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
 export const REQUEST_TIMEOUT_MS = 10_000;
+export const INLINE_PREVIEW_TIMEOUT_MS = 90_000;
 export const PROPOSAL_GLANCE_WINDOW_MS = 30_000;
 export const PROPOSAL_FAILED_MS = 6_000;
 export const PROPOSAL_CREATED_MS = 4_000;
 export const PROPOSAL_HOST_GRACE_MS = 10_000;
 export const PROPOSAL_MOVE_SETTLE_MS = 200;
 export const MAX_PROPOSAL_ROWS = 3;
+export const PROPOSAL_PAUSE_MS = 30 * 60 * 1000;
+const DESKTOP_NOTE_MAX_TEXT_BYTES = 2_000;
+const DESKTOP_NOTE_BACKOFF_MS = 60_000;
+const DESKTOP_NOTE_QUIET_BACKOFF_MS = 30 * 60 * 1000;
+const MAX_PENDING_MUTES = 8;
 const MAX_COOLDOWNS = 256;
 const MAX_SHOWN_HISTORY = 512;
 const EXCLUDED_WRITING = new Set([
@@ -82,21 +93,15 @@ const WRITING_WEAK =
 const WRITING_DOMAIN =
   /(?:产品|功能|应用|系统|模块|接口|页面|组件|服务|工具|插件|工作流|原型|架构|需求|\b(?:agent|app|ui|api|cli|sdk|feature|tool|service|workflow|system|prototype|spec|prd)\b)/i;
 const WRITING_COMPARISON =
-  /(?:对比|比较|优缺点|选型|利弊|异同|方案\s*[A-Za-z0-9一二两]\s*(?:vs\.?|和|与|对比)\s*方案|\b(?:compare|comparison|pros\s+and\s+cons|trade-?offs?|versus)\b|\bvs\.?\b)/i;
+  /(?:对比|优缺点|选型|利弊|异同|整理成表格|\b(?:compare|comparison|pros\s+and\s+cons|trade-?offs?|versus)\b|\bvs\.?\b)/i;
 const WRITING_SUMMARY =
-  /(?:总结|摘要|纪要|复盘|要点|行动项|核心结论|会议记录|\b(?:action\s+items?|tl;?dr|summar(?:y|ize|ise)|takeaways?|meeting\s+notes?|recap)\b)/i;
+  /(?:总结|摘要|纪要|复盘|要点|行动项|核心结论|会议记录|梳理一下|\b(?:action\s+items?|tl;?dr|summar(?:y|ize|ise)|takeaways?|meeting\s+notes?|recap)\b)/i;
 const WRITING_REPLY =
   /(?:帮我回复|回邮件|怎么回|拟一封|草拟回复|回复一下|起草邮件|代写回复|\b(?:reply\s+to|draft\s+(?:an?\s+)?(?:email|reply|response)|respond\s+to|write\s+back)\b)/i;
 const WRITING_PROTOTYPE =
   /(?:原型|交互稿|页面草图|低保真|高保真|界面草图|\b(?:wireframes?|prototypes?|mockups?|interactive\s+demo)\b)/i;
 const WRITING_REFUSAL =
   /(?:别自动起草|不要自动起草|别帮我写|不用帮我写|不要发|别发|先别发|别管这个|don['\u2019]t draft|do not draft|don['\u2019]t send|do not send|keep private)/i;
-const SELECTION_CODE_HINT =
-  /(?:^\s*(?:import|export|const|let|var|function|class|def|fn|pub|struct|enum|return|if\s*\(|for\s*\(|while\s*\()|\{\s*\n|\}\s*;|=>\s*\{)/m;
-const SELECTION_REPLY_HINT =
-  /(?:[?？]|\b(?:hi|hello|dear|re:|subject:)\b|你好|您好|请问|麻烦|回复)/i;
-const SELECTION_TABLE_OR_VS = /(?:\|[^|\n]+\||\bvs\.?\b|对比)/i;
-const SELECTION_PROSE_STRUCTURE = /[，。！？；,.!?;:：\-\n•·]/;
 
 const cleanUtf8 = (raw: string, max: number) => {
   const s = raw
@@ -110,41 +115,329 @@ const cleanUtf8 = (raw: string, max: number) => {
     .trim();
 };
 
+function boundedNoteText(raw: string): string {
+  const prefix =
+    raw.length > DESKTOP_NOTE_MAX_TEXT_BYTES
+      ? raw.slice(0, DESKTOP_NOTE_MAX_TEXT_BYTES)
+      : raw;
+  const buf = Buffer.from(prefix, "utf8");
+  if (buf.length <= DESKTOP_NOTE_MAX_TEXT_BYTES) return prefix;
+  let end = DESKTOP_NOTE_MAX_TEXT_BYTES;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function isPythonName(s: string): boolean {
+  return /^[a-z_][a-z0-9_]*$/.test(s);
+}
+
+function isPythonModule(s: string): boolean {
+  if (!s) return false;
+  return s.split(".").every((part) => isPythonName(part));
+}
+
+function isPythonImports(names: string): boolean {
+  for (const item of names.split(",")) {
+    const parts = item.trim().split(" as ");
+    if (
+      !isPythonModule(parts[0]!) ||
+      parts.length > 2 ||
+      (parts.length === 2 && !isPythonName(parts[1]!))
+    )
+      return false;
+  }
+  return true;
+}
+
+function codeDeclaration(line: string): boolean {
+  const split = line.indexOf(" ");
+  if (split < 0) return false;
+  const keyword = line.slice(0, split);
+  const rest = line.slice(split + 1).trim();
+  if (keyword === "import") {
+    return (
+      rest.startsWith("{") ||
+      rest.startsWith('"') ||
+      rest.startsWith("'") ||
+      rest.includes(' from "') ||
+      rest.includes(" from '") ||
+      isPythonImports(rest)
+    );
+  }
+  if (keyword === "from") {
+    const parts = rest.split(" import ");
+    return (
+      parts.length === 2 &&
+      isPythonModule(parts[0]!) &&
+      (parts[1] === "*" || isPythonImports(parts[1]!))
+    );
+  }
+  const match = /^[a-z0-9_]+/.exec(rest);
+  if (!match) return false;
+  const tail = rest.slice(match[0].length).trim();
+  switch (keyword) {
+    case "const":
+    case "let":
+    case "var":
+      return tail.startsWith("=") || (tail.startsWith(":") && tail.includes("="));
+    case "class":
+    case "struct":
+    case "enum": {
+      const decl = tail.split("#")[0]!.trim();
+      return (
+        decl.startsWith("{") ||
+        decl.startsWith("extends ") ||
+        decl === ":" ||
+        (keyword === "class" && decl.startsWith("(") && decl.endsWith("):"))
+      );
+    }
+    case "def":
+    case "fn":
+    case "function":
+      return tail.startsWith("(");
+    default:
+      return false;
+  }
+}
+
+function isStackFrame(line: string): boolean {
+  if (!line.startsWith("at ") || !line.endsWith(")")) return false;
+  const open = line.indexOf(" (");
+  if (open <= 3) return false;
+  const location = line.slice(open + 2, -1);
+  const parts = location.split(":");
+  if (parts.length < 2 || !parts[0] || /^\d{1,2}$/.test(parts[0])) return false;
+  return /^\d{1,10}$/.test(parts[parts.length - 1]!);
+}
+
+const CODE_LINE_PREFIXES = [
+  "$ ",
+  "traceback (",
+  "error:",
+  "panic:",
+  "export default ",
+  "export fn ",
+  "export function ",
+  "export const ",
+  "export class ",
+  "pub fn ",
+  "pub struct ",
+  "pub enum ",
+];
+
+function isCodeLine(line: string): boolean {
+  if (CODE_LINE_PREFIXES.some((p) => line.startsWith(p))) return true;
+  return (
+    codeDeclaration(line) ||
+    isStackFrame(line) ||
+    ((line.startsWith("if (") ||
+      line.startsWith("for (") ||
+      line.startsWith("while (")) &&
+      line.includes(") {")) ||
+    (line.startsWith("return ") && line.endsWith(";")) ||
+    line === "}" ||
+    line === "};" ||
+    line.endsWith("=> {")
+  );
+}
+
+function looksLikeCodeSnippet(raw: string): boolean {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    (lower.startsWith("https://") || lower.startsWith("http://")) &&
+    !/[\s]/.test(lower)
+  )
+    return true;
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      JSON.parse(trimmed);
+      return true;
+    } catch {
+      // not valid JSON
+    }
+  }
+  let lines = 0;
+  let code = 0;
+  for (const part of lower.split("\n")) {
+    const line = part.trim();
+    if (!line) continue;
+    lines++;
+    if (isCodeLine(line)) {
+      if (lines === 1) return true;
+      code++;
+    }
+  }
+  return code * 2 > lines;
+}
+
+function hasTwoSentences(text: string): boolean {
+  const cps = [...text].map((ch) => ch.codePointAt(0)!);
+  let ended = false;
+  let content = false;
+  for (let i = 0; i < cps.length; i++) {
+    const cp = cps[i]!;
+    const period = cp === 0x2e && (i + 1 === cps.length || cps[i + 1]! <= 0x20);
+    if (
+      period ||
+      cp === 0x21 ||
+      cp === 0x3f ||
+      cp === 0x3002 ||
+      cp === 0xff01 ||
+      cp === 0xff1f
+    ) {
+      if (content && ended) return true;
+      if (content) ended = true;
+      content = false;
+    } else if (cp > 0x20 && cp !== 0x2e) {
+      content = true;
+    }
+  }
+  return false;
+}
+
+function selectionIntent(
+  raw: string,
+  text: string,
+  bytes: number
+): LocalWritingIntent | null {
+  if (bytes < 60) return null;
+  let lines = 0;
+  let rows = 0;
+  let mail = false;
+  let greeting = false;
+  for (const part of raw.split("\n")) {
+    const line = part.trim().toLowerCase();
+    if (!line) continue;
+    if (lines === 0) {
+      greeting =
+        line.startsWith("你好") ||
+        line.startsWith("您好") ||
+        /\b(?:hello|hi|dear)\b/.test(line);
+    }
+    lines++;
+    if (line.includes("|") || line.includes("\t")) rows++;
+    if (
+      line.startsWith("re:") ||
+      line.startsWith("subject:") ||
+      line.startsWith("from:")
+    )
+      mail = true;
+  }
+  if (rows >= 2) return "comparison";
+  if (bytes < 90) return null;
+  const multi = lines >= 2 || hasTwoSentences(text);
+  if (mail || (greeting && lines >= 2) || (multi && /[?？]/.test(text)))
+    return "reply_draft";
+  if (bytes >= 180 && (multi || text.split("•").length >= 3)) return "summary";
+  return null;
+}
+
+const COUNTER_UNITS = [
+  "minutes",
+  "minute",
+  "mins",
+  "min",
+  "seconds",
+  "second",
+  "secs",
+  "sec",
+  "hours",
+  "hour",
+  "hrs",
+  "hr",
+  "ago",
+  "刚刚",
+  "秒",
+  "分钟",
+  "分",
+  "小时",
+  "前",
+];
+
+function isCounterFragment(buf: Buffer, start: number, count: number): boolean {
+  let text = buf
+    .subarray(start, start + count)
+    .toString("utf8")
+    .toLowerCase();
+  for (const unit of COUNTER_UNITS) text = text.split(unit).join("");
+  return /^[\d\s]*$/.test(text);
+}
+
+export function isIncrementalTypingEdit(prev: string, next: string): boolean {
+  if (prev === next) return false;
+  const a = Buffer.from(prev, "utf8");
+  const b = Buffer.from(next, "utf8");
+  const m = a.length;
+  const n = b.length;
+  const limit = Math.min(m, n);
+  let prefix = 0;
+  while (prefix < limit && a[prefix] === b[prefix]) prefix++;
+  while (prefix > 0 && prefix < m && (a[prefix]! & 0xc0) === 0x80) prefix--;
+  let suffix = 0;
+  while (prefix + suffix < limit && a[m - suffix - 1] === b[n - suffix - 1]) suffix++;
+  while (suffix > 0 && (a[m - suffix]! & 0xc0) === 0x80) suffix--;
+  const common = prefix + suffix;
+  const removed = m - common;
+  const added = n - common;
+  if (common < 8 || added === 0 || added > 120 || removed > 48) return false;
+  return !(
+    added <= 16 &&
+    isCounterFragment(b, prefix, added) &&
+    isCounterFragment(a, prefix, removed)
+  );
+}
+
 /**
  * Deterministic <50ms multi-intent classifier for local writing and text selections.
- * Returns null on refusal, short text (<12 UTF-8 bytes), or non-substantive input.
+ * Returns null on refusal, short text (<12 UTF-8 bytes), code snippets, or non-substantive input.
  */
 export function classifyLocalWritingIntent(
   rawText: string,
   options?: { selectionMode?: boolean }
 ): LocalWritingIntent | null {
-  const text = cleanUtf8(rawText, 2_000);
-  if (WRITING_REFUSAL.test(text)) return null;
+  const raw = boundedNoteText(rawText);
+  const text = cleanUtf8(raw, DESKTOP_NOTE_MAX_TEXT_BYTES);
   const bytes = Buffer.byteLength(text, "utf8");
-  if (bytes < 12) return null;
+  if (bytes < 12 || WRITING_REFUSAL.test(text) || looksLikeCodeSnippet(raw))
+    return null;
   if (WRITING_COMPARISON.test(text)) return "comparison";
   if (WRITING_SUMMARY.test(text)) return "summary";
   if (WRITING_REPLY.test(text)) return "reply_draft";
   if (WRITING_PROTOTYPE.test(text)) return "prototype";
   if (
     WRITING_STRONG.test(text) ||
-    (WRITING_WEAK.test(text) && WRITING_DOMAIN.test(text))
+    (WRITING_WEAK.test(text) && WRITING_DOMAIN.test(text)) ||
+    text.toLowerCase().includes("turn this into a spec")
   )
     return "prd";
-  if (options?.selectionMode && bytes >= 40) {
-    if (SELECTION_CODE_HINT.test(rawText)) return null;
-    const words = text.split(/\s+/).filter(Boolean).length;
-    const cjkChars = (text.match(/[\u4E00-\u9FFF]/g) ?? []).length;
-    const hasStructure =
-      SELECTION_PROSE_STRUCTURE.test(text) || words >= 6 || cjkChars >= 15;
-    if (!hasStructure) return null;
-    if (SELECTION_TABLE_OR_VS.test(text)) return "comparison";
-    if (SELECTION_REPLY_HINT.test(text)) return "reply_draft";
-    return "summary";
-  }
+  if (text.includes("帮我起草")) return "reply_draft";
+  if (options?.selectionMode) return selectionIntent(raw, text, bytes);
   return null;
 }
 const sha256 = (v: string) => createHash("sha256").update(v).digest("hex");
+
+function desktopNoteAnchorKey(
+  bundleId: string,
+  title: string,
+  windowId: number | null,
+  siteHost: string | null
+): string {
+  const base = `${bundleId}\0${title || String(windowId ?? "")}${siteHost ? `\0${siteHost}` : ""}`;
+  return `desktop_note:${sha256(base).slice(0, 32)}`;
+}
+
+function ownerKeyFor(identity: {
+  sessionId: string | undefined;
+  workspaceId: string | undefined;
+}): string | null {
+  if (!identity.sessionId || !identity.workspaceId || identity.sessionId === "active")
+    return null;
+  return sha256(`${identity.sessionId}\0${identity.workspaceId}`);
+}
 
 type PreviewCommands = Pick<
   EphemeralPreviewManager,
@@ -191,6 +484,10 @@ export interface ProposalOverlaySink {
     overlay: ProposalOverlay | null,
     options?: { immediate?: boolean }
   ): void;
+  showProposalPreview?(preview: ProposalPreviewWire): void;
+  updateProposalPreview?(preview: ProposalPreviewWire): void;
+  collapseProposalPreview?(): void;
+  proposalCopied?(itemId: string): void;
 }
 
 export {
@@ -284,8 +581,20 @@ export interface ProactiveProposalsDeps extends Omit<
   station: LocalCliStationPort;
   newActionGeneration?: () => string;
   labels?: () => ProposalLabels;
+  locale?: () => string | undefined;
+  writeClipboardText?: (text: string) => Promise<boolean> | boolean;
+  pauseAll?: (durationMs: number) => void;
+  isPaused?: (now?: number) => boolean;
+  isSiteMuted?: (host: string) => boolean;
+  onSiteMutePending?: (host: string) => void;
+  confirmSiteMute?: (host: string) => void;
+  logDiag?: (
+    event: string,
+    fields: Record<string, string | number | boolean | null>
+  ) => void;
   onDrop?: (reason: DropReason) => void;
   requestTimeoutMs?: number;
+  inlinePreviewTimeoutMs?: number;
   glanceMs?: number;
   fs?: AtomicFs;
   tempSuffix?: () => string;
@@ -310,8 +619,44 @@ interface ShownProposal {
   anchorKey: string | undefined;
   requireAtAnchor: boolean;
   arrivedAtMs: number;
+  expiresAtMs: number;
   cancelExpiry: () => void;
   made?: MadeTask;
+}
+
+interface InlinePreviewState {
+  itemId: string;
+  mailKey: string;
+  draftId: string;
+  draftRev: number | undefined;
+  title: string;
+  deliverableFormat: ProactiveProposalFloatItem["deliverableFormat"];
+  artifactKind: ProactiveProposalFloatItem["artifactKind"];
+  siteHost: string | undefined;
+  bodyMarkdown: string;
+  streaming: boolean;
+  verified: boolean;
+  steerBusy: boolean;
+  validUntilMs: number;
+  previewGen: number;
+  requestId: number;
+  authEpoch: number;
+  abort: AbortController;
+  cancelValidityTimer?: (() => void) | undefined;
+}
+
+interface PendingMute {
+  reqId: number;
+  workspaceId: string;
+  authEpoch: number;
+  host: string;
+  rows: ShownProposal[];
+}
+
+interface NoteReservation {
+  anchorKey: string;
+  contentHash: string;
+  day: string;
 }
 
 const ABORTED = declined("aborted");
@@ -362,11 +707,12 @@ export class ProactiveProposalsService
         abort: AbortController;
         cancel?: (() => void) | undefined;
         armFallback: () => void;
-        claimNow: () => void;
+        claimNow: (event?: DraftReadyEvent) => boolean;
       }
     | undefined;
   readonly #rootKeyToAnchor = new Map<string, StrongAnchor>();
   readonly #sseClaimInFlight = new Set<string>();
+  readonly #ssePendingByAnchor = new Map<string, DraftReadyEvent>();
   readonly #sseClaimedDrafts = new Set<string>();
   #sseConnected = false;
   #sseRefused = false;
@@ -377,12 +723,33 @@ export class ProactiveProposalsService
   #sseReconnectCancel: (() => void) | undefined;
   #sseBackoffAttempt = 0;
   #selectionBounds: FileCardRect | null = null;
+  #currentSiteHost: string | null = null;
+  #ownerKey: string | null = null;
   #localWritingAnchorKey: string | null = null;
   #localWritingWindowId: number | null = null;
-  #localWritingPending: { key: string; cancel: () => void } | undefined;
+  #localWritingDocKey: string | null = null;
+  #localWritingPending:
+    | {
+        key: string;
+        anchorKey: string;
+        contentHash: string;
+        selectionMode: boolean;
+        cancel: () => void;
+      }
+    | undefined;
+  #lastObservedSelection: { anchorKey: string; hash: string } | null = null;
+  #copiedSelection: { anchorKey: string; hash: string } | null = null;
+  #readonlyWebAreaBaseline: { scopeId: string; value: string } | null = null;
+  #localWritingBackoffUntilMs = 0;
   readonly #localWritingTriggeredHash = new Map<string, string>();
   readonly #localWritingWindowCooldown = new Map<number, number>();
   #localWritingDaily = { day: "", count: 0 };
+  #inlinePreview: InlinePreviewState | undefined;
+  #inlineGen = 0;
+  #inlineRequest = 0;
+  readonly #pendingMutes: PendingMute[] = [];
+  #muteReqSeq = 0;
+  #overlayHidePending = false;
   #privacy = false;
   #breakpointAbort = new AbortController();
   #lastFlushAtMs = Number.NEGATIVE_INFINITY;
@@ -452,6 +819,7 @@ export class ProactiveProposalsService
     });
     // An F card or an explicit surface came: the rows, an undo too, leave now, with no exit animation.
     deps.arbiter.onProposalFloatPreempted(() => {
+      this.#clearInlinePreview(false);
       this.#dropRows();
       this.#hideOverlay({ immediate: true });
     });
@@ -494,26 +862,69 @@ export class ProactiveProposalsService
     return !!this.#identity.sessionId && this.#identity.workspaceId === workspaceId;
   }
 
-  #revoke() {
+  #isPaused(now = this.#clock.now()): boolean {
+    return this.#deps.isPaused?.(now) === true;
+  }
+
+  #isSiteMuted(host: string): boolean {
+    const norm = normalizeSiteHost(host);
+    if (!norm) return false;
+    if (this.#deps.isSiteMuted?.(norm) === true) return true;
+    return this.isSiteMutedPending(norm);
+  }
+
+  isSiteMutedPending(host: string): boolean {
+    const norm = normalizeSiteHost(host);
+    if (!norm) return false;
+    return this.#pendingMutes.some((m) => siteMuteCovers(m.host, norm));
+  }
+
+  #currentSiteMuted(): boolean {
+    return this.#currentSiteHost !== null && this.#isSiteMuted(this.#currentSiteHost);
+  }
+
+  // Stop active suggestions and in-flight triggers while preserving SSE `/events` connectivity.
+  #stopSuggestions() {
+    this.#cancelLocalWriting(true);
+    this.#breakpointAbort.abort(
+      new DOMException("Suggestions paused or muted.", "AbortError")
+    );
+    this.#breakpointAbort = new AbortController();
+    this.#endVisit();
+    this.#presence.interrupt(this.#clock.now());
+    this.#clearInlinePreview(false);
+    this.#dropRows();
+    this.#hideOverlay({ immediate: true });
+  }
+
+  #revoke(preserveDaily = false) {
     this.#fence.bump();
     this.#serverIneligible = false;
     this.#sseRefused = false;
     this.#stopSse(true);
     this.#selectionBounds = null;
+    this.#currentSiteHost = null;
     this.#endVisit();
     this.#presence.reset();
     this.#history.clear();
-    this.#triggered.clear();
     this.#claimed.clear();
     this.#rootKeyToAnchor.clear();
     this.#sseClaimInFlight.clear();
+    this.#ssePendingByAnchor.clear();
     this.#sseClaimedDrafts.clear();
     this.#shownHistory.clear();
     this.#inFlight.clear();
+    this.#pendingMutes.length = 0;
+    this.#clearInlinePreview(false);
     this.#cancelLocalWriting(true);
-    this.#localWritingTriggeredHash.clear();
-    this.#localWritingWindowCooldown.clear();
-    this.#localWritingDaily = { day: "", count: 0 };
+    this.#copiedSelection = null;
+    if (!preserveDaily) {
+      this.#triggered.clear();
+      this.#localWritingBackoffUntilMs = 0;
+      this.#localWritingTriggeredHash.clear();
+      this.#localWritingWindowCooldown.clear();
+      this.#localWritingDaily = { day: "", count: 0 };
+    }
     // The preview, and its window, end with the epoch.
     this.#preview.reset();
     this.#clearProposals();
@@ -528,8 +939,16 @@ export class ProactiveProposalsService
       identity.workspaceId !== this.#identity.workspaceId;
     this.#identity = { ...identity };
     if (!changed) return;
+    const nextOwner = ownerKeyFor(identity);
+    let preserveDaily = true;
+    if (nextOwner !== null) {
+      if (this.#ownerKey !== null && this.#ownerKey !== nextOwner) {
+        preserveDaily = false;
+      }
+      this.#ownerKey = nextOwner;
+    }
     this.#identityGeneration++;
-    this.#revoke();
+    this.#revoke(preserveDaily);
     this.#localRun.scopeChanged();
     this.#syncSse();
   }
@@ -559,7 +978,7 @@ export class ProactiveProposalsService
     const before = this.#enabled();
     this.#eligibility = { identityGeneration: this.#identityGeneration, ...next };
     this.#sseRefused = false;
-    if (before && !this.#enabled()) this.#revoke();
+    if (before && !this.#enabled()) this.#revoke(true);
     else this.#syncSse();
   }
 
@@ -567,14 +986,14 @@ export class ProactiveProposalsService
     const before = this.#enabled();
     this.#sensorRunning = running;
     if (!before && this.#enabled()) this.#sseRefused = false;
-    if (before && !this.#enabled()) this.#revoke();
+    if (before && !this.#enabled()) this.#revoke(true);
     else this.#syncSse();
   }
 
   setFeatureEnabled(enabled: boolean) {
     if (enabled === this.#featureEnabled) return;
     this.#featureEnabled = enabled;
-    if (!enabled) this.#revoke();
+    if (!enabled) this.#revoke(true);
     else {
       this.#sseRefused = false;
       this.#syncSse();
@@ -590,10 +1009,18 @@ export class ProactiveProposalsService
     // A focus without a privacy veto ends the one in force (ProactivityService sends a vetoed focus as `privacyVeto`).
     this.#privacy = false;
     this.#selectionBounds = observation.selectionBounds ?? null;
+    this.#currentSiteHost = windowSiteHost({
+      pageOrigin: observation.pageOrigin,
+      anchorUrl: observation.url,
+    });
     const now = this.#clock.now();
     this.#flushSoon(now);
     if (!this.#enabled()) return;
     this.#syncSse();
+    if (this.#isPaused(now) || this.#currentSiteMuted()) {
+      this.#stopSuggestions();
+      return;
+    }
     const prevWindowId = this.#presence.currentWindowId;
     const breakpoint = this.#presence.observe(observation, now);
     this.#observeLocalWriting(observation);
@@ -618,6 +1045,10 @@ export class ProactiveProposalsService
     this.#follow();
     this.#armIdle(now);
     if (breakpoint) void this.#onBreakpoint(breakpoint);
+  }
+
+  focusMoved(_focusChangeEpoch?: number) {
+    this.#readonlyWebAreaBaseline = null;
   }
 
   windowMoved(windowId: number, frame: NonNullable<AnchorObservation["frame"]>) {
@@ -653,20 +1084,33 @@ export class ProactiveProposalsService
   }
 
   clipboard() {
-    if (this.#enabled() && !this.#privacy) this.#presence.noteClipboardChange();
+    if (!this.#enabled() || this.#privacy) return;
+    this.#presence.noteClipboardChange();
+    if (this.#localWritingPending?.selectionMode) {
+      this.#copiedSelection = {
+        anchorKey: this.#localWritingPending.anchorKey,
+        hash: this.#localWritingPending.contentHash,
+      };
+      this.#localWritingPending.cancel();
+      this.#localWritingPending = undefined;
+    } else if (this.#lastObservedSelection) {
+      this.#copiedSelection = this.#lastObservedSelection;
+    }
   }
 
   privacyVeto() {
     this.#privacy = true;
     this.#selectionBounds = null;
-    this.#stopSse(false);
+    this.#currentSiteHost = null;
     this.#rootKeyToAnchor.clear();
     this.#sseClaimInFlight.clear();
+    this.#ssePendingByAnchor.clear();
     this.#sseClaimedDrafts.clear();
     this.#history.clear();
     this.#breakpointAbort.abort(new DOMException("A privacy veto came.", "AbortError"));
     this.#breakpointAbort = new AbortController();
     this.#cancelLocalWriting(true);
+    this.#clearInlinePreview(false);
     this.#endVisit();
     this.#presence.interrupt(this.#clock.now());
     this.#clearProposals();
@@ -681,9 +1125,78 @@ export class ProactiveProposalsService
   #cancelLocalWriting(clearAnchor = false) {
     this.#localWritingPending?.cancel();
     this.#localWritingPending = undefined;
+    this.#readonlyWebAreaBaseline = null;
     if (clearAnchor) {
+      this.#lastObservedSelection = null;
       this.#localWritingAnchorKey = null;
       this.#localWritingWindowId = null;
+      this.#localWritingDocKey = null;
+    }
+  }
+
+  #clearTriggeredContent(anchorKey: string, contentHash: string) {
+    if (this.#localWritingTriggeredHash.get(anchorKey) === contentHash) {
+      this.#localWritingTriggeredHash.delete(anchorKey);
+    }
+  }
+
+  #finishNote(
+    reservation: NoteReservation | undefined,
+    answer: {
+      ok: boolean;
+      skippedReason: string | null;
+      status?: number | undefined;
+    } | null
+  ) {
+    if (!reservation) return;
+    const { anchorKey, contentHash, day } = reservation;
+    let retry = false;
+    if (answer === null) {
+      retry = true;
+    } else {
+      const reason = answer.skippedReason;
+      if (reason === "abstain") return;
+      if (
+        reason === "http_403" ||
+        reason === "scope_muted" ||
+        reason === "proactivity_unavailable" ||
+        reason === "not_eligible" ||
+        reason === "already_accepted" ||
+        reason === "already_handled" ||
+        answer.status === 403
+      ) {
+        retry = false;
+      } else if (
+        reason === "rate_limited" ||
+        reason === "http_429" ||
+        reason === "quiet_hours" ||
+        answer.status === 429
+      ) {
+        const delay =
+          reason === "quiet_hours"
+            ? DESKTOP_NOTE_QUIET_BACKOFF_MS
+            : DESKTOP_NOTE_BACKOFF_MS;
+        const until = this.#clock.now() + delay;
+        if (until > this.#localWritingBackoffUntilMs)
+          this.#localWritingBackoffUntilMs = until;
+        retry = true;
+      } else if (
+        !answer.ok &&
+        (reason === "http_0" ||
+          (reason !== null && reason.startsWith("http_5")) ||
+          answer.status === 0 ||
+          (answer.status !== undefined && answer.status >= 500))
+      ) {
+        retry = true;
+      } else {
+        return;
+      }
+    }
+    if (day === this.#localWritingDaily.day) {
+      if (this.#localWritingDaily.count > 0) this.#localWritingDaily.count--;
+      if (retry) this.#clearTriggeredContent(anchorKey, contentHash);
+    } else if (retry) {
+      this.#clearTriggeredContent(anchorKey, contentHash);
     }
   }
 
@@ -695,12 +1208,68 @@ export class ProactiveProposalsService
         ? parsedUrl.anchor
         : null;
     if (parsedUrl?.ok && !docAnchor) return this.#cancelLocalWriting(true);
+    const docKey = `${obs.pageOrigin ?? ""}\0${(obs.url ?? "").split("#")[0]!.split("?")[0]!}`;
     const lw = obs.localWriting;
     if (!lw) {
+      this.#lastObservedSelection = null;
       const sameWin =
         obs.windowId !== null && obs.windowId === this.#localWritingWindowId;
-      return this.#cancelLocalWriting(!sameWin);
+      const sameDoc = sameWin && docKey === this.#localWritingDocKey;
+      if (
+        sameDoc &&
+        this.#copiedSelection &&
+        this.#localWritingAnchorKey &&
+        this.#copiedSelection.anchorKey === this.#localWritingAnchorKey
+      ) {
+        this.#copiedSelection = null;
+      }
+      return this.#cancelLocalWriting(!sameDoc);
     }
+    if (lw.readonlyWebArea) {
+      if (obs.windowId === null || !lw.elementHash || lw.text === "")
+        return this.#cancelLocalWriting(true);
+      const title = lw.title ? cleanUtf8(lw.title, 160) : "";
+      const site = pageOriginHost(obs.pageOrigin);
+      const targetAnchor: StrongAnchor = docAnchor ?? {
+        type: "desktop_note",
+        key: desktopNoteAnchorKey(lw.bundleId, title, obs.windowId, site),
+        documentEdge: false,
+      };
+      const path = (obs.url ?? "").split("#")[0]!.split("?")[0]!;
+      const scopeId = sha256(
+        `${obs.windowId}:${lw.elementHash}:${targetAnchor.key}:${path}`
+      );
+      const next = boundedNoteText(lw.text);
+      const prev = this.#readonlyWebAreaBaseline;
+      if (prev && prev.scopeId === scopeId) {
+        if (prev.value === next) return;
+        if (isIncrementalTypingEdit(prev.value, next)) {
+          this.#observeWritable(
+            {
+              ...obs,
+              localWriting: { ...lw, text: next, readonlyWebArea: false },
+            },
+            docAnchor
+          );
+        } else {
+          this.#cancelLocalWriting(false);
+        }
+      } else {
+        this.#cancelLocalWriting(true);
+        if (this.#copiedSelection?.anchorKey === targetAnchor.key)
+          this.#copiedSelection = null;
+      }
+      this.#readonlyWebAreaBaseline = { scopeId, value: next };
+      return;
+    }
+    this.#observeWritable(obs, docAnchor);
+  }
+
+  #observeWritable(obs: AnchorObservation, docAnchor: StrongAnchor | null) {
+    this.#readonlyWebAreaBaseline = null;
+    this.#lastObservedSelection = null;
+    const lw = obs.localWriting;
+    if (!lw) return this.#cancelLocalWriting(true);
     const id = lw.bundleId;
     const isAllowedBrowserDoc =
       BROWSER_BUNDLE_IDS.includes(id) &&
@@ -712,39 +1281,80 @@ export class ProactiveProposalsService
       return this.#cancelLocalWriting(true);
     const app_name = cleanUtf8(lw.appName, 80);
     const title = lw.title ? cleanUtf8(lw.title, 160) : "";
+    const site = pageOriginHost(obs.pageOrigin);
+    if (site && this.#isSiteMuted(site)) return this.#cancelLocalWriting(true);
     const targetAnchor: StrongAnchor = docAnchor ?? {
       type: "desktop_note",
-      key: `desktop_note:${sha256(`${id}\0${title || String(obs.windowId ?? "")}`).slice(0, 32)}`,
+      key: desktopNoteAnchorKey(id, title, obs.windowId, site),
       documentEdge: false,
     };
     const anchorKey = targetAnchor.key;
+    const copied = this.#copiedSelection;
+    if (lw.selectionMode || (copied && copied.anchorKey === anchorKey)) {
+      this.#copiedSelection = null;
+    }
+    const docKey = `${obs.pageOrigin ?? ""}\0${(obs.url ?? "").split("#")[0]!.split("?")[0]!}`;
+    if (lw.text === "") {
+      const sameWin =
+        obs.windowId !== null && obs.windowId === this.#localWritingWindowId;
+      const sameDoc = sameWin && docKey === this.#localWritingDocKey;
+      return this.#cancelLocalWriting(!sameDoc);
+    }
     if (this.#localWritingAnchorKey !== anchorKey) this.#cancelLocalWriting(false);
     this.#localWritingAnchorKey = anchorKey;
     this.#localWritingWindowId = obs.windowId;
-    const redacted = redactSensitiveTextSafe(lw.text);
-    if (!redacted.ok) return this.#cancelLocalWriting(false);
-    const text = cleanUtf8(redacted.text, 2_000);
+    this.#localWritingDocKey = docKey;
+    const raw = boundedNoteText(lw.text);
     const selectionMode = lw.selectionMode === true;
-    const intent = classifyLocalWritingIntent(text, { selectionMode });
+    if (selectionMode) {
+      const selHash = sha256(raw);
+      this.#lastObservedSelection = { anchorKey, hash: selHash };
+      if (copied && copied.anchorKey === anchorKey && copied.hash === selHash) {
+        this.#copiedSelection = copied;
+        this.#localWritingPending?.cancel();
+        this.#localWritingPending = undefined;
+        return;
+      }
+    }
+    const redacted = redactSensitiveTextSafe(raw);
+    if (!redacted.ok) return this.#cancelLocalWriting(false);
+    const intent = classifyLocalWritingIntent(redacted.text, { selectionMode });
     if (!app_name || !intent) return this.#cancelLocalWriting(false);
-    const hash = sha256(
-      `${app_name}\0${title}\0${selectionMode ? "1" : "0"}\0${intent}\0${text}`
-    );
+    const text = cleanUtf8(redacted.text, DESKTOP_NOTE_MAX_TEXT_BYTES);
+    const siteTag = site ? `\0${site}` : "";
+    const hash =
+      this.#lastObservedSelection?.hash ??
+      sha256(`${app_name}\0${title}\u00000\0${intent}\0${text}${siteTag}`);
     if (this.#localWritingTriggeredHash.get(anchorKey) === hash)
       return this.#cancelLocalWriting(false);
     const key = `${obs.windowId ?? ""}:${lw.elementHash ?? ""}:${anchorKey}:${hash}`;
     if (this.#localWritingPending?.key === key) return;
-    this.#cancelLocalWriting(false);
+    this.#localWritingPending?.cancel();
+    this.#localWritingPending = undefined;
+    const safeTitle = (() => {
+      if (!title) return "";
+      const rt = redactSensitiveTextSafe(title);
+      return rt.ok ? cleanUtf8(rt.text, 160) : "";
+    })();
+    const pageOrigin = site && obs.pageOrigin ? obs.pageOrigin.trim() : undefined;
     const epoch = this.#fence.epoch;
     const delayMs = selectionMode ? SELECTION_PAUSE_MS : LOCAL_WRITING_PAUSE_MS;
     const breakpointKind = selectionMode ? "selection_pause" : "idle_pause";
     const cancel = this.#clock.setTimer(delayMs, () => {
       this.#localWritingPending = undefined;
-      if (!this.#fence.isCurrent(epoch) || !this.#enabled() || this.#privacy) return;
+      const now = this.#clock.now();
+      if (
+        !this.#fence.isCurrent(epoch) ||
+        !this.#enabled() ||
+        this.#privacy ||
+        this.#isPaused(now) ||
+        (site !== null && this.#isSiteMuted(site)) ||
+        now < this.#localWritingBackoffUntilMs
+      )
+        return;
       if (this.#localWritingAnchorKey !== anchorKey) return;
       const ws = this.#identity.workspaceId;
       if (!ws || !this.#deps.deviceId(ws)) return;
-      const now = this.#clock.now();
       const last = this.#triggered.get(anchorKey);
       if (last !== undefined && now - last < TRIGGER_COOLDOWN_MS) return;
       const day = localDate(now);
@@ -776,14 +1386,22 @@ export class ProactiveProposalsService
         },
         {
           app_name,
-          ...(title ? { title } : {}),
+          ...(safeTitle ? { title: safeTitle } : {}),
           text,
           ...(selectionMode ? { selection_mode: true } : {}),
           intent_hint: intent,
-        }
+          ...(pageOrigin ? { page_origin: pageOrigin } : {}),
+        },
+        { anchorKey, contentHash: hash, day }
       );
     });
-    this.#localWritingPending = { key, cancel };
+    this.#localWritingPending = {
+      key,
+      anchorKey,
+      contentHash: hash,
+      selectionMode,
+      cancel,
+    };
   }
 
   #flushSoon(now: number) {
@@ -831,14 +1449,23 @@ export class ProactiveProposalsService
     return true;
   }
 
-  async #onBreakpoint(breakpoint: Breakpoint, localWriting?: LocalWritingPayload) {
+  async #onBreakpoint(
+    breakpoint: Breakpoint,
+    localWriting?: LocalWritingPayload,
+    noteReservation?: NoteReservation
+  ) {
     const drop = this.#deps.onDrop ?? (() => undefined);
-    if (!this.#enabled()) return drop("ineligible");
-    if (this.#privacy) return drop("privacy");
+    const dropBeforeDispatch = (reason: DropReason) => {
+      this.#finishNote(noteReservation, null);
+      return drop(reason);
+    };
+    if (!this.#enabled()) return dropBeforeDispatch("ineligible");
+    if (this.#privacy || this.#isPaused(this.#clock.now()) || this.#currentSiteMuted())
+      return dropBeforeDispatch("privacy");
     const breakpointAbort = this.#breakpointAbort;
     const workspaceId = this.#identity.workspaceId!;
     const deviceId = this.#deps.deviceId(workspaceId);
-    if (!deviceId) return drop("no_device");
+    if (!deviceId) return dropBeforeDispatch("no_device");
     const { anchor } = breakpoint;
     const context = this.#deps.companionContextEnabled ?? true;
     if (context && anchor.type !== "desktop_note")
@@ -866,7 +1493,13 @@ export class ProactiveProposalsService
         this.#signal(breakpointAbort.signal)
       );
       if (!this.#fence.isCurrent(epoch)) return drop("stale_epoch");
-      if (breakpointAbort.signal.aborted || this.#privacy) return drop("privacy");
+      if (
+        breakpointAbort.signal.aborted ||
+        this.#privacy ||
+        this.#isPaused(this.#clock.now()) ||
+        this.#currentSiteMuted()
+      )
+        return drop("privacy");
       if (claimed.ok && claimed.value.ok && claimed.value.proposal) {
         this.#receive(claimed.value.proposal, anchor, epoch);
         return;
@@ -880,7 +1513,7 @@ export class ProactiveProposalsService
         this.#clock.now()
       )
     )
-      return drop("cooldown");
+      return dropBeforeDispatch("cooldown");
     let docs: LocalDoc[] = [];
     if (context && this.#docs) {
       const stop = new AbortController();
@@ -892,9 +1525,23 @@ export class ProactiveProposalsService
       docs = await withDeadline(this.#clock, 200, this.#docs(signal), [], () =>
         stop.abort()
       );
-      if (!this.#fence.isCurrent(epoch) || !this.#enabled()) return drop("stale_epoch");
-      if (breakpointAbort.signal.aborted || this.#privacy) return drop("privacy");
+      if (!this.#fence.isCurrent(epoch) || !this.#enabled())
+        return dropBeforeDispatch("stale_epoch");
+      if (
+        breakpointAbort.signal.aborted ||
+        this.#privacy ||
+        this.#isPaused(this.#clock.now()) ||
+        this.#currentSiteMuted()
+      )
+        return dropBeforeDispatch("privacy");
     }
+    if (
+      breakpointAbort.signal.aborted ||
+      this.#privacy ||
+      this.#isPaused(this.#clock.now()) ||
+      this.#currentSiteMuted()
+    )
+      return dropBeforeDispatch("privacy");
     const companions = context
       ? this.#history.recent(anchor.key, this.#clock.now())
       : [];
@@ -905,18 +1552,36 @@ export class ProactiveProposalsService
         client_ts: this.#clock.now(),
         ...(companions.length ? { companion_anchors: companions } : {}),
         ...(docs.length ? { local_docs: docs } : {}),
-        ...(localWriting ? { local_writing: localWriting } : {}),
+        ...(localWriting ? { local_writing: localWriting, on_demand_draft: true } : {}),
       },
       this.#signal(breakpointAbort.signal)
     );
     if (!this.#fence.isCurrent(epoch)) return drop("stale_epoch");
-    if (breakpointAbort.signal.aborted || this.#privacy) return drop("privacy");
-    if (!answer.ok) return drop("skipped");
+    if (
+      breakpointAbort.signal.aborted ||
+      this.#privacy ||
+      this.#isPaused(this.#clock.now()) ||
+      this.#currentSiteMuted()
+    )
+      return drop("privacy");
+    if (!answer.ok) {
+      this.#finishNote(noteReservation, {
+        ok: false,
+        skippedReason: answer.errorCode,
+        status: answer.status,
+      });
+      return drop("skipped");
+    }
+    this.#finishNote(noteReservation, {
+      ok: answer.value.ok,
+      skippedReason: answer.value.skippedReason,
+    });
     // Only the workspace's own ineligibility silences it: a source not connected, a document edge, a stale subject or
     // an abstention concerns that one anchor, and every other source goes on.
     if (answer.value.skippedReason === "not_eligible") {
       // Another member joined, or the owner turned automatic messages off elsewhere: silent until the epoch moves.
       this.#serverIneligible = true;
+      this.#syncSse();
       return drop("ineligible");
     }
     if (answer.value.rootKey) {
@@ -987,6 +1652,8 @@ export class ProactiveProposalsService
       this.#fence.isCurrent(epoch) &&
       this.#enabled() &&
       !this.#privacy &&
+      !this.#isPaused(this.#clock.now()) &&
+      !this.#currentSiteMuted() &&
       !breakpointAbort.signal.aborted &&
       !abort.signal.aborted &&
       this.#inFront(anchor.key) &&
@@ -996,11 +1663,13 @@ export class ProactiveProposalsService
     };
     let inFlight = false;
     let done = false;
+    let pendingEvent: DraftReadyEvent | null = null;
     const runClaim = async () => {
       if (inFlight || done) return;
       if (!stillValid()) return stop();
       if (this.#deps.arbiter.requestProposalFloat() === "suppressed") return stop();
       inFlight = true;
+      let shouldFinish = true;
       try {
         const claimed = await this.#deps.api.claim(
           {
@@ -1020,12 +1689,38 @@ export class ProactiveProposalsService
           this.#receive(claimed.value.proposal, anchor, epoch);
           return;
         }
-        if (claimed.value.skippedReason === "not_eligible")
+        if (claimed.value.skippedReason === "not_eligible") {
           this.#serverIneligible = true;
+          this.#syncSse();
+          return stop();
+        }
+        if (pendingEvent && stillValid()) {
+          shouldFinish = false;
+          return;
+        }
         stop();
       } finally {
         inFlight = false;
-        done = true;
+        if (shouldFinish) {
+          done = true;
+          pendingEvent = null;
+        } else {
+          const next = pendingEvent;
+          pendingEvent = null;
+          if (next && stillValid()) {
+            const nextKey = `${next.draftId}:${next.draftRev}`;
+            if (!this.#sseClaimedDrafts.has(nextKey)) {
+              this.#markSseDraftClaimed(nextKey);
+              void runClaim();
+            } else {
+              done = true;
+              stop();
+            }
+          } else {
+            done = true;
+            stop();
+          }
+        }
       }
     };
     const seq = {
@@ -1041,10 +1736,16 @@ export class ProactiveProposalsService
           void runClaim();
         });
       },
-      claimNow: () => {
+      claimNow: (event?: DraftReadyEvent) => {
+        if (done) return false;
+        if (inFlight) {
+          if (event) pendingEvent = event;
+          return false;
+        }
         seq.cancel?.();
         seq.cancel = undefined;
         void runClaim();
+        return true;
       },
     };
     this.#followUp = seq;
@@ -1087,7 +1788,7 @@ export class ProactiveProposalsService
   }
 
   #syncSse() {
-    if (!this.#enabled() || this.#privacy || !this.#deps.api.subscribeEvents) {
+    if (!this.#enabled() || !this.#deps.api.subscribeEvents) {
       this.#stopSse(!this.#enabled());
       return;
     }
@@ -1113,14 +1814,7 @@ export class ProactiveProposalsService
   #connectSse() {
     const subscribe = this.#deps.api.subscribeEvents;
     const workspaceId = this.#identity.workspaceId;
-    if (
-      !subscribe ||
-      !workspaceId ||
-      !this.#enabled() ||
-      this.#privacy ||
-      this.#sseRefused
-    )
-      return;
+    if (!subscribe || !workspaceId || !this.#enabled() || this.#sseRefused) return;
     const epoch = this.#fence.epoch;
     const abort = new AbortController();
     this.#sseAbort = abort;
@@ -1138,12 +1832,17 @@ export class ProactiveProposalsService
             this.#sseAbort !== abort ||
             !this.#fence.isCurrent(epoch) ||
             !this.#enabled() ||
-            this.#privacy ||
             event.workspaceId !== workspaceId
           )
             return;
           this.#sseHadEvent = true;
           this.#sseBackoffAttempt = 0;
+          if (
+            this.#privacy ||
+            this.#isPaused(this.#clock.now()) ||
+            this.#currentSiteMuted()
+          )
+            return;
           this.#onSseDraftReady(event);
         },
       },
@@ -1157,7 +1856,7 @@ export class ProactiveProposalsService
       this.#sseConnected = false;
       this.#sseConnectedAtMs = null;
       this.#sseHadEvent = false;
-      if (!this.#fence.isCurrent(epoch) || !this.#enabled() || this.#privacy) return;
+      if (!this.#fence.isCurrent(epoch) || !this.#enabled()) return;
       if (
         !result.ok &&
         (result.status === 403 ||
@@ -1193,32 +1892,43 @@ export class ProactiveProposalsService
     });
   }
 
+  #markSseDraftClaimed(draftRevKey: string) {
+    this.#sseClaimedDrafts.add(draftRevKey);
+    if (this.#sseClaimedDrafts.size > 64) {
+      const oldest = this.#sseClaimedDrafts.values().next().value;
+      if (oldest !== undefined) this.#sseClaimedDrafts.delete(oldest);
+    }
+  }
+
   #onSseDraftReady(event: DraftReadyEvent) {
+    if (this.#privacy || this.#isPaused(this.#clock.now()) || this.#currentSiteMuted())
+      return;
+    const draftRevKey = `${event.draftId}:${event.draftRev}`;
+    if (this.#sseClaimedDrafts.has(draftRevKey)) return;
     if (
       this.#followUp &&
       (this.#followUp.rootKey === event.rootKey ||
         this.#followUp.anchorKey === event.rootKey)
     ) {
-      this.#followUp.claimNow();
+      if (this.#followUp.claimNow(event)) {
+        this.#markSseDraftClaimed(draftRevKey);
+      }
       return;
     }
     const anchor = this.#rootKeyToAnchor.get(event.rootKey);
     if (!anchor || !this.#inFront(anchor.key) || this.#hasShownAnchor(anchor.key))
       return;
-    if (this.#sseClaimInFlight.has(anchor.key)) return;
-    const draftRevKey = `${event.draftId}:${event.draftRev}`;
-    if (this.#sseClaimedDrafts.has(draftRevKey)) return;
+    if (this.#sseClaimInFlight.has(anchor.key)) {
+      this.#ssePendingByAnchor.set(anchor.key, event);
+      return;
+    }
     const workspaceId = this.#identity.workspaceId;
     if (!workspaceId) return;
     const deviceId = this.#deps.deviceId(workspaceId);
     if (!deviceId) return;
     const epoch = this.#fence.epoch;
     const breakpointAbort = this.#breakpointAbort;
-    this.#sseClaimedDrafts.add(draftRevKey);
-    if (this.#sseClaimedDrafts.size > 64) {
-      const oldest = this.#sseClaimedDrafts.values().next().value;
-      if (oldest !== undefined) this.#sseClaimedDrafts.delete(oldest);
-    }
+    this.#markSseDraftClaimed(draftRevKey);
     this.#sseClaimInFlight.add(anchor.key);
     void this.#deps.api
       .claim(
@@ -1237,15 +1947,34 @@ export class ProactiveProposalsService
           !this.#fence.isCurrent(epoch) ||
           !this.#enabled() ||
           this.#privacy ||
+          this.#isPaused(this.#clock.now()) ||
+          this.#currentSiteMuted() ||
           breakpointAbort.signal.aborted
         )
           return;
         if (claimed.ok && claimed.value.ok && claimed.value.proposal) {
           this.#receive(claimed.value.proposal, anchor, epoch);
+        } else if (claimed.ok && claimed.value.skippedReason === "not_eligible") {
+          this.#serverIneligible = true;
+          this.#syncSse();
         }
       })
       .finally(() => {
         this.#sseClaimInFlight.delete(anchor.key);
+        const queued = this.#ssePendingByAnchor.get(anchor.key);
+        if (queued) {
+          this.#ssePendingByAnchor.delete(anchor.key);
+          if (
+            this.#fence.isCurrent(epoch) &&
+            this.#enabled() &&
+            !this.#privacy &&
+            !this.#isPaused(this.#clock.now()) &&
+            !this.#currentSiteMuted() &&
+            !breakpointAbort.signal.aborted
+          ) {
+            this.#onSseDraftReady(queued);
+          }
+        }
       });
   }
 
@@ -1255,6 +1984,9 @@ export class ProactiveProposalsService
     // Never onto a protected screen or window.
     if (this.#privacy) return drop("privacy");
     const now = this.#clock.now();
+    if (this.#isPaused(now) || this.#currentSiteMuted()) return drop("suppressed");
+    if (proposal.siteHost && this.#isSiteMuted(proposal.siteHost))
+      return drop("suppressed");
     if (proposal.expiresAtMs <= now) return drop("expired");
     // REQ-TR-06: a T proposal that arrives after the person left its anchor more than 3 minutes ago is not shown. An
     // R draft is shown only while its root or ticket anchor is in front: never on a window the person went to since.
@@ -1295,6 +2027,11 @@ export class ProactiveProposalsService
       ...(proposal.draftId ? { draftId: proposal.draftId } : {}),
       ...(proposal.draftRev ? { draftRev: proposal.draftRev } : {}),
       ...(proposal.artifactKind ? { artifactKind: proposal.artifactKind } : {}),
+      ...(proposal.deliverableFormat
+        ? { deliverableFormat: proposal.deliverableFormat }
+        : {}),
+      ...(proposal.intentOnly ? { intentOnly: true } : {}),
+      ...(proposal.siteHost ? { siteHost: proposal.siteHost } : {}),
       intentEpoch: proposal.intentEpoch,
       sourceKind: proposal.sourceKind ?? anchor.type,
     });
@@ -1304,6 +2041,7 @@ export class ProactiveProposalsService
       anchorKey: anchor.key,
       requireAtAnchor: proposal.lane === "R" || proposal.requireAtAnchor === true,
       arrivedAtMs: now,
+      expiresAtMs: proposal.expiresAtMs,
       cancelExpiry: () => undefined,
     };
     this.#shown.set(proposal.key, shown);
@@ -1335,7 +2073,8 @@ export class ProactiveProposalsService
         item.sourceKind,
         item.lane,
         item.state,
-        item.artifactKind
+        item.artifactKind,
+        item.deliverableFormat
       ),
       primaryActionLabel:
         item.state === "failed" && terminalFailure
@@ -1412,6 +2151,7 @@ export class ProactiveProposalsService
   #remove(mailKey: string) {
     const shown = this.#shown.get(mailKey);
     if (!shown) return;
+    if (this.#inlinePreview?.mailKey === mailKey) this.#clearInlinePreview(false);
     shown.cancelExpiry();
     this.#shown.delete(mailKey);
     this.#publishSlot();
@@ -1425,8 +2165,10 @@ export class ProactiveProposalsService
 
   proposalOverlayLost() {
     this.#unplace();
+    this.#clearInlinePreview(false);
     this.#dropRows();
     this.#lastSlot = undefined;
+    this.#overlayHidePending = false;
     this.#deps.arbiter.setProposalFloatVisible(false);
   }
 
@@ -1436,6 +2178,7 @@ export class ProactiveProposalsService
   }
 
   #clearProposals() {
+    this.#clearInlinePreview(false);
     this.#dropRows();
     this.#publishSlot();
   }
@@ -1447,8 +2190,10 @@ export class ProactiveProposalsService
   #hideOverlay({ immediate = false }: { immediate?: boolean } = {}) {
     this.#unplace();
     this.#deps.arbiter.setProposalFloatVisible(false);
-    if (this.#lastSlot === undefined) return;
+    if (this.#lastSlot === undefined && !(immediate && this.#overlayHidePending))
+      return;
     this.#lastSlot = undefined;
+    this.#overlayHidePending = !immediate;
     this.#deps.overlay.setProposalOverlay(null, immediate ? { immediate: true } : {});
   }
 
@@ -1456,18 +2201,36 @@ export class ProactiveProposalsService
     const items = this.#ordered().map((shown) => shown.item);
     const undo = this.#preview.undoBanner;
     const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
-    // Nothing, not even an undo, over a protected window, an F card or an explicit surface.
-    if (this.#privacy || this.#deps.arbiter.requestProposalFloat() === "suppressed") {
+    // Nothing, not even an undo, over a protected window, paused/muted site, an F card or an explicit surface.
+    if (
+      this.#privacy ||
+      this.#isPaused(this.#clock.now()) ||
+      this.#currentSiteMuted() ||
+      this.#deps.arbiter.requestProposalFloat() === "suppressed"
+    ) {
+      this.#clearInlinePreview(false);
       this.#hideOverlay({ immediate: true });
       return;
     }
     this.#deps.arbiter.setProposalFloatVisible(items.length > 0 || !!undo);
     if (items.length === 0 && !undo) {
+      this.#clearInlinePreview(false);
       this.#hideOverlay();
       return;
     }
+    if (
+      this.#inlinePreview &&
+      !items
+        .slice(0, MAX_PROPOSAL_ROWS)
+        .some((i) => i.id === this.#inlinePreview?.itemId)
+    ) {
+      this.#clearInlinePreview(true);
+    }
+    const loc = this.#deps.locale?.();
     const overlay: ProposalOverlay = {
       items,
+      ...(loc ? { locale: loc } : {}),
+      ...(this.#deps.pauseAll ? { canPause: true } : {}),
       ...(undo
         ? {
             undoBanner: {
@@ -1487,7 +2250,361 @@ export class ProactiveProposalsService
     const key = JSON.stringify({ ...overlay, undoBanner: undo && { ...undo } });
     if (key === this.#lastSlot) return;
     this.#lastSlot = key;
+    this.#overlayHidePending = false;
     this.#deps.overlay.setProposalOverlay(overlay);
+  }
+
+  #shownExpectedRev(shown: ShownProposal): number | undefined {
+    if (shown.item.intentOnly) return undefined;
+    return shown.item.draftRev !== undefined && shown.item.draftRev > 0
+      ? shown.item.draftRev
+      : undefined;
+  }
+
+  #isInlinePreviewUnlocked(p: InlinePreviewState, now = this.#clock.now()): boolean {
+    return !p.streaming && p.verified && !p.steerBusy && now < p.validUntilMs;
+  }
+
+  #inlinePreviewWire(p: InlinePreviewState, steerError?: string): ProposalPreviewWire {
+    return {
+      itemId: p.itemId,
+      mailKey: p.mailKey,
+      draftId: p.draftId,
+      ...(p.draftRev !== undefined && p.draftRev > 0 ? { draftRev: p.draftRev } : {}),
+      title: p.title,
+      ...(p.deliverableFormat ? { deliverableFormat: p.deliverableFormat } : {}),
+      ...(p.artifactKind ? { artifactKind: p.artifactKind } : {}),
+      ...(p.siteHost ? { siteHost: p.siteHost } : {}),
+      bodyMarkdown: p.bodyMarkdown,
+      streaming: p.streaming,
+      verified: p.verified,
+      steerBusy: p.steerBusy,
+      ...(steerError !== undefined ? { steerError } : {}),
+    };
+  }
+
+  #clearInlinePreview(tellHost: boolean) {
+    const p = this.#inlinePreview;
+    if (!p) return;
+    this.#inlinePreview = undefined;
+    p.cancelValidityTimer?.();
+    p.cancelValidityTimer = undefined;
+    p.abort.abort();
+    if (tellHost) this.#deps.overlay.collapseProposalPreview?.();
+  }
+
+  #resumeRowExpiry(s: ShownProposal, now = this.#clock.now()) {
+    if (s.made) return;
+    if (now >= s.expiresAtMs) {
+      s.cancelExpiry();
+      this.#shown.delete(s.item.mailKey);
+      return;
+    }
+    const remaining = s.expiresAtMs - now;
+    if (!s.item.state) {
+      this.#holdFor(
+        s,
+        Math.min(this.#deps.glanceMs ?? PROPOSAL_GLANCE_WINDOW_MS, remaining)
+      );
+    } else if (s.item.state === "failed") {
+      this.#holdFor(s, Math.min(PROPOSAL_FAILED_MS, remaining));
+    }
+  }
+
+  #closeInlinePreview(itemId: string, tellHost: boolean) {
+    if (this.#inlinePreview?.itemId !== itemId) return;
+    this.#clearInlinePreview(tellHost);
+    const now = this.#clock.now();
+    for (const s of this.#shown.values()) {
+      if (s.item.id === itemId) this.#resumeRowExpiry(s, now);
+    }
+    this.#publishSlot();
+  }
+
+  #armInlineValidityTimer(p: InlinePreviewState, now: number) {
+    p.cancelValidityTimer?.();
+    p.cancelValidityTimer = undefined;
+    if (!p.verified || p.validUntilMs <= now) return;
+    const delay = p.validUntilMs - now;
+    p.cancelValidityTimer = this.#clock.setTimer(delay, () => {
+      p.cancelValidityTimer = undefined;
+      if (this.#inlinePreview !== p || !p.verified) return;
+      p.verified = false;
+      this.#deps.overlay.updateProposalPreview?.(this.#inlinePreviewWire(p));
+    });
+  }
+
+  #applyInlinePreviewResult(
+    p: InlinePreviewState,
+    previewGen: number,
+    requestId: number,
+    authEpoch: number,
+    wasSteer: boolean,
+    result: Awaited<ReturnType<ProactiveApi["preview"]>>
+  ) {
+    if (
+      this.#inlinePreview !== p ||
+      p.previewGen !== previewGen ||
+      p.requestId !== requestId ||
+      p.authEpoch !== authEpoch ||
+      !this.#fence.isCurrent(authEpoch)
+    )
+      return;
+    p.requestId = -1;
+    p.steerBusy = false;
+    p.streaming = false;
+    const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
+    const now = this.#clock.now();
+    let steerError: string | undefined;
+    if (result.ok) {
+      const draft = result.value;
+      if (draft.draftId !== p.draftId) {
+        p.verified = false;
+        p.validUntilMs = 0;
+        p.cancelValidityTimer?.();
+        p.cancelValidityTimer = undefined;
+        steerError = labels.previewFailed;
+      } else {
+        p.validUntilMs = draft.validUntilMs > 0 ? draft.validUntilMs : 0;
+        const redacted = redactSensitiveTextSafe(draft.bodyMarkdown);
+        if (redacted.ok) {
+          p.bodyMarkdown = redacted.text;
+          p.verified = !draft.staleUnverified && now < p.validUntilMs;
+        } else {
+          p.bodyMarkdown = "";
+          p.verified = false;
+          steerError = labels.previewFailed;
+        }
+        const rev = draft.draftRev > 0 ? draft.draftRev : undefined;
+        p.draftRev = rev;
+        if (rev !== undefined) {
+          const row = this.#shown.get(p.mailKey);
+          if (row && row.item.id === p.itemId) {
+            const { intentOnly: _io, ...rest } = row.item;
+            row.item = { ...rest, draftRev: rev };
+          }
+        }
+        this.#armInlineValidityTimer(p, now);
+      }
+    } else {
+      if (
+        !wasSteer ||
+        result.errorCode === "draft_rev_changed" ||
+        !result.retryable ||
+        now >= p.validUntilMs
+      ) {
+        p.verified = false;
+        p.cancelValidityTimer?.();
+        p.cancelValidityTimer = undefined;
+      }
+      steerError = labels.previewFailed;
+    }
+    this.#deps.overlay.updateProposalPreview?.(
+      this.#inlinePreviewWire(p, steerError ?? "")
+    );
+  }
+
+  async #runInlinePreviewRequest(
+    abortSignal: AbortSignal,
+    run: (signal: AbortSignal) => Promise<Awaited<ReturnType<ProactiveApi["preview"]>>>
+  ): Promise<Awaited<ReturnType<ProactiveApi["preview"]>>> {
+    const timeoutMs = this.#deps.inlinePreviewTimeoutMs ?? INLINE_PREVIEW_TIMEOUT_MS;
+    const timeoutAbort = new AbortController();
+    let cancelTimeout: (() => void) | undefined;
+    const timeoutPromise = new Promise<Awaited<ReturnType<ProactiveApi["preview"]>>>(
+      (resolve) => {
+        cancelTimeout = this.#clock.setTimer(timeoutMs, () => {
+          timeoutAbort.abort(
+            new DOMException("The operation timed out.", "TimeoutError")
+          );
+          resolve({
+            ok: false,
+            status: 0,
+            errorCode: "timeout",
+            retryable: true,
+            noEffect: false,
+          });
+        });
+      }
+    );
+    const signal = AbortSignal.any([
+      this.#fence.signal,
+      abortSignal,
+      timeoutAbort.signal,
+    ]);
+    try {
+      return await Promise.race([
+        run(signal).catch(
+          (): Awaited<ReturnType<ProactiveApi["preview"]>> => ({
+            ok: false,
+            status: 0,
+            errorCode: "network",
+            retryable: true,
+            noEffect: false,
+          })
+        ),
+        timeoutPromise,
+      ]);
+    } finally {
+      cancelTimeout?.();
+    }
+  }
+
+  async #openInlinePreview(
+    workspaceId: string,
+    shown: ShownProposal,
+    draftId: string
+  ): Promise<void> {
+    const { item } = shown;
+    if (this.#inlinePreview?.itemId === item.id) return;
+    const previous = this.#inlinePreview;
+    this.#clearInlinePreview(false);
+    if (previous) {
+      const prevRow = this.#shown.get(previous.mailKey);
+      if (prevRow && prevRow.item.id === previous.itemId) {
+        this.#resumeRowExpiry(prevRow, this.#clock.now());
+      }
+    }
+    const expectedRev = this.#shownExpectedRev(shown);
+    const previewGen = ++this.#inlineGen;
+    const requestId = ++this.#inlineRequest;
+    const authEpoch = this.#fence.epoch;
+    const abort = new AbortController();
+    const p: InlinePreviewState = {
+      itemId: item.id,
+      mailKey: item.mailKey,
+      draftId,
+      draftRev: expectedRev,
+      title: item.title,
+      deliverableFormat: item.deliverableFormat,
+      artifactKind: item.artifactKind,
+      siteHost: item.siteHost,
+      bodyMarkdown: "",
+      streaming: true,
+      verified: false,
+      steerBusy: false,
+      validUntilMs: 0,
+      previewGen,
+      requestId,
+      authEpoch,
+      abort,
+    };
+    this.#inlinePreview = p;
+    this.#holdFor(shown, undefined);
+    this.#publishSlot();
+    this.#deps.overlay.showProposalPreview?.(this.#inlinePreviewWire(p));
+    const result = await this.#runInlinePreviewRequest(abort.signal, (signal) =>
+      this.#deps.api.streamDraft
+        ? this.#deps.api.streamDraft(
+            {
+              workspaceId,
+              draftId,
+              ...(expectedRev !== undefined ? { expectedDraftRev: expectedRev } : {}),
+            },
+            () => undefined,
+            signal
+          )
+        : this.#deps.api.preview(workspaceId, draftId, signal, expectedRev)
+    );
+    this.#applyInlinePreviewResult(p, previewGen, requestId, authEpoch, false, result);
+  }
+
+  async #handleMuteSite(
+    workspaceId: string,
+    host: string,
+    authEpoch: number
+  ): Promise<void> {
+    const reqId = ++this.#muteReqSeq;
+    const taken: ShownProposal[] = [];
+    for (const shown of this.#shown.values()) {
+      if (shown.item.siteHost && siteMuteCovers(host, shown.item.siteHost)) {
+        taken.push(shown);
+      }
+    }
+    for (const shown of taken) {
+      if (this.#inlinePreview?.mailKey === shown.item.mailKey)
+        this.#clearInlinePreview(false);
+      shown.cancelExpiry();
+      this.#shown.delete(shown.item.mailKey);
+    }
+    const pending: PendingMute = {
+      reqId,
+      workspaceId,
+      authEpoch,
+      host,
+      rows: taken,
+    };
+    this.#pendingMutes.push(pending);
+    this.#deps.onSiteMutePending?.(host);
+    if (this.#currentSiteHost && siteMuteCovers(host, this.#currentSiteHost)) {
+      this.#cancelLocalWriting(false);
+      this.#breakpointAbort.abort(
+        new DOMException("Suggestions paused or muted.", "AbortError")
+      );
+      this.#breakpointAbort = new AbortController();
+      this.#endVisit();
+      this.#clearInlinePreview(false);
+      this.#dropRows();
+      this.#hideOverlay({ immediate: true });
+    } else if (this.#shown.size === 0 && !this.#preview.undoBanner) {
+      this.#hideOverlay({ immediate: true });
+    } else {
+      this.#publishSlot();
+    }
+    const result = this.#deps.api.muteScope
+      ? await this.#deps.api.muteScope(
+          { workspaceId, scopeKey: `site_host:${host}`, mode: "muted", label: host },
+          this.#signal()
+        )
+      : ({ ok: false, errorCode: "unavailable", retryable: false } as const);
+    const idx = this.#pendingMutes.findIndex(
+      (m) =>
+        m.reqId === reqId &&
+        m.workspaceId === workspaceId &&
+        m.authEpoch === authEpoch &&
+        m.host === host
+    );
+    if (idx < 0) return;
+    this.#pendingMutes.splice(idx, 1);
+    if (workspaceId !== this.#identity.workspaceId || !this.#fence.isCurrent(authEpoch))
+      return;
+    if (result.ok) {
+      this.#deps.confirmSiteMute?.(host);
+      return;
+    }
+    this.#deps.logDiag?.("mute_site_failed", {});
+    const now = this.#clock.now();
+    const placeable =
+      this.#placement !== undefined || this.#presence.currentFrame !== null;
+    if (!this.#enabled() || this.#privacy || this.#isPaused(now) || !placeable) return;
+    let restored = false;
+    for (const s of pending.rows) {
+      const live = now < s.expiresAtMs;
+      const placed = !(
+        (s.item.lane === "R" || s.requireAtAnchor) &&
+        s.anchorKey !== undefined &&
+        !this.#inFront(s.anchorKey)
+      );
+      const unmuted = !(s.item.siteHost && this.#isSiteMuted(s.item.siteHost));
+      if (
+        live &&
+        placed &&
+        unmuted &&
+        !this.#shown.has(s.item.mailKey) &&
+        this.#shown.size < MAX_PROPOSAL_ROWS
+      ) {
+        this.#shown.set(s.item.mailKey, s);
+        this.#holdFor(
+          s,
+          Math.min(
+            this.#deps.glanceMs ?? PROPOSAL_GLANCE_WINDOW_MS,
+            s.expiresAtMs - now
+          )
+        );
+        restored = true;
+      }
+    }
+    if (restored) this.#publishSlot();
   }
 
   async onProposalAction(action: ProposalActionEvent): Promise<void> {
@@ -1519,8 +2636,13 @@ export class ProactiveProposalsService
     )
       return;
     const { item } = shown;
+    const rowAction =
+      action.action === "preview" ||
+      action.action === "apply" ||
+      action.action === "open_task" ||
+      action.action === "dismiss";
     // A row whose Task was made: its action opens that Task, its × only takes the row (nothing is sent).
-    if (shown.made) {
+    if (shown.made && rowAction) {
       if (action.action !== "dismiss") this.#deps.openTask?.(shown.made);
       this.#remove(item.mailKey);
       return;
@@ -1536,12 +2658,158 @@ export class ProactiveProposalsService
       return;
     }
     if (action.action === "preview" && item.lane === "R" && item.draftId) {
+      if (item.artifactKind === undefined || item.artifactKind === "prd") {
+        await this.#openInlinePreview(workspaceId, shown, item.draftId);
+      } else {
+        const expectedRev = this.#shownExpectedRev(shown);
+        this.#remove(item.mailKey);
+        await this.#preview.previewDraft({
+          workspaceId,
+          draftId: item.draftId,
+          ...(expectedRev !== undefined ? { draftRev: expectedRev } : {}),
+        });
+      }
+      return;
+    }
+    if (action.action === "pop_out" && item.lane === "R" && item.draftId) {
+      const rev =
+        this.#inlinePreview?.itemId === item.id &&
+        this.#inlinePreview.draftRev !== undefined &&
+        this.#inlinePreview.draftRev > 0
+          ? this.#inlinePreview.draftRev
+          : this.#shownExpectedRev(shown);
+      this.#clearInlinePreview(false);
       this.#remove(item.mailKey);
       await this.#preview.previewDraft({
         workspaceId,
         draftId: item.draftId,
-        draftRev: item.draftRev,
+        ...(rev !== undefined ? { draftRev: rev } : {}),
       });
+      return;
+    }
+    if (action.action === "collapse") {
+      this.#closeInlinePreview(item.id, false);
+      return;
+    }
+    if (action.action === "steer") {
+      const p = this.#inlinePreview;
+      if (!p || p.itemId !== item.id) return;
+      if (
+        action.instruction &&
+        !p.steerBusy &&
+        !p.streaming &&
+        p.draftRev !== undefined &&
+        p.draftRev > 0 &&
+        this.#deps.api.steerDraft
+      ) {
+        p.abort.abort();
+        p.abort = new AbortController();
+        p.steerBusy = true;
+        const requestId = ++this.#inlineRequest;
+        p.requestId = requestId;
+        this.#deps.overlay.updateProposalPreview?.(this.#inlinePreviewWire(p, ""));
+        const steerDraft = this.#deps.api.steerDraft;
+        const steerRev = p.draftRev;
+        const steerInstruction = action.instruction;
+        const result = await this.#runInlinePreviewRequest(p.abort.signal, (signal) =>
+          steerDraft(
+            {
+              workspaceId,
+              draftId: p.draftId,
+              draftRev: steerRev,
+              instruction: steerInstruction,
+              stream: true,
+            },
+            () => undefined,
+            signal
+          )
+        );
+        this.#applyInlinePreviewResult(
+          p,
+          p.previewGen,
+          requestId,
+          p.authEpoch,
+          true,
+          result
+        );
+      } else if (!p.steerBusy) {
+        const labels = (this.#deps.labels ?? (() => proposalLabels("en")))();
+        this.#deps.overlay.updateProposalPreview?.(
+          this.#inlinePreviewWire(p, labels.previewFailed)
+        );
+      }
+      return;
+    }
+    if (action.action === "copy_draft" || action.action === "insert_back") {
+      const p = this.#inlinePreview;
+      const now = this.#clock.now();
+      if (!p || p.itemId !== item.id || !this.#isInlinePreviewUnlocked(p, now)) {
+        this.#deps.logDiag?.("preview_action_locked", { reason: action.action });
+        return;
+      }
+      const ticket = {
+        itemId: p.itemId,
+        previewGen: p.previewGen,
+        draftId: p.draftId,
+        draftRev: p.draftRev,
+        authEpoch: p.authEpoch,
+      };
+      const ok = Boolean(await this.#deps.writeClipboardText?.(p.bodyMarkdown));
+      if (action.action === "copy_draft" && ok) {
+        const cur = this.#inlinePreview;
+        if (
+          this.#fence.isCurrent(ticket.authEpoch) &&
+          cur &&
+          cur.itemId === ticket.itemId &&
+          cur.previewGen === ticket.previewGen &&
+          cur.draftId === ticket.draftId &&
+          cur.draftRev === ticket.draftRev &&
+          cur.authEpoch === ticket.authEpoch &&
+          this.#isInlinePreviewUnlocked(cur, this.#clock.now())
+        ) {
+          this.#deps.overlay.proposalCopied?.(ticket.itemId);
+        }
+      }
+      return;
+    }
+    if (action.action === "create_task") {
+      const p = this.#inlinePreview;
+      if (
+        !p ||
+        p.itemId !== item.id ||
+        !this.#isInlinePreviewUnlocked(p, this.#clock.now())
+      ) {
+        this.#deps.logDiag?.("preview_action_locked", { reason: "create_task" });
+        return;
+      }
+      const draftRev = p.draftRev;
+      this.#closeInlinePreview(item.id, true);
+      await this.#apply(
+        {
+          workspaceId,
+          mailKey: item.mailKey,
+          lane: item.lane,
+          ...(item.draftId ? { draftId: item.draftId } : {}),
+          ...(draftRev !== undefined ? { draftRev } : {}),
+          intentEpoch: item.intentEpoch,
+          target: { kind: "sandbox" },
+        },
+        "row"
+      );
+      return;
+    }
+    if (action.action === "pause_30m") {
+      if (action.mailKey !== item.mailKey) return;
+      this.#deps.pauseAll?.(PROPOSAL_PAUSE_MS);
+      this.#stopSuggestions();
+      return;
+    }
+    if (action.action === "mute_site") {
+      const asked = action.siteHost ? normalizeSiteHost(action.siteHost) : null;
+      const offered = item.siteHost ? normalizeSiteHost(item.siteHost) : null;
+      if (!asked || !offered || asked !== offered) return;
+      if (this.#pendingMutes.length >= MAX_PENDING_MUTES) return;
+      await this.#handleMuteSite(workspaceId, asked, this.#fence.epoch);
       return;
     }
     if (action.action === "apply") {

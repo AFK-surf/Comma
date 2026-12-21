@@ -71,9 +71,9 @@ https://github.com/user-attachments/assets/486cde78-d927-4ff0-85de-00c46edc498e
   start a summary Task.
 - **Uses your models.** Bring your own API key, or a ChatGPT or Claude plan.
 
-## Built with Elixir and Lean. Verified with Lean and TLA+.
+## Built with Elixir/OTP. Verified with TLA+.
 
-Comma is built for long-running, fault-tolerant agent workloads. Its runtime is primarily built with **Elixir/OTP**, with **Lean** used for critical systems components. Important runtime properties are specified and machine-checked in Lean, and we use **TLA+** to model-check core distributed protocols.
+Comma is built for long-running, fault-tolerant agent workloads. Its runtime is built with **Elixir/OTP**, and we use **TLA+** to model-check core distributed protocols.
 
 Each agent runs as its own process on the Erlang VM. When one part fails, it restarts, and the other agents keep running. Messages that Salix has accepted survive the restart. An interrupted action that changes something does not run again on its own.
 
@@ -101,7 +101,7 @@ not need a Comma account or a private repository token.
 
 - Docker Engine with Compose v2.24 or later.
 - Enough disk space for the build layers. The first build downloads public
-  toolchains, including Lean, Elixir, Go, and Node.
+  toolchains, including Elixir, Go, Rust, and Node.
 - A model provider account for real model calls. The default stack does not
   include a mock model.
 

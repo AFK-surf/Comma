@@ -8,6 +8,7 @@ import {
   buildTargetManifest,
   collectArtifactFiles,
   mapOutcomeToStatus,
+  main,
   mergeRunRecord,
   summarizePlaywrightReport,
 } from "./publish.ts";
@@ -239,5 +240,95 @@ describe("e2e report publisher", () => {
     expect(merged.targets.electron?.artifactCount).toBe(1);
     expect(merged.failureTypes).toEqual({});
     expect(merged.artifactBytes).toBe(25);
+  });
+});
+
+const reportEnv = {
+  E2E_REPORTS_R2_ENDPOINT: "https://reports.example.com",
+  E2E_REPORTS_R2_BUCKET: "reports",
+  E2E_REPORTS_R2_ACCESS_KEY_ID: "fixture",
+  E2E_REPORTS_R2_SECRET_ACCESS_KEY: "fixture",
+};
+
+function reportStore(failWeb = false) {
+  const reads: string[] = [];
+  const writes: string[] = [];
+  const records: Record<string, unknown>[] = [];
+  const request: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (init?.method === "GET") {
+      reads.push(path);
+      return new Response(null, { status: 404 });
+    }
+    if (failWeb && path.includes("/web/report/"))
+      return new Response("unavailable", { status: 503 });
+    writes.push(path);
+    if (path.endsWith("/run.json") || path.includes("/index/")) {
+      records.push(JSON.parse(String(init?.body)));
+    }
+    return new Response(null, { status: 200 });
+  };
+  return { reads, writes, records, request };
+}
+
+async function reportArgs(count: number) {
+  const dir = await mkdtemp(join(tmpdir(), "comma-reports-"));
+  tempDirs.push(dir);
+  await Promise.all(
+    Array.from({ length: count }, (_, i) => writeFile(join(dir, `${i}.html`), "report"))
+  );
+  return ["--target", "web", "--status", "success", "--report-dir", dir];
+}
+
+describe("publishing Playwright reports", () => {
+  const electron = ["--target", "electron", "--status", "failure"];
+  it("writes both targets to a single run and index", async () => {
+    const store = reportStore();
+    await main([...(await reportArgs(1)), ...electron], reportEnv, store.request);
+    expect(store.reads).toHaveLength(1);
+    expect(store.writes.filter((path) => path.endsWith("/manifest.json"))).toHaveLength(
+      2
+    );
+    expect(store.writes.filter((path) => path.endsWith("/run.json"))).toHaveLength(1);
+    expect(store.writes.filter((path) => path.includes("/index/"))).toHaveLength(1);
+    for (const record of store.records)
+      expect(record).toMatchObject({
+        status: "failure",
+        targetOrder: ["electron", "web"],
+      });
+  });
+  it("publishes the other target before reporting an upload failure", async () => {
+    const store = reportStore(true);
+    await expect(
+      main([...(await reportArgs(1)), ...electron], reportEnv, store.request)
+    ).rejects.toThrow(AggregateError);
+    expect(store.records).toHaveLength(2);
+    for (const record of store.records)
+      expect(record.targetOrder).toEqual(["electron"]);
+    expect(store.writes.some((path) => path.includes("/web/"))).toBe(false);
+  });
+  it("skips uploads without R2 configuration", async () => {
+    const store = reportStore();
+    expect(await main(electron, {}, store.request)).toMatchObject({ skipped: true });
+    expect([...store.reads, ...store.writes]).toEqual([]);
+  });
+  it("keeps at most 16 file uploads in flight for one target", async () => {
+    const store = reportStore();
+    const gate = Promise.withResolvers<void>();
+    let active = 0;
+    let peak = 0;
+    const request: typeof fetch = async (input, init) => {
+      if (String(input).endsWith(".html")) {
+        active++;
+        peak = Math.max(peak, active);
+        if (active === 16) gate.resolve();
+        await gate.promise;
+        active--;
+      }
+      return store.request(input, init);
+    };
+    const result = await main(await reportArgs(33), reportEnv, request);
+    expect(result.uploadedFiles).toBe(33);
+    expect(peak).toBe(16);
   });
 });

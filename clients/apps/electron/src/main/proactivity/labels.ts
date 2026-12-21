@@ -1,5 +1,5 @@
 import type { HotFileSource } from "./hot-file-pool";
-import type { AnchorType } from "./anchor-trigger";
+import type { AnchorType, LocalWritingIntent } from "./anchor-trigger";
 
 export interface ProactivityLabels {
   attach: string;
@@ -108,11 +108,13 @@ export interface ProposalLabels {
   dismiss: string;
   discarded: string;
   undo: string;
+  previewFailed: string;
   subtitle(
     sourceKind: AnchorType,
     lane: "R" | "T",
     state: ProposalRowState,
-    artifactKind?: "prd" | "image" | "demo"
+    artifactKind?: "prd" | "image" | "demo",
+    deliverableFormat?: LocalWritingIntent
   ): string;
   applyFailed(errorCode: string | undefined): string;
 }
@@ -172,7 +174,8 @@ const englishProposals: ProposalLabels = {
   dismiss: "Dismiss",
   discarded: "Draft discarded",
   undo: "Undo",
-  subtitle: (source, lane, state, artifactKind) =>
+  previewFailed: "Couldn't load the draft. Open it in a window.",
+  subtitle: (source, lane, state, artifactKind, deliverableFormat) =>
     state === "applying"
       ? "Creating Task…"
       : state === "created"
@@ -180,9 +183,15 @@ const englishProposals: ProposalLabels = {
         : lane === "R"
           ? artifactKind === "image"
             ? `Image draft from ${englishSources[source]}`
-            : artifactKind === "demo"
+            : artifactKind === "demo" || deliverableFormat === "prototype"
               ? `Interactive demo from ${englishSources[source]}`
-              : `PRD draft from ${englishSources[source]}`
+              : deliverableFormat === "comparison"
+                ? `Comparison from ${englishSources[source]}`
+                : deliverableFormat === "summary"
+                  ? `Summary from ${englishSources[source]}`
+                  : deliverableFormat === "reply_draft"
+                    ? `Reply draft from ${englishSources[source]}`
+                    : `PRD draft from ${englishSources[source]}`
           : `Task from ${englishSources[source]}`,
   applyFailed: (code) => englishFailures[code ?? ""] ?? "Couldn't create Task",
 };
@@ -194,7 +203,8 @@ const simplifiedChinese: ProposalLabels = {
   dismiss: "忽略",
   discarded: "草稿已丢弃",
   undo: "撤销",
-  subtitle: (source, lane, state, artifactKind) =>
+  previewFailed: "草稿暂时无法加载，可在窗口中打开",
+  subtitle: (source, lane, state, artifactKind, deliverableFormat) =>
     state === "applying"
       ? "正在创建任务…"
       : state === "created"
@@ -203,9 +213,15 @@ const simplifiedChinese: ProposalLabels = {
             lane === "R"
               ? artifactKind === "image"
                 ? `根据${chineseSources[source]}生成的图片`
-                : artifactKind === "demo"
+                : artifactKind === "demo" || deliverableFormat === "prototype"
                   ? `根据${chineseSources[source]}生成的交互原型`
-                  : `根据${chineseSources[source]}起草的 PRD`
+                  : deliverableFormat === "comparison"
+                    ? `根据${chineseSources[source]}整理的对比表`
+                    : deliverableFormat === "summary"
+                      ? `根据${chineseSources[source]}整理的摘要`
+                      : deliverableFormat === "reply_draft"
+                        ? `根据${chineseSources[source]}起草的回复草稿`
+                        : `根据${chineseSources[source]}起草的 PRD`
               : `来自${chineseSources[source]}的任务`
           ),
   applyFailed: (code) => chineseFailures[code ?? ""] ?? "未能创建任务",

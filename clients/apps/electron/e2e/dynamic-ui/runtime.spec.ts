@@ -13,20 +13,15 @@ import { IconRainy } from "@central-icons-react/round-outlined-radius-2-stroke-2
 import { IconSnowFlakes } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconSnowFlakes";
 import { IconTrainFrontView } from "@central-icons-react/round-outlined-radius-2-stroke-2/IconTrainFrontView";
 import { type ElectronApplication, type Page } from "@playwright/test";
-import {
-  test,
-  expect,
-  electron,
-  electronTestDirectory,
-  type ElectronMainSetup,
-} from "../electron-test";
+import { test, expect, electron, type ElectronMainSetup } from "../electron-test";
 import { setElectronCookie } from "../electron-operations";
 import {
   startElectronTestServer,
   startElectronTlsTestServer,
   type ElectronTestServer,
 } from "../electron-test-server";
-import { readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
@@ -49,6 +44,7 @@ const widgetIcons = {
 };
 
 let app: ElectronApplication;
+let sharedApp: ElectronApplication | undefined;
 let page: Page;
 let directory: string;
 let target: string;
@@ -59,6 +55,7 @@ let server: ElectronTestServer;
 // the app's Main: built once per run, not per test.
 let built: string;
 test.beforeAll(async () => {
+  directory = await mkdtemp(join(tmpdir(), "comma-ui-test-"));
   built = await sharedBuildDir("dynamic-ui-runtime", async (output) => {
     await Promise.all([
       build({
@@ -129,8 +126,16 @@ test.beforeAll(async () => {
   });
 });
 
+test.afterAll(async () => {
+  try {
+    if (sharedApp) await closeElectronTestApp(sharedApp);
+  } finally {
+    sharedApp = undefined;
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test.beforeEach(async () => {
-  directory = await electronTestDirectory("comma-ui-test-");
   requests = [];
   server = await startElectronTestServer((request, response) => {
     requests.push(request.url ?? "");
@@ -144,15 +149,19 @@ test.beforeEach(async () => {
  * Launches the fixture app. What a test serves for `https:` is given here, at launch: the app's session has its
  * handler before the app's first window exists.
  */
-async function launch(main?: ElectronMainSetup) {
-  app = await electron.launch({
-    args: [join(built, "main.cjs")],
-    env: {
-      ...(process.env as Record<string, string>),
-      COMMA_UI_FIXTURE_LOG: join(directory, "fixture.log"),
+async function launch(main?: ElectronMainSetup, shared = false) {
+  app = await electron.launch(
+    {
+      args: [join(built, "main.cjs")],
+      env: {
+        ...(process.env as Record<string, string>),
+        COMMA_UI_FIXTURE_LOG: join(directory, "fixture.log"),
+      },
+      main,
     },
-    main,
-  });
+    { shared }
+  );
+  if (shared) sharedApp = app;
   page = await app.firstWindow().catch(async (error: unknown) => {
     const milestones = await readFile(join(directory, "fixture.log"), "utf8").catch(
       () => "(none)\n"
@@ -164,6 +173,13 @@ async function launch(main?: ElectronMainSetup) {
   // The window is first reported on its initial blank document; the fixture's
   // page is a navigation away, and evaluating before it lands loses the context.
   await page.waitForURL((url) => url.protocol === "data:");
+}
+
+// Only the tests without a protocol handler or session cookie share Main.
+// Reload the data document to discard its frame, Worker, ports and listeners.
+async function launchShared() {
+  if (!sharedApp) return launch(undefined, true);
+  await page.reload();
 }
 
 test.afterEach(async () => {
@@ -181,7 +197,7 @@ test.afterEach(async () => {
       contentType: "application/json",
     });
   // A bounded close: on Linux this bare app can outlive Playwright's teardown.
-  if (app) await closeElectronTestApp(app);
+  if (app && app !== sharedApp) await closeElectronTestApp(app);
   await server.close();
 });
 
@@ -539,7 +555,7 @@ test("bounds simultaneous resource loading without blocking the chat", async () 
 // no native bridge. (What the frame's script may reach is
 // e2e/app-shell/dynamic-ui-runtime.chromium.test.ts.)
 test("the widget frame has no native bridge or preload", async () => {
-  await launch();
+  await launchShared();
   await mount("comma.text('result', comma.data.city);");
   await expect(page.frameLocator("iframe").locator("#result")).toHaveText("Singapore");
   expect(
@@ -552,7 +568,7 @@ test("the widget frame has no native bridge or preload", async () => {
 });
 
 test("terminates a stuck worker and keeps the transcript responsive", async () => {
-  await launch();
+  await launchShared();
   await mount("while(true){}");
   const recorded = await waitForUiMessage({
     type: "error",
@@ -570,17 +586,59 @@ test("terminates a stuck worker and keeps the transcript responsive", async () =
 // runtime's own first lines are in the same script. A script that declares
 // postMessage must not keep the host from hearing that the Worker runs.
 test("a stuck script that declares its own postMessage is stopped", async () => {
-  await launch();
+  await launchShared();
   await mount("function postMessage() {}\nwhile (true) {}");
   expect(await stopped()).toMatch(/^UI script /);
   expect(await page.evaluate(() => 1 + 1)).toBe(2);
 });
 
+// Main refuses the widget frame's own navigation (installWindowSecurity).
+test("the widget frame cannot navigate itself away", async () => {
+  await launchShared();
+  await mount("comma.text('result', comma.data.city);");
+  await expect(page.frameLocator("iframe").locator("#result")).toHaveText("Singapore");
+  await page.frames()[1]!.evaluate((url) => {
+    location.href = url;
+  }, target);
+  expect(page.frames()[1]!.url()).toBe("comma-ui://runtime/");
+  expect(requests).toEqual([]);
+});
+
+// The widget is a frame of its own process: Chromium routes a click to it by
+// the regions the compositor last drew for it. A click sent before the frame
+// drew its new size reached nothing (twice on main). The click waits until
+// the frame and its page have each drawn a frame since the widget last
+// resized: what the browser will hit is what the page shows.
+test("a trusted click reaches the widget in its own process once it has drawn", async () => {
+  await launchShared();
+  await mount(
+    "let n=0; comma.on('add','click',()=>comma.text('count',String(++n)));",
+    '<section class="card"><strong id="count" class="metric">0</strong><button id="add">Add</button></section>'
+  );
+  const frame = page.frameLocator("iframe");
+  await expect(frame.locator("#count")).toHaveText("0");
+  await drawn();
+  await frame.locator("#add").click();
+  await expect(frame.locator("#count")).toHaveText("1");
+  // A new theme lays the widget out again.
+  await page.evaluate(() =>
+    (window as unknown as { uiPort: MessagePort }).uiPort.postMessage({
+      type: "theme",
+      theme: { scheme: "dark" },
+    })
+  );
+  await expect(frame.locator("html")).toHaveCSS("color-scheme", "dark");
+  await drawn();
+  await frame.locator("#add").click();
+  await expect(frame.locator("#count")).toHaveText("2");
+});
+
+// Run last because this test installs a Main listener.
 // The browser starts a widget's Worker through Main. While Main is busy for
 // longer than a script may take to answer (the app catching up on a morning of
 // messages), the Worker starts late. That is not a stuck script.
 test("a widget whose Worker starts late behind a busy Main still runs", async () => {
-  await launch();
+  await launchShared();
   await app.evaluate(({ BrowserWindow }) => {
     // From when the widget's document has loaded, Main is busy four times for
     // 2.5 s, longer than the 2 s within which the host stops a script that has
@@ -604,47 +662,6 @@ test("a widget whose Worker starts late behind a busy Main still runs", async ()
   });
   await mount("comma.text('result', 'Ready');");
   await expect(page.frameLocator("iframe").locator("#result")).toHaveText("Ready");
-});
-
-// Main refuses the widget frame's own navigation (installWindowSecurity).
-test("the widget frame cannot navigate itself away", async () => {
-  await launch();
-  await mount("comma.text('result', comma.data.city);");
-  await expect(page.frameLocator("iframe").locator("#result")).toHaveText("Singapore");
-  await page.frames()[1]!.evaluate((url) => {
-    location.href = url;
-  }, target);
-  expect(page.frames()[1]!.url()).toBe("comma-ui://runtime/");
-  expect(requests).toEqual([]);
-});
-
-// The widget is a frame of its own process: Chromium routes a click to it by
-// the regions the compositor last drew for it. A click sent before the frame
-// drew its new size reached nothing (twice on main). The click waits until
-// the frame and its page have each drawn a frame since the widget last
-// resized: what the browser will hit is what the page shows.
-test("a trusted click reaches the widget in its own process once it has drawn", async () => {
-  await launch();
-  await mount(
-    "let n=0; comma.on('add','click',()=>comma.text('count',String(++n)));",
-    '<section class="card"><strong id="count" class="metric">0</strong><button id="add">Add</button></section>'
-  );
-  const frame = page.frameLocator("iframe");
-  await expect(frame.locator("#count")).toHaveText("0");
-  await drawn();
-  await frame.locator("#add").click();
-  await expect(frame.locator("#count")).toHaveText("1");
-  // A new theme lays the widget out again.
-  await page.evaluate(() =>
-    (window as unknown as { uiPort: MessagePort }).uiPort.postMessage({
-      type: "theme",
-      theme: { scheme: "dark" },
-    })
-  );
-  await expect(frame.locator("html")).toHaveCSS("color-scheme", "dark");
-  await drawn();
-  await frame.locator("#add").click();
-  await expect(frame.locator("#count")).toHaveText("2");
 });
 
 /**

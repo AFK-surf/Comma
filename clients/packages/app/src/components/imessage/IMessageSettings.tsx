@@ -89,7 +89,12 @@ export function IMessageAccountForm({
             : { hint: m.settings_imessage_handle_hint() })}
       />
       <div className="flex flex-wrap gap-sm">
-        <Button disabled={busy || !handle} hierarchy="primary" size="sm" type="submit">
+        <Button
+          disabled={busy || !handle}
+          hierarchy="primary"
+          size="medium"
+          type="submit"
+        >
           {m.settings_imessage_get_code()}
         </Button>
         {onCancel ? (
@@ -97,7 +102,7 @@ export function IMessageAccountForm({
             disabled={busy}
             hierarchy="secondary-gray"
             onPress={onCancel}
-            size="sm"
+            size="medium"
           >
             {m.settings_profile_cancel()}
           </Button>
@@ -139,7 +144,7 @@ export function IMessageCodePanel({
           {m.settings_imessage_code_expired()}
         </p>
         <div className="flex flex-wrap gap-sm">
-          <Button disabled={busy} hierarchy="primary" onPress={onNewCode} size="sm">
+          <Button disabled={busy} hierarchy="primary" onPress={onNewCode} size="medium">
             {m.settings_imessage_new_code()}
           </Button>
           {onChangeNumber ? (
@@ -147,7 +152,7 @@ export function IMessageCodePanel({
               disabled={busy}
               hierarchy="secondary-gray"
               onPress={onChangeNumber}
-              size="sm"
+              size="medium"
             >
               {m.settings_imessage_change_number()}
             </Button>
@@ -209,7 +214,7 @@ export function IMessageCodePanel({
                 className="h-6 w-6 p-xs"
                 iconOnly
                 onPress={() => copy(line)}
-                size="xs"
+                size="small"
               />
             </dd>
             <dt className="text-sm text-tertiary">
@@ -229,7 +234,7 @@ export function IMessageCodePanel({
                 className="h-6 w-6 p-xs"
                 iconOnly
                 onPress={() => copy(code)}
-                size="xs"
+                size="small"
               />
             </dd>
           </dl>
@@ -242,7 +247,7 @@ export function IMessageCodePanel({
               );
             }}
             className="-ml-[2px] h-auto"
-            size="sm"
+            size="medium"
           >
             {m.settings_imessage_open_messages()}
           </Button>

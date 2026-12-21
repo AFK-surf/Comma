@@ -95,7 +95,7 @@ defmodule Comma.Data.Workspace do
     # taken: `review` (each waits for them) or `auto_accept`.
     field(:own_request_mode, :string, default: "review")
     # Sole-owner personal IM send settings (3A attribution suffix & 1A trusted
-    # target allowlist). Written only via `personal_im_settings_changeset/2`.
+    # Legacy personal IM settings JSONB column kept for schema compatibility.
     field(:personal_im_settings, :map, default: %{})
 
     timestamps(
@@ -163,12 +163,6 @@ defmodule Comma.Data.Workspace do
     )
     |> check_constraint(:status, name: :comma_workspaces_status_check)
     |> check_constraint(:kind, name: :comma_workspaces_kind_valid)
-  end
-
-  def personal_im_settings_changeset(workspace, settings) when is_map(settings) do
-    workspace
-    |> cast(%{personal_im_settings: settings}, [:personal_im_settings])
-    |> validate_required([:personal_im_settings])
   end
 
   # A guest has no Worker. A standard or team Workspace may start without one.

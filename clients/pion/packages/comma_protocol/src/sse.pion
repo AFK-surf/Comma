@@ -44,14 +44,25 @@ pub let SSE_MAX_PENDING_BYTES : Int = 8388608
 pub struct SseReader {
   mut buf : Bytes
   mut len : Int
+  mut head : Int
+  mut scanned : Int
   mut failed : Bool
 }
 
 pub fn SseReader::new() -> SseReader {
-  SseReader::{ buf: Bytes::new(1024), len: 0, failed: false }
+  SseReader::{ buf: Bytes::new(1024), len: 0, head: 0, scanned: 0, failed: false }
 }
 
 fn SseReader::append(self : SseReader, chunk : Bytes) -> Unit {
+  // Compact once per batch at most, never once per frame.
+  if self.head > 0 && (self.head >= self.len / 2 || chunk.length() > self.buf.length() - self.len) {
+    for i in 0..<(self.len - self.head) {
+      self.buf[i] = self.buf[self.head + i]
+    }
+    self.len -= self.head
+    self.scanned -= self.head
+    self.head = 0
+  }
   let need = self.len + chunk.length()
   if need > self.buf.length() {
     let mut cap = self.buf.length() * 2
@@ -75,8 +86,8 @@ fn SseReader::append(self : SseReader, chunk : Bytes) -> Unit {
 }
 
 // Index of the first boundary `\r?\n\r?\n` at or after `from`: (start, length) or None.
-fn find_boundary(buf : Bytes, len : Int) -> Option[(Int, Int)] {
-  let mut i = 0
+fn find_boundary(buf : Bytes, len : Int, from : Int) -> Option[(Int, Int)] {
+  let mut i = from
   while i < len {
     let b = buf[i]
     if b == b'\n' || (b == b'\r' && i + 1 < len && buf[i + 1] == b'\n') {
@@ -170,22 +181,23 @@ pub fn SseReader::feed_frames(self : SseReader, chunk : Bytes) -> Result[Array[S
   self.append(chunk)
   let out : Array[SseFrame] = []
   while true {
-    match find_boundary(self.buf, self.len) {
+    match find_boundary(self.buf, self.len, self.scanned) {
       None => break
       Some((at, size)) => {
-        let text = self.buf.slice(0, at).to_string()
-        let rest = self.len - at - size
-        let mut i = 0
-        while i < rest {
-          self.buf[i] = self.buf[at + size + i]
-          i = i + 1
-        }
-        self.len = rest
+        let text = self.buf.slice(self.head, at).to_string()
+        self.head = at + size
+        self.scanned = self.head
         out.push(parse_frame(text))
       }
     }
   }
-  if self.len > SSE_MAX_PENDING_BYTES {
+  // A boundary split across chunks can start in the final three bytes.
+  if self.head == self.len {
+    self.finish()
+  } else if self.len - self.head > 3 {
+    self.scanned = self.len - 3
+  }
+  if self.len - self.head > SSE_MAX_PENDING_BYTES {
     self.failed = true
     return Err(SseError::TooLarge)
   }
@@ -227,4 +239,6 @@ pub fn SseReader::feed(
 // The body ended: what is left without a boundary is dropped.
 pub fn SseReader::finish(self : SseReader) -> Unit {
   self.len = 0
+  self.head = 0
+  self.scanned = 0
 }

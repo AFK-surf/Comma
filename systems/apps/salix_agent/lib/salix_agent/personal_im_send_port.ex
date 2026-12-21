@@ -1,7 +1,7 @@
 defmodule SalixAgent.PersonalIMSendPort do
   @moduledoc """
   Port from `salix_agent` to `comma_web` / `comma_core` / `salix_im` for
-  owner-confirmed personal IM message sending (`personal_im.send_message`).
+  sole-owner personal IM message sending (`personal_im.send_message`).
 
   `salix_agent` has zero compile-time dependency on `comma_core`, `comma_web`,
   or `salix_im`. The concrete adapter is injected via
@@ -21,13 +21,6 @@ defmodule SalixAgent.PersonalIMSendPort do
               actor_principal :: String.t(),
               send_spec :: map()
             ) :: {:ok, map()} | {:error, term()}
-
-  @callback record_declined(
-              tenant_id :: String.t(),
-              group_id :: String.t(),
-              actor_principal :: String.t(),
-              send_spec :: map()
-            ) :: :ok | {:error, term()}
 
   @callback disclosed?(tenant_id :: String.t(), group_id :: String.t()) :: boolean()
   @callback sole_owner_workspace?(tenant_id :: String.t(), group_id :: String.t()) :: boolean()
@@ -78,9 +71,6 @@ defmodule SalixAgent.PersonalIMSendPort do
 
   def execute_send(tenant_id, group_id, actor_principal, send_spec),
     do: dispatch(:execute_send, [tenant_id, group_id, actor_principal, send_spec])
-
-  def record_declined(tenant_id, group_id, actor_principal, send_spec),
-    do: dispatch(:record_declined, [tenant_id, group_id, actor_principal, send_spec])
 
   @doc "Whether `personal_im.send_message` should be disclosed for `(tenant_id, group_id)`."
   @spec disclosed?(String.t(), String.t()) :: boolean()

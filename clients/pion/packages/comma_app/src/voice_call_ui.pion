@@ -134,13 +134,12 @@ pub fn sidebar_call_item(r : view::View, f : Frame) -> Unit {
         let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
         let _ = b
         .width(view::Live::Is(Some(comma_ui::left_rail_width - comma_tokens::space_md)))
-        .padding(view::Live::Is((comma_tokens::space_none, comma_tokens::space_xs, comma_tokens::space_none, comma_tokens::space_xs)))
         .radius(view::Live::Is(comma_tokens::radius_lg))
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
         let _ = b.box(fn(icon_slot : view::View) -> Unit {
           let _ = icon_slot
-          .width(view::Live::Is(Some(comma_ui::tw(8.0))))
-          .height(view::Live::Is(Some(comma_ui::tw(8.0))))
+          .width(view::Live::Is(Some(comma_ui::tw(7.0))))
+          .height(view::Live::Is(Some(comma_ui::tw(7.0))))
           .radius(view::Live::Is(comma_tokens::radius_sm))
           .row(view::Live::Is(true))
           .lines_up(view::Live::Is(Some(view::Along::Middle)))

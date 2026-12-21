@@ -100,7 +100,7 @@ export function BillingView({ model }: { model: BillingModel }) {
             <Button
               hierarchy="secondary-gray"
               onPress={() => run(model.reload)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_refresh()}
             </Button>
@@ -220,7 +220,7 @@ function CatalogContent({
                   <Button
                     hierarchy="secondary-gray"
                     onPress={() => onSelect(code)}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_manage()}
                   </Button>
@@ -489,7 +489,7 @@ function ApplyCodeDrawer({
               <Button
                 hierarchy="link-gray"
                 onPress={() => run(model.changeAccount)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_apply_change_account()}
               </Button>
@@ -652,7 +652,7 @@ function RedeemCodeDrawer({
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>

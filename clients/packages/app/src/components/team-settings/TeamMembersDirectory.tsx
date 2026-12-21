@@ -385,7 +385,7 @@ export function TeamMembersDirectory({
               hierarchy="secondary-gray"
               onPress={() => onPageChange(Math.max(0, page.offset - page.limit))}
               className={settingsCompactButtonClassName}
-              size="sm"
+              size="medium"
             >
               {m.team_settings_member_page_previous()}
             </Button>
@@ -396,7 +396,7 @@ export function TeamMembersDirectory({
                 if (page.next_offset !== null) onPageChange(page.next_offset);
               }}
               className={settingsCompactButtonClassName}
-              size="sm"
+              size="medium"
             >
               {m.team_settings_member_page_next()}
             </Button>

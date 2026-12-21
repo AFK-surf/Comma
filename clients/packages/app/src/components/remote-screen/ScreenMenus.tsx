@@ -84,7 +84,7 @@ export type ChosenScreen = {
 };
 
 const SECTION_HEADER = "mx-sm px-md pb-xs pt-sm text-xs font-medium text-quaternary";
-const NO_MARK = <span aria-hidden className="size-5" />;
+const NO_MARK = <span aria-hidden className="size-4" />;
 
 // A device takes its time to boot: it is asked for at this pace, one read of one computer, until this long has gone.
 const STARTED_EVERY_MS = 2_000;
@@ -241,7 +241,7 @@ function DeviceModelItem({
       aria-label={model.name}
       id={id}
       onAction={onAction}
-      shortcut={shown ? <CheckLargeIcon aria-hidden className="size-5" /> : undefined}
+      shortcut={shown ? <CheckLargeIcon aria-hidden className="size-4" /> : undefined}
       textValue={model.name}
     >
       <span className="flex min-w-0 flex-col">

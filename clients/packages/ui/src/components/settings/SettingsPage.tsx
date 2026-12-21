@@ -237,7 +237,7 @@ export const SettingsPage = ({
         id: group.id,
         ...(group.label !== undefined ? { label: group.label } : {}),
         items: group.categories.map((category) => ({
-          icon: <SettingsCategoryIconView className="size-4.5" icon={category.icon} />,
+          icon: <SettingsCategoryIconView className="size-4" icon={category.icon} />,
           id: category.id,
           label: category.label,
           onPrepare: () => prepareCategory(category.id),

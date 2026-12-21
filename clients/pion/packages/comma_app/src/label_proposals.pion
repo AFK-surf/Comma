@@ -216,7 +216,7 @@ fn label_proposal_card(parent : view::View, m : comma_app_state::AppModel, g : L
     .says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("settings_labels_proposals")))))
     comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
     let (icon, ink) = if applied { ("CircleCheckIcon", fn() { comma_ui::colors().fg_success_primary }) } else if g.op == "delete" { ("TrashCanIcon", fn() { comma_ui::colors().text_tertiary }) } else { ("TagLabelIcon", fn() { comma_ui::colors().text_tertiary }) }
-    let _ = comma_ui::icon_node(c, ic(icon), comma_tokens::space_2xl, ink)
+    let _ = comma_ui::icon_node(c, ic(icon), comma_tokens::space_xl, ink)
     let _ = c.box(fn(body : view::View) -> Unit {
       let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
       let catalog = fn() { m.settings_feed.get().labels.unwrap_or([]) }

@@ -27,7 +27,7 @@ fn add_device_more_options(parent : view::View, m : comma_app_state::AppModel, c
     let _ = v.gap(view::Live::Is(comma_tokens::space_md))
     let _ = v.box(fn(t : view::View) -> Unit {
       // (its chevron `rotate-180` while open, over `--motion-duration-disclosure-turn`, Tailwind's `ease-out`)
-      let b = comma_ui::button_node(t, fn() { msg("settings_devices_more_options") }, fn() { comma_ui::cause(fn() { open.set(!open.get()) }) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, trailing=ic("ChevronDownIcon"), trailing_made=fn(chevron : view::View) {
+      let b = comma_ui::button_node(t, fn() { msg("settings_devices_more_options") }, fn() { comma_ui::cause(fn() { open.set(!open.get()) }) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, trailing=ic("ChevronDownIcon"), trailing_made=fn(chevron : view::View) {
         let turned = comma_ui::eased_by(chevron, fn() { open.get() }, if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_disclosure_turn }, tw_ease_out)
         let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turned.shown(chevron) }))
       })
@@ -187,7 +187,7 @@ fn setup_list(parent : view::View, rows : Array[(String, String, String, () -> U
           }
         })
         // (named by its `aria-label` where it has one)
-        let _ = comma_ui::button_node(r, fn() { if named == "" { action } else { named } }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, words_shown=fn() { action })
+        let _ = comma_ui::button_node(r, fn() { if named == "" { action } else { named } }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, words_shown=fn() { action })
       })
     }
   })
@@ -375,7 +375,7 @@ fn comma_device_setup_dialog(f : Frame) -> Unit {
             setup_list(v, rows)
           }
           // (DeviceSetupHelp: a disclosure, `aria-expanded`)
-          let hb = comma_ui::button_node(v, fn() { msg("devices_add_pairing_help") }, fn() { comma_ui::cause(fn() { help.set(!helped) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("HelpCircleIcon"), trailing=ic("ChevronDownSmallIcon"))
+          let hb = comma_ui::button_node(v, fn() { msg("devices_add_pairing_help") }, fn() { comma_ui::cause(fn() { help.set(!helped) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, leading=ic("HelpCircleIcon"), trailing=ic("ChevronDownSmallIcon"))
           let _ = hb.says(view::Live::Is(Some(view::said(view::Role::Button, label=msg("devices_add_pairing_help"), expanded=helped))))
           if helped {
             setup_note(v, msg("devices_add_scan_body"))
@@ -437,7 +437,7 @@ fn comma_device_setup_dialog(f : Frame) -> Unit {
               if rows.length() > 0 {
                 setup_list(v, rows)
               }
-              let _ = comma_ui::button_node(v, fn() { msg("devices_add_wifi_rescan") }, fn() { ds_do(m, "rescan") }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, disabled=fn() { feed().scanning })
+              let _ = comma_ui::button_node(v, fn() { msg("devices_add_wifi_rescan") }, fn() { ds_do(m, "rescan") }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled=fn() { feed().scanning })
             }
           }
         }

@@ -239,6 +239,38 @@ test("bundle-key.sh: each input's content is in the key, tests and other files a
   }
 });
 
+test("Windows reuses the station for Pion and macOS edits but tracks its build recipe and dependencies", () => {
+  const dir = repo();
+  const windowsKey = () => {
+    const result = key(dir, "win32-x64");
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  try {
+    let last = windowsKey();
+    for (const [path, changesBundle] of [
+      [".github/workflows/comma-pion-desktop-staging.yml", false],
+      ["systems/station/computer-use/native/macos/ComputerUseHost/Sources/Helper.swift", false],
+      [".github/scripts/windows-station-bundle.sh", true],
+      ["systems/station/src/main.ts", true],
+      ["systems/station/package.json", true],
+      ["clients/packages/mesh/src/index.ts", true],
+      ["pnpm-lock.yaml", true],
+      ["patches/fix.patch", true],
+      ["systems/station/.node-version", true],
+    ]) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), "changed\n");
+      git(dir, "add", path);
+      const next = windowsKey();
+      assert.equal(next !== last, changesBundle, path);
+      last = next;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("bundle-key.sh: no inputs, no repository or an unknown platform fails", () => {
   const empty = mkdtempSync(join(tmpdir(), "station-key-"));
   const plain = mkdtempSync(join(tmpdir(), "station-key-"));

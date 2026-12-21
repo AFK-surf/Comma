@@ -402,20 +402,25 @@ defmodule CommaWeb.ProactiveWireConformanceTest do
 
     t2 = Task.async(fn -> get_raw(ctx, path, caps) end)
 
-    done_topic = CommaWeb.ProactiveTr.Drafts.intent_done_topic(draft_id)
+    done_topic =
+      CommaWeb.ProactiveTr.Drafts.intent_done_topic(ctx.user["id"], ctx.workspace.id, draft_id)
 
-    wait_for_sub = fn wait_fn ->
-      case Registry.lookup(SalixWeb.PubSub, done_topic) do
-        [_ | _] ->
+    wait_for_sub = fn
+      _wait_fn, 0 ->
+        flunk("timed out waiting for follower #{inspect(t2.pid)} to subscribe to #{done_topic}")
+
+      wait_fn, left ->
+        if Enum.any?(Registry.lookup(SalixWeb.PubSub, done_topic), fn {pid, _} ->
+             pid == t2.pid
+           end) do
           :ok
-
-        [] ->
+        else
           :erlang.yield()
-          wait_fn.(wait_fn)
-      end
+          wait_fn.(wait_fn, left - 1)
+        end
     end
 
-    wait_for_sub.(wait_for_sub)
+    wait_for_sub.(wait_for_sub, 500_000)
     send(leader_pid, :release_leader)
 
     res1 = Task.await(t1, :infinity)

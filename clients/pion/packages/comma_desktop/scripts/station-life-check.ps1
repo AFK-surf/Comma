@@ -74,7 +74,7 @@ function Stop-App([System.Diagnostics.Process]$p) {
 # 1. The app runs its station. (The launcher writes run\station.lock after it starts: both waited for, within 30 s.)
 $app = Start-App
 function Find-Lock { Get-ChildItem -Path $profileRoot -Recurse -Filter "station.lock" -ErrorAction SilentlyContinue | Select-Object -First 1 }
-$ran = Wait-For { (Station-Children $app.Id).Count -gt 0 -and (Find-Lock) } 30
+$ran = Wait-For { (Find-Lock) -and (Station-Children $app.Id).Count -gt 0 } 30
 if (-not $ran) {
   $why = if ((Station-Children $app.Id).Count -gt 0) { "the station ran but wrote no run\station.lock under the app's profile within 30 s" } else { "no comma-station.exe child of the app (pid $($app.Id)) within 30 s" }
   & taskkill /PID $app.Id /T /F | Out-Null

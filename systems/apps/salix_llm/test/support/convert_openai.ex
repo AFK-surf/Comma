@@ -1,5 +1,5 @@
 defmodule SalixLlm.ConvertOpenAI do
-  @moduledoc "OpenAI message projections owned by the Lean provider kernel."
+  @moduledoc "OpenAI message projections owned by the verified provider kernel."
   alias SalixVerifiedKernel.Provider, as: Kernel
 
   def to_chat(messages, model \\ nil), do: Kernel.call(:chat_messages, {messages, model})

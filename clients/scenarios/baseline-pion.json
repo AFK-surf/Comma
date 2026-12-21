@@ -21,7 +21,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": true,
-            "revDelta": 12
+            "revDelta": 14
           },
           "l1": {
             "home.headline": {
@@ -74,9 +74,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 601.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -123,7 +123,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": true,
-            "revDelta": 13
+            "revDelta": 17
           },
           "l1": {
             "home.headline": {
@@ -134,7 +134,7 @@
               "visible": false
             },
             "composer.input": {
-              "x": 613.0,
+              "x": 601.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -143,7 +143,7 @@
             "chat.draft": {
               "x": 571.0,
               "y": 160.0,
-              "w": 91.0,
+              "w": 89.18,
               "h": 20.0,
               "visible": true
             },
@@ -176,9 +176,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 601.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -225,7 +225,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": true,
-            "revDelta": 17
+            "revDelta": 24
           },
           "l1": {
             "home.headline": {
@@ -236,7 +236,7 @@
               "visible": false
             },
             "composer.input": {
-              "x": 613.0,
+              "x": 601.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -252,7 +252,7 @@
             "chat.reply": {
               "x": 571.0,
               "y": 160.0,
-              "w": 143.0,
+              "w": 140.14,
               "h": 20.0,
               "visible": true
             },
@@ -278,9 +278,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 601.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -344,7 +344,7 @@
               "visible": true
             },
             "composer.input": {
-              "x": 613.0,
+              "x": 601.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -386,9 +386,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 601.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -446,7 +446,7 @@
               "visible": true
             },
             "composer.input": {
-              "x": 231.0,
+              "x": 219.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -488,9 +488,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 219.0,
+              "x": 207.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -548,7 +548,7 @@
               "visible": true
             },
             "composer.input": {
-              "x": 613.0,
+              "x": 601.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -590,9 +590,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 601.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -639,7 +639,7 @@
             "browserInputs": 0,
             "browserControlling": false,
             "focusActive": false,
-            "revDelta": 3
+            "revDelta": 4
           },
           "l1": {
             "home.headline": {
@@ -650,7 +650,7 @@
               "visible": true
             },
             "composer.input": {
-              "x": 613.0,
+              "x": 601.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -692,9 +692,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 601.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 650.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },
@@ -786,15 +786,15 @@
               "visible": false
             },
             "task.chip": {
-              "x": 76.0,
-              "y": 210.0,
-              "w": 54.0,
+              "x": 72.0,
+              "y": 190.0,
+              "w": 53.76,
               "h": 18.0,
               "visible": true
             },
             "hover.card": {
-              "x": 76.0,
-              "y": 236.0,
+              "x": 72.0,
+              "y": 216.0,
               "w": 192.0,
               "h": 158.0,
               "visible": true
@@ -916,9 +916,9 @@
             },
             "task.archive_menu": {
               "x": 244.0,
-              "y": 184.0,
+              "y": 178.0,
               "w": 196.0,
-              "h": 32.0,
+              "h": 28.0,
               "visible": true
             },
             "browser.panel": {
@@ -974,7 +974,7 @@
               "visible": false
             },
             "composer.input": {
-              "x": 455.0,
+              "x": 443.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -1076,7 +1076,7 @@
               "visible": false
             },
             "composer.input": {
-              "x": 455.0,
+              "x": 443.0,
               "y": 851.0,
               "w": 582.0,
               "h": 20.0,
@@ -1177,16 +1177,16 @@
           },
           "l1": {
             "home.headline": {
-              "x": 565.29,
+              "x": 761.29,
               "y": 437.0,
               "w": 273.42,
               "h": 28.0,
               "visible": true
             },
             "composer.input": {
-              "x": 499.0,
+              "x": 601.0,
               "y": 851.0,
-              "w": 394.0,
+              "w": 582.0,
               "h": 20.0,
               "visible": true
             },
@@ -1226,9 +1226,9 @@
               "visible": false
             },
             "task.row": {
-              "x": 487.0,
+              "x": 589.0,
               "y": 806.0,
-              "w": 462.0,
+              "w": 586.84,
               "h": 20.0,
               "visible": true
             },

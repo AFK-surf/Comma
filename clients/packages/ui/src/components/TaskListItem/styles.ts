@@ -4,8 +4,8 @@ const taskListItemRootBase =
   "flex w-full items-center gap-lg overflow-hidden rounded-xl text-sm leading-5 tracking-[-0.14px] outline-none";
 
 export const taskListItemRootByLayout: Record<TaskListItemLayout, string> = {
-  content: `${taskListItemRootBase} min-h-11 gap-lg p-lg`,
-  sidebar: `${taskListItemRootBase} gap-lg px-lg py-md`,
+  content: `${taskListItemRootBase} min-h-9 gap-lg px-lg py-md`,
+  sidebar: `${taskListItemRootBase} gap-lg px-lg py-sm`,
 };
 
 export const taskListItemRoot = taskListItemRootByLayout.content;
@@ -27,15 +27,15 @@ export const taskListItemSidebarMain =
 export const taskListItemContentMain =
   "flex min-w-0 flex-1 items-center gap-md text-primary";
 
-/** Invisible 18px slot that mirrors the group header chevron so row icons align under it. */
-export const taskListItemContentHandle = "size-[18px] shrink-0 opacity-0";
+/** Invisible 14px slot that mirrors the group header chevron so row icons align under it. */
+export const taskListItemContentHandle = "size-3.5 shrink-0 opacity-0";
 
 export const taskListItemIconSlot =
   "comma-icon-slot task-list-item-icon-stage inline-flex shrink-0 items-center justify-center [&_svg]:size-full";
 
 export const taskListItemIconSlotByLayout: Record<TaskListItemLayout, string> = {
-  content: "size-[18px]",
-  sidebar: "size-5 mr-2",
+  content: "size-4",
+  sidebar: "size-4 mr-2",
 };
 
 export const taskListItemIconLayer =
@@ -73,7 +73,7 @@ export const taskListItemSidebarBadges = `${taskListItemBadges} h-5`;
 
 /**
  * A sidebar row stacks its lines: the title line keeps the row's own layout,
- * and a subtitle starts under the title, past the icon slot (`size-5 mr-2`),
+ * and a subtitle starts under the title, past the icon slot (`size-4 mr-2`),
  * and runs to the row's end. A row without a subtitle keeps the stack, so its
  * title line stays mounted when a subtitle comes.
  */
@@ -117,12 +117,12 @@ export const taskListGroupHeaderAccent: Record<TaskListGroupAccent, string> = {
 export const taskListGroupHeaderInner = "flex min-w-0 items-center gap-md";
 
 export const taskListGroupChevron =
-  "comma-icon-slot inline-flex size-[18px] shrink-0 items-center justify-center text-quaternary transition-transform [&_svg]:size-full";
+  "comma-icon-slot inline-flex size-3.5 shrink-0 items-center justify-center text-quaternary transition-transform [&_svg]:size-full";
 
 export const taskListGroupChevronCollapsed = "rotate-180";
 
 export const taskListGroupIcon =
-  "comma-icon-slot inline-flex size-[18px] shrink-0 items-center justify-center [&_svg]:size-full";
+  "comma-icon-slot inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-full";
 
 export const taskListGroupLabel =
   "truncate text-sm font-medium leading-5 tracking-[-0.14px] text-primary";

@@ -2354,6 +2354,7 @@ async function createElectronMainContext() {
     // core's startup probe confirms it before any window opens.
     startupSession: e2eHooks.session ?? startupSession,
     computeNodeLifecyclePath: e2eHooks.computeNodeLifecyclePath,
+    computeNodeHome: e2eHooks.computeNodeHome,
   });
   if (process.env.NODE_ENV === "test" && !app.isPackaged)
     exposeElectronE2eCore(

@@ -601,7 +601,7 @@ export function useTeamSettingsPermissionsTab(
           className={settingsCompactButtonClassName}
           isDisabled={saving}
           onPress={reset}
-          size="sm"
+          size="medium"
         >
           {m.team_settings_reset()}
         </Button>
@@ -610,7 +610,7 @@ export function useTeamSettingsPermissionsTab(
           isDisabled={saving || blocked || !changes}
           className={settingsCompactButtonClassName}
           onPress={() => void save()}
-          size="sm"
+          size="medium"
         >
           {m.settings_profile_save()}
         </Button>

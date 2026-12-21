@@ -347,7 +347,7 @@ function PluginList({
                   aria-label={t.editTitle(pluginName(plugin))}
                   hierarchy="tertiary-gray"
                   onPress={() => onEdit(plugin)}
-                  size="xs"
+                  size="small"
                 >
                   {t.edit}
                 </Button>

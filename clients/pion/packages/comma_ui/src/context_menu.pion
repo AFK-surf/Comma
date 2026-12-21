@@ -120,8 +120,8 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
           h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
             let e = opening(p, fn() { sub_open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
             // (a submenu's panel beside its row, its first row level with it: the panel's `py-sm` above it)
-            let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_sm, along_offset=-comma_tokens::space_sm)
-            let _ = p.min_width(view::Live::Is(Some(tw(44.0)))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+            let _ = p.beside(trigger.id(), side=view::Side::Right, along=view::Along::Start, offset=comma_tokens::space_sm, along_offset=-comma_tokens::space_xs)
+            let _ = p.min_width(view::Live::Is(Some(tw(44.0)))).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
             panel_look(p, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { sub_open.get() })
             let _ = sub.menu(p, fn(sv : view::View, sm : headless::Menu) -> Unit {
               let sub_rows : Array[ContextEntry] = []
@@ -178,7 +178,7 @@ pub fn context_menu_node(layer : Layer, anchor : view::View, cm : ContextMenu, e
         } else {
           let _ = m.width(view::Live::Is(Some(tw(60.0))))
         }
-        let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+        let _ = m.padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
         panel_look(m, e, comma_tokens::radius_xl, fn() { colors().bg_popup_secondary }, fn() { elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) }, from=comma_tokens::motion_scale_menu_enter, exit_from=comma_tokens::motion_scale_menu_exit, open=fn() { cm.open.get() })
         if ground_first {
           let _ = m.alpha(view::Live::By(fn() { ground_share(e.shown(m)) }))

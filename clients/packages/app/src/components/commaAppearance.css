@@ -1,5 +1,9 @@
+:root[data-comma-font-size="smaller"] {
+  font-size: 87.5%;
+}
+
 :root[data-comma-font-size="small"] {
-  font-size: 90%;
+  font-size: 93.75%;
 }
 
 :root,
@@ -8,7 +12,11 @@
 }
 
 :root[data-comma-font-size="large"] {
-  font-size: 110%;
+  font-size: 112.5%;
+}
+
+:root[data-comma-font-size="larger"] {
+  font-size: 125%;
 }
 
 /* 450 is Inter Variable's optical regular. Installed families with static

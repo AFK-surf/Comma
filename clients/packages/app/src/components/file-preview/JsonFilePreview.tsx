@@ -147,7 +147,7 @@ function JsonCopyButton({
       }
       iconOnly
       onPress={() => onCopy(value)}
-      size="xs"
+      size="small"
     />
   );
 }

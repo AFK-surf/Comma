@@ -38,7 +38,7 @@ const isLink = (hierarchy: ButtonHierarchy) =>
 
 export const Button = ({
   hierarchy = "primary",
-  size = "md",
+  size = "normal",
   iconLeading,
   iconTrailing,
   adornmentTrailing,

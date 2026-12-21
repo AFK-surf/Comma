@@ -64,8 +64,7 @@ This policy does not apply to user Devices or persistent Agent VMM Hosts.
   or executable version to durable business identity without a concrete failure, owner, and behavior-changing consumer.
 - Billing catalogs use stable product-owned plan/package keys and provider lookup keys. Provider ids such as Stripe `price_*`/`cus_*` are synchronized mappings, not product identity.
 - Never sync providers from migrations. Migrations may seed local catalogs. Explicit release/ops tasks converge external objects with dry-run, retries, and drift failure.
-- Remove property tests fully covered by Lean only after you identify the executable theorem and confirm the same property and input domain.
-  An abstract or similarly named theorem is insufficient. Keep codec, FFI, host-fact resolution, compaction, transport, and other runtime tests outside that proof boundary.
+- Keep codec, host-fact resolution, compaction, transport, and runtime tests covering `salix_verified_kernel` behavior.
 
 ## Agent event archive
 

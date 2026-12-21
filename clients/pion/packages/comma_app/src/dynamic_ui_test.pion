@@ -353,3 +353,48 @@ test "declarative UI saves a run of changes once they pause, and a change still 
   debug_assert(saves.length() == 2 && n_of(saves[1]) == 4.0, "the settling change saved as the view goes")
   set_web_views(None)
 }
+
+test "declarative UI bar chart keeps multi-digit y ticks on one line and prevents x label overlap" {
+  let payload = "{\"version\":4,\"summary\":\"Seven events\",\"view\":{\"type\":\"surface\",\"children\":[{\"type\":\"chart\",\"chart\":\"bar\",\"title\":\"Seven project-wide events\",\"labels\":[\"Registration\",\"Workspace created\",\"Download click\",\"Website app click\",\"Desktop launch\",\"Task created\",\"Client opened\"],\"series\":[{\"name\":\"December 20\",\"values\":[25,22,10,11,20,205,72]},{\"name\":\"December 19\",\"values\":[19,14,9,15,32,204,225]}]}]}}"
+  let w = comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Seven events" }
+  let (_, t, _, _) = du_open(true, widget=w)
+  let r200 = ux_word_rect(t, "200")
+  let r100 = ux_word_rect(t, "100")
+  debug_assert(r200 is Some(_) && r100 is Some(_), "200 and 100 ticks rendered intact without wrapping")
+  match r200 {
+    Some((_, _, _, h)) => debug_assert(h <= comma_tokens::type_micro.line * 1.3, "200 tick stays on one line: \{h}")
+    None => ()
+  }
+  let mut prev_right = -1.0
+  for word in ["Registration", "Workspace", "Download", "Website", "Desktop", "Task", "Client"] {
+    match ux_word_rect(t, word) {
+      Some((x, _, bw, _)) => {
+        debug_assert(x >= prev_right - 0.5, "x-axis label \{word} overlaps previous label: x=\{x} prev_right=\{prev_right}")
+        prev_right = x + bw
+      }
+      None => debug_assert(false, "missing x-axis label word \{word}")
+    }
+  }
+  // (multi-word label wraps to two lines inside its column rather than overflowing)
+  match ux_word_rect(t, "Website app click") {
+    Some((_, _, _, lh)) => debug_assert(lh > comma_tokens::type_micro.line * 1.5, "multi-word label wraps to 2 lines: \{lh}")
+    None => debug_assert(false, "missing Website app click label")
+  }
+  t.dispose()
+  set_web_views(None)
+}
+
+test "declarative UI line chart keeps latest label intact and CJK bar labels wrap cleanly" {
+  let line_payload = "{\"version\":4,\"summary\":\"Line\",\"view\":{\"type\":\"surface\",\"children\":[{\"type\":\"chart\",\"chart\":\"line\",\"labels\":[\"Dec 15\",\"Dec 16\",\"Dec 17\",\"Dec 18\",\"Dec 19\",\"Dec 20\"],\"values\":[10,14,13,18,22,25]}]}}"
+  let lw = comma_app_state::UiWidget::{ ..du_widget, payload_json: line_payload, summary: "Line" }
+  let (_, lt, _, _) = du_open(true, widget=lw)
+  debug_assert(ux_word_rect(lt, "Dec 20") is Some(_), "latest line chart label Dec 20 stays intact")
+  lt.dispose()
+  let cjk_payload = "{\"version\":4,\"summary\":\"CJK\",\"view\":{\"type\":\"surface\",\"children\":[{\"type\":\"chart\",\"chart\":\"bar\",\"labels\":[\"注册完成\",\"工作区创建\",\"下载点击\",\"官网应用点击\",\"桌面端启动\",\"任务创建\",\"客户端打开\"],\"values\":[25,22,10,11,20,205,72]}]}}"
+  let cw = comma_app_state::UiWidget::{ ..du_widget, payload_json: cjk_payload, summary: "CJK" }
+  let (_, ct, _, _) = du_open(true, widget=cw)
+  debug_assert(duv_can_wrap_label("工作区创建"), "CJK labels are eligible for 2-line wrap")
+  debug_assert(duv_display_width("工作区创建") == 10, "CJK display width counts wide glyphs as 2")
+  ct.dispose()
+  set_web_views(None)
+}

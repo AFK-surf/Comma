@@ -78,7 +78,7 @@ export function CmftView({ model }: { model: CmftModel }) {
             <Button
               hierarchy="secondary-gray"
               onPress={() => run(model.refresh)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_refresh()}
             </Button>

@@ -3,6 +3,12 @@
 #include <math.h>
 #include <stddef.h>
 
+static inline int sd_rects_intersect(int32_t l1, int32_t t1, int32_t r1, int32_t b1,
+                                     int32_t l2, int32_t t2, int32_t r2, int32_t b2) {
+  return l1 < r1 && t1 < b1 && l2 < r2 && t2 < b2 &&
+         l1 < r2 && r1 > l2 && t1 < b2 && b1 > t2;
+}
+
 // A zero entry means unmapped. Mac keycode zero is a valid physical key.
 typedef struct { uint16_t code_plus_one; int shift; } sd_key;
 typedef struct { sd_key keys[128]; } sd_layout;
@@ -385,13 +391,21 @@ static inline int sd_win_mic_denied(const wchar_t *v) {
 }
 
 static inline uint32_t sd_hw_rate(int w,int h,uint32_t rate) {
-  int64_t estimate = 780000 + (int64_t)w*h*25/32;
-  return rate ? rate : estimate < 800000 ? 800000 : estimate > 3000000 ? 3000000 : (uint32_t)estimate;
+  int64_t estimate = (int64_t)w*h*3384/1000;
+  return rate ? rate : estimate < 500000 ? 500000 : estimate > 3200000 ? 3200000 : (uint32_t)estimate;
 }
 
-static inline void sd_hw_failure(int32_t *idr,int64_t *retry,int64_t now,int busy) {
+static inline void sd_hw_failure(int32_t *idr,int64_t *retry,int *failures,int64_t now,int busy) {
   *idr = 1;
-  if (!busy) *retry = now + 5000000;
+  if (busy) return;
+  if (*failures < 4) ++*failures;
+  static const int64_t delays[] = {5000000, 20000000, 80000000};
+  *retry = *failures == 4 ? INT64_MAX : now + delays[*failures - 1];
+}
+
+static inline void sd_hw_submitted(int32_t *idr,int *failures,int keyframe) {
+  *failures = 0;
+  if (keyframe) *idr = 0;
 }
 
 // Annex B only. Keep the parameter sets ahead of the timing SEI. A missing

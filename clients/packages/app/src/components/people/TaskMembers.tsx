@@ -483,7 +483,7 @@ export function TaskMembers({
                                   hierarchy="tertiary-gray"
                                   iconLeading={<MoreHorizontalIcon />}
                                   iconOnly
-                                  size="xs"
+                                  size="small"
                                 />
                                 <MenuPopover placement="bottom end">
                                   <Menu
@@ -530,7 +530,7 @@ export function TaskMembers({
                         setListOpen(false);
                         setLeaving(true);
                       }}
-                      size="xs"
+                      size="small"
                     >
                       {m.people_member_leave()}
                     </Button>
@@ -550,7 +550,7 @@ export function TaskMembers({
                       iconLeading={<PlusIcon />}
                       isDisabled={spotsLeft === 0}
                       onPress={() => setAdding(true)}
-                      size="xs"
+                      size="small"
                     >
                       {m.people_member_add()}
                     </Button>
@@ -577,7 +577,7 @@ export function TaskMembers({
                         setListOpen(false);
                         setClosing(true);
                       }}
-                      size="xs"
+                      size="small"
                     >
                       {m.people_collab_close()}
                     </Button>
@@ -648,7 +648,7 @@ export function TaskMembers({
           onPress={() =>
             void navigate({ to: "/people", search: { with: sameTeam.join(",") } })
           }
-          size="xs"
+          size="small"
         >
           {m.people_same_team()}
         </Button>
@@ -769,7 +769,7 @@ function AddMembers({
           hierarchy="tertiary-gray"
           isDisabled={pending}
           onPress={onCancel}
-          size="xs"
+          size="small"
         >
           {m.people_cancel()}
         </Button>
@@ -778,7 +778,7 @@ function AddMembers({
           hierarchy="primary"
           isDisabled={validPicked.length === 0 || pending}
           onPress={() => onAdd(validPicked)}
-          size="xs"
+          size="small"
         >
           {validPicked.length > 0
             ? m.people_member_add_confirm({ count: validPicked.length })

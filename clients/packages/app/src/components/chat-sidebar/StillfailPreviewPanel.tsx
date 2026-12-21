@@ -283,7 +283,7 @@ export function StillfailPreviewPanel({
                 onPress={() => {
                   void openUrlInExternalBrowser(tab.href);
                 }}
-                size="sm"
+                size="medium"
               >
                 {messages.stillfail_preview_open_external()}
               </Button>

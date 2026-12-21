@@ -156,6 +156,8 @@ pub enum Effect {
   // credential, no cookie and no lease, to the address' own origin (`comma_protocol::web_image_address`), never the
   // API's; answered by `HttpDone` (a body past the bound fails `too_large`); `Abort` stops it.
   WebGet(Int, String, Int)
+  // A single pinned, credential-free GET (id, signed URL, Range, byte limit).
+  MediaGet(Int, String, String, Int)
   // Fire timer `id` at the host clock's `at` (ms).
   SetTimer(Int, Int64)
   CancelTimer(Int)
@@ -335,6 +337,11 @@ pub enum CoreCmd {
   MessageContext(String, String)
   SetComposer(String, String)
   Send(String)
+  // Words sent on their own into a conversation ("home": Home's Router chat), apart from its composer: its words, its
+  // reply target and the files staged in it neither read nor cleared (a selection's question: SelectionActionBar's
+  // reply). (conversation, words, the caller's key: Core::direct_send_status follows it; the key of a send of the same
+  // question that failed, "" none: the same words go again as it, other words go once its failed row is discarded.)
+  SendDirect(String, String, String, String)
   RetrySend(String, String)
   // Rebind a missing attachment on a failed send (`conv, client_request_id, att_id, new_name, new_upload_key`) to an
   // explicitly re-selected upload, preserving the original message text, request id, and reply target.
@@ -400,11 +407,6 @@ pub enum CoreCmd {
   // What a New task card made (group, conversation, request, kind, then each of conversation_id, group_id, request_id,
   // target_label, model_label said): `agentRequests.completeTaskCreate`.
   CompleteTaskCreate(String, String, String, String, ImmArray[(String, String)])
-  // A personal IM send decided (group, conversation, request, approved, its target trusted from now on, the digest
-  // approved): `agentRequests.decidePersonalImSend`.
-  DecidePersonalImSend(String, String, String, Bool, Bool, String)
-  // The owner's personal IM settings read or changed (personal_im.pion).
-  PersonalIm(PersonalImCmd)
   // This device's position sent once for a location request (group, conversation, request, latitude, longitude, the
   // accuracy in metres when the device gave one).
   ShareRequestLocation(String, String, String, Double, Double, Option[Double])

@@ -19,6 +19,7 @@ import "comma_ui"
 import "headless"
 import "motion"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -454,8 +455,8 @@ fn spins(icon : view::View) -> Unit {
 // LoaderIcon `animate-spin`, the button's `gap-1` after it))
 // (`aria`: its name where its words are not, said for the words)
 fn plugin_row_button(parent : view::View, words : String, hierarchy : comma_ui::Hierarchy, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pending~ : () -> Bool = fn() { false }, aria~ : String = "") -> view::View {
-  let glyph = comma_ui::Size::Sm.icon()
-  let b = comma_ui::button_node(parent, fn() { words }, press, hierarchy~, size=comma_ui::Size::Sm, disabled=fn() { disabled() || pending() }, adornment=fn(v : view::View) {
+  let glyph = comma_ui::Size::Medium.icon()
+  let b = comma_ui::button_node(parent, fn() { words }, press, hierarchy~, size=comma_ui::Size::Medium, disabled=fn() { disabled() || pending() }, adornment=fn(v : view::View) {
     v.show(pending, fn(x : view::View) -> Unit {
       let _ = x.over(view::Live::Is(true), edges=(Some(comma_tokens::space_lg), Some((comma_ui::tw(7.0) - glyph) / 2.0), None, None)).width(view::Live::Is(Some(glyph))).height(view::Live::Is(Some(glyph)))
       spins(comma_ui::icon_node(x, ic("LoaderIcon"), glyph, fn() { comma_ui::colors().text_disabled }))
@@ -502,8 +503,8 @@ fn installed_strip(parent : view::View, m : comma_app_state::AppModel, installed
 fn back_row(parent : view::View, press : () -> Unit, label~ : String = msg("plugins_back")) -> Unit {
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
-    let back = comma_ui::button_node(b, fn() { label }, press, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("ArrowLeftIcon"))
-    let _ = back.margin(view::Live::Is((-comma_ui::tw(3.0), 0.0, 0.0, 0.0)))
+    let back = comma_ui::button_node(b, fn() { label }, press, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, leading=ic("ArrowLeftIcon"))
+    let _ = back.margin(view::Live::Is((-comma_ui::Size::Medium.icon_pad(), 0.0, 0.0, 0.0)))
   })
 }
 
@@ -988,7 +989,7 @@ fn icon_artwork(parent : view::View, icon : String) -> Unit {
 
 // (a 28px square icon button: `h-7 w-7` tertiary-gray xs, iconOnly)
 fn square_button(parent : view::View, label : String, icon : String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
-  let b = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic(icon), icon_only=true, disabled~)
+  let b = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, leading=ic(icon), icon_only=true, disabled~)
   b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0))))
 }
 
@@ -1364,6 +1365,55 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
   })
 }
 
+fn plugin_source_mono(parent : view::View, words : String, ink : () -> Int64, max_lines~ : Int = 0) -> view::View {
+  parent.box(fn(w : view::View) -> Unit {
+    let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    let look = comma_ui::words_in(comma_tokens::type_mini, wrap=max_lines == 0, max_lines~)
+    let _ = w.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono: true }]), look~).ink(view::Live::By(ink))
+  })
+}
+
+fn plugin_source_hint(node : view::View, layer : Option[comma_ui::Layer], shown : String, title : String) -> Unit {
+  if title == "" {
+    return
+  }
+  let _ = node.says(view::Live::Is(Some(view::said(view::Role::Text, label=shown, description=title))))
+  match layer {
+    Some(l) => comma_ui::tooltip_node(l, node, fn() { title })
+    None => ()
+  }
+}
+
+///|
+/// The personal IM account a personal source is bound to: its display name (else its open id, mono), its workspace, and
+/// how it was verified: a directory email matched (Verified, success), or a browser sign-in (Unverified login, warning,
+/// its open id after a name). Nothing when nothing is said.
+pub fn plugin_source_identity(parent : view::View, id : comma_app_state::PluginSourceIdentity, layer : Option[comma_ui::Layer]) -> Unit {
+  if id.name == "" && id.open_id == "" && id.verification_method == "" && id.workspace_name == "" {
+    return
+  }
+  let _ = parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xxs))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0)))
+    plugin_source_hint(r, layer, if id.name != "" { id.name } else { id.open_id }, id.open_id)
+    if id.name != "" {
+      let _ = words_node(r, fn() { id.name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+    } else if id.open_id != "" {
+      let _ = plugin_source_mono(r, id.open_id, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    }
+    if id.workspace_name != "" {
+      let _ = words_node(r, fn() { id.workspace_name }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    }
+    if id.verification_method == "device_directory_email" {
+      let _ = comma_ui::badge_node(r, fn() { msg("plugins_personal_source_account_verified") }, tone=comma_ui::Tone::Success, size=comma_ui::BadgeSize::BadgeXs)
+    } else if id.verification_method == "browser_oauth" {
+      let _ = comma_ui::badge_node(r, fn() { msg("plugins_personal_source_account_browser_login") }, tone=comma_ui::Tone::Warning, size=comma_ui::BadgeSize::BadgeXs)
+      if id.name != "" && id.open_id != "" {
+        let _ = plugin_source_mono(r, id.open_id, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      }
+    }
+  })
+}
+
 // (an MCP's action: an installed plugin with a credential has Update key (PluginsRoute.tsx:325, tertiary-gray, waiting
 // while its install is asked); else the MCP grant that authorizes it its Reconnect (`withMcpGrants`, tertiary-gray,
 // disabled while a confirmation is asked, turning while it reconnects))
@@ -1404,7 +1454,7 @@ fn colab_uninstall_dialog(m : comma_app_state::AppModel, pid : String, open : si
           let _ = l.row(view::Live::Is(true))
           let _ = comma_ui::button_node(l, fn() { msg("plugins_colab_uninstall_revoke_link") }, fn() {
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(google_permissions_url)))
-          }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+          }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium)
         })
       })
     })
@@ -1544,7 +1594,7 @@ fn credentials_dialog(host : view::View, m : comma_app_state::AppModel, feed : (
         let _ = l.row(view::Live::Is(true))
         let _ = comma_ui::button_node(l, fn() { msg("plugins_credentials_help", args=[("credential", signals::untracked(shown).label)]) }, fn() {
           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().help_url }))))
-        }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+        }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium)
       })
       install_refusal_node(c, mine)
     })
@@ -1700,11 +1750,11 @@ fn scan_dialog(host : view::View, m : comma_app_state::AppModel, feed : () -> Op
         let _ = r.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::Middle))
         let _ = comma_ui::button_node(r, fn() { msg("plugins_scan_open", args=[("name", name())]) }, fn() {
           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(fn() { shown().url }))))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryColor, size=comma_ui::Size::Sm)
+        }, hierarchy=comma_ui::Hierarchy::SecondaryColor, size=comma_ui::Size::Medium)
         let _ = comma_ui::button_node(r, fn() { msg("chat_copy_link") }, fn() {
           ui::clipboard_set(signals::untracked(fn() { shown().url }))
           m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("plugins_scan_link_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
       })
       let _ = c.box(fn(o : view::View) -> Unit {
         let words = fn() { msg("plugins_scan_waiting", args=[("name", name())]) }
@@ -1857,14 +1907,6 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
         plugin_personal_sources_section(body, m, p, d, layer)
       }
     })
-    // (Feishu's and Lark's own: the owner's personal IM settings, mounted once with the installed plugin's page)
-    col.show(fn() {
-      match comma_app_state::find_plugin(m.plugins.get(), id) {
-        // (`installed`, as PluginsRoute.tsx mounts it: kept while the plugin is being authorized again)
-        Some(p) => p.installed && (p.id == "feishu" || p.id == "lark" || p.id == "slack")
-        None => false
-      }
-    }, fn(sec : view::View) -> Unit { personal_im_settings_section(sec, m, id, signals::untracked(fn() { m.ui.workspace_id.get() }), Some(layer)) })
   })
 }
 
@@ -1876,7 +1918,7 @@ fn plugins_status(parent : view::View, m : comma_app_state::AppModel, failed : B
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl, comma_tokens::space_3xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=label))))
     if failed {
       let _ = words_node(page, fn() { msg("plugins_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary })
-      let _ = comma_ui::button_node(page, fn() { msg("common_retry") }, fn() { m.act(comma_app_state::AppAction::ReloadPlugins) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(page, fn() { msg("common_retry") }, fn() { m.act(comma_app_state::AppAction::ReloadPlugins) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
     } else {
       spins(comma_ui::icon_node(page, comma_icons::outlined_loading_circle, comma_ui::tw(8.0), fn() { comma_ui::colors().text_tertiary }))
     }

@@ -5,8 +5,7 @@ import {
   sessionPresenceExpectationHeader,
   type SessionLifecycleSnapshot,
 } from "@comma/session-contract";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { TestInfo } from "@playwright/test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -14,7 +13,6 @@ import { join, resolve } from "node:path";
 import { findElectronWindowByNativeRole } from "../../apps/electron/src/test-support/electron-native-window";
 import { recordElectronOnboardingCompleted } from "../helpers/electron-profile";
 import { electronVideoOptions } from "../helpers/electron-video";
-import { createE2eSessionProjection } from "../helpers/session-fixture";
 import {
   chatSmokeWorkspaceChat,
   chatSmokeAssistantReply,
@@ -142,20 +140,98 @@ test("electron app boots with an isolated native bridge", async ({
   }
 });
 
+// The two proxy checks use the same signed-in session. Only Chat changes
+// conversation state. The stream probe has its own endpoint and request log.
+async function startProxyApp(testInfo: TestInfo) {
+  const probeAuthorizations: (string | undefined)[] = [];
+  const stub = await startChatSmokeStub({
+    additionalInboxConversations: [chatSmokeWorkspaceChat],
+    extraRoutes(req, url, res) {
+      if (req.method !== "GET" || url.pathname !== "/v1/streaming-flush-probe")
+        return false;
+      probeAuthorizations.push(req.headers.authorization);
+      res.writeHead(200, {
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+        "content-type": "text/event-stream",
+      });
+      res.flushHeaders();
+      writeProbeChunk(res, 1);
+      setTimeout(() => {
+        writeProbeChunk(res, 2);
+        setTimeout(() => {
+          writeProbeChunk(res, 3);
+          res.end();
+        }, 700);
+      }, 700);
+      return true;
+    },
+  });
+  const userDataDir = await mkdtemp(join(tmpdir(), "comma-proxy-smoke-"));
+  const video = electronVideoOptions(testInfo);
+  try {
+    recordElectronOnboardingCompleted(userDataDir, [stub.userId]);
+    const app = await electron.launch(
+      {
+        args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
+        cwd: electronAppDir,
+        env: electronChatEnv(stub.baseUrl),
+        ...video,
+      },
+      { shared: !video.recordVideo }
+    );
+    return {
+      app,
+      stub,
+      probeAuthorizations,
+      recording: !!video.recordVideo,
+      async close() {
+        try {
+          await closeElectronTestApp(app);
+        } finally {
+          await stub.close();
+          await rm(userDataDir, { force: true, recursive: true });
+        }
+      },
+    };
+  } catch (error) {
+    await stub.close();
+    await rm(userDataDir, { force: true, recursive: true });
+    throw error;
+  }
+}
+
+let proxy: Awaited<ReturnType<typeof startProxyApp>> | undefined;
+async function closeProxy() {
+  const current = proxy;
+  proxy = undefined;
+  await current?.close();
+}
+test.afterAll(closeProxy);
+
+// A recording belongs to one test. End its app before reading the video.
+async function finishProxy(
+  testInfo: TestInfo,
+  failed: boolean,
+  video: { path(): Promise<string> } | null
+) {
+  if (!proxy?.recording && !failed) return;
+  await closeProxy();
+  const videoPath = await video?.path();
+  if (videoPath && failed) {
+    await testInfo.attach("electron-video", {
+      path: videoPath,
+      contentType: "video/webm",
+    });
+  } else if (videoPath) {
+    await rm(videoPath, { force: true });
+  }
+}
+
 test("electron routes one Chat send through the Main-owned /v1 proxy", async ({
   browserName: _browserName,
 }, testInfo) => {
-  const stub = await startChatSmokeStub({
-    additionalInboxConversations: [chatSmokeWorkspaceChat],
-  });
-  const userDataDir = await mkdtemp(join(tmpdir(), "comma-chat-smoke-"));
-  recordElectronOnboardingCompleted(userDataDir, [stub.userId]);
-  const app = await electron.launch({
-    args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
-    cwd: electronAppDir,
-    env: electronChatEnv(stub.baseUrl),
-    ...electronVideoOptions(testInfo),
-  });
+  const { app, stub } = (proxy ??= await startProxyApp(testInfo));
   await app.context().addInitScript(installAssetsFetchRecorder);
   let failed = false;
   let video: { path(): Promise<string> } | null = null;
@@ -234,33 +310,14 @@ test("electron routes one Chat send through the Main-owned /v1 proxy", async ({
     failed = true;
     throw error;
   } finally {
-    await closeElectronTestApp(app);
-    await stub.close();
-    await rm(userDataDir, { force: true, recursive: true });
-    const videoPath = await video?.path();
-    if (videoPath && failed) {
-      await testInfo.attach("electron-video", {
-        path: videoPath,
-        contentType: "video/webm",
-      });
-    } else if (videoPath) {
-      await rm(videoPath, { force: true });
-    }
+    await finishProxy(testInfo, failed, video);
   }
 });
 
 test("electron assets proxy streams SSE chunks incrementally", async ({
   browserName: _browserName,
 }, testInfo) => {
-  const stub = await startStreamingFlushStub();
-  const userDataDir = await mkdtemp(join(tmpdir(), "comma-assets-stream-"));
-  recordElectronOnboardingCompleted(userDataDir, [stub.userId]);
-  const app = await electron.launch({
-    args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
-    cwd: electronAppDir,
-    env: electronChatEnv(stub.baseUrl),
-    ...electronVideoOptions(testInfo),
-  });
+  const { app, probeAuthorizations } = (proxy ??= await startProxyApp(testInfo));
   let failed = false;
   let video: { path(): Promise<string> } | null = null;
 
@@ -325,7 +382,7 @@ test("electron assets proxy streams SSE chunks incrementally", async ({
     );
 
     expect(result.status).toBe(200);
-    expect(stub.probeAuthorizations).toEqual(["Bearer p0-smoke-session-token"]);
+    expect(probeAuthorizations).toEqual(["Bearer p0-smoke-session-token"]);
     expect(result.contentType).toContain("text/event-stream");
     expect(result.chunks.map((chunk) => chunk.text).join("")).toContain('"step":3');
     expect(result.durationMs).toBeGreaterThanOrEqual(1_000);
@@ -335,18 +392,7 @@ test("electron assets proxy streams SSE chunks incrementally", async ({
     failed = true;
     throw error;
   } finally {
-    await closeElectronTestApp(app);
-    await stub.close();
-    await rm(userDataDir, { force: true, recursive: true });
-    const videoPath = await video?.path();
-    if (videoPath && failed) {
-      await testInfo.attach("electron-video", {
-        path: videoPath,
-        contentType: "video/webm",
-      });
-    } else if (videoPath) {
-      await rm(videoPath, { force: true });
-    }
+    await finishProxy(testInfo, failed, video);
   }
 });
 
@@ -388,75 +434,6 @@ function installAssetsFetchRecorder() {
 
     return originalFetch(input, init);
   };
-}
-
-function startStreamingFlushStub() {
-  const session = createE2eSessionProjection({ email: "smoke@comma.local" });
-  const probeAuthorizations: (string | undefined)[] = [];
-  const server = createServer((req, res) => {
-    res.setHeader("access-control-allow-origin", "*");
-    res.setHeader("access-control-allow-headers", "authorization,content-type,accept");
-    res.setHeader("access-control-allow-methods", "GET,OPTIONS");
-    if (req.method === "OPTIONS") {
-      res.writeHead(204).end();
-      return;
-    }
-
-    if (req.method === "GET" && req.url === "/v1/comma/workspaces") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ data: [] }));
-      return;
-    }
-
-    if (req.method === "GET" && req.url === "/v1/comma/auth/session") {
-      res.writeHead(200, {
-        "cache-control": "no-store",
-        "content-type": "application/json",
-      });
-      res.end(JSON.stringify(session));
-      return;
-    }
-
-    if (req.method === "GET" && req.url === "/v1/streaming-flush-probe") {
-      probeAuthorizations.push(req.headers.authorization);
-      res.writeHead(200, {
-        "cache-control": "no-cache",
-        connection: "keep-alive",
-        "content-type": "text/event-stream",
-      });
-      res.flushHeaders();
-      writeProbeChunk(res, 1);
-      setTimeout(() => {
-        writeProbeChunk(res, 2);
-        setTimeout(() => {
-          writeProbeChunk(res, 3);
-          res.end();
-        }, 700);
-      }, 700);
-      return;
-    }
-
-    res.writeHead(404, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: `unhandled ${req.method} ${req.url}` }));
-  });
-
-  return new Promise<{
-    baseUrl: string;
-    close: () => Promise<void>;
-    probeAuthorizations: (string | undefined)[];
-    userId: string;
-  }>((resolveStub) => {
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
-      resolveStub({
-        baseUrl: `http://127.0.0.1:${port}`,
-        close: () =>
-          new Promise<void>((done) => (server as Server).close(() => done())),
-        probeAuthorizations,
-        userId: session.user.id,
-      });
-    });
-  });
 }
 
 function writeProbeChunk(res: { write: (chunk: string) => void }, step: number) {

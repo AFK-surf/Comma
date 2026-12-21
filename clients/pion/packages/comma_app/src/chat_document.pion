@@ -47,17 +47,13 @@ fn doc_select(m : comma_app_state::AppModel, from : String, to : String) -> Unit
 }
 
 // (a file's text once here, else asked for)
-fn doc_text(m : comma_app_state::AppModel, media : String) -> Option[String] {
+fn doc_text(owner : view::View, m : comma_app_state::AppModel, media : String) -> Option[String] {
   match m.media_of(media) {
     Some(comma_app_state::MediaState::MediaHere(bytes, _)) => Some(bytes.to_string())
     Some(_) => None
     None => {
-      let asked = [false]
-      let _ = ui::on_before_frame(fn() {
-        if !asked[0] {
-          asked[0] = true
-          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(media))))
-        }
+      before_frame_once(owner, fn() {
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia(media))))
       })
       None
     }
@@ -121,13 +117,9 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       }
     }
     if keys.length() > 0 {
-      let fired = [false]
-      let _ = ui::on_before_frame(fn() {
-        if !fired[0] {
-          fired[0] = true
-          m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocArrived(keys)))
-          reset()
-        }
+      before_frame_once(_s, fn() {
+        m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocArrived(keys)))
+        reset()
       })
     }
   })
@@ -139,7 +131,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       return
     }
     let latest = vs[vs.length() - 1]
-    match signals::untracked(fn() { doc_text(m, latest.key) }) {
+    match signals::untracked(fn() { doc_text(parent, m, latest.key) }) {
       Some(current) => {
         m.act(comma_app_state::AppAction::DocEdit(comma_app_state::DocEditAct::DocRestore(comma_app_state::doc_edit_key(thread, latest.key, name), text, current)))
         comma_ui::cause(fn() {
@@ -159,7 +151,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
   parent.switch_by(fn() { if restoring.get() { m.media_of(latest_key()) } else { None } }, fn(_s : view::View, st : Option[comma_app_state::MediaState]) -> Unit {
     match st {
       Some(comma_app_state::MediaState::MediaHere(_, _)) => {
-        let _ = ui::on_before_frame(fn() { if signals::untracked(fn() { restoring.get() }) { restore() } })
+        before_frame_once(_s, fn() { if signals::untracked(fn() { restoring.get() }) { restore() } })
       }
       Some(_) => {
         comma_ui::cause(fn() { restoring.set(false) })
@@ -225,7 +217,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
           doc_bar_words(w, msg("file_preview_document_earlier"))
           doc_bar_words(w, shown.0, name=true)
         })
-        let _ = comma_ui::button_node(bar, fn() { msg("file_preview_document_restore") }, restore, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(bar, fn() { msg("file_preview_document_restore") }, restore, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
       })
     }
     // (two versions compared: the earlier the changes are counted from, then the shown one; Done shows the version
@@ -262,7 +254,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
           let _ = comma_ui::icon_node(w, ic("ArrowRightIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
           doc_bar_words(w, shown.0, name=true)
         })
-        let _ = comma_ui::button_node(bar, fn() { msg("file_preview_document_compare_done") }, fn() { comma_ui::cause(fn() { comparing.set("") }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(bar, fn() { msg("file_preview_document_compare_done") }, fn() { comma_ui::cause(fn() { comparing.set("") }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
       })
     }
   })
@@ -274,7 +266,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
       let base = k.0
       if base != "" {
         // (two versions as one page: what the newer took away struck through on red, what it added on green)
-        match signals::untracked(fn() { doc_text(m, base) }) {
+        match signals::untracked(fn() { doc_text(page, m, base) }) {
           Some(before) => doc_diff_node(page, before, text)
           None => { let _ = words_node(page, fn() { msg("file_preview_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }) }
         }

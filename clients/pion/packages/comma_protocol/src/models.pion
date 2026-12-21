@@ -247,6 +247,22 @@ pub fn SalixMessage::thread_summary(self : SalixMessage) -> Option[ThreadSummary
   }
 }
 
+// `question_answers` (api-schemas.ts: conversation, conversation event, message page, thread messages page): the user
+// messages, folded out of what was read, that decide its question cards; none when absent or null.
+pub fn decode_question_answers(v : json::Json, path : String) -> Result[Array[SalixMessage], DecodeError] {
+  let out : Array[SalixMessage] = []
+  match v.get("question_answers") {
+    None | Some(json::Json::Null) => ()
+    Some(json::Json::Array(rows)) => {
+      for i, r in rows {
+        out.push(decode_message(r, path + ".question_answers[" + i.to_string() + "]")?)
+      }
+    }
+    Some(_) => return Err(DecodeError::new(path + ".question_answers", "expected array"))
+  }
+  Ok(out)
+}
+
 // `commaConversationSchema` (api-schemas.ts:356).
 pub struct Conversation {
   pub group_id : String
@@ -258,6 +274,8 @@ pub struct Conversation {
   pub activity_status : Option[String]
   pub message_count : Option[Double]
   pub messages : Option[Array[SalixMessage]]
+  // The folded thread replies that decide the transcript's question cards (`question_answers`, `scope=main`).
+  pub question_answers : Array[SalixMessage]
   pub after_seq : Option[Int64]
   pub labels : Array[String]
   pub origin : Option[String]
@@ -290,6 +308,7 @@ pub fn decode_conversation(v : json::Json, path : String) -> Result[Conversation
     activity_status: opt_str(v, "activity_status", path)?,
     message_count: opt_num(v, "message_count", path)?,
     messages,
+    question_answers: decode_question_answers(v, path)?,
     after_seq: opt_int(v, "after_seq", path)?,
     labels: opt_str_array(v, "labels", path)?.unwrap_or([]),
     origin: opt_str(v, "origin", path)?,
@@ -330,6 +349,7 @@ pub struct MessagePage {
   pub has_older : Bool
   pub threads_indexed : Option[Bool]
   pub applied_scope : Option[ThreadScope]
+  pub question_answers : Array[SalixMessage]
 }
 
 pub fn decode_message_page(v : json::Json, path : String) -> Result[MessagePage, DecodeError] {
@@ -350,6 +370,7 @@ pub fn decode_message_page(v : json::Json, path : String) -> Result[MessagePage,
     has_older: opt_bool(v, "has_older", path)? == Some(true),
     threads_indexed: opt_bool(v, "threads_indexed", path)?,
     applied_scope,
+    question_answers: decode_question_answers(v, path)?,
   })
 }
 
@@ -907,6 +928,7 @@ pub struct ConversationEvent {
   pub client_request_id : Option[String]
   pub source_message_ids : Array[String]
   pub messages : Option[Array[SalixMessage]]
+  pub question_answers : Array[SalixMessage]
   pub after_seq : Option[Int64]
   pub message : Option[SalixMessage]
   pub thread_summary : Option[ThreadSummary]
@@ -979,6 +1001,7 @@ pub fn decode_conversation_event(v : json::Json, path : String) -> Result[Conver
     client_request_id: opt_str(v, "client_request_id", path)?,
     source_message_ids: opt_str_array(v, "source_message_ids", path)?.unwrap_or([]),
     messages,
+    question_answers: decode_question_answers(v, path)?,
     after_seq: opt_int(v, "after_seq", path)?,
     message,
     thread_summary,

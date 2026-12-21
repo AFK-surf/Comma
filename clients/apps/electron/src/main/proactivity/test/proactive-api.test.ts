@@ -84,11 +84,11 @@ function makeLeaseWire(overrides: Record<string, unknown> = {}) {
 }
 
 describe("proactive-api wire validation (B1, S2, S3)", () => {
-  it("B1: enforces UTF-16 code unit <= 160 title bound (80x 📊 pass, 81x 📊 reject) across proposal, list, and preview", async () => {
+  it("B1: normalizes draft titles (<=2048B, no control chars, clips at 160 scalars / 640B) across proposal, list, and preview", async () => {
     const title80 = "📊".repeat(80);
-    const title81 = "📊".repeat(81);
-    expect(title80.length).toBe(160);
-    expect(title81.length).toBe(162);
+    const title165 = "📊".repeat(165); // 165 scalars, 660B -> clipped to 160 scalars (640B)
+    const titleCtrl = "Bad\u0007title";
+    const titleTooBig = "a".repeat(2049);
 
     let body: unknown;
     const api = apiFor(() => Response.json(body));
@@ -108,23 +108,34 @@ describe("proactive-api wire validation (B1, S2, S3)", () => {
     expect(claimPass.ok).toBe(true);
     if (claimPass.ok) expect(claimPass.value.proposal?.title).toBe(title80);
 
-    body = { ok: true, proposal: makeProposalWire(title81) };
+    body = { ok: true, proposal: makeProposalWire(title165) };
+    const claimClipped = await api.claim(claimReq, signal);
+    expect(claimClipped.ok).toBe(true);
+    if (claimClipped.ok) {
+      expect([...claimClipped.value.proposal!.title]).toHaveLength(160);
+      expect(Buffer.byteLength(claimClipped.value.proposal!.title, "utf8")).toBe(640);
+    }
+
+    body = { ok: true, proposal: makeProposalWire(titleCtrl) };
     expect(await api.claim(claimReq, signal)).toMatchObject({
       ok: false,
       errorCode: "bad_answer",
     });
 
-    // list (listActiveDrafts)
-    body = { drafts: [makeDraftHandleWire(title80)] };
-    const listPass = await api.listActiveDrafts("ws-1", signal);
-    expect(listPass.ok).toBe(true);
-    if (listPass.ok) expect(listPass.value[0]?.title).toBe(title80);
-
-    body = { drafts: [makeDraftHandleWire(title81)] };
-    expect(await api.listActiveDrafts("ws-1", signal)).toMatchObject({
+    body = { ok: true, proposal: makeProposalWire(titleTooBig) };
+    expect(await api.claim(claimReq, signal)).toMatchObject({
       ok: false,
       errorCode: "bad_answer",
     });
+
+    // list (listActiveDrafts): invalid items are skipped rather than failing the whole list
+    body = { drafts: [makeDraftHandleWire(title80), makeDraftHandleWire(titleCtrl)] };
+    const listPass = await api.listActiveDrafts("ws-1", signal);
+    expect(listPass.ok).toBe(true);
+    if (listPass.ok) {
+      expect(listPass.value).toHaveLength(1);
+      expect(listPass.value[0]?.title).toBe(title80);
+    }
 
     // preview
     body = makeDemoPreviewWire({ title: title80 });
@@ -137,7 +148,7 @@ describe("proactive-api wire validation (B1, S2, S3)", () => {
       );
     }
 
-    body = makeDemoPreviewWire({ title: title81 });
+    body = makeDemoPreviewWire({ title: titleCtrl });
     expect(await api.preview("ws-1", "draft-demo", signal, 2)).toMatchObject({
       ok: false,
       errorCode: "bad_answer",
@@ -584,5 +595,181 @@ describe("proactive-api wire validation (B1, S2, S3)", () => {
       "POST /v1/comma/proactive/drafts/draft-1/steer",
       "POST /v1/comma/proactive/scopes/mute",
     ]);
+  });
+
+  it("normalizes draft_rev: 0 to null, enforces 64KiB non-done SSE frame cap, and propagates event: error", async () => {
+    const signal = new AbortController().signal;
+
+    // 1. draft_rev: 0 parses to null and never sends expected_draft_rev=0
+    const seenUrls: string[] = [];
+    const api = apiFor((_req, url) => {
+      seenUrls.push(url.toString());
+      if (url.pathname.endsWith("/claim")) {
+        return Response.json({
+          ok: true,
+          proposal: {
+            ...makeProposalWire("On-demand comparison"),
+            draft_rev: 0,
+            intent_only: true,
+            deliverable_format: "comparison",
+            site_host: "acme.feishu.cn",
+          },
+        });
+      }
+      if (url.pathname.endsWith("/stream")) {
+        const sse = `event: error\ndata: ${JSON.stringify({
+          error_code: "draft_rev_changed",
+          retryable: false,
+        })}\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const claimed = await api.claim(
+      {
+        workspace_id: "ws-1",
+        anchor_type: "desktop_note",
+        anchor_key: "desktop_note:0123456789abcdef0123456789abcdef",
+        device_id: "dev-1",
+        auth_epoch: 1,
+        client_ts: 1_000_000,
+      },
+      signal
+    );
+    expect(claimed.ok).toBe(true);
+    if (claimed.ok) {
+      expect(claimed.value.proposal?.draftRev).toBeNull();
+      expect(claimed.value.proposal?.intentOnly).toBe(true);
+      expect(claimed.value.proposal?.deliverableFormat).toBe("comparison");
+      expect(claimed.value.proposal?.siteHost).toBe("acme.feishu.cn");
+    }
+
+    const streamedErr = await api.streamDraft!(
+      { workspaceId: "ws-1", draftId: "draft-1", expectedDraftRev: 0 },
+      () => undefined,
+      signal
+    );
+    expect(seenUrls[1]).not.toContain("expected_draft_rev");
+    expect(streamedErr).toMatchObject({
+      ok: false,
+      errorCode: "draft_rev_changed",
+      retryable: false,
+    });
+
+    // 2. SseFrameParser rejects non-done frames > 64 KiB while allowing done frames up to 3.2 MiB
+    const parser = new SseFrameParser();
+    const bigNonDone = `event: delta\ndata: ${"x".repeat(70_000)}\n\n`;
+    expect(() => parser.feed(bigNonDone)).toThrow("sse frame too large");
+    const doneParser = new SseFrameParser();
+    const bigDone = `event: done\ndata: ${"y".repeat(70_000)}\n\n`;
+    const frames = doneParser.feed(bigDone);
+    expect(frames).toHaveLength(1);
+    expect(frames[0]?.event).toBe("done");
+    expect(frames[0]?.data.length).toBe(70_000);
+  });
+
+  it("P1-4/P2-1: enforces exact 64KiB non-done streaming cap with reader.cancel()+bad_answer and stops immediately on done without EOF", async () => {
+    // 1. Exact 64 KiB non-done frame passes; 64 KiB + 1 byte chunked/multiline throws immediately
+    const exactParser = new SseFrameParser();
+    const exactFrames = exactParser.feed(
+      `event: chunk\ndata: ${"a".repeat(65_536)}\n\n`
+    );
+    expect(exactFrames).toHaveLength(1);
+    expect(exactFrames[0]?.data.length).toBe(65_536);
+
+    const overChunked = new SseFrameParser();
+    overChunked.feed("event: chunk\n");
+    overChunked.feed(`data: ${"a".repeat(40_000)}`);
+    expect(() => overChunked.feed("a".repeat(25_537))).toThrow("sse frame too large");
+
+    const overMultiLine = new SseFrameParser();
+    overMultiLine.feed(`event: chunk\ndata: ${"b".repeat(65_530)}\n`);
+    expect(() => overMultiLine.feed(`data: ${"b".repeat(6)}\n`)).toThrow(
+      "sse frame too large"
+    );
+
+    // 2. Streaming >64KiB non-done frame cancels reader and returns bad_answer (retryable: false)
+    let overCanceled = false;
+    const encoder = new TextEncoder();
+    const overStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode("event: chunk\n"));
+        controller.enqueue(encoder.encode(`data: ${"x".repeat(40_000)}`));
+        controller.enqueue(encoder.encode(`${"x".repeat(30_000)}\n\n`));
+      },
+      cancel() {
+        overCanceled = true;
+      },
+    });
+    const apiOver = createProactiveApi({
+      lease: () => LEASE,
+      send: async () =>
+        new Response(overStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    const overRes = await apiOver.streamDraft!(
+      { workspaceId: "ws-1", draftId: "draft-1" },
+      () => undefined,
+      new AbortController().signal
+    );
+    expect(overCanceled).toBe(true);
+    expect(overRes).toMatchObject({
+      ok: false,
+      errorCode: "bad_answer",
+      retryable: false,
+    });
+
+    // 3. Receiving `done` frame without EOF returns immediately and cancels reader
+    let doneCanceled = false;
+    const donePayload = {
+      draft_id: "draft-1",
+      draft_rev: 1,
+      row_generation: 1,
+      root_key: "rk1:0123456789abcdef0123456789abcdef",
+      mail_key: "mail-1",
+      intent_epoch: "ie-1",
+      title: "Draft title",
+      artifact_kind: "prd",
+      body_markdown: "# Ready\n",
+      evidence_rev: "ev-1",
+      valid_until_ms: 2_000_000,
+      expires_at_ms: 3_000_000,
+      snapshot_at_ms: 1_000_000,
+      stale_unverified: false,
+      discussion_updated: false,
+      contributing_sources: [],
+    };
+    const noEofStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(`event: done\ndata: ${JSON.stringify(donePayload)}\n\n`)
+        );
+        // Intentionally never call controller.close()!
+      },
+      cancel() {
+        doneCanceled = true;
+      },
+    });
+    const apiDone = createProactiveApi({
+      lease: () => LEASE,
+      send: async () =>
+        new Response(noEofStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+    const doneRes = await apiDone.streamDraft!(
+      { workspaceId: "ws-1", draftId: "draft-1" },
+      () => undefined,
+      new AbortController().signal
+    );
+    expect(doneRes.ok).toBe(true);
+    expect(doneCanceled).toBe(true);
   });
 });

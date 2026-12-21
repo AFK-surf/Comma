@@ -61,6 +61,10 @@ defmodule SalixAgent.ExternalToolCall do
   alias SalixAgent.InternalSessionStore.PG
 
   @operation_source "cmft-mcp"
+  @meeting_preparation_source_tools ~w(
+    meeting.preparation.read_recipient
+    meeting.preparation.read_shared_source
+  )
 
   @type origins :: %{String.t() => map()}
 
@@ -140,7 +144,10 @@ defmodule SalixAgent.ExternalToolCall do
                ),
                store_result: store?
              ),
-           :ok <- commit_session_events(agent_id, session_id, events(result)) do
+           {:ok, stored_events, inject_ref} <-
+             meeting_prep_source_ref(tool_name, session_id, result),
+           :ok <- commit_session_events(agent_id, session_id, events(result) ++ stored_events) do
+        result = apply_source_ref(result, inject_ref)
         SalixAgent.Tools.emit_deferred_tool_observations([result])
         result = SalixAgent.Tools.strip_deferred_tool_observations(result)
         {:ok, maybe_materialize_mcp_images(tool_name, result, ctx, opts)}
@@ -409,13 +416,7 @@ defmodule SalixAgent.ExternalToolCall do
   end
 
   defp maybe_materialize_mcp_images(tool_name, result, ctx, opts) do
-    failed? =
-      Map.get(result, :error) in [true, "true"] or
-        Map.get(result, "error") in [true, "true"] or
-        Map.get(result, :status) == "guidance" or
-        Map.get(result, "status") == "guidance"
-
-    if Keyword.get(opts, :materialize_mcp_images, false) and not failed? do
+    if Keyword.get(opts, :materialize_mcp_images, false) and not failed_result?(result) do
       content = Map.get(result, :content) || Map.get(result, "content")
 
       case SalixAgent.ImageRefs.resolve_mcp_content(tool_name, content, ctx) do
@@ -425,6 +426,78 @@ defmodule SalixAgent.ExternalToolCall do
     else
       result
     end
+  end
+
+  defp meeting_prep_source_ref(tool_name, session_id, result)
+       when tool_name in @meeting_preparation_source_tools do
+    if failed_result?(result) do
+      {:ok, [], nil}
+    else
+      content = Map.get(result, :content) || Map.get(result, "content")
+      max_bytes = SalixAgent.PersonalPreparationReview.max_evidence_bytes()
+
+      with true <- SalixStore.Ids.valid_session_id?(session_id),
+           true <- is_binary(content),
+           {:ok, %{} = decoded} <- Jason.decode(content),
+           result_ref = SalixStore.Ids.new_tool_result_ref(),
+           {:ok, candidate} <-
+             SalixAgent.ToolResultProjection.prepare(tool_name, result, result_ref) do
+        within_budget? =
+          byte_size(candidate.result_json) <= max_bytes and
+            (is_list(decoded["messages"]) or
+               SalixAgent.PersonalPreparationReview.evidence_bytes(tool_name, content) <=
+                 max_bytes)
+
+        if within_budget? do
+          stored_event =
+            candidate
+            |> SalixAgent.ToolResultProjection.stored_event()
+            |> Map.put("session_id", session_id)
+            |> Map.put("stored_at_ms", SystemsClock.system_time(:millisecond))
+
+          {:ok, [stored_event], {decoded, content, result_ref}}
+        else
+          {:error,
+           {:bad_request,
+            "Meeting preparation source exceeds the #{max_bytes}-byte evidence review limit; narrow the read range or fetch a smaller page."}}
+        end
+      else
+        _ -> {:error, :meeting_preparation_source_unavailable}
+      end
+    end
+  end
+
+  defp meeting_prep_source_ref(_tool_name, _session_id, _result), do: {:ok, [], nil}
+
+  defp apply_source_ref(result, nil), do: result
+
+  defp apply_source_ref(result, {decoded, original_content, result_ref}) do
+    updated_content = decoded |> Map.put("tool_call_id", result_ref) |> Jason.encode!()
+
+    result
+    |> put_result_field(:content, updated_content)
+    |> then(fn updated ->
+      if (Map.get(updated, :output) || Map.get(updated, "output")) == original_content do
+        put_result_field(updated, :output, updated_content)
+      else
+        updated
+      end
+    end)
+  end
+
+  defp put_result_field(result, key, value) do
+    cond do
+      Map.has_key?(result, key) -> Map.put(result, key, value)
+      Map.has_key?(result, Atom.to_string(key)) -> Map.put(result, Atom.to_string(key), value)
+      true -> Map.put(result, key, value)
+    end
+  end
+
+  defp failed_result?(result) do
+    Map.get(result, :error) in [true, "true"] or
+      Map.get(result, "error") in [true, "true"] or
+      Map.get(result, :status) == "guidance" or
+      Map.get(result, "status") == "guidance"
   end
 
   @doc """

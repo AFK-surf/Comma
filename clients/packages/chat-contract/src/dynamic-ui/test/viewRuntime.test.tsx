@@ -178,4 +178,49 @@ describe("the frame runtime's declarative views", () => {
     );
     expect(root?.childElementCount ?? 0).toBe(0);
   });
+
+  it("renders all bar category labels with tooltips and multi-digit y ticks", () => {
+    const labels = [
+      "Registration",
+      "Workspace created",
+      "Download click",
+      "Website app click",
+      "Desktop launch",
+      "Task created",
+      "Client opened",
+    ];
+    const { sent, root } = start({
+      type: "chart",
+      chart: "bar",
+      title: "Seven project-wide events · daily comparison",
+      labels,
+      series: [
+        { name: "December 20", values: [25, 22, 10, 11, 20, 205, 72] },
+        { name: "December 19", values: [19, 14, 9, 15, 32, 204, 225] },
+      ],
+    });
+    expect(sent.find((m) => m.type === "error")).toBeUndefined();
+    expect(root.textContent).toContain("200");
+    expect(root.textContent).toContain("100");
+    const titled = [...root.querySelectorAll<HTMLElement>("span[title]")].map(
+      (el) => el.title
+    );
+    expect(titled).toEqual(labels);
+  });
+
+  it("samples dense line chart x labels and keeps the latest point labelled", () => {
+    const labels = Array.from({ length: 10 }, (_, i) => `Category Label ${i + 1}`);
+    const { root } = start({
+      type: "chart",
+      chart: "line",
+      labels,
+      values: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+    });
+    const titled = [...root.querySelectorAll<HTMLElement>("span[title]")].map(
+      (el) => el.title
+    );
+    expect(titled).toContain("Category Label 10");
+    expect(titled.length).toBeGreaterThan(0);
+    expect(titled.length).toBeLessThanOrEqual(4);
+  });
 });

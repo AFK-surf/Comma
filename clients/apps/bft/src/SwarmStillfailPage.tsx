@@ -286,7 +286,12 @@ function MonoidCard({
         <p className="bft-monoid-intro">{manage ? t.intro : t.introMember}</p>
         {manage ? (
           <div>
-            <Button hierarchy="primary" isDisabled={busy} onPress={onConnect} size="sm">
+            <Button
+              hierarchy="primary"
+              isDisabled={busy}
+              onPress={onConnect}
+              size="medium"
+            >
               {t.connect}
             </Button>
           </div>
@@ -321,7 +326,7 @@ function MonoidCard({
                   hierarchy="secondary-gray"
                   isDisabled={busy}
                   onPress={() => onRemakeLine(station)}
-                  size="xs"
+                  size="small"
                 >
                   {t.newLine}
                 </Button>
@@ -330,7 +335,7 @@ function MonoidCard({
                 hierarchy="tertiary-gray"
                 isDisabled={busy}
                 onPress={() => onCancel(station)}
-                size="xs"
+                size="small"
               >
                 {t.cancel}
               </Button>
@@ -370,7 +375,7 @@ function MonoidCard({
             hierarchy="secondary-gray"
             isDisabled={busy}
             onPress={() => onDisconnect(station, router)}
-            size="xs"
+            size="small"
           >
             {t.disconnect}
           </Button>
@@ -443,7 +448,7 @@ function LegacyStations({
                     hierarchy="tertiary-gray"
                     isDisabled={busy}
                     onPress={() => onDisconnect(station)}
-                    size="xs"
+                    size="small"
                   >
                     {t.disconnect}
                   </Button>

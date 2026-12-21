@@ -61,7 +61,7 @@ defmodule SalixAgent.SessionKernelToolResultTest do
     assert Map.drop(next, written) === Map.drop(initial, written)
   end
 
-  test "new nonbinary content retains full JSON accounting beyond the Lean profile" do
+  test "new nonbinary content retains full JSON accounting" do
     for content <- [false, 17, %{"result" => [1, 2]}, ["a", "b"]] do
       assert {:returned, next} =
                check(

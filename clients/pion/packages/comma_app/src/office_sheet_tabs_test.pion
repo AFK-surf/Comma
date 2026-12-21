@@ -1,0 +1,188 @@
+// A workbook of several sheets shows one at a time with its sheets as tabs along its foot (SheetFilePreview.tsx
+// `SheetTabs`): the first shown at first, another chosen by a press or Left, Right, Home and End; a long list of tabs
+// scrolls across; a workbook of one sheet has no tabs.
+
+import "comma_ui"
+import "ooxml_zip"
+import "signals"
+import "ui"
+import "view"
+
+// (a workbook whose sheets are `names`, each one row: its name then "cell of <name>")
+fn st_workbook(names : Array[String], rows~ : Int = 1) -> Bytes {
+  let ns = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+  let sheets = StringBuilder()
+  let rels = StringBuilder()
+  let parts : Array[(String, String)] = []
+  for i, n in names {
+    sheets.write_string("<sheet name=\"" + n + "\" sheetId=\"\{i + 1}\" r:id=\"rId\{i + 1}\"/>")
+    rels.write_string("<Relationship Id=\"rId\{i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet\{i + 1}.xml\"/>")
+    let more = StringBuilder()
+    for r in 1..<rows {
+      more.write_string("<row r=\"\{r + 1}\"><c r=\"A\{r + 1}\" t=\"inlineStr\"><is><t>" + n + " row \{r + 1}</t></is></c></row>")
+    }
+    parts.push(("xl/worksheets/sheet\{i + 1}.xml", ct_head + "<worksheet " + ns + "><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>" + n + "</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>cell of " + n + "</t></is></c></row>" + more.to_string() + "</sheetData></worksheet>"))
+  }
+  parts.push(("xl/workbook.xml", ct_head + "<workbook " + ns + "><sheets>" + sheets.to_string() + "</sheets></workbook>"))
+  parts.push(("xl/_rels/workbook.xml.rels", ct_head + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" + rels.to_string() + "</Relationships>"))
+  let z = ooxml_zip::ZipWriter::new()
+  for p in parts {
+    match z.add_file_stored(p.0, p.1.to_bytes()) {
+      Ok(_) => ()
+      Err(_) => ()
+    }
+  }
+  match z.finish() {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+fn st_shows(t : ui::Tester, words : String) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words == words {
+      return true
+    }
+  }
+  false
+}
+
+fn st_tree(doc : OfficeDoc, w~ : Double = 900.0) -> ui::Tester {
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(r : view::View) { office_node(r, doc) }, w~, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t
+}
+
+test "P-32A sheets: a workbook of three sheets shows the first, its tabs along its foot; pressed, another sheet shows alone" {
+  comma_ui::set_dark(Some(false))
+  let doc = read_office("book.xlsx", st_workbook(["Revenue", "Costs", "Team"]))
+  match doc {
+    OfficeDoc::SheetDoc(sheets) => debug_assert(sheets.length() == 3, "three sheets read: \{sheets.length()}")
+    _ => debug_assert(false, "a workbook")
+  }
+  let t = st_tree(doc)
+  let list = t.get(view::Role::TabList, label=msg("file_preview_sheet_tabs"))
+  debug_assert(t.query(view::Role::Tab, label="Revenue", selected=true) is Some(_), "the first sheet's tab chosen")
+  debug_assert(t.query(view::Role::Tab, label="Costs", selected=false) is Some(_) && t.query(view::Role::Tab, label="Team", selected=false) is Some(_), "the others not")
+  debug_assert(st_shows(t, "cell of Revenue") && !st_shows(t, "cell of Costs") && !st_shows(t, "cell of Team"), "only the first sheet's grid drawn")
+  // (the tabs along the foot: under the grid)
+  match t.drawn_of("cell of Revenue") {
+    Some((_x, y)) => debug_assert(list.rect.1 > y, "the tabs under the grid: \{list.rect.1} > \{y}")
+    None => debug_assert(false, "the first sheet's cell drawn")
+  }
+  t.click(view::Role::Tab, label="Costs")
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Tab, label="Costs", selected=true) is Some(_) && t.query(view::Role::Tab, label="Revenue", selected=false) is Some(_), "Costs chosen")
+  debug_assert(st_shows(t, "cell of Costs") && !st_shows(t, "cell of Revenue"), "Costs' grid alone")
+  // (the chosen tab's name in text-primary, the others' text-tertiary)
+  let ink_of = fn(w : String) -> Int64 { let mut k = 0L; for d in t.drawn() { if d.words == w { k = d.ink } }; k }
+  debug_assert(ink_of("Costs") == comma_ui::colors().text_primary && ink_of("Team") == comma_ui::colors().text_tertiary, "the chosen tab in full tone, the others tertiary")
+  t.dispose()
+}
+
+test "P-32A sheets: Left, Right, Home and End move between the sheets; many tabs scroll across; dark as light" {
+  comma_ui::set_dark(Some(true))
+  let names : Array[String] = []
+  for i in 0..<14 {
+    names.push("Quarterly sheet \{i + 1}")
+  }
+  let doc = read_office("wide.xlsx", st_workbook(names))
+  let t = st_tree(doc, w=520.0)
+  let list = t.get(view::Role::TabList, label=msg("file_preview_sheet_tabs"))
+  debug_assert(list.rect.2 <= 520.0, "the strip no wider than the preview: \{list.rect.2}")
+  let area = t.get(view::Role::ScrollArea, label=msg("file_preview_sheet_tabs"))
+  let last = t.get(view::Role::Tab, label="Quarterly sheet 14")
+  debug_assert(last.rect.0 > area.rect.0 + area.rect.2, "the last tab past the strip's edge at first: \{last.rect.0}")
+  // (keys on the chosen tab)
+  t.click(view::Role::Tab, label="Quarterly sheet 1")
+  t.run_for(100.0)
+  t.key(ui::key_code_right)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tab, label="Quarterly sheet 2", selected=true) is Some(_) && st_shows(t, "cell of Quarterly sheet 2"), "Right: the next sheet")
+  // (the focus goes with the choice: the keys go on from the tab chosen)
+  t.key(ui::key_code_end)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tab, label="Quarterly sheet 14", selected=true) is Some(_) && st_shows(t, "cell of Quarterly sheet 14"), "End: the last sheet")
+  t.key(ui::key_code_home)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tab, label="Quarterly sheet 1", selected=true) is Some(_), "Home: the first sheet")
+  t.key(ui::key_code_left)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tab, label="Quarterly sheet 1", selected=true) is Some(_), "Left at the first: stays")
+  // (scrolled across, the last tab comes into the strip)
+  t.wheel_with(area.rect.0 + area.rect.2 / 2.0, area.rect.1 + area.rect.3 / 2.0, 4000.0, 0.0, 0)
+  t.run_for(500.0)
+  let moved = t.get(view::Role::Tab, label="Quarterly sheet 14")
+  debug_assert(moved.rect.0 + moved.rect.2 <= area.rect.0 + area.rect.2 + 1.0, "scrolled: the last tab in view: \{moved.rect.0}")
+  t.dispose()
+  comma_ui::set_dark(Some(false))
+}
+
+test "P-32A sheets: a workbook of one sheet has no tabs; its grid shows as before" {
+  let doc = read_office("one.xlsx", sample_xlsx())
+  let t = st_tree(doc)
+  debug_assert(t.query(view::Role::TabList, label=msg("file_preview_sheet_tabs")) is None && t.query(view::Role::Tab, label="Revenue") is None, "no tabs")
+  debug_assert(st_shows(t, "North") && st_shows(t, "1450"), "its grid drawn")
+  t.dispose()
+}
+
+test "P-32A sheets: a long sheet scrolls over its tabs held at the foot; another sheet opens at its A1; End brings the last tab into view" {
+  comma_ui::set_dark(Some(false))
+  let names : Array[String] = []
+  for i in 0..<14 {
+    names.push("Quarterly sheet \{i + 1}")
+  }
+  let doc = read_office("long.xlsx", st_workbook(names, rows=150))
+  let t = st_tree(doc, w=520.0)
+  t.run_for(600.0)
+  let list = t.get(view::Role::TabList, label=msg("file_preview_sheet_tabs"))
+  debug_assert(list.rect.1 + list.rect.3 <= 700.0 && list.rect.1 > 300.0, "the tabs at the foot, in view without scrolling: \{list.rect.1}")
+  let grid = t.get(view::Role::ScrollArea, label="office-sheet-grid")
+  debug_assert(grid.rect.1 + grid.rect.3 <= list.rect.1 + 1.0, "the grid over the tabs")
+  // (the grid scrolled down: the tabs stay where they are)
+  t.wheel(grid.rect.0 + 40.0, grid.rect.1 + grid.rect.3 / 2.0, 3000.0)
+  t.run_for(500.0)
+  match t.drawn_of("cell of Quarterly sheet 1") {
+    Some((_x, y)) => debug_assert(y < grid.rect.1, "scrolled past its first row: \{y}")
+    None => ()
+  }
+  let held = t.get(view::Role::TabList, label=msg("file_preview_sheet_tabs"))
+  debug_assert((held.rect.1 - list.rect.1).abs() < 0.5, "the tabs held at the foot: \{held.rect.1}")
+  // (another sheet: at its A1)
+  t.click(view::Role::Tab, label="Quarterly sheet 2")
+  t.run_for(400.0)
+  match t.drawn_of("cell of Quarterly sheet 2") {
+    Some((_x, y)) => debug_assert(y < grid.rect.1 + 80.0, "the next sheet at its first row: \{y}")
+    None => debug_assert(false, "the next sheet's first row drawn")
+  }
+  // (End: the last tab chosen and brought into the strip's view at once)
+  t.key(ui::key_code_end)
+  t.run_for(300.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("file_preview_sheet_tabs"))
+  let last = t.get(view::Role::Tab, label="Quarterly sheet 14", selected=true)
+  debug_assert(last.rect.0 >= area.rect.0 - 1.0 && last.rect.0 + last.rect.2 <= area.rect.0 + area.rect.2 + 1.0, "the last tab in view: \{last.rect.0}")
+  t.dispose()
+}
+
+test "P-32A sheets: a workbook of fourteen sheets let go for one of one sheet: its tabs gone, the new grid shown" {
+  let many : Array[String] = []
+  for i in 0..<14 {
+    many.push("S\{i + 1}")
+  }
+  let docs = [read_office("many.xlsx", st_workbook(many)), read_office("one.xlsx", sample_xlsx())]
+  let which = signals::signal(0)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(r : view::View) {
+    r.switch_by(fn() { which.get() }, fn(slot : view::View, i : Int) -> Unit { office_node(slot, docs[i]) })
+  }, w=900.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  t.click(view::Role::Tab, label="S5")
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tab, label="S5", selected=true) is Some(_), "S5 chosen")
+  which.set(1)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::TabList, label=msg("file_preview_sheet_tabs")) is None && st_shows(t, "North"), "one sheet: no tabs, its grid")
+  t.dispose()
+}
+

@@ -1,0 +1,126 @@
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "palette: selecting a candidate keeps the palette and its active row" {
+  let m = comma_app_state::AppModel::new(tasks=[pp_task("a", "Alpha", 1), pp_task("b", "Beta", 2)], threads=[])
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root) { roots.push(root); app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyK", mods="cmd"), 0.0, false))
+  t.run_for(800.0)
+  debug_assert(pp_focused(t) == msg("search_palette_label"), "search focused")
+  t.compose("ni")
+  let active = pp_active(m)
+  t.key(ui::key_code_down)
+  debug_assert(pp_active(m) == active, "candidate navigation stays with IME")
+  // Exercise the window handler itself as well as Invar's pre-dispatch IME filter.
+  let _ = roots[0].tree.key_at(ui::key_escape, 0, 1600.0, first_only=true)
+  debug_assert(m.palette.get().is_some(), "Escape cancels preedit only")
+  t.compose("")
+  t.key(ui::key_escape)
+  debug_assert(m.palette.get().is_none(), "Escape closes after preedit")
+  t.dispose()
+}
+
+test "home thread resize: Escape after Tab cancels the drag without persisting the preview" {
+  let (m, t, fx) = htr_open(1440.0, 900.0)
+  let (x, y) = htr_edge(t)
+  t.hold_drag(x, y, x - 100.0, y)
+  t.run_shown(16.0)
+  t.key(ui::key_tab)
+  t.run_shown(16.0)
+  debug_assert(t.focused().is_some() && pp_focused(t) != msg("shell_sidebar_drag_to_resize"), "focus moved off the handle")
+  debug_assert(htr_near(htr_region(t).1, 480.0), "still dragging")
+  t.key(ui::key_escape)
+  t.run_shown(16.0)
+  debug_assert(htr_near(htr_region(t).1, 380.0) && m.rt_open_root() == "u-q4", "Escape restores the width and keeps the thread")
+  t.release(x - 100.0, y)
+  t.run_shown(300.0)
+  debug_assert(htr_kept(fx).length() == 0, "release writes nothing")
+  t.dispose()
+}
+
+test "Chinese shortcut recorder names its clear action in Chinese" {
+  set_locale(comma_i18n::Locale::ZhCn)
+  let (m, t, _) = opened(comma_app_state::SettingsTab::KeyboardShortcuts, reset_locale=false)
+  t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("KeyU", mods="ctrl+alt"), 0.0, false))
+  t.run_for(200.0)
+  t.act(view::Role::Button, view::Action::Activate, label=sc_quick(m))
+  t.run_for(100.0)
+  debug_assert(!sc_clear_shown(t) && t.query(view::Role::Button, label="清除快捷键").is_some(), "localized clear button")
+  t.dispose()
+  set_locale(comma_i18n::Locale::En)
+}
+
+test "passkeys without a Bluetooth scanner: no unusable QR or scan instruction, Cancel still works" {
+  let prompt = signals::signal(Some(BrowserPasskeyPrompt::{ ..passkey_prompt(BrowserPasskeyPhase::Scan), bluetooth: BrowserPasskeyBluetooth::BluetoothUnsupported }))
+  let dismissed : Array[Int] = []
+  let t = passkey_page(prompt, dismissed)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Image, label=msg("browser_passkey_qr_label")).is_none(), "scanner unavailable")
+  debug_assert(shows(t, msg("browser_passkey_bluetooth_unsupported")) && !shows(t, msg("browser_passkey_scan_sign_in", args=[("site", "example.com")])), "only the warning")
+  t.click(view::Role::Button, label=msg("settings_profile_cancel"))
+  t.run_for(400.0)
+  debug_assert(dismissed.length() == 1, "cancelled")
+  t.dispose()
+}
+
+test "new task: command Return during preedit keeps the draft" {
+  let (m, t, fx) = nt_ready_on_lab(nt_source([]))
+  t.compose("ni")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(100.0)
+  debug_assert(!nt_started(fx) && m.new_task.get().is_some(), "no submission during composition")
+  t.compose("")
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.run_for(300.0)
+  debug_assert(nt_started(fx), "normal command Return still submits")
+  t.dispose()
+}
+
+test "Point to Ask: the overlay leaves Escape to the separate input window" {
+  let state = signals::signal(PointAskUiState::{ ..point_ask_closed_ui, input_top: Some(288.0) })
+  let cancels = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_overlay_node(root, state, fn() { () }, fn() { () }, fn() { cancels.v += 1 })
+  }, w=960.0, h=600.0)
+  t.run_for(48.0)
+  t.key(ui::key_escape)
+  debug_assert(cancels.v == 0, "only the input window knows if its field is composing")
+  state.set(point_ask_closed_ui)
+  t.run_for(48.0)
+  t.key(ui::key_escape)
+  debug_assert(cancels.v == 1, "Escape still cancels picking")
+  t.dispose()
+}
+
+test "Chinese browser: blank address and element question use local prompts" {
+  set_locale(comma_i18n::Locale::ZhCn)
+  let m = comma_app_state::AppModel::new()
+  let t = page(m, reset_locale=false)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_toggle_right_sidebar"))
+  t.run_for(500.0)
+  debug_assert(t.find("搜索或输入网址").is_some(), "address placeholder")
+  t.dispose()
+
+  let _ = bg_host()
+  let picker = bi_picker()
+  let browser = comma_app_state::AppModel::new(tasks=[])
+  rs_page(browser, "https://shop.example/a")
+  let tab = page(browser, reset_locale=false)
+  tab.run_for(400.0)
+  tab.click(view::Role::Button, label="选择元素")
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  tab.run_for(400.0)
+  debug_assert(tab.query(view::Role::Group, label="询问此元素").is_some(), "question group")
+  debug_assert(tab.query(view::Role::TextField, label="询问此元素…").is_some(), "question input")
+  bi_done(tab)
+  set_locale(comma_i18n::Locale::En)
+}

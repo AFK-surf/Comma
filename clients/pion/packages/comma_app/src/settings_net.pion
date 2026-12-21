@@ -75,10 +75,10 @@ fn created_secret_panel(parent : view::View, m : comma_app_state::AppModel, x : 
       let _ = comma_ui::button_node(b, fn() { if copied.get() { msg("common_copied") } else { msg("common_copy") } }, fn() {
         channels_copy(m, x.secret)
         copied.set(true)
-      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
+      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("CopyIcon"))
       let _ = comma_ui::button_node(b, fn() { msg("settings_inbound_api_done") }, fn() {
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ForgetCreatedKey)))
-      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
     })
   })
 }
@@ -182,7 +182,7 @@ fn key_row(s : view::View, f : Frame, key : comma_app_state::InboundKey, held : 
     }
     key_cell(r, 6, fn(x : view::View) {
       let _ = x.lies_along(view::Live::Is(view::Lies::End))
-      let trigger = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("settings_inbound_api_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, disabled=fn() { held })
+      let trigger = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("settings_inbound_api_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!menu_open.untracked()) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, disabled=fn() { held })
       // (its menu made in Settings' own layer the first time it opens: that layer is made after the page)
       let made = [false]
       trigger.reacts(fn() { menu_open.get() }, fn(on : Bool) {
@@ -258,7 +258,7 @@ fn inbound_api_category(c : view::View, f : Frame) -> Unit {
       let _ = comma_ui::button_node(r, fn() { msg("settings_inbound_api_new") }, fn() {
         name.set("")
         comma_ui::cause(fn() { creating.set(true) })
-      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("PlusIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled=fn() {
+      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("PlusIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled=fn() {
         let feed = m.more.channels.get()
         busy_any() || creating.get() || feed.keys == None || feed.workspace == ""
       })
@@ -288,7 +288,7 @@ fn inbound_api_category(c : view::View, f : Frame) -> Unit {
         key_band(tb, fn(e : view::View) {
           let _ = e.says(view::Live::Is(Some(view::said(view::Role::Status, label=error))))
           let _ = words_node(e, fn() { error }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
-          let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { more(comma_app_state::MoreCmd::OpenChannel("inbound")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, (comma_ui::tw(7.0) - comma_tokens::type_small.line) * 0.5), disabled=fn() { waits.contains("channel:inbound") })
+          let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { more(comma_app_state::MoreCmd::OpenChannel("inbound")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, (comma_ui::tw(7.0) - comma_tokens::type_small.line) * 0.5), disabled=fn() { waits.contains("channel:inbound") })
         })
       } else if feed.keys == None {
         key_band(tb, fn(e : view::View) { apps_loading(e, msg("settings_inbound_api_loading")) })
@@ -510,8 +510,8 @@ fn tailscale_content(body : view::View, m : comma_app_state::AppModel, confirmin
         mono_words(l, url, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
         let _ = l.box(fn(b : view::View) -> Unit {
           let _ = b.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_sm))
-          let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale_login_open") }, fn() { channels_open(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
-          let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale_login_copy") }, fn() { channels_copy(m, url) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale_login_open") }, fn() { channels_open(m, url) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
+          let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale_login_copy") }, fn() { channels_copy(m, url) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         })
       })
     }
@@ -594,7 +594,7 @@ fn tailscale_settings_page(page : view::View, m : comma_app_state::AppModel) -> 
       let _ = h.gap(view::Live::Is(comma_tokens::space_xl))
       let _ = h.box(fn(b : view::View) -> Unit {
         let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-        let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale") }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+        let _ = comma_ui::button_node(b, fn() { msg("settings_tailscale") }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
       })
       let _ = h.box(fn(t : view::View) -> Unit {
         let _ = t.gap(view::Live::Is(comma_tokens::space_xxs))
@@ -614,7 +614,7 @@ fn tailscale_settings_page(page : view::View, m : comma_app_state::AppModel) -> 
     })
     let _ = p.box(fn(a : view::View) -> Unit {
       let _ = a.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
-      let _ = comma_ui::button_node(a, fn() { if enabled { msg("settings_tailscale_save") } else { msg("settings_tailscale_connect") } }, save, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { saving.get() || m.settings_net.get().tailnet_busy })
+      let _ = comma_ui::button_node(a, fn() { if enabled { msg("settings_tailscale_save") } else { msg("settings_tailscale_connect") } }, save, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { saving.get() || m.settings_net.get().tailnet_busy })
     })
   })
 }
@@ -678,7 +678,7 @@ fn mini_apps_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       for i, a in added {
         let id = a.id
         row(card, a.name, msg("mini_app_by_author", args=[("author", a.author)]), fn(x : view::View) {
-          let _ = comma_ui::button_node(x, fn() { msg("mini_app_remove") }, fn() { act_do(m, comma_app_state::SettingsCmd::RemoveApp(id)) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, disabled=fn() { busy.length() > 0 })
+          let _ = comma_ui::button_node(x, fn() { msg("mini_app_remove") }, fn() { act_do(m, comma_app_state::SettingsCmd::RemoveApp(id)) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Medium, disabled=fn() { busy.length() > 0 })
         }, last=i == added.length() - 1)
       }
     })

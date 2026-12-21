@@ -161,7 +161,18 @@ html[data-comma-sidebar-dragging="true"] * {
   background: transparent;
 }
 
-.comma-input-icon,
+.comma-input-icon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+}
+
+.comma-icon-button .comma-input-icon {
+  width: 100%;
+  height: 100%;
+}
+
 .comma-empty-route-icon {
   display: block;
   width: 20px;

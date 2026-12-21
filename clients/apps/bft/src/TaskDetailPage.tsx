@@ -254,7 +254,7 @@ export function TaskDetailPage({
             resource.error.code === "runtime_unavailable" ? (
               <output className="bft-quiet-row">
                 <p className="bft-quiet bft-quiet-inline">{resource.error.message}</p>
-                <Button hierarchy="secondary-gray" onPress={onRetry} size="xs">
+                <Button hierarchy="secondary-gray" onPress={onRetry} size="small">
                   {messages.states.retry}
                 </Button>
               </output>
@@ -442,7 +442,7 @@ function LoadedTask({
               hierarchy="primary"
               isDisabled={reviewWrite.busy}
               onPress={accept}
-              size="sm"
+              size="medium"
             >
               {reviewWrite.busy ? t.completing : t.markComplete}
             </Button>
@@ -786,7 +786,7 @@ function Conversation({
               {older.failed ? (
                 <div className="bft-td-banner-row" role="alert">
                   <p className="bft-quiet bft-quiet-inline">{t.loadOlderFailed}</p>
-                  <Button hierarchy="secondary-gray" onPress={loadOlder} size="xs">
+                  <Button hierarchy="secondary-gray" onPress={loadOlder} size="small">
                     {messages.states.retry}
                   </Button>
                 </div>
@@ -827,7 +827,7 @@ function Conversation({
                       atBottom.current = true;
                       jumpToLatest();
                     }}
-                    size="xs"
+                    size="small"
                   >
                     {t.showLatest}
                   </Button>
@@ -1141,7 +1141,7 @@ function ScheduleSection({
       ) : schedule.status === "unavailable" ? (
         <div className="bft-quiet-row bft-quiet-row-flush">
           <p className="bft-td-muted-note">{t.scheduleUnavailable}</p>
-          <Button hierarchy="secondary-gray" onPress={onRetry} size="xs">
+          <Button hierarchy="secondary-gray" onPress={onRetry} size="small">
             {messages.states.retry}
           </Button>
         </div>

@@ -347,7 +347,7 @@ defmodule SalixVoice.LiveControl.SessionTest do
       settle_receive({:act, payload})
       device_action = %{"type" => "click", "x" => 680.0, "y" => 305.0}
       assert payload.action == device_action
-      refute Map.has_key?(payload, :return_frame_after_ms)
+      assert payload.return_frame_after_ms == 80
 
       settle_receive(
         {:event, ^pid, %{type: "step", action: ^device_action, receipt: %{"outcome" => "posted"}}}
@@ -1690,8 +1690,17 @@ defmodule SalixVoice.LiveControl.SessionTest do
   end
 
   test "step budget and history are bounded even if the model never finishes" do
+    frames =
+      for i <- 1..13 do
+        {:ok, Map.put(@frame, "jpeg_base64", Base.encode64("frame-#{i}"))}
+      end
+
     pid =
-      run_command(%{actions: List.duplicate(@click, 13), receipts: List.duplicate(@posted, 13)})
+      run_command(%{
+        frames: frames,
+        actions: List.duplicate(@click, 13),
+        receipts: List.duplicate(@posted, 13)
+      })
 
     for i <- 1..12 do
       settle_receive({:model, _, _, history})
@@ -3691,5 +3700,491 @@ defmodule SalixVoice.LiveControl.SessionTest do
     settle_receive({:event, ^p9, %{type: "status", state: "idle"} = done_idle})
     refute Map.has_key?(done_idle, :command_id)
     stop(p9)
+  end
+
+  test "detect_cycle covers periods 1..12 with default args and session breaks loops without false positives on scrolling" do
+    for p <- 1..12 do
+      unit = for i <- 1..p, do: {:act, i}
+      reps = max(2, div(6 + p - 1, p))
+      sigs = List.flatten(List.duplicate(unit, reps))
+      assert Session.detect_cycle(sigs) == p
+      assert Session.detect_cycle(Enum.drop(sigs, 1)) == 0
+    end
+
+    # Period 1: same click on identical static frame stops at 6 steps
+    p1 =
+      run_command(%{actions: List.duplicate(@click, 12), receipts: List.duplicate(@posted, 12)})
+
+    for _ <- 1..6, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p1, %{code: "max_steps"}})
+    stop(p1)
+    refute_received {:model, _, _, _}
+
+    # Period 2: A <-> B oscillation on static frame stops at 6 steps
+    click_b = %{"type" => "click", "x" => 200, "y" => 300}
+    ab = Enum.flat_map(1..6, fn _ -> [@click, click_b] end)
+    p2 = run_command(%{actions: ab, receipts: List.duplicate(@posted, 12)})
+    for _ <- 1..6, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p2, %{code: "max_steps"}})
+    stop(p2)
+    refute_received {:model, _, _, _}
+
+    # Period 3: A -> B -> C oscillation on static frame stops at 6 steps (2 repeats)
+    click_c = %{"type" => "click", "x" => 300, "y" => 400}
+    abc = Enum.flat_map(1..4, fn _ -> [@click, click_b, click_c] end)
+    p3 = run_command(%{actions: abc, receipts: List.duplicate(@posted, 12)})
+    for _ <- 1..6, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p3, %{code: "max_steps"}})
+    stop(p3)
+    refute_received {:model, _, _, _}
+
+    # Period 4: A -> B -> C -> D oscillation on static frame stops at 8 steps (2 repeats)
+    click_d = %{"type" => "click", "x" => 400, "y" => 500}
+    abcd = Enum.flat_map(1..3, fn _ -> [@click, click_b, click_c, click_d] end)
+    p4_loop = run_command(%{actions: abcd, receipts: List.duplicate(@posted, 12)})
+    for _ <- 1..8, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p4_loop, %{code: "max_steps"}})
+    stop(p4_loop)
+    refute_received {:model, _, _, _}
+
+    # Period 5: A -> B -> C -> D -> E oscillation on static frame stops at 10 steps (2 repeats)
+    click_e = %{"type" => "click", "x" => 500, "y" => 600}
+    abcde = Enum.flat_map(1..3, fn _ -> [@click, click_b, click_c, click_d, click_e] end)
+    p5_loop = run_command(%{actions: abcde, receipts: List.duplicate(@posted, 15)})
+    for _ <- 1..10, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p5_loop, %{code: "max_steps"}})
+    stop(p5_loop)
+    refute_received {:model, _, _, _}
+
+    # Repeated scroll with changing frames makes progress -> NEVER trips loop breaker
+    scroll = %{"type" => "scroll", "x" => 500, "y" => 500, "dx" => 0, "dy" => 300}
+
+    scroll_frames =
+      for i <- 1..9 do
+        {:ok, Map.put(@frame, "jpeg_base64", Base.encode64("scrolled-#{i}"))}
+      end
+
+    p4 =
+      run_command(%{
+        frames: scroll_frames,
+        actions: List.duplicate(scroll, 7) ++ [@done],
+        receipts: List.duplicate(@posted, 7)
+      })
+
+    for _ <- 1..8, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p4, %{type: "done", steps: 7}})
+    stop(p4)
+
+    # Repeated system actions (e.g. volume_up x6 on static screen) are exempt from loop breaker
+    vol = %{"type" => "system", "action" => "volume_up"}
+
+    p5 =
+      run_command(%{
+        actions: List.duplicate(vol, 6) ++ [@done],
+        receipts: List.duplicate(@posted, 6)
+      })
+
+    for _ <- 1..7, do: settle_receive({:model, _, _, _})
+    settle_receive({:event, ^p5, %{type: "done", steps: 6}})
+    stop(p5)
+  end
+
+  test "terminal coordinate clicks verify effect_changed while deterministic terminal actions skip post-frame" do
+    # 1) Terminal click with effect_changed: false continues loop with no_effect?: true
+    no_effect = Map.put(@posted, "effect_changed", false)
+    with_effect = Map.put(@posted, "effect_changed", true)
+
+    p1 =
+      run_command(%{
+        actions: [@terminal_click, @terminal_click],
+        receipts: [no_effect, with_effect],
+        trace_effect: true
+      })
+
+    settle_receive({:effect, false, 0, nil})
+    settle_receive({:act, %{action: %{"type" => "click"}, return_frame_after_ms: 80}})
+    settle_receive({:effect, true, _, %{action: "click", effect_changed: false}})
+    settle_receive({:act, %{action: %{"type" => "click"}, return_frame_after_ms: 80}})
+    settle_receive({:event, ^p1, %{type: "done", steps: 2, say: "Clicked"}})
+    stop(p1)
+
+    # 2) Deterministic terminal actions (open_app, system, key, scroll, type) omit return_frame_after_ms
+    for action <- [
+          %{"type" => "open_app", "name" => "Safari", "done" => true, "say" => "Opened"},
+          %{"type" => "system", "action" => "volume_up", "done" => true, "say" => "Louder"},
+          %{"type" => "key", "key" => "cmd+k", "done" => true, "say" => "Pressed"},
+          %{
+            "type" => "scroll",
+            "x" => 500,
+            "y" => 250,
+            "dx" => 0,
+            "dy" => 200,
+            "done" => true,
+            "say" => "Scrolled"
+          },
+          %{"type" => "type", "text" => "hi", "submit" => true, "done" => true, "say" => "Typed"}
+        ] do
+      p = run_command(%{actions: [action]})
+      settle_receive({:act, payload})
+      refute Map.has_key?(payload, :return_frame_after_ms)
+      settle_receive({:event, ^p, %{type: "done", steps: 1}})
+      stop(p)
+    end
+  end
+
+  test "OCR text role is whitelisted, keeps ax_empty? false, and never sends ax_base_seq or persists across steps" do
+    text_node = %{
+      "id" => 1,
+      "role" => "text",
+      "rect_pt" => %{"x" => 120, "y" => 140, "width" => 90, "height" => 22},
+      "enabled" => true,
+      "focused" => false,
+      "label" => "发送消息"
+    }
+
+    ocr_full = ax_frame(11, "full", nil, [text_node])
+    empty_full = ax_frame(12, "full", nil, [])
+    ocr_full_2 = ax_frame(13, "full", nil, [text_node])
+    nil_frame = Map.put(@frame, "frame_seq", 14)
+    ocr_full_3 = ax_frame(15, "full", nil, [text_node])
+    unchanged_with_seq = ax_frame(16, "unchanged", 15, [])
+    ocr_full_4 = ax_frame(17, "full", nil, [text_node])
+    unchanged_nil_base = ax_frame(18, "unchanged", nil, [])
+
+    pid =
+      run_command(%{
+        trace_ax: true,
+        trace_ctx: true,
+        actions: List.duplicate(@click, 7) ++ [@done],
+        receipts: List.duplicate(@posted, 7),
+        frames: [
+          {:ok, ocr_full},
+          {:ok, empty_full},
+          {:ok, ocr_full_2},
+          {:ok, nil_frame},
+          {:ok, ocr_full_3},
+          {:ok, unchanged_with_seq},
+          {:ok, ocr_full_4},
+          {:ok, unchanged_nil_base}
+        ]
+      })
+
+    # Step 1: OCR text node accepted with label preserved, ax_empty? == false.
+    settle_receive(
+      {:ax, %{seq: 11, nodes: %{1 => %{"role" => "text", "label" => "发送消息"}}}, 0, nil}
+    )
+
+    settle_receive({:hints, nil, [%{"role" => "text", "label" => "发送消息"}], nil})
+    settle_receive({:ctx, false, [], 1})
+
+    # Action 1 & Frame 2 MUST NOT send ax_base_seq when ax_state is OCR-only.
+    settle_receive({:act, act1})
+    refute Map.has_key?(act1, :ax_base_seq)
+    settle_receive({:frame, req2})
+    refute Map.has_key?(req2, :ax_base_seq)
+
+    # Step 2: Frame 2 sends full empty snapshot (mode: "full", base_seq: nil, upsert: []) -> ax_empty? == true.
+    settle_receive({:ax, %{seq: 12, nodes: %{}}, _, _})
+    settle_receive({:hints, nil, [], nil})
+    settle_receive({:ctx, true, [], 2})
+
+    # Step 3: OCR full again -> accepted, ax_empty? == false.
+    settle_receive({:ax, %{seq: 13, nodes: %{1 => %{"role" => "text", "label" => "发送消息"}}}, _, _})
+    settle_receive({:hints, nil, [%{"role" => "text", "label" => "发送消息"}], nil})
+    settle_receive({:ctx, false, [], 3})
+
+    # Step 4: Frame 4 omits ax -> keep_ax? is false for OCR-only state, so old OCR nodes are dropped.
+    settle_receive({:ax, nil, _, _})
+    settle_receive({:hints, nil, [], nil})
+    settle_receive({:ctx, false, [], 4})
+
+    # Step 5: OCR full again.
+    settle_receive({:ax, %{seq: 15, nodes: %{1 => %{"role" => "text", "label" => "发送消息"}}}, _, _})
+    settle_receive({:hints, nil, [%{"role" => "text", "label" => "发送消息"}], nil})
+    settle_receive({:ctx, false, [], 5})
+
+    # Step 6: mode: "unchanged" referencing seq 15 -> rebuild clears old OCR nodes & ax_empty? == true.
+    settle_receive({:ax, %{seq: 16, nodes: %{}}, _, _})
+    settle_receive({:hints, nil, [], nil})
+    settle_receive({:ctx, true, [], 6})
+
+    # Step 7: OCR full again.
+    settle_receive({:ax, %{seq: 17, nodes: %{1 => %{"role" => "text", "label" => "发送消息"}}}, _, _})
+    settle_receive({:hints, nil, [%{"role" => "text", "label" => "发送消息"}], nil})
+    settle_receive({:ctx, false, [], 7})
+
+    # Step 8: legacy daemon mode: "unchanged" with base_seq: nil after OCR -> clears old OCR nodes & ax_empty? == true.
+    settle_receive({:ax, %{seq: 18, nodes: %{}}, _, _})
+    settle_receive({:hints, nil, [], nil})
+    settle_receive({:ctx, true, [], 8})
+
+    settle_receive({:event, ^pid, %{type: "done", steps: 7}})
+    stop(pid)
+  end
+
+  test "protocol validates key.repeat, conditional wait, bounded batch, duplicate step keys, and batch projection" do
+    # key.repeat
+    assert {:ok, %{"type" => "key", "key" => "down"}} =
+             Protocol.action(~s({"type":"key","key":"down"}))
+
+    assert {:ok, %{"type" => "key", "key" => "down", "repeat" => 5}} =
+             Protocol.action(~s({"type":"key","key":"down","repeat":5}))
+
+    for bad <- [
+          ~s({"type":"key","key":"down","repeat":0}),
+          ~s({"type":"key","key":"down","repeat":21}),
+          ~s({"type":"key","key":"down","repeat":true}),
+          ~s({"type":"key","key":"down","repeat":1.5})
+        ] do
+      assert {:error, :invalid_action} = Protocol.action(bad)
+    end
+
+    # conditional wait & mutual exclusion with ms
+    assert {:ok, %{"type" => "wait", "ms" => 2000}} =
+             Protocol.action(~s({"type":"wait","ms":5000}))
+
+    assert {:ok, %{"type" => "wait", "until" => "screen_changed", "timeout_ms" => 1500}} =
+             Protocol.action(~s({"type":"wait","until":"screen_changed"}))
+
+    assert {:ok,
+            %{"type" => "wait", "until" => "ax_contains", "text" => "Saved", "timeout_ms" => 100}} =
+             Protocol.action(
+               ~s({"type":"wait","until":"ax_contains","text":"Saved","timeout_ms":10})
+             )
+
+    assert {:ok,
+            %{"type" => "wait", "until" => "ax_absent", "text" => "Loading", "timeout_ms" => 2000}} =
+             Protocol.action(
+               ~s({"type":"wait","until":"ax_absent","text":"Loading","timeout_ms":9000})
+             )
+
+    too_long = String.duplicate("x", 129)
+
+    for bad <- [
+          ~s({"type":"wait"}),
+          ~s({"type":"wait","ms":100,"until":"screen_changed"}),
+          ~s({"type":"wait","ms":100,"timeout_ms":500}),
+          ~s({"type":"wait","until":"screen_changed","text":"x"}),
+          ~s({"type":"wait","until":"ax_contains"}),
+          ~s({"type":"wait","until":"ax_contains","text":"  "}),
+          ~s({"type":"wait","until":"ax_contains","text":"#{too_long}"}),
+          ~s({"type":"wait","until":"screen_changed","timeout_ms":true})
+        ] do
+      assert {:error, :invalid_action} = Protocol.action(bad)
+    end
+
+    # bounded batch (1..6 steps, OrderedObject duplicate key rejection, no nesting/done/say)
+    raw_batch =
+      ~s({"type":"batch","done":true,"say":"All set","steps":[{"type":"click","x":500,"y":500},{"type":"wait","until":"screen_changed","timeout_ms":600},{"type":"key","key":"down","repeat":3}]})
+
+    assert {:ok,
+            %{"type" => "batch", "done" => true, "say" => "All set", "steps" => [s1, s2, s3]} =
+              batch} =
+             Protocol.action(raw_batch)
+
+    assert is_map(s1) and not is_struct(s1)
+    assert s2 == %{"type" => "wait", "until" => "screen_changed", "timeout_ms" => 600}
+    assert s3 == %{"type" => "key", "key" => "down", "repeat" => 3}
+
+    # project recursively projects batch steps and rejects out-of-bounds step
+    assert {:ok, %{"steps" => [p1, _, _]}} = Protocol.project(batch, :normalized_1000, @frame)
+    assert_in_delta p1["x"], 680.0, 0.01
+    assert_in_delta p1["y"], 530.0, 0.01
+
+    oob_batch = %{"type" => "batch", "steps" => [%{"type" => "click", "x" => 1200, "y" => 100}]}
+    assert {:error, :bounds} = Protocol.project(oob_batch, :normalized_1000, @frame)
+
+    seven_steps =
+      Jason.encode!(%{
+        "type" => "batch",
+        "steps" => List.duplicate(%{"type" => "key", "key" => "tab"}, 7)
+      })
+
+    assert {:ok, %{"type" => "batch", "steps" => [%{"type" => "click"}, %{"type" => "open_app"}]}} =
+             Protocol.action(
+               ~s({"type":"batch","steps":[{"type":"click","x":10,"y":20},{"type":"open_app","name":"Notes"}]})
+             )
+
+    for bad <- [
+          ~s({"type":"batch","steps":[]}),
+          seven_steps,
+          ~s({"type":"batch","steps":[{"type":"batch","steps":[{"type":"key","key":"tab"}]}]}),
+          ~s({"type":"batch","steps":[{"type":"done","say":"no"}]}),
+          ~s({"type":"batch","steps":[{"type":"handoff","reason":"complex","summary":"x"}]}),
+          ~s({"type":"batch","steps":[{"type":"zoom","x":0,"y":0,"x2":10,"y2":10}]}),
+          ~s({"type":"batch","steps":[{"type":"click","x":10,"y":20,"done":true}]}),
+          ~s({"type":"batch","steps":[{"type":"click","x":10,"x":20,"y":30}]}),
+          ~s({"type":"batch","say":"nope","steps":[{"type":"key","key":"tab"}]}),
+          ~s({"type":"batch","steps":[{"type":"open_app","name":"Notes"},{"type":"type","text":"hi"}]}),
+          ~s({"type":"batch","steps":[{"type":"open_url","url":"https://example.com"},{"type":"key","key":"return"}]})
+        ] do
+      assert {:error, :invalid_action} = Protocol.action(bad)
+    end
+  end
+
+  test "session routes conditional wait via act, redacts batch PII, collects typed_inputs, and prevents done on partial batch" do
+    batch_action = %{
+      "type" => "batch",
+      "done" => true,
+      "say" => "Submitted",
+      "steps" => [
+        %{"type" => "click", "x" => 100, "y" => 200},
+        %{"type" => "type", "text" => "secret-payload", "submit" => false},
+        %{"type" => "wait", "until" => "ax_contains", "text" => "Confirm", "timeout_ms" => 800}
+      ]
+    }
+
+    open_url_batch = %{
+      "type" => "batch",
+      "steps" => [
+        %{"type" => "key", "key" => "cmd+l"},
+        %{"type" => "open_url", "url" => "https://secret.example.com/private"}
+      ]
+    }
+
+    assert {:ok, _} = Protocol.action(Jason.encode!(batch_action))
+    assert {:ok, _} = Protocol.action(Jason.encode!(open_url_batch))
+
+    cond_wait = %{"type" => "wait", "until" => "screen_changed", "timeout_ms" => 500}
+    handoff = %{"type" => "handoff", "reason" => "complex", "summary" => "Follow up"}
+
+    partial_receipt = %{
+      "outcome" => "posted",
+      "reason" => "wait_timeout",
+      "post_action_ts_ms" => 99,
+      "completed_steps" => 2,
+      "total_steps" => 3
+    }
+
+    wait_receipt = %{"outcome" => "posted", "post_action_ts_ms" => 99}
+
+    full_batch_receipt = %{
+      "outcome" => "posted",
+      "post_action_ts_ms" => 99,
+      "completed_steps" => 2,
+      "total_steps" => 2
+    }
+
+    pid =
+      run_command(%{
+        actions: [batch_action, cond_wait, open_url_batch, handoff],
+        receipts: [partial_receipt, wait_receipt, full_batch_receipt]
+      })
+
+    # 1. Batch always requests return_frame_after_ms: 80 even when done: true
+    settle_receive({:act, act1})
+    assert act1.action["type"] == "batch"
+    assert act1.return_frame_after_ms == 80
+
+    # Step event MUST redact text/url/name/key from every batch sub-step and carry completed_steps/total_steps
+    settle_receive(
+      {:event, ^pid, %{type: "step", step: 1, action: step1_action, receipt: step1_receipt}}
+    )
+
+    assert step1_action["type"] == "batch"
+
+    assert Enum.all?(step1_action["steps"], fn s ->
+             not Map.has_key?(s, "text") and not Map.has_key?(s, "url") and
+               not Map.has_key?(s, "name") and not Map.has_key?(s, "key")
+           end)
+
+    assert step1_receipt["completed_steps"] == 2
+    assert step1_receipt["total_steps"] == 3
+    assert step1_receipt["reason"] == "wait_timeout"
+
+    # Partial batch MUST NOT emit done; continues to step 2 (standalone conditional wait via act)
+    refute_received {:event, ^pid, %{type: "done"}}
+
+    settle_receive({:act, act2})
+    assert act2.action == cond_wait
+
+    settle_receive(
+      {:event, ^pid,
+       %{type: "step", step: 2, action: %{"type" => "wait", "until" => "screen_changed"}}}
+    )
+
+    # Step 3: valid batch with open_url in final step also redacts key/url
+    settle_receive({:act, act3})
+    assert act3.action["type"] == "batch"
+
+    settle_receive({:event, ^pid, %{type: "step", step: 3, action: step3_action}})
+
+    assert Enum.all?(step3_action["steps"], fn s ->
+             not Map.has_key?(s, "url") and not Map.has_key?(s, "key")
+           end)
+
+    # Handoff receives typed_inputs collected from executed batch sub-steps (type + open_url, NOT wait.text)
+    settle_receive({:delegate, _, _, req})
+    assert "secret-payload" in req.typed_inputs
+    assert "https://secret.example.com/private" in req.typed_inputs
+    refute "Confirm" in req.typed_inputs
+    settle_receive({:event, ^pid, %{type: "handoff"}})
+  end
+
+  test "partial batch excludes unexecuted steps from typed_inputs and conditional wait requires exact transcript match" do
+    # 1. Partial batch (completed_steps: 1 of 3) must NOT include step 2's unexecuted type text in typed_inputs
+    batch = %{
+      "type" => "batch",
+      "steps" => [
+        %{"type" => "type", "text" => "executed-text", "submit" => false},
+        %{"type" => "wait", "until" => "ax_contains", "text" => "Ready", "timeout_ms" => 500},
+        %{"type" => "type", "text" => "unexecuted-secret", "submit" => true}
+      ]
+    }
+
+    partial_receipt = %{
+      "outcome" => "posted",
+      "reason" => "wait_timeout",
+      "post_action_ts_ms" => 99,
+      "completed_steps" => 1,
+      "total_steps" => 3
+    }
+
+    pid =
+      run_command(%{
+        actions: [batch, @handoff],
+        receipts: [partial_receipt]
+      })
+
+    settle_receive({:delegate, _, _, req})
+    assert req.typed_inputs == ["executed-text"]
+    settle_receive({:event, ^pid, %{type: "handoff"}})
+
+    # 2. Conditional wait requires exact trimmed match in confirmed/2 (case/punct difference rejects speculation)
+    cond_wait = %{
+      "type" => "wait",
+      "until" => "ax_contains",
+      "text" => "Save",
+      "timeout_ms" => 500
+    }
+
+    pid2 =
+      start(%{
+        actions: [cond_wait, cond_wait, @done, cond_wait, @done],
+        receipts: [@posted, @posted]
+      })
+
+    settle_receive({:event, ^pid2, %{type: "session.started"}})
+    settle_receive({:event, ^pid2, %{type: "status", state: "idle"}})
+    settle_receive({:frame, _})
+    settle_after(100)
+
+    Session.prefetch(pid2, "Wait for save")
+    settle_receive({:model, _, "Wait for save", []})
+
+    # Normalized match ("wait for save!") must NOT speculate for conditional wait
+    Session.command(pid2, "c-loose", "wait for save!")
+    settle_receive({:model, _, "wait for save!", []})
+    settle_receive({:event, ^pid2, %{type: "step", command_id: "c-loose", speculated: false}})
+    settle_receive({:event, ^pid2, %{type: "done", command_id: "c-loose"}})
+    settle_receive({:event, ^pid2, %{type: "status", state: "idle"}})
+
+    # Exact trimmed match ("Wait for save") DOES speculate
+    Session.prefetch(pid2, "Wait for save")
+    settle_receive({:model, _, "Wait for save", []})
+    Session.command(pid2, "c-exact", "  Wait for save  ")
+    settle_receive({:event, ^pid2, %{type: "step", command_id: "c-exact", speculated: true}})
+    settle_receive({:event, ^pid2, %{type: "done", command_id: "c-exact"}})
+    stop(pid2)
   end
 end

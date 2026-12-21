@@ -159,6 +159,29 @@ defmodule BridgeForTeamsWeb.DashboardAPITriageTest do
                  source_count: 2,
                  inserted_at_ms: 1,
                  updated_at_ms: 2
+               },
+               %{
+                 context_ref: "triage-active-fact",
+                 kind: "project_fact",
+                 state: :active,
+                 subject: "Staging region",
+                 value: "Staging runs in us-west1",
+                 confidence: "inferred",
+                 source_count: 1,
+                 inserted_at_ms: 3,
+                 updated_at_ms: 4
+               },
+               %{
+                 context_ref: "triage-active-follow-up",
+                 kind: "follow_up",
+                 state: :active,
+                 subject: "Launch review",
+                 value: "Check the launch checklist with Dana",
+                 confidence: nil,
+                 source_count: 1,
+                 next_check_at_ms: 1_700_000_500_000,
+                 inserted_at_ms: 5,
+                 updated_at_ms: 6
                }
              ],
              complete: true
@@ -189,7 +212,22 @@ defmodule BridgeForTeamsWeb.DashboardAPITriageTest do
                %{
                  "id" => "triage-active-decision",
                  "kind" => "decision",
-                 "name" => "Rollout owner"
+                 "source_kind" => "decision",
+                 "name" => "Rollout owner",
+                 "next_check_at_ms" => nil
+               },
+               %{
+                 "id" => "triage-active-fact",
+                 "kind" => "context",
+                 "source_kind" => "project_fact",
+                 "next_check_at_ms" => nil
+               },
+               %{
+                 "id" => "triage-active-follow-up",
+                 "kind" => "context",
+                 "source_kind" => "follow_up",
+                 "content" => "Check the launch checklist with Dana",
+                 "next_check_at_ms" => 1_700_000_500_000
                }
              ] =
                data["retained"]

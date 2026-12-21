@@ -525,7 +525,7 @@ function WebsitesPanel({ org, project }: { org: string; project: string }) {
               className="bft-panel-link"
               hierarchy="link-color"
               onPress={() => setShowingAll(true)}
-              size="xs"
+              size="small"
             >
               {t.websitesShowAll}
             </Button>

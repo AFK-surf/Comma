@@ -85,7 +85,7 @@ export function CreatedSecretPanel({
           hierarchy="secondary-gray"
           iconLeading={<CopyIcon />}
           onPress={() => copy(secret, "secret")}
-          size="sm"
+          size="medium"
         >
           {copied === "secret" ? copiedLabel : copyLabel}
         </Button>
@@ -94,12 +94,12 @@ export function CreatedSecretPanel({
             hierarchy="secondary-gray"
             iconLeading={<CopyIcon />}
             onPress={() => copy(example, "example")}
-            size="sm"
+            size="medium"
           >
             {copied === "example" ? copiedLabel : copyExampleLabel}
           </Button>
         ) : null}
-        <Button hierarchy="primary" onPress={onDismiss} size="sm">
+        <Button hierarchy="primary" onPress={onDismiss} size="medium">
           {doneLabel}
         </Button>
       </div>

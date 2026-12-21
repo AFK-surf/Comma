@@ -484,7 +484,7 @@ defmodule Comma.Admin.AccountDeletionStatus do
   defp salix_repo_available?, do: SystemsRuntime.Proc.whereis(SalixStore.Repo) != nil
 
   defp safe_blob_backfill_complete? do
-    CutoverMarkers.completed_cleanly?(CutoverMarkers.forwarded_blob_isolation_marker())
+    CutoverMarkers.forwarded_blob_isolation_complete?()
   rescue
     _exception -> :unknown
   catch

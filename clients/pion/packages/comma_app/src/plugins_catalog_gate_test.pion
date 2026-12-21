@@ -113,7 +113,7 @@ fn pcg_ground(t : ui::Tester, r : (Double, Double, Double, Double), by : Double)
 
 // (the glyph inside `r`, the innermost of its size: its turn)
 fn pcg_turn(t : ui::Tester, r : (Double, Double, Double, Double)) -> Option[Double] {
-  let side = comma_ui::Size::Sm.icon()
+  let side = comma_ui::Size::Medium.icon()
   let mut turn : Option[Double] = None
   for d in t.drawn() {
     if d.alpha > 0.5 && (d.w - side).abs() < 0.5 && (d.h - side).abs() < 0.5 && d.x >= r.0 - 0.5 && d.x + d.w <= r.0 + r.2 + 0.5 && d.y >= r.1 - 0.5 && d.y + d.h <= r.1 + r.3 + 0.5 {

@@ -17,7 +17,7 @@ export interface TaskViewToggleProps {
 }
 
 const optionRoot =
-  "inline-flex size-6 items-center justify-center rounded-full border border-secondary bg-primary text-quaternary outline-none focus-visible:z-10 focus-visible:shadow-focus-gray-shadow-xs focus:outline-none [&_svg]:size-3";
+  "inline-flex size-6 items-center justify-center rounded-full border border-secondary bg-primary text-quaternary outline-none focus-visible:z-10 focus-visible:shadow-focus-gray-shadow-xs focus:outline-none [&_svg]:size-3.5";
 
 const optionActive = "bg-tertiary text-primary";
 

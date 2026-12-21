@@ -49,7 +49,11 @@ export function FeishuSection({
   return (
     <FormSection
       action={
-        <Button hierarchy="secondary-gray" onPress={() => setEditing("new")} size="xs">
+        <Button
+          hierarchy="secondary-gray"
+          onPress={() => setEditing("new")}
+          size="small"
+        >
           {t.add}
         </Button>
       }
@@ -80,7 +84,7 @@ export function FeishuSection({
                     aria-label={t.editFor(appName(app))}
                     hierarchy="secondary-gray"
                     onPress={() => setEditing(app)}
-                    size="xs"
+                    size="small"
                   >
                     {s.edit}
                   </Button>
@@ -95,7 +99,7 @@ export function FeishuSection({
                         action: () => api.deleteFeishuApp(org, app.id).then(apply),
                       })
                     }
-                    size="xs"
+                    size="small"
                   >
                     {s.remove}
                   </Button>

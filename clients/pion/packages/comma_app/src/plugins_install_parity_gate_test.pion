@@ -168,8 +168,8 @@ test "plugins catalog: no state badge in a row or the header; Back's arrow on th
       name_x = d.x
     }
   }
-  // (the arrow at Back's own padding; the artwork the name's gap and the artwork's side before the name)
-  let arrow = back.0 + comma_ui::Size::Sm.pad()
+  // (the arrow at Back's own icon-side padding; the artwork the name's gap and the artwork's side before the name)
+  let arrow = back.0 + comma_ui::Size::Medium.icon_pad()
   let artwork = name_x - comma_tokens::space_lg - comma_ui::tw(11.0)
   debug_assert((arrow - artwork).abs() <= 0.5, "on the edge: \{arrow} vs \{artwork}")
   t.dispose()

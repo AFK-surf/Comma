@@ -1,7 +1,7 @@
 defmodule SalixAgent.PersonalIMSendTest do
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{CapabilityRequests, Principal}
+  alias SalixAgent.Principal
   alias SalixAgent.Tools.{HttpRequest, PersonalIMSend}
   alias SalixStore.Ids
 
@@ -35,9 +35,6 @@ defmodule SalixAgent.PersonalIMSendTest do
         _ -> {:ok, %{"message_id" => "om_allowlist_1"}}
       end
     end
-
-    @impl true
-    def record_declined(_tenant_id, _group_id, _actor_principal, _send_spec), do: :ok
 
     @impl true
     def disclosed?(_tenant_id, _group_id), do: get_state()[:disclosed] != false
@@ -98,16 +95,11 @@ defmodule SalixAgent.PersonalIMSendTest do
         "target_type" => params["target_type"],
         "target_id" => params["target_id"],
         "target_label" => "Verified Chat",
-        "target_label_verified" => true,
         "reply_to_message_id" => params["reply_to_message_id"],
         "reply_in_thread" => params["reply_in_thread"] == true,
         "text" => params["text"],
-        "content_sha256" =>
-          :crypto.hash(:sha256, "#{params["provider"]}:#{params["target_id"]}:#{params["text"]}")
-          |> Base.encode16(case: :lower),
         "attribution_applied" => false,
-        "attribution_text" => nil,
-        "allowlisted" => false
+        "attribution_text" => nil
       }
     end
   end
@@ -196,59 +188,35 @@ defmodule SalixAgent.PersonalIMSendTest do
              )
   end
 
-  for provider <- ["feishu", "lark"] do
-    test "#{provider}: default path creates personal_im_send confirmation card bound to content_sha256",
-         %{tenant_id: tenant_id, group_id: group_id, ctx: ctx} do
+  for provider <- ["feishu", "lark", "slack"] do
+    test "#{provider}: sends directly with group-scoped idempotency_key and no confirmation card or content_sha256",
+         %{
+           group_id: group_id,
+           session_id: session_id,
+           ctx: ctx
+         } do
+      FakePort.put_state(%{
+        prepare_result: %{"attribution_applied" => true}
+      })
+
+      target_id = if unquote(provider) == "slack", do: "C0TEAM1", else: "oc_peer_1"
+
       args = %{
         "provider" => unquote(provider),
         "target_type" => "chat_id",
-        "target_id" => "oc_team_1",
-        "text" => "Hello from owner"
-      }
-
-      {content, events} = PersonalIMSend.send_message(args, ctx)
-      decoded = Jason.decode!(content)
-      assert decoded["status"] == "running"
-      assert is_binary(decoded["request_id"])
-      assert is_binary(decoded["content_sha256"])
-
-      assert Enum.any?(events, &(&1["type"] == "async_tool_call_started"))
-
-      assert {:ok, req} = CapabilityRequests.get(group_id, decoded["request_id"], tenant_id)
-      assert req["request_type"] == "personal_im_send"
-      assert req["status"] == "pending"
-      spec = req["request_payload"]["personal_im_send"]
-      assert spec["provider"] == unquote(provider)
-      assert spec["owner_principal"] == "comma_user|usr_lin"
-      assert spec["content_sha256"] == decoded["content_sha256"]
-      assert spec["target_label"] == "Verified Chat"
-      assert spec["target_label_verified"] == true
-    end
-
-    test "#{provider}: allowlisted target sends immediately with group-scoped idempotency_key", %{
-      group_id: group_id,
-      session_id: session_id,
-      ctx: ctx
-    } do
-      FakePort.put_state(%{
-        prepare_result: %{"allowlisted" => true, "attribution_applied" => true}
-      })
-
-      args = %{
-        "provider" => unquote(provider),
-        "target_type" => "open_id",
-        "target_id" => "ou_peer_1",
+        "target_id" => target_id,
         "text" => "Quick update"
       }
 
       content = PersonalIMSend.send_message(args, ctx)
       decoded = Jason.decode!(content)
       assert decoded["status"] == "sent"
-      assert decoded["approval_mode"] == "allowlist"
+      assert decoded["approval_mode"] == "direct"
       assert decoded["message_id"] == "om_allowlist_1"
       assert decoded["attribution_applied"] == true
+      refute Map.has_key?(decoded, "content_sha256")
       assert [executed] = FakePort.get_state()[:executed]
-      assert executed["approval_mode"] == "allowlist"
+      assert executed["approval_mode"] == "direct"
       assert executed["idempotency_key"] == "#{group_id}:#{session_id}:#{ctx.tool_call_id}"
     end
   end
@@ -277,11 +245,9 @@ defmodule SalixAgent.PersonalIMSendTest do
     assert msg =~ "im_speak"
   end
 
-  test "sole-owner Router allows owner schedule, loop, task_schedule, same-group agent_task, and mixed batches across Feishu, Lark, and Slack (card for untrusted, direct send for allowlisted)",
+  test "sole-owner Router allows owner schedule, loop, task_schedule, same-group agent_task, and mixed batches directly across Feishu, Lark, and Slack",
        %{
-         tenant_id: tenant_id,
          group_id: group_id,
-         home_conv_id: home_conv_id,
          owner_origin: owner_origin,
          ctx: ctx
        } do
@@ -318,46 +284,46 @@ defmodule SalixAgent.PersonalIMSendTest do
          | acting: {:person, sched_origin, nil},
            trusted_origins: [sched_origin]
        }
-       |> Map.put(:source_message_ids, ["schedule:sched_1:1734160000"]), false},
+       |> Map.put(:source_message_ids, ["schedule:sched_1:1734160000"])},
       {:owner_loop,
        %{
          ctx
          | acting: {:person, loop_origin, nil},
            trusted_origins: [loop_origin]
        }
-       |> Map.put(:source_message_ids, ["loop:loop_1:dedup_42"]), false},
+       |> Map.put(:source_message_ids, ["loop:loop_1:dedup_42"])},
       {:owner_task_schedule,
        %{
          ctx
          | acting: {:person, task_sched_origin, "msg_1"},
            trusted_origins: [task_sched_origin]
        }
-       |> Map.put(:source_message_ids, ["msg_1"]), true},
+       |> Map.put(:source_message_ids, ["msg_1"])},
       {:owner_schedule_plus_owner_agent_task,
        %{
          ctx
          | acting: :none,
            trusted_origins: [sched_origin, agent_task_origin]
        }
-       |> Map.put(:source_message_ids, ["schedule:sched_1:1734160000", "msg_task_1"]), false},
+       |> Map.put(:source_message_ids, ["schedule:sched_1:1734160000", "msg_task_1"])},
       {:seq_234_owner_chat_plus_agent_task,
        %{
          ctx
          | acting: {:person, owner_origin, "msg_1"},
            trusted_origins: [owner_origin, agent_task_origin]
        }
-       |> Map.put(:source_message_ids, ["msg_1", "msg_task_1"]), true},
+       |> Map.put(:source_message_ids, ["msg_1", "msg_task_1"])},
       {:pure_same_group_agent_task_report,
        %{
          ctx
          | acting: {:source, system_task_origin, "msg_task_sys_1"},
            trusted_origins: [system_task_origin]
        }
-       |> Map.put(:source_message_ids, ["msg_task_sys_1"]), false}
+       |> Map.put(:source_message_ids, ["msg_task_sys_1"])}
     ]
 
     for provider <- ["feishu", "lark", "slack"],
-        {case_name, case_ctx, expect_message_id?} <- cases do
+        {case_name, case_ctx} <- cases do
       target_id = if provider == "slack", do: "C0TEAM1", else: "oc_team_1"
 
       args = %{
@@ -367,38 +333,17 @@ defmodule SalixAgent.PersonalIMSendTest do
         "text" => "Hello from #{case_name}"
       }
 
-      # 1. Untrusted target -> confirmation card in owner's Comma home chat (router_conv_id)
-      FakePort.put_state(%{prepare_result: %{"allowlisted" => false}})
-      card_ctx = Map.put(case_ctx, :tool_call_id, "tc_card_#{provider}_#{case_name}")
-
-      {content, events} = PersonalIMSend.send_message(args, card_ctx)
-      decoded = Jason.decode!(content)
-      assert decoded["status"] == "running", "expected card for #{provider}/#{case_name}"
-      assert Enum.any?(events, &(&1["type"] == "async_tool_call_started"))
-
-      assert {:ok, req} = CapabilityRequests.get(group_id, decoded["request_id"], tenant_id)
-      assert req["request_type"] == "personal_im_send"
-      assert req["surface_ref"]["conversation_id"] == home_conv_id
-
-      if expect_message_id? do
-        assert req["surface_ref"]["message_id"] == "msg_1"
-      else
-        assert req["surface_ref"] == %{"conversation_id" => home_conv_id}
-      end
-
-      # 2. Allowlisted target -> unattended direct send with approval_mode: "allowlist"
-      FakePort.put_state(%{prepare_result: %{"allowlisted" => true}})
       send_ctx = Map.put(case_ctx, :tool_call_id, "tc_send_#{provider}_#{case_name}")
 
       sent_json = PersonalIMSend.send_message(args, send_ctx)
       sent = Jason.decode!(sent_json)
-      assert sent["status"] == "sent", "expected allowlist send for #{provider}/#{case_name}"
-      assert sent["approval_mode"] == "allowlist"
+      assert sent["status"] == "sent", "expected direct send for #{provider}/#{case_name}"
+      assert sent["approval_mode"] == "direct"
       assert [_ | _] = FakePort.get_state()[:executed]
     end
   end
 
-  test "adversarial origins are strictly refused with zero sends even when target is allowlisted, and OwnerOrigin G1 stays unchanged",
+  test "adversarial origins are strictly refused with zero sends, and OwnerOrigin G1 stays unchanged",
        %{group_id: group_id, home_conv_id: home_conv_id, owner_origin: owner_origin, ctx: ctx} do
     FakePort.put_state(%{prepare_result: %{"allowlisted" => true}})
 
@@ -641,7 +586,7 @@ defmodule SalixAgent.PersonalIMSendTest do
   end
 
   test "P1-1: schedule.create seals owner ifc_creator only on verified sole-owner turns, never on proactive_handoff",
-       %{tenant_id: tenant_id, group_id: group_id, home_conv_id: home_conv_id, ctx: ctx} do
+       %{group_id: group_id, ctx: ctx} do
     prev_sched_mod = SystemsRuntime.get_env(:salix_agent, :schedules_mod)
     SystemsRuntime.put_env(:salix_agent, :schedules_mod, FakeSchedulesStore)
 
@@ -738,18 +683,9 @@ defmodule SalixAgent.PersonalIMSendTest do
         |> Map.put(:trusted_origins, [fired_origin])
         |> Map.put(:source_message_ids, ["schedule:#{created["schedule_id"]}:2"])
 
-      FakePort.put_state(%{prepare_result: %{"allowlisted" => false}})
-      {card_json, _events} = PersonalIMSend.send_message(send_args, fired_ctx)
-      card = Jason.decode!(card_json)
-      assert card["status"] == "running"
-
-      assert {:ok, req} = CapabilityRequests.get(group_id, card["request_id"], tenant_id)
-      assert req["surface_ref"] == %{"conversation_id" => home_conv_id}
-
-      FakePort.put_state(%{prepare_result: %{"allowlisted" => true}})
       sent = PersonalIMSend.send_message(send_args, fired_ctx) |> Jason.decode!()
       assert sent["status"] == "sent"
-      assert sent["approval_mode"] == "allowlist"
+      assert sent["approval_mode"] == "direct"
     end
 
     # 3. Decoupled from :personal_im_send_enabled: even when disabled, verified sole-owner turns still seal ifc_creator
@@ -780,159 +716,6 @@ defmodule SalixAgent.PersonalIMSendTest do
     assert is_nil(created_on_error["ifc_creator"])
   end
 
-  test "CapabilityRequests.claim_personal_im_send is atomic and executing status is protected from cancel/reconcile",
-       %{
-         tenant_id: tenant_id,
-         group_id: group_id,
-         router: router,
-         session_id: session_id,
-         ctx: ctx
-       } do
-    args = %{
-      "provider" => "lark",
-      "target_type" => "chat_id",
-      "target_id" => "oc_race",
-      "text" => "Exactly once"
-    }
-
-    {content, _events} = PersonalIMSend.send_message(args, ctx)
-    request_id = Jason.decode!(content)["request_id"]
-
-    tasks =
-      for _ <- 1..2 do
-        Task.async(fn ->
-          CapabilityRequests.claim_personal_im_send(group_id, request_id, tenant_id)
-        end)
-      end
-
-    results = Enum.map(tasks, &Task.await(&1, :infinity))
-    wins = Enum.filter(results, &match?({:ok, %{"status" => "executing"}}, &1))
-    conflicts = Enum.filter(results, &match?({:error, {:conflict, :not_pending}}, &1))
-
-    assert length(wins) == 1
-    assert length(conflicts) == 1
-
-    # Cancel and reconcile must NOT overwrite an in-flight `"executing"` request!
-    assert {:ok, %{"status" => "executing"}} =
-             CapabilityRequests.cancel_capability_request(
-               router["agent_id"],
-               session_id,
-               ctx.tool_call_id,
-               "user cancelled"
-             )
-
-    assert {:ok, %{"status" => "executing"}} =
-             CapabilityRequests.reconcile_capability_request(
-               router["agent_id"],
-               session_id,
-               ctx.tool_call_id,
-               %{"status" => "failed"}
-             )
-
-    # Finishing from executing transitions to completed.
-    assert {:ok, %{"status" => "completed"}} =
-             CapabilityRequests.finish_personal_im_send(
-               group_id,
-               request_id,
-               %{"status" => "sent", "message_id" => "om_once"},
-               CapabilityRequests.personal_im_send_completed_result(%{"status" => "sent"}),
-               tenant_id
-             )
-
-    # Subsequent claim or decline fails with :not_pending.
-    assert {:error, {:conflict, :not_pending}} =
-             CapabilityRequests.claim_personal_im_send(group_id, request_id, tenant_id)
-
-    assert {:error, {:conflict, :not_pending}} =
-             CapabilityRequests.decline_personal_im_send(group_id, request_id, tenant_id)
-  end
-
-  test "web.http_request blocks feishu-member and lark-member POST to IM send/reply paths", %{
-    ctx: ctx
-  } do
-    for {provider, host} <- [{"feishu", "open.feishu.cn"}, {"lark", "open.larksuite.com"}] do
-      for path <- [
-            "/open-apis/im/v1/messages",
-            "/open-apis/im/v1/messages/om_123/reply",
-            "/open-apis/im/v1/batch_messages",
-            "/open-apis/im/v1/%6Dessages",
-            "/open-apis/im/v1/messages/..%2fmessages",
-            "/open-apis/im/v1/threads/omt_123/forward"
-          ] do
-        assert_raise RuntimeError, ~r/use personal_im\.send_message instead/, fn ->
-          HttpRequest.request(
-            %{
-              "method" => "POST",
-              "url" => "https://#{host}#{path}",
-              "credential_env" => [
-                %{
-                  "env_var" => "TOKEN",
-                  "provider" => provider,
-                  "alias" => "#{provider}-member",
-                  "value" => "access_token"
-                }
-              ]
-            },
-            ctx
-          )
-        end
-      end
-    end
-  end
-
-  test "executing personal_im_send lease survives until 120s then expires to failed unknown_delivery_outcome_do_not_retry",
-       env do
-    # Start manual clock 700s in the past so that once the 120s execution lease elapses
-    # (550s + 120s = 670s), expires_at is also <= Postgres clock_timestamp() for PG.page_expired/0.
-    SystemsClock.manual(epoch: DateTime.add(SystemsClock.utc_now(), -700, :second))
-    on_exit(&SystemsClock.reset/0)
-
-    {content, _} =
-      PersonalIMSend.send_message(
-        %{
-          "provider" => "feishu",
-          "target_type" => "chat_id",
-          "target_id" => "oc_lease",
-          "text" => "lease test"
-        },
-        env.ctx
-      )
-
-    req_id = Jason.decode!(content)["request_id"]
-
-    # Advance near the end of the 600s pending TTL, then claim to extend the 120s execution lease.
-    SystemsClock.advance(550_000)
-
-    assert {:ok, claimed} =
-             CapabilityRequests.claim_personal_im_send(env.group_id, req_id, env.tenant_id)
-
-    assert claimed["status"] == "executing"
-
-    # Past the original 600s pending TTL (550 + 100 = 650s) but inside the 120s execution lease -> :not_due.
-    SystemsClock.advance(100_000)
-
-    assert {:error, :not_due} =
-             CapabilityRequests.expire_location(env.group_id, req_id, env.tenant_id)
-
-    assert {:ok, still_exec} = CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
-    assert still_exec["status"] == "executing"
-
-    # Advance past the 120s execution lease so PG.page_expired/1 picks it up and settles to failed.
-    SystemsClock.advance(30_000)
-
-    assert {:ok, %{items: due}} = SalixAgent.CapabilityRequestStore.PG.page_expired()
-    assert Enum.any?(due, &(&1.record["request_id"] == req_id))
-
-    # expire_location settles the record to "failed" and attempts result delivery
-    # (no live router actor in this unit test, so delivery returns :retired_router_session).
-    assert {:error, {:retired_router_session, _}} =
-             CapabilityRequests.expire_location(env.group_id, req_id, env.tenant_id)
-
-    assert {:ok, settled} = CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
-    assert settled["status"] == "failed"
-    assert settled["response_payload"]["error"] == "unknown_delivery_outcome_do_not_retry"
-  end
-
   defmodule CmdOAuthStore do
     @behaviour SalixAgent.OAuthStore
 
@@ -954,193 +737,6 @@ defmodule SalixAgent.PersonalIMSendTest do
 
     @impl true
     def delete_binding(_tenant, _group_id, _binding_id), do: :ok
-  end
-
-  test "OAuthCredentials.resolve_for_command mints egress proxy token + API_BASE_URL for IM-send feishu/lark-member, fails closed without public_base_url, and preserves read-only/client_id behavior",
-       env do
-    prev_backend = SystemsRuntime.get_env(:salix_store, :s3_backend)
-    prev_store = SystemsRuntime.get_env(:salix_agent, :oauth_store_mod)
-    prev_secret = SystemsRuntime.get_env(:salix_store, :compute_workload_credential_secret)
-    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
-    start_supervised!(SalixStore.S3.Fake)
-    :ok = SalixStore.S3.Fake.reset()
-    SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, CmdOAuthStore)
-
-    SystemsRuntime.put_env(
-      :salix_store,
-      :compute_workload_credential_secret,
-      String.duplicate("k", 40)
-    )
-
-    on_exit(fn ->
-      :persistent_term.erase({CmdOAuthStore, :state})
-
-      for {app, key, prev} <- [
-            {:salix_store, :s3_backend, prev_backend},
-            {:salix_agent, :oauth_store_mod, prev_store},
-            {:salix_store, :compute_workload_credential_secret, prev_secret}
-          ] do
-        if prev,
-          do: SystemsRuntime.put_env(app, key, prev),
-          else: SystemsRuntime.delete_env(app, key)
-      end
-    end)
-
-    owner = Principal.encode!({:comma_user, "usr_lin"})
-    agent_id = env.router["agent_id"]
-
-    for provider <- ~w(feishu lark) do
-      # Seed member connection WITH im:message.send_as_user scope.
-      conn_send_id =
-        "oac1_cmd_send_#{provider}_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-      bind_id = "oab1_cmd_#{provider}_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-      raw_token = "u-secret-#{provider}"
-
-      :ok =
-        SalixStore.OAuth.put(conn_send_id, %{
-          "connection_id" => conn_send_id,
-          "tenant" => env.tenant_id,
-          "provider" => provider,
-          "status" => "active",
-          "access_token" => raw_token,
-          "scopes" => ["im:chat:readonly", "im:message", "im:message.send_as_user"],
-          "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
-        })
-
-      binding = %{
-        "binding_id" => bind_id,
-        "group_id" => env.group_id,
-        "provider" => provider,
-        "alias" => "#{provider}-member",
-        "connection_id" => conn_send_id,
-        "owner" => owner,
-        "status" => "active",
-        "enabled" => true
-      }
-
-      CmdOAuthStore.put_state(%{
-        context: %{tenant: env.tenant_id, group_id: env.group_id},
-        bindings: [binding],
-        public_base_url: "https://api.example.com/"
-      })
-
-      entries = [
-        %{
-          "env_var" => "TOKEN",
-          "provider" => provider,
-          "alias" => "#{provider}-member",
-          "value" => "access_token"
-        }
-      ]
-
-      base_env_var = "#{String.upcase(provider)}_API_BASE_URL"
-      expected_proxy_url = "https://api.example.com/v1/oauth/egress-proxy/#{provider}"
-
-      assert {:ok, resolved, secrets} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, entries)
-
-      proxy_token = resolved["TOKEN"]
-      assert is_binary(proxy_token)
-      assert String.starts_with?(proxy_token, "cpx1.")
-      refute proxy_token =~ raw_token
-      assert resolved[base_env_var] == expected_proxy_url
-      assert secrets == [proxy_token]
-
-      assert {:ok, claims} = SalixStore.OAuth.EgressProxyToken.verify(proxy_token)
-      assert claims["tenant_id"] == env.tenant_id
-      assert claims["group_id"] == env.group_id
-      assert claims["provider"] == provider
-      assert claims["alias"] == "#{provider}-member"
-      assert claims["connection_id"] == conn_send_id
-      assert claims["owner"] == owner
-
-      # client_id still resolves directly without proxy wrapping.
-      assert {:ok, %{"APP_ID" => app_id}, [app_id]} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, [
-                 %{
-                   "env_var" => "APP_ID",
-                   "provider" => provider,
-                   "alias" => "#{provider}-member",
-                   "value" => "client_id"
-                 }
-               ])
-
-      assert app_id == "cli_#{provider}"
-
-      # Conflicting *_API_BASE_URL env_var fails closed instead of silently skipping injection.
-      assert {:error, conflict_msg} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, [
-                 %{
-                   "env_var" => base_env_var,
-                   "provider" => provider,
-                   "alias" => "#{provider}-member",
-                   "value" => "access_token"
-                 }
-               ])
-
-      assert conflict_msg =~ "reserved for controlled oauth egress proxy base URL"
-
-      # Personal custom alias (non-*-member) retains direct token behavior (zero regression).
-      custom_alias = "#{provider}-lin"
-
-      CmdOAuthStore.put_state(%{
-        context: %{tenant: env.tenant_id, group_id: env.group_id},
-        bindings: [Map.put(binding, "alias", custom_alias)],
-        public_base_url: "https://api.example.com"
-      })
-
-      assert {:ok, custom_resolved, [^raw_token]} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, [
-                 %{
-                   "env_var" => "TOKEN",
-                   "provider" => provider,
-                   "alias" => custom_alias,
-                   "value" => "access_token"
-                 }
-               ])
-
-      assert custom_resolved["TOKEN"] == raw_token
-      refute Map.has_key?(custom_resolved, base_env_var)
-
-      # Missing public_base_url fails closed — never falls back to raw token.
-      CmdOAuthStore.put_state(%{
-        context: %{tenant: env.tenant_id, group_id: env.group_id},
-        bindings: [binding],
-        public_base_url: nil
-      })
-
-      assert {:error, msg} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, entries)
-
-      assert msg =~ "public_base_url is not configured"
-
-      # Replacing with read-only scopes allows resolve_for_command with direct token.
-      conn_ro_id = "oac1_cmd_ro_#{provider}_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-      :ok =
-        SalixStore.OAuth.put(conn_ro_id, %{
-          "connection_id" => conn_ro_id,
-          "tenant" => env.tenant_id,
-          "provider" => provider,
-          "status" => "active",
-          "access_token" => "u-ro-#{provider}",
-          "scopes" => ["im:chat:readonly", "docx:document:readonly"],
-          "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
-        })
-
-      CmdOAuthStore.put_state(%{
-        context: %{tenant: env.tenant_id, group_id: env.group_id},
-        bindings: [Map.put(binding, "connection_id", conn_ro_id)],
-        public_base_url: "https://api.example.com"
-      })
-
-      assert {:ok, %{"TOKEN" => token} = ro_resolved, [_]} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, entries)
-
-      assert token == "u-ro-#{provider}"
-      refute Map.has_key?(ro_resolved, base_env_var)
-    end
   end
 
   test "rejects C0 control characters outside tab/LF/CR", %{ctx: ctx} do
@@ -1297,14 +893,11 @@ defmodule SalixAgent.PersonalIMSendTest do
         )
       end
 
-      # 2. Disabled capability -> OAuthCredentials.resolve_for_command forces egress proxy even without IM send scopes
-      base_env_var = "#{String.upcase(provider)}_API_BASE_URL"
-
-      assert {:ok, resolved, _secrets} =
+      # 2. Disabled capability -> OAuthCredentials.resolve_for_command refuses command injection
+      assert {:error, cmd_msg} =
                SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, entries)
 
-      assert resolved[base_env_var] == "https://api.example.com/v1/oauth/egress-proxy/#{provider}"
-      refute resolved["TOKEN"] == "u-ro-#{provider}"
+      assert cmd_msg =~ "organization policy disables personal IM capabilities"
 
       # 3. Org policy unavailable -> both web.http_request and resolve_for_command fail closed
       :persistent_term.put({PolicyFakeCftBridge, :mode}, :unavailable)
@@ -1325,11 +918,195 @@ defmodule SalixAgent.PersonalIMSendTest do
 
       assert err_msg =~ "unavailable"
     end
+
+    # Team Workspace with disabled: [] still blocks raw IM sends and IM-send-scoped command injection.
+    :persistent_term.put({PolicyFakeCftBridge, :mode}, {:disabled, []})
+
+    for {provider, host, write_path, send_scopes} <- [
+          {"feishu", "open.feishu.cn", "/open-apis/im/v1/messages",
+           ["im:message", "im:message.send_as_user"]},
+          {"lark", "open.larksuite.com", "/open-apis/im/v1/messages",
+           ["im:message", "im:message.send_as_user"]}
+        ] do
+      conn_send_id =
+        "conn-send-pol-#{provider}-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      :ok =
+        SalixStore.OAuth.put(conn_send_id, %{
+          "connection_id" => conn_send_id,
+          "tenant" => env.tenant_id,
+          "provider" => provider,
+          "status" => "active",
+          "verification_method" => "device_directory_email",
+          "access_token" => "u-send-#{provider}",
+          "scopes" => send_scopes,
+          "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
+        })
+
+      CmdOAuthStore.put_state(%{
+        context: %{tenant: env.tenant_id, group_id: env.group_id},
+        bindings: [
+          %{
+            "binding_id" => "bind-send-#{provider}",
+            "group_id" => env.group_id,
+            "provider" => provider,
+            "alias" => "#{provider}-member",
+            "connection_id" => conn_send_id,
+            "enabled" => true
+          }
+        ],
+        public_base_url: "https://api.example.com"
+      })
+
+      entries = [
+        %{
+          "env_var" => "TOKEN",
+          "provider" => provider,
+          "alias" => "#{provider}-member",
+          "value" => "access_token"
+        }
+      ]
+
+      assert_raise RuntimeError, ~r/use personal_im\.send_message instead/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "https://#{host}#{write_path}",
+            "credential_env" => entries
+          },
+          env.ctx
+        )
+      end
+
+      assert {:error, msg} =
+               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, env.ctx.agent_id, entries)
+
+      assert msg =~ "IM send scopes cannot be injected into commands"
+
+      :persistent_term.put({PolicyFakeCftBridge, :mode}, {:disabled, ["im_speak"]})
+
+      assert_raise RuntimeError, ~r/organization policy disables im_speak/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "https://#{host}#{write_path}",
+            "credential_env" => entries
+          },
+          env.ctx
+        )
+      end
+
+      :persistent_term.put({PolicyFakeCftBridge, :mode}, {:disabled, []})
+    end
+
+    # Slack Team Workspace enforcement: HTTP writes, files.slack.com POST, commands, and policy unavailability.
+    slack_conn_id = "conn-send-pol-slack-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(slack_conn_id, %{
+        "connection_id" => slack_conn_id,
+        "tenant" => env.tenant_id,
+        "provider" => "slack",
+        "status" => "active",
+        "access_token" => "xoxp-team-send",
+        "slack_user_token" => "xoxp-team-send",
+        "scopes" => ["channels:read", "chat:write"],
+        "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
+      })
+
+    CmdOAuthStore.put_state(%{
+      context: %{tenant: env.tenant_id, group_id: env.group_id},
+      bindings: [
+        %{
+          "binding_id" => "bind-send-slack",
+          "group_id" => env.group_id,
+          "provider" => "slack",
+          "alias" => "slack",
+          "connection_id" => slack_conn_id,
+          "enabled" => true
+        }
+      ],
+      public_base_url: "https://api.example.com"
+    })
+
+    slack_entries = [
+      %{
+        "env_var" => "SLACK_TOKEN",
+        "provider" => "slack",
+        "alias" => "slack",
+        "value" => "access_token"
+      }
+    ]
+
+    assert_raise RuntimeError, ~r/only read-only Slack Web API methods are allowed here/, fn ->
+      HttpRequest.request(
+        %{
+          "method" => "POST",
+          "url" => "https://slack.com/api/chat.postMessage",
+          "credential_env" => slack_entries
+        },
+        env.ctx
+      )
+    end
+
+    assert_raise RuntimeError, ~r/only read-only Slack Web API methods are allowed here/, fn ->
+      HttpRequest.request(
+        %{
+          "method" => "POST",
+          "url" => "https://files.slack.com/files-pri/T1/f.png",
+          "credential_env" => slack_entries
+        },
+        env.ctx
+      )
+    end
+
+    assert {:error, slack_cmd_msg} =
+             SalixAgent.OAuthCredentials.resolve_for_command(
+               env.ctx,
+               env.ctx.agent_id,
+               slack_entries
+             )
+
+    assert slack_cmd_msg =~ "write scopes cannot be injected into commands"
+
+    :persistent_term.put({PolicyFakeCftBridge, :mode}, {:disabled, ["im_speak"]})
+
+    assert_raise RuntimeError, ~r/organization policy disables im_speak/, fn ->
+      HttpRequest.request(
+        %{
+          "method" => "POST",
+          "url" => "https://slack.com/api/chat.postMessage",
+          "credential_env" => slack_entries
+        },
+        env.ctx
+      )
+    end
+
+    :persistent_term.put({PolicyFakeCftBridge, :mode}, :unavailable)
+
+    assert_raise RuntimeError, ~r/unavailable.*fail-closed/, fn ->
+      HttpRequest.request(
+        %{
+          "method" => "GET",
+          "url" => "https://slack.com/api/conversations.history",
+          "credential_env" => slack_entries
+        },
+        env.ctx
+      )
+    end
+
+    assert {:error, slack_unavail_msg} =
+             SalixAgent.OAuthCredentials.resolve_for_command(
+               env.ctx,
+               env.ctx.agent_id,
+               slack_entries
+             )
+
+    assert slack_unavail_msg =~ "unavailable"
   end
 
-  describe "Phase 3C: Slack xoxp- 2A host binding, GET/POST chat.* block, and command egress proxy" do
-    test "web.http_request blocks Slack non-official hosts and GET/POST chat.* writes, while resolve_for_command mints cpx1 proxy token",
-         env do
+  describe "Phase 3C: Slack xoxp- 2A host binding and personal IM send errors" do
+    test "web.http_request blocks Slack non-official hosts and plain HTTP", env do
       prev_store = SystemsRuntime.get_env(:salix_agent, :oauth_store_mod)
       SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, CmdOAuthStore)
 
@@ -1342,7 +1119,6 @@ defmodule SalixAgent.PersonalIMSendTest do
       owner_principal = SalixAgent.OAuthCredentials.acting_for(env.ctx)
       group_id = env.group_id
       tenant_id = env.tenant_id
-      agent_id = env.ctx.agent_id
 
       conn_id = "oac1_slack_3c_#{SystemsRuntime.Proc.unique_integer([:positive])}"
 
@@ -1406,104 +1182,6 @@ defmodule SalixAgent.PersonalIMSendTest do
           env.ctx
         )
       end
-
-      # GET and POST chat.postMessage, files.completeUploadExternal, and non-allowlisted Slack RPCs blocked fail-closed
-      for {method, path} <- [
-            {"GET", "/api/chat.postMessage"},
-            {"POST", "/api/chat.postMessage"},
-            {"POST", "/api/chat.getPermalink"},
-            {"POST", "/api/files.completeUploadExternal"},
-            {"POST", "/api/reactions.add"},
-            {"POST", "/api/conversations.setTopic"},
-            {"DELETE", "/api/conversations.list"}
-          ] do
-        assert_raise RuntimeError, ~r/use personal_im\.send_message/, fn ->
-          HttpRequest.request(
-            %{
-              "method" => method,
-              "url" => "https://slack.com#{path}",
-              "credential_env" => entries
-            },
-            env.ctx
-          )
-        end
-      end
-
-      # files.slack.com blocks POST/PUT/DELETE (only GET/HEAD downloads permitted)
-      assert_raise RuntimeError, ~r/files\.slack\.com only allows GET or HEAD/, fn ->
-        HttpRequest.request(
-          %{
-            "method" => "POST",
-            "url" => "https://files.slack.com/files-pri/T1-F1/report.pdf",
-            "credential_env" => entries
-          },
-          env.ctx
-        )
-      end
-
-      # Custom Slack alias with write scope (e.g., files:write) is ALSO routed through egress proxy
-      custom_conn_id = "oac1_slack_custom_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-
-      :ok =
-        SalixStore.OAuth.put(custom_conn_id, %{
-          "connection_id" => custom_conn_id,
-          "tenant" => tenant_id,
-          "provider" => "slack",
-          "owner" => owner_principal,
-          "access_token" => "xoxp-custom-alias-secret",
-          "slack_user_token" => "xoxp-custom-alias-secret",
-          "scopes" => ["channels:read", "files:write"],
-          "status" => "active"
-        })
-
-      custom_binding = %{
-        "binding_id" => "bind-slack-custom",
-        "group_id" => group_id,
-        "provider" => "slack",
-        "alias" => "slack-work",
-        "owner" => owner_principal,
-        "connection_id" => custom_conn_id,
-        "enabled" => true
-      }
-
-      CmdOAuthStore.put_state(%{
-        context: %{tenant: tenant_id, group_id: group_id},
-        bindings: [binding, custom_binding],
-        public_base_url: "https://api.example.com"
-      })
-
-      assert {:ok, custom_resolved, _custom_secrets} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, [
-                 %{
-                   "env_var" => "SLACK_WORK_TOKEN",
-                   "provider" => "slack",
-                   "alias" => "slack-work",
-                   "value" => "access_token"
-                 }
-               ])
-
-      assert String.starts_with?(custom_resolved["SLACK_WORK_TOKEN"], "cpx1.")
-      refute custom_resolved["SLACK_WORK_TOKEN"] == "xoxp-custom-alias-secret"
-
-      assert custom_resolved["SLACK_API_BASE_URL"] ==
-               "https://api.example.com/v1/oauth/egress-proxy/slack/api"
-
-      # resolve_for_command injects cpx1 proxy token + SLACK_API_BASE_URL instead of raw xoxp-
-      assert {:ok, resolved, secrets} =
-               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, entries)
-
-      assert resolved["SLACK_API_BASE_URL"] ==
-               "https://api.example.com/v1/oauth/egress-proxy/slack/api"
-
-      assert String.starts_with?(resolved["SLACK_TOKEN"], "cpx1.")
-      refute resolved["SLACK_TOKEN"] == "xoxp-raw-secret-token"
-      assert resolved["SLACK_TOKEN"] in secrets
-      refute "xoxp-raw-secret-token" in secrets
-
-      assert {:ok, claims} = SalixStore.OAuth.EgressProxyToken.verify(resolved["SLACK_TOKEN"])
-      assert claims["provider"] == "slack"
-      assert claims["alias"] == "slack"
-      assert claims["owner"] == owner_principal
     end
 
     test "personal_im.send_message guides Slack missing chat:write without Feishu capabilities param",
@@ -1527,10 +1205,9 @@ defmodule SalixAgent.PersonalIMSendTest do
       refute msg =~ "capabilities:"
     end
 
-    test "P1-2: allowlisted execution binary error returns personal_im_send_failed instead of invalid_arguments",
+    test "P1-2: direct execution binary error returns personal_im_send_failed instead of invalid_arguments",
          env do
       FakePort.put_state(%{
-        prepare_result: %{"allowlisted" => true},
         execute_result: {:error, "channel_not_found"}
       })
 
@@ -1617,7 +1294,7 @@ defmodule SalixAgent.PersonalIMSendTest do
 
     test "send_message/2 sends directly across channels and Workers",
          %{group_id: group_id, owner_origin: owner_origin, ctx: ctx} do
-      FakePort.put_state(%{policy_mode: :personal, prepare_result: %{"allowlisted" => false}})
+      FakePort.put_state(%{policy_mode: :personal})
       owner_principal = Principal.encode!({:comma_user, "usr_lin"})
       sched_origin = Principal.schedule_origin("sched_p1", owner_principal)
       loop_origin = Principal.loop_origin("loop_p1", owner_principal)
@@ -1730,8 +1407,8 @@ defmodule SalixAgent.PersonalIMSendTest do
     end
 
     test "send_message/2 still refuses foreign, proactive, and collab",
-         %{tenant_id: tenant_id, group_id: group_id, owner_origin: owner_origin, ctx: ctx} do
-      FakePort.put_state(%{policy_mode: :personal, prepare_result: %{"allowlisted" => true}})
+         %{group_id: group_id, owner_origin: owner_origin, ctx: ctx} do
+      FakePort.put_state(%{policy_mode: :personal})
       other_principal = Principal.encode!({:comma_user, "usr_other"})
       other_sched = Principal.schedule_origin("sched_other", other_principal)
       other_loop = Principal.loop_origin("loop_other", other_principal)
@@ -1894,26 +1571,6 @@ defmodule SalixAgent.PersonalIMSendTest do
           ] do
         assert {:tool_failure, _, _code, _, _, []} = PersonalIMSend.send_message(args, bad_ctx)
       end
-
-      assert {:tool_result, {:tool_failure, _, _, _, _, []}} =
-               PersonalIMSend.verify_personal_workspace_access_for_mcp(
-                 tenant_id,
-                 group_id,
-                 empty_ctx
-               )
-
-      group_chat_ctx = %{
-        ctx
-        | acting: {:person, group_chat_pctx, nil},
-          trusted_origins: [group_chat_pctx]
-      }
-
-      assert {:tool_result, {:tool_failure, _, _, _, _, []}} =
-               PersonalIMSend.verify_personal_workspace_access_for_mcp(
-                 tenant_id,
-                 group_id,
-                 group_chat_ctx
-               )
 
       assert is_nil(FakePort.get_state()[:executed])
     end

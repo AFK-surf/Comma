@@ -219,7 +219,7 @@ pub fn WebApp::new(api : String, seed : Int64, on_settings : (comma_core::Settin
   } else {
     comma_core::HostInfo::{ ..base_info, google: google_enabled }
   }
-  let core = comma_core::Core::new(info)
+  let core = comma_core::Core::new(info, direct_media=false)
   WebApp::{
     core,
     signals: comma_core::CoreSignals::new(core),
@@ -553,6 +553,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     }
     comma_core::Effect::GoogleDone(_, _) => ()
     comma_core::Effect::Download(id, req, name) => self.send_download(id, req, name)
+    comma_core::Effect::MediaGet(id, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("unsupported")))
     comma_core::Effect::WebGet(id, url, max) => self.web_get(id, url, max)
     // (a page reads no file of this device: a meeting recording's part is the desktop's)
     comma_core::Effect::HttpFile(id, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("local_read: unsupported")))

@@ -26,7 +26,7 @@ export function InWindowNotice({
       className="flex flex-1 flex-col items-center justify-center gap-sm px-xl py-3xl text-center"
       data-testid={testId}
     >
-      <PictureInPictureIcon className="size-5 text-fg-quaternary" />
+      <PictureInPictureIcon className="size-4 text-fg-quaternary" />
       <p className="text-sm font-semibold text-primary">{title}</p>
       <p className="max-w-(--container-xs) text-sm text-tertiary">{description}</p>
       {/* The buttons are a toolbar's size (Drive's Transfer): the notice stands in a panel, not in a dialog. */}
@@ -35,7 +35,7 @@ export function InWindowNotice({
           className={compactButton}
           hierarchy="secondary-gray"
           onPress={onShowWindow}
-          size="xs"
+          size="small"
         >
           {messages.window_show()}
         </Button>
@@ -43,7 +43,7 @@ export function InWindowNotice({
           className={compactButton}
           hierarchy="tertiary-gray"
           onPress={onMoveBack}
-          size="xs"
+          size="small"
         >
           {messages.window_move_back()}
         </Button>

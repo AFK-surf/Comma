@@ -1,5 +1,5 @@
 defmodule SalixLlm.Convert do
-  @moduledoc "Anthropic message projections owned by the Lean provider kernel."
+  @moduledoc "Anthropic message projections owned by the verified provider kernel."
   alias SalixVerifiedKernel.Provider, as: Kernel
 
   def to_anthropic(messages, model \\ nil) do

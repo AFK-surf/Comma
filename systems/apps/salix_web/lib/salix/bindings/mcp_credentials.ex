@@ -249,15 +249,26 @@ defmodule Salix.Bindings.MCPCredentials do
       SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(group_id) ->
         :ok
 
-      SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?(provider, conn) ->
-        {:error,
-         "#{provider}-member credential with IM send scopes cannot be injected into MCP servers; use im.call_api for reads, personal_im.send_message for owner-confirmed sends, or compute.exec/env.exec controlled egress proxy for scripts"}
-
       true ->
         case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
-          {:ok, {:team, %{disabled_personal_im_capabilities: [_ | _]}}} ->
-            {:error,
-             "#{provider}-member credential cannot be injected into MCP servers while organization policy disables personal IM capabilities; use im.call_api or compute.exec/env.exec controlled egress proxy instead"}
+          {:ok, {:team, policy}} ->
+            cond do
+              policy.require_directory_email_match == true and
+                  conn["verification_method"] != "device_directory_email" ->
+                {:error,
+                 "organization policy requires a directory-email-verified account for #{provider}-member"}
+
+              policy.disabled_personal_im_capabilities != [] ->
+                {:error,
+                 "#{provider}-member credential cannot be injected into MCP servers while organization policy disables personal IM capabilities; use web.http_request or personal_im.send_message instead"}
+
+              SalixStore.OAuth.LarkSuite.OrgPolicy.has_member_im_send_scope?(provider, conn) ->
+                {:error,
+                 "#{provider}-member credential with IM send scopes cannot be injected into MCP servers in a Team Workspace; use web.http_request for reads/docs or personal_im.send_message for sending messages"}
+
+              true ->
+                :ok
+            end
 
           {:error, :org_policy_unavailable} ->
             {:error,
@@ -279,13 +290,36 @@ defmodule Salix.Bindings.MCPCredentials do
          true
        )
        when credential != "client_id" do
-    if not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(group_id) and
-         SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?("slack", conn) and
-         not official_slack_mcp_binding?(mcp_binding) do
-      {:error,
-       "slack credential with write scopes cannot be injected into custom MCP servers; use personal_im.send_message for owner-confirmed sends, the built-in official Slack MCP, or compute.exec/env.exec controlled egress proxy for scripts"}
-    else
-      :ok
+    cond do
+      official_slack_mcp_binding?(mcp_binding) ->
+        :ok
+
+      SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(group_id) ->
+        :ok
+
+      true ->
+        case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
+          {:ok, {:team, policy}} ->
+            cond do
+              policy.disabled_personal_im_capabilities != [] ->
+                {:error,
+                 "slack credential cannot be injected into custom MCP servers while organization policy disables personal IM capabilities; use web.http_request or personal_im.send_message instead"}
+
+              SalixStore.OAuth.LarkSuite.OrgPolicy.has_member_im_send_scope?("slack", conn) ->
+                {:error,
+                 "slack credential with write scopes cannot be injected into custom MCP servers in a Team Workspace; use personal_im.send_message for sending messages or the built-in official Slack MCP"}
+
+              true ->
+                :ok
+            end
+
+          {:error, :org_policy_unavailable} ->
+            {:error,
+             "organization member IM policy is currently unavailable; refusing to inject slack credential into MCP server fail-closed"}
+
+          {:ok, _other} ->
+            :ok
+        end
     end
   end
 

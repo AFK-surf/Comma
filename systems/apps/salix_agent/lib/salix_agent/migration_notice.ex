@@ -1,7 +1,7 @@
 defmodule SalixAgent.MigrationNotice do
   @moduledoc false
 
-  @version 79
+  @version 80
   @superseded_versions [
     71,
     73,
@@ -32,6 +32,7 @@ defmodule SalixAgent.MigrationNotice do
     40,
     41,
     42,
+    43,
     47,
     49,
     51,
@@ -84,12 +85,17 @@ defmodule SalixAgent.MigrationNotice do
     }
   end
 
+  defp summary(80),
+    do:
+      "Routers may directly call declarative ui.create for lightweight structured answers in Comma"
+
   defp summary(79),
     do:
       "Output or list Tasks in Comma chat as block-level conversation_ref blocks without inline Task chips in the bubble"
 
   defp summary(78),
-    do: "Routers batch every queued message in one activation and end only when every waiting person has an outcome"
+    do:
+      "Routers batch every queued message in one activation and end only when every waiting person has an outcome"
 
   defp summary(77),
     do:
@@ -193,6 +199,10 @@ defmodule SalixAgent.MigrationNotice do
   defp summary(47), do: "Router delivery requires separate completion"
 
   defp summary(_version), do: "migration notice changed"
+
+  defp content(80),
+    do:
+      "Version 80 supersedes the Worker-only ui.create restriction in notices 43 and 45. When ui.create is callable in the current session's Tool Disclosure, Routers may call declarative ui.create directly (view, optional flat scalar state, and summary; no html, script, or data) for lightweight structured answers in Comma and send the returned content block unchanged in im_api.internal.send_message alongside a brief conclusion. Follow the current session's routing and delegation rules for heavy work (coding, tests, builds, PR/repo review, multi-source research, local files, or browser/computer work); simple answers, missing data, and explicit text-only requests stay plain text. Worker ui.create and existing Task widget forwarding rules remain unchanged. Continue silently; this notice requests no new work."
 
   defp content(79),
     do:
@@ -332,7 +342,7 @@ defmodule SalixAgent.MigrationNotice do
   end
 
   defp content(45) do
-    "A dynamic_ui block is part of the answer, including when reusing earlier Task results. Forward the relevant block proactively with a short summary through rich internal.send_message instead of reducing it to plain text. For a requested redesign or interaction change, ask the original Worker in the same Task for a new ui.create version using existing facts. Re-sending the old block does not fulfill redesign. Widgets created before this notice used an older visual contract. On the next user request that would reuse one, ask its original Worker to regenerate its presentation once with current ui.create guidance and existing facts: choose a composition for the actual subject within Comma widget constraints, using the theme-aware card surface unless the user explicitly requests another treatment. Do not rewrite stored messages or regenerate merely because history is loaded. After that, reuse the new block normally. Research delegation rules and Worker-only ui.create remain unchanged."
+    "A dynamic_ui block is part of the answer, including when reusing earlier Task results. Forward the relevant block proactively with a short summary through rich internal.send_message instead of reducing it to plain text. For a requested redesign or interaction change, ask the original Worker in the same Task for a new ui.create version using existing facts. Re-sending the old block does not fulfill redesign. Widgets created before this notice used an older visual contract. On the next user request that would reuse one, ask its original Worker to regenerate its presentation once with current ui.create guidance and existing facts: choose a composition for the actual subject within Comma widget constraints, using the theme-aware card surface unless the user explicitly requests another treatment. Do not rewrite stored messages or regenerate merely because history is loaded. After that, reuse the new block normally. Research delegation rules remain unchanged."
   end
 
   defp content(44) do

@@ -101,7 +101,7 @@ export function UsersView({ model }: { model: UsersModel }) {
               <Button
                 hierarchy="link-gray"
                 onPress={() => run(model.clearFilter)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_clear()}
               </Button>
@@ -110,7 +110,7 @@ export function UsersView({ model }: { model: UsersModel }) {
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -243,7 +243,7 @@ function UsersContent({
               hierarchy="secondary-gray"
               isDisabled={state.loadingMore}
               onPress={onLoadMore}
-              size="sm"
+              size="medium"
             >
               {state.loadingMore
                 ? messages.admin_loading()
@@ -364,7 +364,7 @@ function UserPage({ model }: { model: UserDetailModel }) {
           hierarchy="link-gray"
           iconLeading={<ArrowLeftIcon />}
           onPress={() => run(model.back)}
-          size="sm"
+          size="medium"
         >
           {messages.admin_back_users()}
         </Button>
@@ -492,7 +492,11 @@ function UserHeader({
       </div>
       <div className="admin-page-title-actions">
         {workspace ? <IssueCreditsButton workspace={workspace} /> : null}
-        <Button hierarchy="secondary-gray" onPress={() => open("support")} size="sm">
+        <Button
+          hierarchy="secondary-gray"
+          onPress={() => open("support")}
+          size="medium"
+        >
           {messages.admin_support_session()}
         </Button>
         <MenuTrigger>
@@ -501,7 +505,7 @@ function UserHeader({
             hierarchy="tertiary-gray"
             iconLeading={<MoreHorizontalIcon />}
             iconOnly
-            size="sm"
+            size="medium"
           />
           <MenuPopover placement="bottom end">
             <Menu
@@ -529,7 +533,7 @@ function IssueCreditsButton({ workspace }: { workspace: UserWorkspaceBillingMode
       hierarchy="secondary-gray"
       isDisabled={!canIssue}
       onPress={() => run(workspace.openIssueCredits)}
-      size="sm"
+      size="medium"
     >
       {messages.admin_issue_credits()}
     </Button>

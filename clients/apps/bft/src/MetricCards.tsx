@@ -46,7 +46,7 @@ export function MetricCards({
                     <Button
                       aria-label={card.explanation}
                       hierarchy="tertiary-gray"
-                      size="xs"
+                      size="small"
                     >
                       <CircleInfoIcon className="size-3.5" />
                     </Button>

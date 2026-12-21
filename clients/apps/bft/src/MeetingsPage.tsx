@@ -531,7 +531,7 @@ function History({
       {cursors.length > 0 || history.next_cursor ? (
         <div className="bft-form-actions">
           {cursors.length > 0 ? (
-            <Button hierarchy="secondary-gray" onPress={() => onPage([])} size="sm">
+            <Button hierarchy="secondary-gray" onPress={() => onPage([])} size="medium">
               {t.firstPage}
             </Button>
           ) : null}
@@ -539,7 +539,7 @@ function History({
             <Button
               hierarchy="secondary-gray"
               onPress={() => onPage([...cursors, history.next_cursor ?? ""])}
-              size="sm"
+              size="medium"
             >
               {t.nextPage}
             </Button>
@@ -710,7 +710,7 @@ function TeamCalendarFinder({
           disabled={disabled || !query.trim() || found?.state === "loading"}
           hierarchy="secondary-gray"
           onPress={search}
-          size="sm"
+          size="medium"
         >
           {t.larkSearch}
         </Button>
@@ -730,7 +730,7 @@ function TeamCalendarFinder({
                 disabled={disabled}
                 hierarchy="secondary-gray"
                 onPress={() => subscribe(calendar.calendar_id)}
-                size="sm"
+                size="medium"
               >
                 {t.larkAdd}
               </Button>
@@ -750,7 +750,7 @@ function TeamCalendarFinder({
           disabled={disabled || !id.trim()}
           hierarchy="secondary-gray"
           onPress={() => subscribe(id.trim())}
-          size="sm"
+          size="medium"
         >
           {t.larkAdd}
         </Button>
@@ -1300,7 +1300,7 @@ function SettingsForm({
                     disabled={busy || seriesPage?.state === "loading"}
                     hierarchy="secondary-gray"
                     onPress={() => loadSeries(null)}
-                    size="sm"
+                    size="medium"
                   >
                     {t.browse}
                   </Button>
@@ -1506,7 +1506,7 @@ function SettingsForm({
                   done
                 )
               }
-              size="sm"
+              size="medium"
             >
               {t.pause}
             </Button>

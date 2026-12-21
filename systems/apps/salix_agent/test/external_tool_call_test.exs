@@ -863,4 +863,749 @@ defmodule SalixAgent.ExternalToolCallTest do
       assert args["tool_context"]["acting"]["kind"] == "person"
     end
   end
+
+  describe "meeting preparation external source refs" do
+    defmodule MeetingPrepResolver do
+      def resolve(_agent_id), do: {:ok, %{"model" => "review-test"}}
+    end
+
+    defmodule MeetingPrepModel do
+      def complete(messages, tools), do: complete(messages, tools, %{})
+
+      def complete(messages, _tools, _opts) do
+        if pid = SystemsRuntime.get_env(:salix_agent, :external_meeting_prep_test_pid) do
+          SystemsRuntime.Proc.send(pid, {:review_called, messages})
+        end
+
+        {:final, Jason.encode!(%{"outcome" => "ready", "report" => "Reviewed personal prep"})}
+      end
+    end
+
+    defmodule MeetingPrepDomain do
+      def authorize_organization_call(_call, _ctx), do: :ok
+
+      def read_recipient(_group, _plan, _revision, "U_FAIL", _agent, _session),
+        do: {:error, :recipient_not_found}
+
+      def read_recipient(_group, _plan, _revision, "U_ARRAY", _agent, _session),
+        do: {:ok, [%{"user_id" => "U_ARRAY"}]}
+
+      def read_recipient(_group, _plan, _revision, "U_STOP_DURING_READ", agent_id, _session) do
+        {:ok, record} = SalixAgent.Control.get_record(agent_id)
+        {:ok, _} = SalixAgent.Control.archive_any(agent_id, record["tenant_id"])
+
+        {:ok,
+         %{
+           "connect_id" => "connect_1",
+           "recipient" => %{"user_id" => "U_STOP_DURING_READ", "name" => "Lin"},
+           "source_label" => ["scope|connect_1|@U_STOP_DURING_READ"]
+         }}
+      end
+
+      def read_recipient(_group, _plan, _revision, user_id, _agent, _session) do
+        {:ok,
+         %{
+           "connect_id" => "connect_1",
+           "recipient" => %{"user_id" => user_id, "name" => "Lin"},
+           "source_label" => ["scope|connect_1|@" <> user_id],
+           "tool_call_id" => "spoofed_id"
+         }}
+      end
+
+      def read_shared_source(
+            _group,
+            _plan,
+            _revision,
+            %{"channel" => "C_FAIL"},
+            _agent,
+            _session
+          ),
+          do: {:error, :channel_not_found}
+
+      def read_shared_source(
+            _group,
+            _plan,
+            _revision,
+            %{"channel" => "C_OVERSIZED"},
+            _agent,
+            _session
+          ) do
+        {:ok,
+         %{
+           "channel" => "C_OVERSIZED",
+           "operation" => "history",
+           "source_label" => ["scope|connect_1|C_OVERSIZED"],
+           "messages" => [
+             %{
+               "user" => "U_LIN",
+               "text" => String.duplicate("\\", 128_500),
+               "ts" => "1700000100.000100"
+             }
+           ]
+         }}
+      end
+
+      def read_shared_source(
+            _group,
+            _plan,
+            _revision,
+            %{"channel" => "C_FILE_BOUNDARY", "file_id" => file_id},
+            _agent,
+            _session
+          ) do
+        filler_len = String.to_integer(file_id)
+
+        {:ok,
+         %{
+           "channel" => "C_FILE_BOUNDARY",
+           "operation" => "file",
+           "file_id" => file_id,
+           "source_file" => %{
+             "connect_id" => "connect_1",
+             "channel" => "C_FILE_BOUNDARY",
+             "file_id" => file_id
+           },
+           "source_label" => ["scope|connect_1|C_FILE_BOUNDARY"],
+           "text" => String.duplicate("\\", 127_500) <> String.duplicate("a", filler_len)
+         }}
+      end
+
+      def read_shared_source(
+            _group,
+            _plan,
+            _revision,
+            %{"channel" => "C_BOUNDARY", "query" => filler_len_str},
+            _agent,
+            _session
+          ) do
+        filler_len = String.to_integer(filler_len_str)
+
+        {:ok,
+         %{
+           "channel" => "C_BOUNDARY",
+           "operation" => "search",
+           "source_label" => ["scope|connect_1|C_BOUNDARY"],
+           "messages" => [
+             %{
+               "user" => "U_LIN",
+               "text" => "Boundary hit",
+               "ts" => "1700000100.000100"
+             },
+             %{
+               "user" => "U_OTHER",
+               "text" => String.duplicate("a", filler_len),
+               "ts" => "1700000200.000100"
+             }
+           ]
+         }}
+      end
+
+      def read_shared_source(_group, _plan, _revision, _args, _agent, _session) do
+        {:ok,
+         %{
+           "channel" => "C_PUBLIC",
+           "operation" => "history",
+           "source_label" => ["scope|connect_1|C_PUBLIC"],
+           "messages" => [
+             %{
+               "user" => "U_LIN",
+               "text" => "Lin finished the release checklist.",
+               "ts" => "1700000100.000100"
+             },
+             %{
+               "user" => "U_OTHER",
+               "text" => "Unrelated sibling message.",
+               "ts" => "1700000200.000100"
+             }
+           ]
+         }}
+      end
+
+      def read_status(_group, _plan, _revision, _agent, _session) do
+        {:ok, %{"shared_report_saved" => true, "personal_research_complete" => false}}
+      end
+
+      def publish_personal_report(
+            _group,
+            _plan,
+            _revision,
+            connect_id,
+            user_id,
+            report,
+            evidence,
+            _agent,
+            _session
+          ) do
+        if pid = SystemsRuntime.get_env(:salix_agent, :external_meeting_prep_test_pid) do
+          SystemsRuntime.Proc.send(
+            pid,
+            {:personal_report_saved, connect_id, user_id, report, evidence}
+          )
+        end
+
+        {:ok, %{"status" => "saved"}}
+      end
+    end
+
+    defp setup_meeting_prep_env do
+      replacements = [
+        {:salix_agent, :meeting_preparation_mod, MeetingPrepDomain},
+        {:salix_agent, :llm, MeetingPrepModel},
+        {:salix_agent, :llm_resolver, MeetingPrepResolver},
+        {:salix_agent, :external_meeting_prep_test_pid, SystemsRuntime.Proc.self()}
+      ]
+
+      previous =
+        Enum.map(replacements, fn {app, key, value} ->
+          old = SystemsRuntime.get_env(app, key)
+          SystemsRuntime.put_env(app, key, value)
+          {app, key, old}
+        end)
+
+      on_exit(fn ->
+        Enum.each(previous, fn {app, key, old} ->
+          if is_nil(old),
+            do: SystemsRuntime.delete_env(app, key),
+            else: SystemsRuntime.put_env(app, key, old)
+        end)
+      end)
+    end
+
+    defp meeting_prep_origin(source_id) do
+      %{
+        "provider" => "internal",
+        "source_message_id" => source_id,
+        "authority" => %{"integrity" => "command"},
+        "meeting_preparation" => %{
+          "meeting_plan_id" => "mpl1_0000000000000000001",
+          "dispatch_revision" => "rev1"
+        }
+      }
+    end
+
+    defp stored_tool_results(agent_id, session_id) do
+      case InternalSessionStore.read(agent_id, session_id) do
+        {:ok, session} ->
+          (InternalSession.get(session, :async_results) || [])
+          |> Enum.filter(&(&1["kind"] == "tool_result"))
+
+        {:error, :not_found} ->
+          []
+      end
+    end
+
+    test "stores source refs for external read_recipient and read_shared_source and passes PersonalPreparationReview for whole-page and indexed refs without waking the cloud loop",
+         %{agent_id: agent_id} do
+      setup_meeting_prep_env()
+      source_id = "meeting_prep:trigger:1"
+      prep_origin = meeting_prep_origin(source_id)
+      stage(agent_id, source_id, nil, origin: prep_origin)
+
+      opts = [
+        role: "worker",
+        source_message_ids: [source_id],
+        requester_source_message_ids: [],
+        origins: %{source_id => prep_origin}
+      ]
+
+      base_args = %{
+        "meeting_plan_id" => "mpl1_0000000000000000001",
+        "dispatch_revision" => "rev1"
+      }
+
+      # 1. read_recipient stores original result and returns a server-minted trf1_ tool_call_id
+      assert {:ok, %{error: false, content: recipient_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_LIN"),
+                 opts
+               )
+
+      recipient_decoded = Jason.decode!(recipient_json)
+      recipient_ref = recipient_decoded["tool_call_id"]
+      assert is_binary(recipient_ref)
+      assert String.starts_with?(recipient_ref, "trf1_")
+      refute recipient_ref == "spoofed_id"
+
+      # Stored result keeps the original unmodified content (without injected tool_call_id overwrite)
+      assert {:ok, stored_recipient} =
+               InternalSessionStore.fetch_result(agent_id, @session, recipient_ref)
+
+      assert stored_recipient["tool_name"] == "meeting.preparation.read_recipient"
+
+      stored_recipient_payload =
+        stored_recipient
+        |> SalixAgent.AsyncToolResults.canonical_result_json()
+        |> Jason.decode!()
+        |> Jason.decode!()
+
+      assert stored_recipient_payload["tool_call_id"] == "spoofed_id"
+
+      # 2. read_shared_source stores original result and returns a server-minted trf1_ tool_call_id
+      assert {:ok, %{error: false, content: shared_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_shared_source",
+                 Map.merge(base_args, %{"channel" => "C_PUBLIC", "operation" => "history"}),
+                 opts
+               )
+
+      shared_decoded = Jason.decode!(shared_json)
+      shared_ref = shared_decoded["tool_call_id"]
+      assert is_binary(shared_ref)
+      assert String.starts_with?(shared_ref, "trf1_")
+      refute shared_ref == recipient_ref
+
+      assert {:ok, stored_shared} =
+               InternalSessionStore.fetch_result(agent_id, @session, shared_ref)
+
+      stored_shared_payload =
+        stored_shared
+        |> SalixAgent.AsyncToolResults.canonical_result_json()
+        |> Jason.decode!()
+        |> Jason.decode!()
+
+      refute Map.has_key?(stored_shared_payload, "tool_call_id")
+
+      # Exact set of persisted tool_result records matches the two reads
+      assert stored_tool_results(agent_id, @session)
+             |> Enum.map(& &1["result_ref"])
+             |> Enum.sort() == Enum.sort([recipient_ref, shared_ref])
+
+      # Neither read wakes the cloud loop
+      assert {:ok, session} = InternalSessionStore.read(agent_id, @session)
+      refute InternalSession.has_unprocessed_stable_work?(session)
+
+      # 3. publish_personal_report passes review with whole-page ref
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.publish_personal_report",
+                 Map.merge(base_args, %{
+                   "connect_id" => "connect_1",
+                   "user_id" => "U_LIN",
+                   "report" => "Draft for Lin",
+                   "sources" => [recipient_ref, shared_ref]
+                 }),
+                 opts
+               )
+
+      assert_received {:review_called, _messages}
+
+      assert_received {:personal_report_saved, "connect_1", "U_LIN", "Reviewed personal prep",
+                       evidence_page}
+
+      assert evidence_page["decision"]["sources"] == [
+               %{"ref" => recipient_ref},
+               %{"ref" => shared_ref}
+             ]
+
+      # 4. publish_personal_report also passes review with indexed ref (<tool_call_id>#0)
+      indexed_ref = "#{shared_ref}#0"
+
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.publish_personal_report",
+                 Map.merge(base_args, %{
+                   "connect_id" => "connect_1",
+                   "user_id" => "U_LIN",
+                   "report" => "Draft for Lin indexed",
+                   "sources" => [recipient_ref, indexed_ref]
+                 }),
+                 opts
+               )
+
+      assert_received {:review_called, review_messages}
+      review_payload = Jason.encode!(review_messages)
+      assert review_payload =~ "Lin finished the release checklist."
+      refute review_payload =~ "Unrelated sibling message."
+
+      assert_received {:personal_report_saved, "connect_1", "U_LIN", "Reviewed personal prep",
+                       evidence_indexed}
+
+      assert evidence_indexed["decision"]["sources"] == [
+               %{"ref" => recipient_ref},
+               %{"ref" => indexed_ref}
+             ]
+    end
+
+    test "failed meeting preparation reads and ordinary tools do not store tool_result_stored or inject tool_call_id",
+         %{agent_id: agent_id} do
+      setup_meeting_prep_env()
+      source_id = "meeting_prep:trigger:2"
+      prep_origin = meeting_prep_origin(source_id)
+      stage(agent_id, source_id, nil, origin: prep_origin)
+
+      opts = [
+        role: "worker",
+        source_message_ids: [source_id],
+        requester_source_message_ids: [],
+        origins: %{source_id => prep_origin}
+      ]
+
+      base_args = %{
+        "meeting_plan_id" => "mpl1_0000000000000000001",
+        "dispatch_revision" => "rev1"
+      }
+
+      # Failed read_recipient
+      assert {:ok, %{error: true, content: err_recipient}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_FAIL"),
+                 opts
+               )
+
+      refute err_recipient =~ "trf1_"
+
+      # Failed read_shared_source
+      assert {:ok, %{error: true, content: err_shared}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_shared_source",
+                 Map.merge(base_args, %{"channel" => "C_FAIL", "operation" => "history"}),
+                 opts
+               )
+
+      refute err_shared =~ "trf1_"
+
+      # Ordinary external tool (read_status)
+      assert {:ok, %{error: false, content: status_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_status",
+                 base_args,
+                 opts
+               )
+
+      refute Map.has_key?(Jason.decode!(status_json), "tool_call_id")
+
+      # Zero tool_result_stored entries were committed
+      assert stored_tool_results(agent_id, @session) == []
+    end
+
+    test "fails closed on non-object JSON payload and invalid session_id without storing results",
+         %{agent_id: agent_id} do
+      setup_meeting_prep_env()
+      source_id = "meeting_prep:trigger:3"
+      prep_origin = meeting_prep_origin(source_id)
+      stage(agent_id, source_id, nil, origin: prep_origin)
+
+      opts = [
+        role: "worker",
+        source_message_ids: [source_id],
+        requester_source_message_ids: [],
+        origins: %{source_id => prep_origin}
+      ]
+
+      base_args = %{
+        "meeting_plan_id" => "mpl1_0000000000000000001",
+        "dispatch_revision" => "rev1"
+      }
+
+      # Non-object JSON array payload fails closed
+      assert {:error, :meeting_preparation_source_unavailable} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_ARRAY"),
+                 opts
+               )
+
+      assert stored_tool_results(agent_id, @session) == []
+
+      # Invalid non-ses1 session_id fails closed
+      assert {:error, :meeting_preparation_source_unavailable} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 "router:legacy",
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_LIN"),
+                 opts
+               )
+
+      assert stored_tool_results(agent_id, "router:legacy") == []
+    end
+
+    test "rejects double-encoded payloads over the 512 KB review limit and accepts exact-boundary payloads",
+         %{agent_id: agent_id} do
+      setup_meeting_prep_env()
+      source_id = "meeting_prep:trigger:4"
+      prep_origin = meeting_prep_origin(source_id)
+      stage(agent_id, source_id, nil, origin: prep_origin)
+
+      opts = [
+        role: "worker",
+        source_message_ids: [source_id],
+        requester_source_message_ids: [],
+        origins: %{source_id => prep_origin}
+      ]
+
+      base_args = %{
+        "meeting_plan_id" => "mpl1_0000000000000000001",
+        "dispatch_revision" => "rev1"
+      }
+
+      # Backslash-heavy payload: raw content < 256 KiB, but double-encoded result_json > 512,000 bytes
+      {:ok, oversized_map} =
+        MeetingPrepDomain.read_shared_source(
+          nil,
+          nil,
+          nil,
+          %{"channel" => "C_OVERSIZED"},
+          nil,
+          nil
+        )
+
+      oversized_content = Jason.encode!(oversized_map)
+      assert byte_size(oversized_content) < 256 * 1024
+
+      assert byte_size(Jason.encode!(oversized_content)) >
+               SalixAgent.PersonalPreparationReview.max_evidence_bytes()
+
+      assert {:error, {:bad_request, msg}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_shared_source",
+                 Map.merge(base_args, %{"channel" => "C_OVERSIZED", "operation" => "history"}),
+                 opts
+               )
+
+      assert msg =~ "512000"
+      assert msg =~ "narrow the read range or fetch a smaller page"
+      assert stored_tool_results(agent_id, @session) == []
+
+      # Non-splittable file payload (no "messages" list): raw < 256 KiB, double-encoded
+      # result_json == 512,000 B, but evidence_bytes == 512,060 B > 512,000 B -> rejected.
+      {:ok, zero_file_map} =
+        MeetingPrepDomain.read_shared_source(
+          nil,
+          nil,
+          nil,
+          %{"channel" => "C_FILE_BOUNDARY", "file_id" => "000000"},
+          nil,
+          nil
+        )
+
+      base_file_encoded_bytes =
+        zero_file_map |> Jason.encode!() |> Jason.encode!() |> byte_size()
+
+      file_filler_len =
+        SalixAgent.PersonalPreparationReview.max_evidence_bytes() - base_file_encoded_bytes
+
+      file_id = file_filler_len |> Integer.to_string() |> String.pad_leading(6, "0")
+
+      {:ok, exact_file_map} =
+        MeetingPrepDomain.read_shared_source(
+          nil,
+          nil,
+          nil,
+          %{"channel" => "C_FILE_BOUNDARY", "file_id" => file_id},
+          nil,
+          nil
+        )
+
+      exact_file_content = Jason.encode!(exact_file_map)
+      assert byte_size(exact_file_content) < 256 * 1024
+
+      assert byte_size(Jason.encode!(exact_file_content)) ==
+               SalixAgent.PersonalPreparationReview.max_evidence_bytes()
+
+      assert SalixAgent.PersonalPreparationReview.evidence_bytes(
+               "meeting.preparation.read_shared_source",
+               exact_file_content
+             ) > SalixAgent.PersonalPreparationReview.max_evidence_bytes()
+
+      assert {:error, {:bad_request, file_msg}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_shared_source",
+                 Map.merge(base_args, %{
+                   "channel" => "C_FILE_BOUNDARY",
+                   "operation" => "file",
+                   "file_id" => file_id
+                 }),
+                 opts
+               )
+
+      assert file_msg =~ "512000"
+      assert file_msg =~ "narrow the read range or fetch a smaller page"
+      assert stored_tool_results(agent_id, @session) == []
+
+      # Exact boundary payload: double-encoded result_json == 512,000 bytes
+      assert {:ok, %{error: false, content: recipient_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_LIN"),
+                 opts
+               )
+
+      recipient_ref = Jason.decode!(recipient_json)["tool_call_id"]
+
+      {:ok, zero_filler_map} =
+        MeetingPrepDomain.read_shared_source(
+          nil,
+          nil,
+          nil,
+          %{"channel" => "C_BOUNDARY", "query" => "0"},
+          nil,
+          nil
+        )
+
+      base_encoded_bytes = zero_filler_map |> Jason.encode!() |> Jason.encode!() |> byte_size()
+
+      filler_len =
+        SalixAgent.PersonalPreparationReview.max_evidence_bytes() - base_encoded_bytes
+
+      assert {:ok, %{error: false, content: boundary_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_shared_source",
+                 Map.merge(base_args, %{
+                   "channel" => "C_BOUNDARY",
+                   "operation" => "search",
+                   "query" => Integer.to_string(filler_len)
+                 }),
+                 opts
+               )
+
+      boundary_ref = Jason.decode!(boundary_json)["tool_call_id"]
+      assert String.starts_with?(boundary_ref, "trf1_")
+
+      assert {:ok, stored_boundary} =
+               InternalSessionStore.fetch_result(agent_id, @session, boundary_ref)
+
+      assert byte_size(SalixAgent.AsyncToolResults.canonical_result_json(stored_boundary)) ==
+               SalixAgent.PersonalPreparationReview.max_evidence_bytes()
+
+      assert {:ok, %{error: false}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.publish_personal_report",
+                 Map.merge(base_args, %{
+                   "connect_id" => "connect_1",
+                   "user_id" => "U_LIN",
+                   "report" => "Boundary draft",
+                   "sources" => [recipient_ref, "#{boundary_ref}#0"]
+                 }),
+                 opts
+               )
+
+      assert_received {:personal_report_saved, "connect_1", "U_LIN", "Reviewed personal prep", _}
+    end
+
+    test "fails closed without leaking tool_call_id when commit_external_tool_events fails",
+         %{agent_id: agent_id} do
+      setup_meeting_prep_env()
+      source_id = "meeting_prep:trigger:5"
+      prep_origin = meeting_prep_origin(source_id)
+      stage(agent_id, source_id, nil, origin: prep_origin)
+
+      opts = [
+        role: "worker",
+        source_message_ids: [source_id],
+        requester_source_message_ids: [],
+        origins: %{source_id => prep_origin}
+      ]
+
+      base_args = %{
+        "meeting_plan_id" => "mpl1_0000000000000000001",
+        "dispatch_revision" => "rev1"
+      }
+
+      assert {:error, {:bad_request, "agent is archived"}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_STOP_DURING_READ"),
+                 opts
+               )
+
+      assert stored_tool_results(agent_id, @session) == []
+    end
+
+    test "publish_personal_report reads the session once even when citing multiple refs on the same page",
+         %{agent_id: agent_id} do
+      setup_meeting_prep_env()
+      source_id = "meeting_prep:trigger:6"
+      prep_origin = meeting_prep_origin(source_id)
+      stage(agent_id, source_id, nil, origin: prep_origin)
+
+      opts = [
+        role: "worker",
+        source_message_ids: [source_id],
+        requester_source_message_ids: [],
+        origins: %{source_id => prep_origin}
+      ]
+
+      base_args = %{
+        "meeting_plan_id" => "mpl1_0000000000000000001",
+        "dispatch_revision" => "rev1"
+      }
+
+      assert {:ok, %{error: false, content: recipient_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_recipient",
+                 Map.put(base_args, "user_id", "U_LIN"),
+                 opts
+               )
+
+      recipient_ref = Jason.decode!(recipient_json)["tool_call_id"]
+
+      assert {:ok, %{error: false, content: shared_json}} =
+               ExternalToolCall.execute(
+                 agent_id,
+                 @session,
+                 "meeting.preparation.read_shared_source",
+                 Map.merge(base_args, %{"channel" => "C_PUBLIC", "operation" => "history"}),
+                 opts
+               )
+
+      shared_ref = Jason.decode!(shared_json)["tool_call_id"]
+
+      {{:ok, _session}, single_read_queries} =
+        session_reads(fn -> InternalSessionStore.read(agent_id, @session) end)
+
+      assert single_read_queries > 0
+
+      {{:ok, %{error: false}}, review_queries} =
+        session_reads(fn ->
+          ExternalToolCall.execute(
+            agent_id,
+            @session,
+            "meeting.preparation.publish_personal_report",
+            Map.merge(base_args, %{
+              "connect_id" => "connect_1",
+              "user_id" => "U_LIN",
+              "report" => "Multi-ref draft",
+              "sources" => [recipient_ref, "#{shared_ref}#0", "#{shared_ref}#1"]
+            }),
+            opts
+          )
+        end)
+
+      assert review_queries == single_read_queries
+      assert_received {:personal_report_saved, "connect_1", "U_LIN", "Reviewed personal prep", _}
+    end
+  end
 end

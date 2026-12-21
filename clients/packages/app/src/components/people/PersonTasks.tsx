@@ -696,7 +696,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               { id: "request", label: m.people_tasks_requests() },
             ]}
             onChange={(id) => setFilter(id as typeof filter)}
-            size="sm"
+            size="medium"
             value={filter}
             variant="segmented"
           />
@@ -718,7 +718,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               onMouseDown={(event) => event.preventDefault()}
               tail={
                 <ChevronTriangleDownSmallIcon
-                  className={cx("size-[18px] text-quaternary", !open && "rotate-180")}
+                  className={cx("size-3.5 text-quaternary", !open && "rotate-180")}
                 />
               }
               title={
@@ -902,7 +902,7 @@ function PersonTaskRow({
             hierarchy="tertiary-gray"
             iconLeading={<MoreHorizontalIcon />}
             iconOnly
-            size="xs"
+            size="small"
           />
           <MenuPopover placement="bottom end">
             <Menu

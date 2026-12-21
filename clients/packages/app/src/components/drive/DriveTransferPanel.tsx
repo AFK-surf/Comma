@@ -171,9 +171,9 @@ function DriveTransferRow({
             className="size-7 animate-spin text-quaternary"
           />
         ) : transfer.direction === "download" ? (
-          <DownloadIcon aria-hidden className="size-5 text-quaternary" />
+          <DownloadIcon aria-hidden className="size-4 text-quaternary" />
         ) : (
-          <FileIcon aria-hidden className="size-5 text-quaternary" />
+          <FileIcon aria-hidden className="size-4 text-quaternary" />
         )}
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
@@ -255,9 +255,9 @@ function DriveTransferPane({
       {transfers.length === 0 ? (
         <div className="flex h-[118px] w-full flex-col items-center justify-center gap-md">
           {direction === "upload" ? (
-            <CloudSimpleUploadIcon aria-hidden className="size-5 text-quaternary" />
+            <CloudSimpleUploadIcon aria-hidden className="size-4 text-quaternary" />
           ) : (
-            <DownloadIcon aria-hidden className="size-5 text-quaternary" />
+            <DownloadIcon aria-hidden className="size-4 text-quaternary" />
           )}
           <p className="m-0 text-center text-sm text-quaternary">
             {direction === "upload"

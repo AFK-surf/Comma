@@ -1,0 +1,7 @@
+test "chat: a streaming group without slots has no spacing or actions" {
+  let empty = MdGroup::{ id: 1, solo: true, top: 0.0, slots: [] }
+  debug_assert(live_md_first_kind([empty]) == 0 && !live_md_actions([empty]), "await first slot")
+  let code = MdGroup::{ ..empty, slots: [MdSlot::{ id: 1, kind: 2, top: 0.0 }] }
+  debug_assert(live_md_first_kind([code]) == 2 && !live_md_actions([code]), "code alone")
+  debug_assert(live_md_actions([code, code]), "multiple groups")
+}

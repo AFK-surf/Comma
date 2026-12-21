@@ -41,7 +41,7 @@ export function LinuxComputeCommand({ workspace }: { workspace: string }) {
           <Button
             className={settingsCompactButtonClassName}
             hierarchy="secondary-gray"
-            size="sm"
+            size="medium"
             isDisabled={busy}
             onPress={generate}
           >

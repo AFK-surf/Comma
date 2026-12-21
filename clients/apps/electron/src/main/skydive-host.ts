@@ -6,6 +6,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SkydiveAuthState } from "@comma/native-bridge";
 import log from "electron-log/main";
+import { realMainClock, type MainClock } from "./clock";
 
 // SkydiveHost: the helper (native/<os>/<arch>/SkydiveHost[.exe]) that drives this computer straight from the person's
 // own ChatGPT account, for Quick Control Computer's Skydive engine and Settings › Debug's ChatGPT sign-in. One
@@ -222,6 +223,7 @@ export interface SkydiveChild {
   stdout: { on(event: "data", listener: (chunk: Buffer | string) => void): unknown };
   stderr?: { on(event: "data", listener: (chunk: Buffer | string) => void): unknown };
   on(event: "exit" | "error", listener: (...args: unknown[]) => void): unknown;
+  once(event: "exit" | "close", listener: () => void): unknown;
   kill(): unknown;
 }
 
@@ -243,6 +245,7 @@ export const unavailableSkydiveAuth: SkydiveAuthProvider = {
 };
 
 export interface SkydiveHostOptions {
+  clock?: MainClock;
   /** The helper's path now; undefined where this build or computer has none. */
   path(): string | undefined;
   store: SkydiveTokenStore;
@@ -494,11 +497,30 @@ export class SkydiveHost implements SkydiveAuthProvider {
     this.#child = undefined;
     this.#ready = undefined;
     if (!child) return;
+    const kill = () => {
+      try {
+        child.kill();
+      } catch {
+        // The helper may have already exited.
+      }
+    };
+    let cancelTimer: (() => void) | undefined;
+    let exited = false;
+    const clear = () => {
+      exited = true;
+      cancelTimer?.();
+    };
     try {
+      child.once("exit", clear);
+      child.once("close", clear);
       child.stdin.write(`${JSON.stringify({ type: "shutdown" })}\n`);
       child.stdin.end();
+      if (!exited) {
+        cancelTimer = (this.opts.clock ?? realMainClock).setTimer(3000, kill);
+      }
     } catch {
-      child.kill();
+      cancelTimer?.();
+      if (!exited) kill();
     }
   }
 

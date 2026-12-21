@@ -430,7 +430,7 @@ function GuestMembers({
                     hierarchy="tertiary-gray"
                     iconLeading={<MoreHorizontalIcon />}
                     iconOnly
-                    size="xs"
+                    size="small"
                   />
                   <MenuPopover placement="bottom end">
                     <Menu aria-label={messages.people_actions({ name: display })}>
@@ -484,7 +484,7 @@ function GuestFiles({
                   }
                 >
                   <FileTypeIcon
-                    className="size-5"
+                    className="size-4"
                     fileName={name}
                     mimeType={entry.content_type}
                   />

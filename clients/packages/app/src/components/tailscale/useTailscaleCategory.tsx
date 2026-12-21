@@ -214,7 +214,7 @@ export function useTailscaleCategory(active: boolean): SettingsCategoryDefinitio
             <Button
               hierarchy="primary"
               onPress={() => void openNativePlatformExternalUrl(loginUrl)}
-              size="sm"
+              size="medium"
             >
               {m.settings_tailscale_login_open()}
             </Button>
@@ -226,7 +226,7 @@ export function useTailscaleCategory(active: boolean): SettingsCategoryDefinitio
                   m
                 )
               }
-              size="sm"
+              size="medium"
             >
               {m.settings_tailscale_login_copy()}
             </Button>
@@ -283,7 +283,7 @@ export function useTailscaleCategory(active: boolean): SettingsCategoryDefinitio
             hierarchy="secondary-gray"
             isDisabled={busy}
             onPress={() => setConfirming(true)}
-            size="sm"
+            size="medium"
           >
             {m.settings_tailscale_disconnect()}
           </Button>
@@ -316,7 +316,7 @@ export function useTailscaleCategory(active: boolean): SettingsCategoryDefinitio
         onBack: () => setDraft(undefined),
         onSubmit: save,
         actions: (
-          <Button hierarchy="primary" isDisabled={busy} onPress={save} size="sm">
+          <Button hierarchy="primary" isDisabled={busy} onPress={save} size="medium">
             {status?.enabled
               ? m.settings_tailscale_save()
               : m.settings_tailscale_connect()}

@@ -198,7 +198,7 @@ export function BillingRedeemForm({
         <Button
           hierarchy="secondary-gray"
           isDisabled={disabled || pending || code.trim().length < 3}
-          size="sm"
+          size="medium"
           type="submit"
         >
           {pending ? (zh ? "兑换中…" : "Redeeming…") : zh ? "兑换" : "Redeem"}

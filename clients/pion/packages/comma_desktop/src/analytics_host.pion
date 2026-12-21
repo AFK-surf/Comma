@@ -34,15 +34,7 @@ pub fn analytics_build_of(text : String) -> Option[AnalyticsBuild] {
   if key == "" || host == "" || !host.starts_with("https://") {
     return None
   }
-  let sha = v.get_str("buildSha").unwrap_or("")
-  let mut hex = sha.length() == 40
-  for i in 0..<sha.length() {
-    let c = sha.code_unit_at(i)
-    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
-      hex = false
-    }
-  }
-  Some(AnalyticsBuild::{ key, host, build_sha: if hex { sha } else { "unknown" } })
+  Some(AnalyticsBuild::{ key, host, build_sha: build_commit(v, "unknown") })
 }
 
 ///|

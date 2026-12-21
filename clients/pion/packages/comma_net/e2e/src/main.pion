@@ -486,7 +486,7 @@ fn store_launch(world : World, path : String, key : String) -> (Bool, Bool, Bool
   let kept : Channel[Bool] = Channel::new(1)
   scope(world, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
-      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::open_cache(path))
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::open_cache(world, path))
       host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
         match ev {
           comma_net::NetEvent::Kept(rows, _, _) => {

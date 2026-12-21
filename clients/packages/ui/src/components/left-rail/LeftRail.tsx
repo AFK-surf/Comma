@@ -19,7 +19,7 @@ export const LEFT_RAIL_WIDTH = 44;
 export interface LeftRailItem {
   id: string;
   label: string;
-  /** SVG glyphs are sized to 20px; other content, such as avatars, keeps its size. */
+  /** SVG glyphs are sized to 18px; other content, such as avatars, keeps its size. */
   icon: ReactNode;
   /**
    * Circular unread pip at the top-right of the icon slot. Same blue as Inbox
@@ -30,7 +30,7 @@ export interface LeftRailItem {
   href?: string;
   /** Anchors an item tooltip on the visible icon slot, not the full-width row. */
   iconRef?: RefObject<HTMLSpanElement | null>;
-  /** Shape of the 32px hover/selected icon slot. Defaults to `"square"`. */
+  /** Shape of the 28px hover/selected icon slot. Defaults to `"square"`. */
   iconShape?: "circle" | "square";
   selected?: boolean;
   /** Owns the press; a linked item then navigates through this, not its href. */
@@ -50,19 +50,17 @@ export const leftRailNavClassName = "flex w-full min-w-0 flex-col items-center g
 
 const leftRailItemClassName = (item: LeftRailItem) =>
   cx(
-    // Symmetric 4px padding around the 32x32 slot yields a uniform 40px row
-    // height and centers the slot inside the 44px rail without clipping.
-    "group/left-rail-item flex w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border-0 bg-transparent px-xs py-xs no-underline outline-none",
+    "group/left-rail-item flex w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border-0 bg-transparent px-xs py-0 no-underline outline-none",
     item.className
   );
 
 const LeftRailItemContent = ({ item }: { item: LeftRailItem }) => (
   <span className="flex w-full min-w-0 flex-col items-center">
-    {/* The selected and hovered states paint a uniform 32x32 slot (rounded square
+    {/* The selected and hovered states paint a uniform 28x28 slot (rounded square
         by default, circle when `iconShape="circle"`), matching the wide sidebar's highlight. */}
     <span
       className={cx(
-        "relative flex size-8 shrink-0 items-center justify-center text-sidebar-icon-primary transition-colors duration-[50ms] [&_svg]:size-5",
+        "relative flex size-7 shrink-0 items-center justify-center text-sidebar-icon-primary transition-colors duration-[50ms] [&_svg]:size-4.5",
         item.iconShape === "circle" ? "rounded-full" : "rounded-sm",
         item.selected
           ? "bg-sidebar-bg-item"
@@ -158,7 +156,7 @@ export const LeftRail = ({
   navLabel = "Primary",
 }: LeftRailProps) => (
   <aside
-    className="flex h-full shrink-0 flex-col items-center justify-between pt-sm"
+    className="flex h-full shrink-0 flex-col items-center justify-between py-md"
     style={{ width: LEFT_RAIL_WIDTH }}
   >
     <nav aria-label={navLabel} className={leftRailNavClassName}>

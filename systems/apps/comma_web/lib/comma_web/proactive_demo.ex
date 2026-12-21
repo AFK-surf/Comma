@@ -97,7 +97,8 @@ defmodule CommaWeb.ProactiveDemo do
               {:error, :demo_invalid_format}
 
             true ->
-              {:ok, String.trim(raw_t), String.trim(c), String.trim(html)}
+              {:ok, Comma.ProactiveText.clip_utf8_bytes(String.trim(raw_t), 160), String.trim(c),
+               String.trim(html)}
           end
 
         _ ->

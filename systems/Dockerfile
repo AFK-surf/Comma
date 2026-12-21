@@ -163,7 +163,7 @@ ENV MIX_ENV=prod \
     LANG=C.UTF-8
 
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
-      build-essential git ca-certificates nodejs npm curl cmake pkg-config libuv1-dev libssl-dev \
+      build-essential git ca-certificates nodejs npm curl pkg-config libssl-dev \
       libsodium-dev libopus-dev libsrtp2-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -175,13 +175,6 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-ini
     && rm /tmp/rustup-init.sh
 
 WORKDIR /app
-
-# Lean is a build dependency. The runtime image receives only the static NIF.
-ENV ELAN_HOME=/opt/elan
-ENV PATH="/opt/elan/bin:${PATH}"
-COPY systems/native/verified_kernel/lean-toolchain /tmp/lean-toolchain
-COPY systems/native/verified_kernel/scripts/install-toolchain.sh /tmp/install-lean-toolchain.sh
-RUN bash /tmp/install-lean-toolchain.sh /tmp/lean-toolchain
 
 RUN mix local.hex --force && mix local.rebar --force
 

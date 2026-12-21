@@ -75,3 +75,38 @@ test "config: channels and strict parse" {
     "prod ignores override",
   )
 }
+
+test "CH2 fragmented data and split CRLF pairs" {
+  let part = StringBuilder()
+  for _ in 0..<16384 {
+    part.write_string("x")
+  }
+  let chunks = ["data: 1\nid: "]
+  for _ in 0..<256 {
+    chunks.push(part.to_string())
+  }
+  for c in ["\r", "\n", "\r", "\n"] {
+    chunks.push(c)
+  }
+  match collect(chunks) {
+    Ok(xs) => debug_assert(xs.length() == 2 && xs[0].2 == "1" && xs[1].1.length() == 4194304, "whole id")
+    Err(_) => debug_assert(false, "frame")
+  }
+}
+
+test "CH2 batch many ids in one chunk and a partial tail" {
+  let s = StringBuilder()
+  for i in 0..<8000 {
+    s.write_string("id: \{i}\n\n")
+  }
+  s.write_string("id: 8000\r\n\r")
+  match collect([s.to_string(), "\n"]) {
+    Ok(xs) => {
+      debug_assert(xs.length() == 8001, "all ids")
+      for i, x in xs {
+        debug_assert(x.1 == i.to_string(), "in order")
+      }
+    }
+    Err(_) => debug_assert(false, "frames")
+  }
+}

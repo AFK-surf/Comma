@@ -1,6 +1,6 @@
 defmodule SalixAgent.SessionKernelRepairQueryTest do
   @moduledoc """
-  Coverage for the `repair_scan` Session query in the Lean kernel.
+  Coverage for the `repair_scan` Session query in the verified kernel.
 
   The scan reports tool calls that have neither a result nor an async record,
   and the async records that are still running.

@@ -157,7 +157,7 @@ export function useCondensedWorkspaceCategory(enabled: boolean) {
             iconLeading={<PlusIcon />}
             isDisabled={!state || busy}
             onPress={() => setEditor({ text: "" })}
-            size="sm"
+            size="medium"
           >
             {m.settings_condensed_workspace_add()}
           </Button>
@@ -182,7 +182,7 @@ export function useCondensedWorkspaceCategory(enabled: boolean) {
             hierarchy="primary"
             isDisabled={busy || !editor.text.trim()}
             onPress={() => void save()}
-            size="sm"
+            size="medium"
           >
             {m.settings_condensed_workspace_save()}
           </Button>

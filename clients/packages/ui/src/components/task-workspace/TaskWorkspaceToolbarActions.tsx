@@ -274,12 +274,12 @@ function TaskViewPicker({
       >
         <AriaDialog
           aria-label={messages.tasks_view()}
-          className="w-56 rounded-xl bg-popup-secondary p-sm shadow-xs ring-1 ring-primary ring-inset outline-none"
+          className="w-48 rounded-xl bg-popup-secondary p-xs shadow-xs ring-1 ring-primary ring-inset outline-none"
           data-slot="task-view-panel"
         >
           <Menu
             aria-label={messages.tasks_view()}
-            className="grid grid-cols-3 gap-sm"
+            className="grid grid-cols-3 gap-xs"
             disallowEmptySelection
             onAction={(key) => {
               if (key === "board" || key === "list" || key === "feed") {

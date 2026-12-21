@@ -5,7 +5,118 @@ defmodule SalixIM.TaskReplySource do
   """
 
   @key "task_reply_source"
+  @card_destination_error "Task card destination must match the Task's original reply source"
   def protected_source_ref_keys, do: [@key, "parent_task_id", "original_request_text"]
+
+  @doc """
+  Validates that a Task card destination matches the server-written
+  `task_reply_source` on the Task conversation when one exists.
+  """
+  def validate_task_card_target(conversation, provider, target)
+      when is_map(conversation) and is_map(target) do
+    case resolve_task_card_target(conversation, provider, target) do
+      {:ok, _resolved} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  def validate_task_card_target(_conversation, _provider, _target), do: :ok
+
+  @doc """
+  Validates a Task card destination against `task_reply_source` (when present)
+  and returns the canonical target coordinates so retries targeting either
+  `message_id` or `root_message_id` share one card identity.
+  """
+  def resolve_task_card_target(conversation, provider, target)
+      when is_map(conversation) and is_map(target) do
+    case get_in(conversation, ["source_refs", @key]) do
+      nil ->
+        {:ok, normalize_card_target(to_string(provider), target)}
+
+      %{"provider" => source_provider} = src when is_binary(source_provider) ->
+        case nonblank(source_provider) do
+          nil ->
+            {:error, @card_destination_error}
+
+          normalized_source ->
+            resolve_matching_card_target(normalized_source, src, to_string(provider), target)
+        end
+
+      _malformed ->
+        {:error, @card_destination_error}
+    end
+  end
+
+  def resolve_task_card_target(_conversation, provider, target) when is_map(target),
+    do: {:ok, normalize_card_target(to_string(provider), target)}
+
+  def resolve_task_card_target(_conversation, _provider, _target), do: {:ok, %{}}
+
+  defp resolve_matching_card_target("slack", src, "slack", target) do
+    src_connect = nonblank(src["connect_id"])
+    src_channel = nonblank(src["channel"])
+    src_thread = nonblank(src["thread_ts"])
+
+    if src_connect != nil and src_channel != nil and src_thread != nil and
+         nonblank(value(target, :connect_id)) == src_connect and
+         nonblank(value(target, :channel)) == src_channel and
+         nonblank(value(target, :thread_ts)) == src_thread do
+      {:ok, %{"connect_id" => src_connect, "channel" => src_channel, "thread_ts" => src_thread}}
+    else
+      {:error, @card_destination_error}
+    end
+  end
+
+  defp resolve_matching_card_target(source_provider, src, provider, target)
+       when source_provider in ~w(feishu lark) and provider == source_provider do
+    src_connect = nonblank(src["connect_id"])
+    src_chat = nonblank(src["chat_id"])
+    canonical_message = nonblank(src["root_message_id"]) || nonblank(src["message_id"])
+
+    allowed_messages =
+      [nonblank(src["root_message_id"]), nonblank(src["message_id"])]
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    if src_connect != nil and src_chat != nil and allowed_messages != [] and
+         nonblank(value(target, :connect_id)) == src_connect and
+         nonblank(value(target, :chat_id)) == src_chat and
+         nonblank(value(target, :message_id)) in allowed_messages do
+      {:ok,
+       %{
+         "connect_id" => src_connect,
+         "chat_id" => src_chat,
+         "message_id" => canonical_message,
+         "allowed_message_ids" => allowed_messages
+       }}
+    else
+      {:error, @card_destination_error}
+    end
+  end
+
+  defp resolve_matching_card_target(_source_provider, _src, _provider, _target),
+    do: {:error, @card_destination_error}
+
+  defp normalize_card_target("slack", target) do
+    %{
+      "connect_id" => nonblank(value(target, :connect_id)),
+      "channel" => nonblank(value(target, :channel)),
+      "thread_ts" => nonblank(value(target, :thread_ts))
+    }
+  end
+
+  defp normalize_card_target(provider, target) when provider in ~w(feishu lark) do
+    message_id = nonblank(value(target, :message_id))
+
+    %{
+      "connect_id" => nonblank(value(target, :connect_id)),
+      "chat_id" => nonblank(value(target, :chat_id)),
+      "message_id" => message_id,
+      "allowed_message_ids" => if(message_id, do: [message_id], else: [])
+    }
+  end
+
+  defp normalize_card_target(_provider, target), do: target
 
   def source_refs(scope, context, parent_refs \\ %{}) do
     origin = SalixStore.ActingPerson.origin(context) || %{}

@@ -72,7 +72,7 @@ defmodule CommaWeb.ProactiveTask do
   def timeout(_job), do: 30_000
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"group_id" => group, "task_id" => task_id}}) do
+  def perform(%Oban.Job{args: %{"group_id" => group, "task_id" => task_id}} = job) do
     with {:ok, task} <- Conversations.get_group_conversation_record(group, task_id),
          %{"kind" => "agent_task", "owner_user_id" => owner} when is_binary(owner) <- task,
          # A check queued before the Task's status said so.
@@ -89,17 +89,35 @@ defmodule CommaWeb.ProactiveTask do
             owner,
             %{},
             "agent",
-            now_ms
+            now_ms,
+            group_id: group,
+            home_id: home
           )
         else
           nil
         end
 
       if is_integer(quiet_until_ms) do
-        {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+        CommaWeb.ProactiveCheck.QuietHours.snooze_job(job, quiet_until_ms, now_ms, fn ->
+          CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+            workspace["id"],
+            owner,
+            %{},
+            "agent",
+            now_ms,
+            group_id: group,
+            home_id: home
+          )
+        end)
       else
         case apply_status(ctx, home, owner, task) do
           {:error, :mail_operation_pending} ->
+            _ =
+              CommaWeb.ProactiveCheck.put_job_meta(job, %{
+                "quiet_snoozed" => false,
+                "quiet_snoozed_attempt" => nil
+              })
+
             {:snooze, 30}
 
           {:error, reason} when reason in [:proactive_disabled, :mail_source_handled] ->

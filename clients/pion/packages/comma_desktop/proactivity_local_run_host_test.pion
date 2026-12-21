@@ -49,7 +49,7 @@ fn lr_show_preview(h : ProactivityHost, api : Array[(ProactivityApiCmd, (Proacti
       (x.1)(ProactivityApiEv::PreviewDone(pid, Ok(ProactiveDraftPreview::{
         draft_id, draft_rev, row_generation: 7, mail_key, intent_epoch: "ie-1", evidence_rev: "ev-1",
         title: "Q4 Rollout", body_markdown: "# Plan", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "text/markdown",
-        image_base64: "", demo_html: "", snapshot_at_ms: now - 1000L, valid_until_ms: now + 12000L, expires_at_ms: now + 60000L,
+        image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "", snapshot_at_ms: now - 1000L, valid_until_ms: now + 12000L, expires_at_ms: now + 60000L,
         stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
       })))
     }

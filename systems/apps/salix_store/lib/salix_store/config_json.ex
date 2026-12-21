@@ -66,6 +66,8 @@ defmodule SalixStore.ConfigJson do
                  station_offline_ms, not_given_ms, given_no_reply_ms,
                  running_ms, idle_no_reply_ms, cannot_start_ms, recheck_ms,
                  stale_ms)
+      team_memory_view max_bytes (0..24_576), organization ("recency" |
+                 "channel_priority" | "topic_index"), max_entries (1..99)
       e2e_reports session_secret, r2.*
       bridge_for_teams database.*, bft_cli.*, dashboard.* (including
                        impersonator_org_slug; legacy web.public_base_url is
@@ -78,9 +80,11 @@ defmodule SalixStore.ConfigJson do
   `app_env/1` returns the `{app, key, value}` assignments for
   `config/runtime.exs` to apply. Unknown sections/keys are ignored so configs
   can carry forward-compatible entries — EXCEPT inside sections documented as
-  fail-closed (`storage.timeouts`): there an unknown or malformed field
-  refuses the load, because a silently inert incident-mitigation override is
-  worse than a refused boot.
+  fail-closed (`storage.timeouts`, `team_memory_view`): `storage.timeouts`
+  refuses the load on any unknown or malformed field; `team_memory_view`
+  accepts only `max_bytes` (`0..24_576`), `organization`, and `max_entries`
+  (`1..99`), failing closed to `[max_bytes: 0]` on any unknown key (e.g.
+  `"kinds"`) or invalid value (absent/`nil`/`{}` omits override vs explicit `0`).
   """
 
   @default_paths ["/etc/salix/config.json", "config.json"]
@@ -242,6 +246,7 @@ defmodule SalixStore.ConfigJson do
     |> Kernel.++(m2square_env(json))
     |> Kernel.++(trajectory_eval_env(json))
     |> Kernel.++(station_task_watch_env(json))
+    |> Kernel.++(team_memory_view_env(json))
     |> Enum.reject(fn {_app, _key, value} -> is_nil(value) end)
   end
 
@@ -642,6 +647,40 @@ defmodule SalixStore.ConfigJson do
     [
       {:bridge_for_teams_core, BridgeForTeams.SlackHistoryOnboarding.Reconciler, enabled: false}
     ]
+  end
+
+  @tmv_orgs %{
+    "recency" => :recency,
+    "channel_priority" => :channel_priority,
+    "topic_index" => :topic_index
+  }
+
+  def team_memory_view_env(json) do
+    case json_get(json, ~w(team_memory_view)) do
+      nil -> []
+      %{} = s -> parse_tmv(s)
+      _ -> [{:salix_im, :team_memory_view, [max_bytes: 0]}]
+    end
+  end
+
+  defp parse_tmv(s) do
+    case Enum.reduce_while(s, {:ok, []}, fn
+           {"max_bytes", v}, {:ok, a} when is_integer(v) and v in 0..24_576 ->
+             {:cont, {:ok, [{:max_bytes, v} | a]}}
+
+           {"organization", v}, {:ok, a} when is_map_key(@tmv_orgs, v) ->
+             {:cont, {:ok, [{:organization, @tmv_orgs[v]} | a]}}
+
+           {"max_entries", v}, {:ok, a} when is_integer(v) and v in 1..99 ->
+             {:cont, {:ok, [{:max_entries, v} | a]}}
+
+           _, _ ->
+             {:halt, :error}
+         end) do
+      {:ok, []} -> []
+      {:ok, kw} -> [{:salix_im, :team_memory_view, kw}]
+      :error -> [{:salix_im, :team_memory_view, [max_bytes: 0]}]
+    end
   end
 
   @m2square_country_codes ~w(PE EC BR CL)

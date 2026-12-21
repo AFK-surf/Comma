@@ -8,8 +8,10 @@ import "comma_tokens"
 import "comma_ui"
 import "headless"
 import "paint"
+import "pixels"
 import "signals"
 import "text"
+import "ui"
 import "view"
 
 #derive(Eq)
@@ -59,6 +61,9 @@ pub struct ProactivePreviewDraftModel {
   kind : ProactivePreviewKind
   image_mime : String
   image_dimensions : String
+  image_bytes : Bytes
+  image_content_hash : String
+  image_verified_dims : Option[(Int, Int)]
   demo_html : String
   demo_has_external_resources : Bool
   snapshot_time_label : String
@@ -97,6 +102,7 @@ pub struct ProactivePreviewWindowModel {
   local_panel_open : signals::Signal[Bool]
   // (each opening or closing of the local panel: what was asked in one never reaches the next)
   local_panel_gen : signals::Signal[Int]
+  sources_expanded : signals::Signal[Bool]
   picked_runtime : signals::Signal[String]
   picked_dir : signals::Signal[String]
   action_error : signals::Signal[String]
@@ -132,6 +138,9 @@ pub fn ProactivePreviewWindowCallbacks::noop() -> ProactivePreviewWindowCallback
 ///|
 /// Opens or closes the local panel; each change is a new panel (`local_panel_gen`).
 pub fn ProactivePreviewWindowModel::set_local_panel_open(self : ProactivePreviewWindowModel, open : Bool) -> Unit {
+  if open && self.sources_expanded.untracked() {
+    self.sources_expanded.set(false)
+  }
   if self.local_panel_open.untracked() != open {
     self.local_panel_gen.set(self.local_panel_gen.untracked() + 1)
     self.local_panel_open.set(open)
@@ -172,6 +181,7 @@ pub fn ProactivePreviewWindowModel::new(
     selected_target: signals::signal(default_target),
     local_panel_open: signals::signal(false),
     local_panel_gen: signals::signal(0),
+    sources_expanded: signals::signal(false),
     picked_runtime: signals::signal(default_runtime),
     picked_dir: signals::signal(local_run.remembered_dir),
     action_error: signals::signal(""),
@@ -296,8 +306,121 @@ fn proactive_local_cli_note(
 fn proactive_target_label(target : ProactiveTaskTarget) -> String {
   match target {
     ProactiveTaskTarget::Sandbox => msg("ui_proactive_draft_sandbox")
+    ProactiveTaskTarget::Station(rt) => proactive_local_cli_runtime_name(rt)
+  }
+}
+
+fn proactive_target_a11y_label(target : ProactiveTaskTarget) -> String {
+  match target {
+    ProactiveTaskTarget::Sandbox => msg("ui_proactive_draft_sandbox")
     ProactiveTaskTarget::Station(rt) =>
       msg("ui_proactive_draft_this_mac", args=[("runtime", proactive_local_cli_runtime_name(rt))])
+  }
+}
+
+let preview_img_seq : signals::Ref[Int] = signals::ref_new(0)
+let last_preview_img_key : signals::Ref[String] = signals::ref_new("")
+
+fn next_preview_img_key(draft_id : String, draft_rev : Int) -> String {
+  preview_img_seq.v += 1
+  let key = "mem:proactive-preview-img/" + draft_id + "/" + draft_rev.to_string() + "/" + preview_img_seq.v.to_string()
+  last_preview_img_key.v = key
+  key
+}
+
+fn fnv1a_64_bytes(raw : Bytes) -> Int64 {
+  let mut h : Int64 = -3750763034362895579L // 0xcbf29ce484222325
+  let prime : Int64 = 1099511628211L // 0x100000001b3
+  let n = raw.length()
+  let mut i = 0
+  while i < n {
+    h = (h ^ raw[i].to_int().to_int64()) * prime
+    i += 1
+  }
+  h
+}
+
+let MAX_PREVIEW_IMAGE_SIDE : Int = 8192
+let MAX_PREVIEW_IMAGE_PIXELS : Int64 = 33_554_432L
+
+pub fn proactive_preview_bytes_hash(raw : Bytes) -> String {
+  fnv1a_64_bytes(raw).to_string()
+}
+
+fn preview_image_format(raw : Bytes) -> Int {
+  if raw.length() >= 8 &&
+    raw[0].to_int() == 0x89 && raw[1].to_int() == 0x50 &&
+    raw[2].to_int() == 0x4E && raw[3].to_int() == 0x47 &&
+    raw[4].to_int() == 0x0D && raw[5].to_int() == 0x0A &&
+    raw[6].to_int() == 0x1A && raw[7].to_int() == 0x0A {
+    1 // PNG
+  } else if raw.length() >= 3 &&
+    raw[0].to_int() == 0xFF && raw[1].to_int() == 0xD8 && raw[2].to_int() == 0xFF {
+    2 // JPEG
+  } else if raw.length() >= 12 &&
+    raw[0].to_int() == 0x52 && raw[1].to_int() == 0x49 &&
+    raw[2].to_int() == 0x46 && raw[3].to_int() == 0x46 &&
+    raw[8].to_int() == 0x57 && raw[9].to_int() == 0x45 &&
+    raw[10].to_int() == 0x42 && raw[11].to_int() == 0x50 {
+    3 // WebP
+  } else {
+    0
+  }
+}
+
+fn preview_dims_within_bounds(w : Int, h : Int) -> Bool {
+  w > 0 && h > 0 &&
+    w <= MAX_PREVIEW_IMAGE_SIDE &&
+    h <= MAX_PREVIEW_IMAGE_SIDE &&
+    w.to_int64() * h.to_int64() <= MAX_PREVIEW_IMAGE_PIXELS
+}
+
+///|
+/// Validates PNG/JPEG/WebP magic signature, `pixels::image_size` dimension and pixel-count bounds
+/// (`<= 8192` per side, `<= 32M` pixels), and RGBA pixel decode via `pixels::decode_png` /
+/// `pixels::decode_jpeg` / `pixels::decode_webp`. Returns decoded `(width, height)` on success, or
+/// `None` (fail-closed) when the format is unsupported, the decoder returns an error, or pixel
+/// dimensions/limits are invalid.
+pub fn validate_preview_image_dims(raw : Bytes) -> Option[(Int, Int)] {
+  let fmt = preview_image_format(raw)
+  if fmt == 0 {
+    return None
+  }
+  match pixels::image_size(raw) {
+    Some((sw, sh)) if preview_dims_within_bounds(sw, sh) => ()
+    _ => return None
+  }
+  let decoded = match fmt {
+    1 => pixels::decode_png(raw)
+    2 => pixels::decode_jpeg(raw)
+    3 => pixels::decode_webp(raw)
+    _ => None
+  }
+  match decoded {
+    Some((dw, dh, px)) if preview_dims_within_bounds(dw, dh) && px.length().to_int64() == dw.to_int64() * dh.to_int64() * 4L =>
+      Some((dw, dh))
+    _ => None
+  }
+}
+
+fn demo_has_independent_body(draft : ProactivePreviewDraftModel) -> Bool {
+  let body = draft.body_markdown.trim().to_string()
+  if body == "" {
+    return false
+  }
+  let title = draft.title.trim().to_string()
+  if title != "" && ascii_lower(body) == ascii_lower(title) {
+    return false
+  }
+  true
+}
+
+fn render_target_icon(parent : view::View, target : ProactiveTaskTarget, side : Double) -> Unit {
+  match target {
+    ProactiveTaskTarget::Sandbox => {
+      let _ = comma_ui::icon_node(parent, ic("CloudIcon"), side, fn() { comma_ui::colors().text_tertiary })
+    }
+    ProactiveTaskTarget::Station(rt) => render_runtime_icon(parent, rt, side)
   }
 }
 
@@ -319,7 +442,7 @@ fn preview_spacer(parent : view::View) -> Unit {
   })
 }
 
-fn render_preview_markdown_lines(parent : view::View, body : String) -> Unit {
+fn render_preview_markdown_lines(parent : view::View, body : String, quiet~ : Bool = false) -> Unit {
   let _ = parent.box(fn(col : view::View) -> Unit {
     let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
     for raw_line in body.split("\n") {
@@ -360,9 +483,9 @@ fn render_preview_markdown_lines(parent : view::View, body : String) -> Unit {
         let _ = comma_ui::text_node(
           col,
           fn() { heading },
-          role=comma_tokens::type_scale_text_md,
-          weight=comma_tokens::weight_semibold,
-          ink=fn() { comma_ui::colors().text_primary },
+          role=if quiet { comma_tokens::type_scale_text_sm } else { comma_tokens::type_scale_text_md },
+          weight=if quiet { comma_tokens::weight_medium } else { comma_tokens::weight_semibold },
+          ink=fn() { if quiet { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } },
         ).fills_across(view::Live::Is(true))
       } else if line.starts_with("### ") {
         let heading = line.slice(4, line.length()).to_string()
@@ -370,8 +493,8 @@ fn render_preview_markdown_lines(parent : view::View, body : String) -> Unit {
           col,
           fn() { heading },
           role=comma_tokens::type_scale_text_sm,
-          weight=comma_tokens::weight_semibold,
-          ink=fn() { comma_ui::colors().text_primary },
+          weight=if quiet { comma_tokens::weight_medium } else { comma_tokens::weight_semibold },
+          ink=fn() { if quiet { comma_ui::colors().text_secondary } else { comma_ui::colors().text_primary } },
         ).fills_across(view::Live::Is(true))
       } else if line.starts_with("- ") || line.starts_with("* ") {
         let item = line.slice(2, line.length()).to_string()
@@ -599,7 +722,7 @@ fn render_local_run_panel(
               }
             },
             hierarchy=comma_ui::Hierarchy::SecondaryGray,
-            size=comma_ui::Size::Sm,
+            size=comma_ui::Size::Medium,
           )
         })
       })
@@ -641,12 +764,14 @@ fn render_local_run_panel(
           fn() { msg("ui_local_cli_consent_cancel") },
           fn() {
             // (called off: the panel's tool back to the target's)
-            if model.selected_target.untracked() is ProactiveTaskTarget::Station(r) { model.picked_runtime.set(r) }
-            model.picked_dir.set(model.local_run.untracked().remembered_dir)
-            model.set_local_panel_open(false)
+            comma_ui::cause(fn() {
+              if model.selected_target.untracked() is ProactiveTaskTarget::Station(r) { model.picked_runtime.set(r) }
+              model.picked_dir.set(model.local_run.untracked().remembered_dir)
+              model.set_local_panel_open(false)
+            })
           },
           hierarchy=comma_ui::Hierarchy::SecondaryGray,
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
         )
         let _ = comma_ui::button_node(
           acts,
@@ -655,13 +780,15 @@ fn render_local_run_panel(
             let dir = model.picked_dir.get().trim().to_string()
             if dir != "" {
               let rt = model.picked_runtime.get()
-              model.selected_target.set(ProactiveTaskTarget::Station(rt))
-              model.set_local_panel_open(false)
+              comma_ui::cause(fn() {
+                model.selected_target.set(ProactiveTaskTarget::Station(rt))
+                model.set_local_panel_open(false)
+              })
               (cb.on_convert_to_task)(ProactiveTaskTarget::Station(rt), dir, true)
             }
           },
           hierarchy=comma_ui::Hierarchy::Primary,
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
           disabled=fn() { model.picked_dir.get().trim().to_string() == "" },
         )
       })
@@ -687,57 +814,68 @@ pub fn proactivity_preview_window_node(
       fn() {
         let st = model.status.get()
         let d = model.draft.get()
-        let undo = model.undo_state.get()
-        let panel_open = model.local_panel_open.get()
-        let target = model.selected_target.get()
-        let err = model.action_error.get()
-        let lerr = model.local_error.get()
-        let busy = model.busy_action.get()
-        let lr = model.local_run.get()
-        let kind_tag = match d {
-          Some(dd) =>
-            match dd.kind {
-              ProactivePreviewKind::Prd => "prd"
-              ProactivePreviewKind::Image => "img"
-              ProactivePreviewKind::Demo => "demo"
-            }
-          None => "none"
-        }
         let st_tag = match st {
           ProactivePreviewStatus::Loading => "loading"
           ProactivePreviewStatus::Open => "open"
           ProactivePreviewStatus::PermissionUnverifiable => "perm"
           ProactivePreviewStatus::Unavailable => "unavail"
         }
-        let undo_tag = match undo {
-          Some(u) => u.draft_id + ":" + u.seconds_left.to_string()
-          None => ""
+        // Only remount the open document/WebView when status or draft identity/kind/external flag changes.
+        // Discussion-updated/stale flags, footer controls, undo countdown, and local run panel live in
+        // their own scoped switch_by containers so Demo WebView state is never destroyed on footer ticks.
+        let draft_tag = match d {
+          Some(dd) => {
+            let k = match dd.kind {
+              ProactivePreviewKind::Prd => "prd"
+              ProactivePreviewKind::Image => "img"
+              ProactivePreviewKind::Demo => "demo"
+            }
+            let img_tag = match dd.kind {
+              ProactivePreviewKind::Image => {
+                let h = if dd.image_content_hash != "" {
+                  dd.image_content_hash
+                } else {
+                  fnv1a_64_bytes(dd.image_bytes).to_string()
+                }
+                ":" + dd.image_bytes.length().to_string() + ":" + h
+              }
+              _ => ""
+            }
+            dd.draft_id + ":" + dd.draft_rev.to_string() + ":" + k + ":" + (if dd.demo_has_external_resources { "1" } else { "0" }) + img_tag
+          }
+          None => "none"
         }
-        let target_tag = match target {
-          ProactiveTaskTarget::Sandbox => "sandbox"
-          ProactiveTaskTarget::Station(r) => "station:" + r
-        }
-        st_tag + "|" + kind_tag + "|" + (if panel_open { "1" } else { "0" }) + "|" +
-          target_tag + "|" + undo_tag + "|" + err + "|" + lerr + "|" + busy + "|" +
-          // (the tools offered themselves, not their count: [A, B] then [A, C] draws again)
-          preview_runtimes_key(lr)
+        st_tag + "|" + draft_tag
       },
       fn(host : view::View, _key : String) -> Unit {
         let _ = host.fill()
+        if model.sources_expanded.untracked() {
+          model.sources_expanded.set(false)
+        }
         let st = model.status.untracked()
         match st {
           ProactivePreviewStatus::Loading => {
             let _ = host.box(fn(c : view::View) -> Unit {
               let _ = c.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
               preview_spacer(c)
-              let _ = comma_ui::text_node(
-                c,
-                fn() { msg("ui_proactive_draft_loading") },
-                role=comma_tokens::type_scale_text_sm,
-                weight=comma_tokens::weight_medium,
-                ink=fn() { comma_ui::colors().text_secondary },
-                one_line=true,
-              )
+              // Comma thinking bubble (1:1 with chat.pion bubble: radius 20pt, 40pt tall, padding 13/10, markdown_bg_message)
+              let _ = c.box(fn(bubble : view::View) -> Unit {
+                let _ = bubble.row(view::Live::Is(true))
+                  .height(view::Live::Is(Some(comma_ui::tw(10.0))))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(comma_tokens::space_sm))
+                  .padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
+                  .radius(view::Live::Is(20.0))
+                  .ground(view::Live::By(fn() { comma_ui::colors().markdown_bg_message }))
+                let _ = comma_ui::product_mark_node(bubble, side=comma_tokens::space_xl)
+                let _ = comma_ui::task_progress_text_node(
+                  bubble,
+                  fn() { msg("ui_proactive_draft_loading") },
+                  comma_tokens::type_small,
+                  fn() { comma_ui::colors().text_secondary },
+                  shine=true,
+                )
+              })
               preview_spacer(c)
             })
           }
@@ -766,7 +904,7 @@ pub fn proactivity_preview_window_node(
                 fn() { msg("ui_proactive_draft_retry") },
                 cb.on_retry,
                 hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                size=comma_ui::Size::Sm,
+                size=comma_ui::Size::Medium,
               )
               preview_spacer(c)
             })
@@ -799,364 +937,799 @@ pub fn proactivity_preview_window_node(
               Some(d) => d
               None => return
             }
+            let kind_label = match draft.kind {
+              ProactivePreviewKind::Prd => msg("ui_proactive_draft_label")
+              ProactivePreviewKind::Image => msg("ui_proactive_draft_image_label")
+              ProactivePreviewKind::Demo => msg("ui_proactive_draft_demo_label")
+            }
+            let preview_col_max_width = comma_tokens::container_paragraph_max_width + 2.0 * comma_tokens::space_3xl
             let _ = host.box(fn(open_col : view::View) -> Unit {
               let _ = open_col.fill()
-              // Optional stale / discussion-updated hint strip
-              if draft.discussion_updated || draft.stale_unverified {
-                let _ = open_col.box(fn(hint : view::View) -> Unit {
-                  let _ = hint.fills_across(view::Live::Is(true))
-                    .shrink(view::Live::Is(0.0))
-                    .row(view::Live::Is(true))
+                .says(view::Live::Is(Some(view::said(view::Role::Region, label=kind_label))))
+              // Single-line 48pt minimal header bar (no bottom divider):
+              // Left: 15pt medium title + baseline-aligned quiet source link(s) (zero middot).
+              // Right: clean whitespace at rest; quiet inline hint only when discussion_updated or stale_unverified.
+              let _ = open_col.box(fn(top_bar : view::View) -> Unit {
+                let _ = top_bar.fills_across(view::Live::Is(true))
+                  .height(view::Live::Is(Some(comma_tokens::space_6xl)))
+                  .shrink(view::Live::Is(0.0))
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(comma_tokens::space_md))
+                  .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, 0.0)))
+                let _ = top_bar.box(fn(title_group : view::View) -> Unit {
+                  let _ = title_group.row(view::Live::Is(true))
+                    .grow(view::Live::Is(1.0))
+                    .shrink(view::Live::Is(1.0))
+                    .min_width(view::Live::Is(Some(0.0)))
                     .lines_up(view::Live::Is(Some(view::Along::Start)))
-                    .gap(view::Live::Is(comma_tokens::space_sm))
-                    .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_sm, comma_tokens::space_3xl, comma_tokens::space_sm)))
-                  comma_ui::face(hint, fn() { 0.0 }, fn() { comma_ui::colors().bg_secondary })
+                    .gap(view::Live::Is(comma_tokens::space_md))
                   let _ = comma_ui::text_node(
-                    hint,
+                    title_group,
+                    fn() { draft.title },
+                    role=comma_tokens::type_scale_text_md,
+                    weight=comma_tokens::weight_medium,
+                    ink=fn() { comma_ui::colors().text_primary },
+                    one_line=true,
+                  ).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(64.0)))
+                  let _ = title_group.box(fn(sources_host : view::View) -> Unit {
+                    // Baseline-align 12pt/18pt source label with 15pt/24pt title (delta ~4pt = space_xs)
+                    let _ = sources_host.shrink(view::Live::Is(1.0))
+                      .min_width(view::Live::Is(Some(0.0)))
+                      .clips(view::Live::Is(true))
+                      .padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+                      .laid_nowhere(view::Live::By(fn() {
+                        match model.draft.get() {
+                          Some(dd) => dd.sources.length() == 0
+                          None => true
+                        }
+                      }))
+                    sources_host.switch_by(
+                      fn() {
+                        match model.draft.get() {
+                          Some(dd) => {
+                            let mut key = ""
+                            for src in dd.sources {
+                              key = key + src.source_id + "|" + src.label + "|" + src.url + "|" + (if src.unread { "1" } else { "0" }) + ";"
+                            }
+                            key
+                          }
+                          None => ""
+                        }
+                      },
+                      fn(sslot : view::View, _skey : String) -> Unit {
+                        match model.draft.untracked() {
+                          Some(dd) => {
+                            if dd.sources.length() > 0 {
+                              let _ = sslot.row(view::Live::Is(true))
+                                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                                .gap(view::Live::Is(comma_tokens::space_md))
+                                .shrink(view::Live::Is(1.0))
+                                .min_width(view::Live::Is(Some(0.0)))
+                              let max_visible_sources = 2
+                              let shown_count = if dd.sources.length() > max_visible_sources { max_visible_sources } else { dd.sources.length() }
+                              for idx in 0..<shown_count {
+                                let s = dd.sources[idx]
+                                let can_open = is_openable_source_url(s.url)
+                                let src_label = if s.unread {
+                                  s.label + " " + msg("ui_proactive_draft_source_unread_note")
+                                } else {
+                                  s.label
+                                }
+                                if can_open {
+                                  let _ = headless::button(
+                                    sslot,
+                                    fn() { src_label },
+                                    fn(_v : view::View) { (cb.on_open_source)(s.url) },
+                                    fn(b : view::View, hb : headless::Button) -> Unit {
+                                      let _ = b.row(view::Live::Is(true))
+                                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                                        .gap(view::Live::Is(comma_tokens::space_xxs))
+                                        .shrink(view::Live::Is(1.0))
+                                        .min_width(view::Live::Is(Some(0.0)))
+                                        .max_width(view::Live::Is(Some(140.0)))
+                                      let _ = comma_ui::text_node(
+                                        b,
+                                        fn() { src_label },
+                                        role=comma_tokens::type_scale_text_xs,
+                                        ink=fn() {
+                                          if hb.hovered() {
+                                            comma_ui::colors().text_secondary
+                                          } else {
+                                            comma_ui::colors().text_tertiary
+                                          }
+                                        },
+                                        one_line=true,
+                                      ).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                                      let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), comma_tokens::space_lg, fn() {
+                                        if hb.hovered() {
+                                          comma_ui::colors().text_secondary
+                                        } else {
+                                          comma_ui::colors().text_tertiary
+                                        }
+                                      }).shrink(view::Live::Is(0.0))
+                                    },
+                                  )
+                                } else {
+                                  let _ = comma_ui::text_node(
+                                    sslot,
+                                    fn() { src_label },
+                                    role=comma_tokens::type_scale_text_xs,
+                                    ink=fn() { comma_ui::colors().text_tertiary },
+                                    one_line=true,
+                                  ).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(140.0)))
+                                }
+                              }
+                              if dd.sources.length() > max_visible_sources {
+                                let overflow = dd.sources.length() - max_visible_sources
+                                let overflow_label = "+" + overflow.to_string()
+                                let _ = headless::button(
+                                  sslot,
+                                  fn() { overflow_label },
+                                  fn(_v : view::View) {
+                                    comma_ui::cause(fn() {
+                                      let next = !model.sources_expanded.get()
+                                      if next {
+                                        model.set_local_panel_open(false)
+                                      }
+                                      model.sources_expanded.set(next)
+                                    })
+                                  },
+                                  fn(b : view::View, hb : headless::Button) -> Unit {
+                                    let _ = b.shrink(view::Live::Is(0.0))
+                                      .padding(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
+                                    let _ = comma_ui::text_node(
+                                      b,
+                                      fn() { overflow_label },
+                                      role=comma_tokens::type_scale_text_xs,
+                                      ink=fn() {
+                                        if hb.hovered() || model.sources_expanded.get() {
+                                          comma_ui::colors().text_secondary
+                                        } else {
+                                          comma_ui::colors().text_tertiary
+                                        }
+                                      },
+                                      one_line=true,
+                                    )
+                                  },
+                                )
+                              }
+                            }
+                          }
+                          None => ()
+                        }
+                      },
+                    )
+                  })
+                })
+                // Scoped right-side hint: empty at rest, reacts to lease-only updates without remounting Demo WebView
+                let _ = top_bar.box(fn(hint_host : view::View) -> Unit {
+                  let _ = hint_host.shrink(view::Live::Is(1.0))
+                    .min_width(view::Live::Is(Some(0.0)))
+                    .clips(view::Live::Is(true))
+                    .laid_nowhere(view::Live::By(fn() {
+                      match model.draft.get() {
+                        Some(dd) => !(dd.discussion_updated || dd.stale_unverified)
+                        None => true
+                      }
+                    }))
+                  hint_host.switch_by(
                     fn() {
-                      if draft.discussion_updated {
-                        msg("ui_proactive_draft_hint_updated")
-                      } else {
-                        msg("ui_proactive_draft_stale_title")
+                      match model.draft.get() {
+                        Some(dd) =>
+                          (if dd.discussion_updated { "1" } else { "0" }) + "|" +
+                          (if dd.stale_unverified { "1" } else { "0" }) + "|" +
+                          dd.snapshot_time_label
+                        None => ""
                       }
                     },
-                    role=comma_tokens::type_scale_text_xs,
-                    weight=comma_tokens::weight_medium,
-                    ink=fn() { comma_ui::colors().text_secondary },
-                  )
-                  if draft.stale_unverified {
-                    let _ = comma_ui::text_node(
-                      hint,
-                      fn() { msg("ui_proactive_draft_stale_detail", args=[("time", draft.snapshot_time_label)]) },
-                      role=comma_tokens::type_scale_text_xs,
-                      ink=fn() { comma_ui::colors().text_quaternary },
-                    )
-                  }
-                })
-              }
-              // Scrollable document body
-              let _ = open_col.box(fn(sc_wrap : view::View) -> Unit {
-                let _ = sc_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true))
-                let _ = comma_ui::scroll_area_node(sc_wrap, fn(doc : view::View) -> Unit {
-                  let _ = doc.fills_across(view::Live::Is(true))
-                    .gap(view::Live::Is(comma_tokens::space_lg))
-                    .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_2xl, comma_tokens::space_3xl, comma_tokens::space_2xl)))
-                  let kind_label = match draft.kind {
-                    ProactivePreviewKind::Prd => msg("ui_proactive_draft_label")
-                    ProactivePreviewKind::Image => msg("ui_proactive_draft_image_label")
-                    ProactivePreviewKind::Demo => msg("ui_proactive_draft_demo_label")
-                  }
-                  let _ = doc.box(fn(hdr : view::View) -> Unit {
-                    let _ = hdr.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
-                    let _ = comma_ui::text_node(
-                      hdr,
-                      fn() { kind_label },
-                      role=comma_tokens::type_scale_text_xs,
-                      weight=comma_tokens::weight_medium,
-                      ink=fn() { comma_ui::colors().text_tertiary },
-                      one_line=true,
-                    )
-                    let _ = comma_ui::text_node(
-                      hdr,
-                      fn() { draft.title },
-                      role=comma_tokens::type_scale_text_xl,
-                      weight=comma_tokens::weight_semibold,
-                      ink=fn() { comma_ui::colors().text_primary },
-                    ).fills_across(view::Live::Is(true))
-                    if draft.sources.length() > 0 {
-                      let _ = hdr.box(fn(srow : view::View) -> Unit {
-                        let _ = srow.fills_across(view::Live::Is(true))
-                          .row(view::Live::Is(true))
-                          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                          .gap(view::Live::Is(comma_tokens::space_md))
-                          .wraps(view::Live::Is(Some(comma_tokens::space_xs)))
-                        for src in draft.sources {
-                          let s = src
-                          let can_open = is_openable_source_url(s.url)
-                          let src_label = if s.unread {
-                            s.label + " " + msg("ui_proactive_draft_source_unread_note")
-                          } else {
-                            s.label
+                    fn(slot : view::View, _hkey : String) -> Unit {
+                      match model.draft.untracked() {
+                        Some(dd) => {
+                          if dd.discussion_updated || dd.stale_unverified {
+                            let _ = slot.row(view::Live::Is(true))
+                              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                              .gap(view::Live::Is(comma_tokens::space_xs))
+                            let _ = comma_ui::text_node(
+                              slot,
+                              fn() {
+                                if dd.discussion_updated {
+                                  msg("ui_proactive_draft_hint_updated")
+                                } else {
+                                  msg("ui_proactive_draft_stale_title")
+                                }
+                              },
+                              role=comma_tokens::type_scale_text_xs,
+                              weight=comma_tokens::weight_regular,
+                              ink=fn() { comma_ui::colors().text_tertiary },
+                              one_line=true,
+                            )
+                            if dd.stale_unverified && dd.snapshot_time_label != "" {
+                              let _ = comma_ui::text_node(
+                                slot,
+                                fn() { msg("ui_proactive_draft_stale_detail", args=[("time", dd.snapshot_time_label)]) },
+                                role=comma_tokens::type_scale_text_xs,
+                                ink=fn() { comma_ui::colors().text_quaternary },
+                                one_line=true,
+                              )
+                            }
                           }
-                          if can_open {
-                            let _ = headless::button(
-                              srow,
-                              fn() { src_label },
-                              fn(_v : view::View) { (cb.on_open_source)(s.url) },
-                              fn(b : view::View, _hb : headless::Button) -> Unit {
-                                let _ = b.row(view::Live::Is(true))
-                                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                                  .gap(view::Live::Is(comma_tokens::space_xxs))
+                        }
+                        None => ()
+                      }
+                    },
+                  )
+                })
+              })
+              // Normal-flow expandable overflow sources strip (above main_area so WKWebView never occludes it)
+              let _ = open_col.box(fn(sources_drawer : view::View) -> Unit {
+                let _ = sources_drawer.fills_across(view::Live::Is(true))
+                  .shrink(view::Live::Is(0.0))
+                  .max_height(view::Live::Is(Some(72.0)))
+                  .clips(view::Live::Is(true))
+                  .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, comma_tokens::space_sm)))
+                  .laid_nowhere(view::Live::By(fn() {
+                    if !model.sources_expanded.get() {
+                      return true
+                    }
+                    match model.draft.get() {
+                      Some(dd) => dd.sources.length() <= 2
+                      None => true
+                    }
+                  }))
+                sources_drawer.switch_by(
+                  fn() {
+                    if !model.sources_expanded.get() {
+                      return "closed"
+                    }
+                    match model.draft.get() {
+                      Some(dd) => {
+                        let mut key = "open|"
+                        for src in dd.sources {
+                          key = key + src.source_id + "|" + src.label + "|" + src.url + "|" + (if src.unread { "1" } else { "0" }) + ";"
+                        }
+                        key
+                      }
+                      None => "closed"
+                    }
+                  },
+                  fn(dslot : view::View, dkey : String) -> Unit {
+                    if dkey == "closed" {
+                      return
+                    }
+                    match model.draft.untracked() {
+                      Some(dd) if dd.sources.length() > 2 => {
+                        let _ = dslot.fills_across(view::Live::Is(true))
+                          .max_height(view::Live::Is(Some(64.0)))
+                          .clips(view::Live::Is(true))
+                          .says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="proactive-sources-overflow"))))
+                          .scrolls(view::Scroll::new(), fn(inner : view::View) -> Unit {
+                            let _ = inner.fills_across(view::Live::Is(true))
+                              .row(view::Live::Is(true))
+                              .wraps(view::Live::Is(Some(comma_tokens::space_xs)))
+                              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                              .gap(view::Live::Is(comma_tokens::space_md))
+                            for idx in 2..<dd.sources.length() {
+                              let s = dd.sources[idx]
+                              let can_open = is_openable_source_url(s.url)
+                              let src_label = if s.unread {
+                                s.label + " " + msg("ui_proactive_draft_source_unread_note")
+                              } else {
+                                s.label
+                              }
+                              if can_open {
+                                let _ = headless::button(
+                                  inner,
+                                  fn() { src_label },
+                                  fn(_v : view::View) { (cb.on_open_source)(s.url) },
+                                  fn(b : view::View, hb : headless::Button) -> Unit {
+                                    let _ = b.row(view::Live::Is(true))
+                                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                                      .gap(view::Live::Is(comma_tokens::space_xxs))
+                                    let _ = comma_ui::text_node(
+                                      b,
+                                      fn() { src_label },
+                                      role=comma_tokens::type_scale_text_xs,
+                                      ink=fn() {
+                                        if hb.hovered() {
+                                          comma_ui::colors().text_secondary
+                                        } else {
+                                          comma_ui::colors().text_tertiary
+                                        }
+                                      },
+                                      one_line=true,
+                                    )
+                                    let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), comma_tokens::space_lg, fn() {
+                                      if hb.hovered() {
+                                        comma_ui::colors().text_secondary
+                                      } else {
+                                        comma_ui::colors().text_tertiary
+                                      }
+                                    }).shrink(view::Live::Is(0.0))
+                                  },
+                                )
+                              } else {
                                 let _ = comma_ui::text_node(
-                                  b,
+                                  inner,
                                   fn() { src_label },
                                   role=comma_tokens::type_scale_text_xs,
                                   ink=fn() { comma_ui::colors().text_tertiary },
                                   one_line=true,
                                 )
-                                let _ = comma_ui::icon_node(b, ic("ArrowUpRightIcon"), 12.0, fn() { comma_ui::colors().text_tertiary })
-                              },
-                            )
-                          } else {
+                              }
+                            }
+                          }, slop=ui::touch_slop())
+                      }
+                      _ => ()
+                    }
+                  },
+                )
+              })
+              // Primary content area: grows to fill 100% of remaining vertical space between header and footer
+              let _ = open_col.box(fn(main_area : view::View) -> Unit {
+                let _ = main_area.grow(view::Live::Is(1.0))
+                  .shrink(view::Live::Is(1.0))
+                  .min_height(view::Live::Is(Some(64.0)))
+                  .fills_across(view::Live::Is(true))
+                match draft.kind {
+                  ProactivePreviewKind::Prd => {
+                    let _ = comma_ui::scroll_area_node(main_area, fn(doc_outer : view::View) -> Unit {
+                      let _ = doc_outer.fills_across(view::Live::Is(true))
+                        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      let _ = doc_outer.box(fn(doc : view::View) -> Unit {
+                        let _ = doc.width(view::Live::Is(Some(preview_col_max_width)))
+                          .max_width(view::Live::Is(Some(preview_col_max_width)), within=true)
+                          .shrink(view::Live::Is(1.0))
+                          .min_width(view::Live::Is(Some(0.0)))
+                          .gap(view::Live::Is(comma_tokens::space_md))
+                          .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_sm, comma_tokens::space_2xl, comma_tokens::space_xl)))
+                        render_preview_markdown_lines(doc, draft.body_markdown)
+                      })
+                    })
+                  }
+                  ProactivePreviewKind::Image => {
+                    let parsed_size : Option[(Int, Int)] = match draft.image_verified_dims {
+                      Some((dw, dh)) if preview_dims_within_bounds(dw, dh) && preview_image_format(draft.image_bytes) != 0 => Some((dw, dh))
+                      _ => if draft.image_bytes.length() > 0 { validate_preview_image_dims(draft.image_bytes) } else { None }
+                    }
+                    let has_valid_image = parsed_size is Some(_)
+                    let _ = main_area.box(fn(img_wrap : view::View) -> Unit {
+                      let _ = img_wrap.fill()
+                        .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, comma_tokens::space_xl)))
+                        .gap(view::Live::Is(comma_tokens::space_md))
+                      if has_valid_image {
+                        let img_key = next_preview_img_key(draft.draft_id, draft.draft_rev)
+                        let img_alt = if draft.title.trim().to_string() != "" {
+                          draft.title
+                        } else {
+                          msg("ui_proactive_draft_image_label")
+                        }
+                        let img_inner_r = comma_tokens::radius_xl - comma_tokens::border_width_0_5
+                        ui::add_image(img_key, draft.image_bytes)
+                        let _ = img_wrap.box(fn(stage : view::View) -> Unit {
+                          let _ = stage.grow(view::Live::Is(1.0))
+                            .shrink(view::Live::Is(1.0))
+                            .min_height(view::Live::By(fn() {
+                              if model.local_panel_open.get() {
+                                Some(64.0)
+                              } else if model.sources_expanded.get() {
+                                Some(120.0)
+                              } else {
+                                Some(180.0)
+                              }
+                            }))
+                            .fills_across(view::Live::Is(true))
+                            .clips(view::Live::Is(true))
+                            .padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+                            .owns(fn() { ui::forget_image(img_key) })
+                          comma_ui::face(
+                            stage,
+                            fn() { comma_tokens::radius_xl },
+                            fn() { comma_ui::colors().bg_secondary },
+                            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+                          )
+                          let _ = stage.box(fn(img_view : view::View) -> Unit {
+                            let _ = img_view.fill()
+                              .radius(view::Live::Is(img_inner_r))
+                              .clips(view::Live::Is(true))
+                              .image(view::Live::Is(Some((img_key, "", 8192))))
+                              .image_contains(view::Live::Is(true))
+                              .image_fades(view::Live::Is(false))
+                              .says(view::Live::Is(Some(view::said(view::Role::Image, label=img_alt))))
+                          })
+                        })
+                      } else {
+                        let dims = draft.image_dimensions
+                        let meta = if dims != "" && draft.image_mime != "" {
+                          draft.image_mime + " (" + dims + ")"
+                        } else if draft.image_mime != "" {
+                          draft.image_mime
+                        } else {
+                          dims
+                        }
+                        let _ = img_wrap.box(fn(stage : view::View) -> Unit {
+                          let _ = stage.grow(view::Live::Is(1.0))
+                            .shrink(view::Live::Is(1.0))
+                            .min_height(view::Live::By(fn() {
+                              if model.local_panel_open.get() {
+                                Some(64.0)
+                              } else if model.sources_expanded.get() {
+                                Some(120.0)
+                              } else {
+                                Some(180.0)
+                              }
+                            }))
+                            .fills_across(view::Live::Is(true))
+                            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                            .lies_along(view::Live::Is(view::Lies::Middle))
+                            .gap(view::Live::Is(comma_tokens::space_sm))
+                            .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+                          comma_ui::face(
+                            stage,
+                            fn() { comma_tokens::radius_xl },
+                            fn() { comma_ui::colors().bg_secondary },
+                            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+                          )
+                          let _ = comma_ui::icon_node(stage, ic("ImageIcon"), 28.0, fn() { comma_ui::colors().text_tertiary })
+                          let _ = comma_ui::text_node(
+                            stage,
+                            fn() { msg("ui_proactive_draft_image_label") },
+                            role=comma_tokens::type_scale_text_sm,
+                            weight=comma_tokens::weight_medium,
+                            ink=fn() { comma_ui::colors().text_primary },
+                            one_line=true,
+                          )
+                          if meta != "" {
                             let _ = comma_ui::text_node(
-                              srow,
-                              fn() { src_label },
+                              stage,
+                              fn() { meta },
                               role=comma_tokens::type_scale_text_xs,
                               ink=fn() { comma_ui::colors().text_tertiary },
                               one_line=true,
                             )
                           }
-                        }
-                      })
+                        })
+                      }
+                      if draft.body_markdown.trim().to_string() != "" {
+                        let _ = img_wrap.box(fn(cap_outer : view::View) -> Unit {
+                          let _ = cap_outer.fills_across(view::Live::Is(true))
+                            .shrink(view::Live::Is(1.0))
+                            .max_height(view::Live::By(fn() { if model.local_panel_open.get() { Some(44.0) } else { Some(120.0) } }))
+                            .clips(view::Live::Is(true))
+                            .says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="proactive-image-caption"))))
+                          let _ = cap_outer.scrolls(view::Scroll::new(), fn(cap : view::View) -> Unit {
+                            let _ = cap.fills_across(view::Live::Is(true))
+                            render_preview_markdown_lines(cap, draft.body_markdown, quiet=true)
+                          }, slop=ui::touch_slop())
+                        })
+                      }
+                    })
+                  }
+                  ProactivePreviewKind::Demo => {
+                    let demo_bytes = draft.demo_html.to_bytes()
+                    let demo_id = "proactive-demo:" + draft.draft_id + ":" + draft.draft_rev.to_string()
+                    let demo_name = if draft.title.trim().to_string() != "" {
+                      draft.title + ".html"
+                    } else {
+                      "demo.html"
                     }
-                  })
-                  // Artifact body by kind
-                  match draft.kind {
-                    ProactivePreviewKind::Prd => {
-                      render_preview_markdown_lines(doc, draft.body_markdown)
-                    }
-                    ProactivePreviewKind::Image => {
-                      let _ = doc.box(fn(stage : view::View) -> Unit {
-                        let _ = stage.fills_across(view::Live::Is(true))
-                          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                          .gap(view::Live::Is(comma_tokens::space_sm))
-                          .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+                    // Full-bleed breathing canvas: zero chrome header bar, fills 100% remaining vertical space.
+                    // Offline external-resource notice appears only at bottom when external resources are blocked.
+                    let _ = main_area.box(fn(demo_wrap : view::View) -> Unit {
+                      let _ = demo_wrap.fill()
+                        .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, comma_tokens::space_xl)))
+                        .gap(view::Live::Is(comma_tokens::space_md))
+                      let demo_inner_r = comma_tokens::radius_xl - comma_tokens::border_width_0_5
+                      let _ = demo_wrap.box(fn(stage : view::View) -> Unit {
+                        let _ = stage.grow(view::Live::Is(1.0))
+                          .shrink(view::Live::Is(1.0))
+                          .min_height(view::Live::By(fn() {
+                            if model.local_panel_open.get() {
+                              Some(64.0)
+                            } else if model.sources_expanded.get() {
+                              Some(120.0)
+                            } else {
+                              Some(180.0)
+                            }
+                          }))
+                          .fills_across(view::Live::Is(true))
+                          .clips(view::Live::Is(true))
+                          .padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
                         comma_ui::face(
                           stage,
                           fn() { comma_tokens::radius_xl },
                           fn() { comma_ui::colors().bg_secondary },
-                          edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+                          edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
                         )
-                        let _ = comma_ui::icon_node(stage, ic("ImageIcon"), 28.0, fn() { comma_ui::colors().text_tertiary })
-                        let _ = comma_ui::text_node(
+                        html_preview_panel(
                           stage,
-                          fn() { msg("ui_proactive_draft_image_label") },
-                          role=comma_tokens::type_scale_text_sm,
-                          weight=comma_tokens::weight_medium,
-                          ink=fn() { comma_ui::colors().text_primary },
-                          one_line=true,
+                          demo_id,
+                          demo_name,
+                          demo_bytes,
+                          fill=true,
+                          external_blocked=draft.demo_has_external_resources,
+                          fallback_compact=true,
+                          notice_bottom=true,
+                          corners=(demo_inner_r, demo_inner_r, demo_inner_r, demo_inner_r),
                         )
-                        let meta = if draft.image_dimensions != "" {
-                          draft.image_mime + " (" + draft.image_dimensions + ")"
-                        } else {
-                          draft.image_mime
-                        }
-                        if meta != "" {
-                          let _ = comma_ui::text_node(
-                            stage,
-                            fn() { meta },
-                            role=comma_tokens::type_scale_text_xs,
-                            ink=fn() { comma_ui::colors().text_tertiary },
-                            one_line=true,
-                          )
-                        }
                       })
-                      if draft.body_markdown.trim().to_string() != "" {
-                        render_preview_markdown_lines(doc, draft.body_markdown)
+                      if demo_has_independent_body(draft) {
+                        let _ = demo_wrap.box(fn(notes_outer : view::View) -> Unit {
+                          let _ = notes_outer.fills_across(view::Live::Is(true))
+                            .shrink(view::Live::Is(1.0))
+                            .max_height(view::Live::By(fn() { if model.local_panel_open.get() { Some(44.0) } else { Some(88.0) } }))
+                            .clips(view::Live::Is(true))
+                            .says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label="proactive-demo-notes"))))
+                          let _ = notes_outer.scrolls(view::Scroll::new(), fn(notes : view::View) -> Unit {
+                            let _ = notes.fills_across(view::Live::Is(true))
+                            render_preview_markdown_lines(notes, draft.body_markdown, quiet=true)
+                          }, slop=ui::touch_slop())
+                        })
                       }
-                    }
-                    ProactivePreviewKind::Demo => {
-                      let _ = doc.box(fn(stage : view::View) -> Unit {
-                        let _ = stage.fills_across(view::Live::Is(true))
-                          .gap(view::Live::Is(comma_tokens::space_sm))
-                          .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
-                        comma_ui::face(
-                          stage,
-                          fn() { comma_tokens::radius_xl },
-                          fn() { comma_ui::colors().bg_secondary },
-                          edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-                        )
-                        let _ = comma_ui::text_node(
-                          stage,
-                          fn() { msg("ui_proactive_draft_demo_label") },
-                          role=comma_tokens::type_scale_text_sm,
-                          weight=comma_tokens::weight_semibold,
-                          ink=fn() { comma_ui::colors().text_primary },
-                          one_line=true,
-                        )
-                        if draft.demo_has_external_resources {
-                          let _ = stage.box(fn(nr : view::View) -> Unit {
-                            let _ = nr.fills_across(view::Live::Is(true))
-                              .row(view::Live::Is(true))
-                              .lines_up(view::Live::Is(Some(view::Along::Start)))
-                              .gap(view::Live::Is(comma_tokens::space_xs))
-                              .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-                            comma_ui::face(
-                              nr,
-                              fn() { comma_tokens::radius_md },
-                              fn() { comma_ui::colors().bg_primary },
-                              edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-                            )
-                            let _ = comma_ui::icon_node(nr, ic("ExclamationTriangleIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
-                            let _ = comma_ui::text_node(
-                              nr,
-                              fn() { msg("file_preview_html_external_blocked") },
-                              role=comma_tokens::type_scale_text_xs,
-                              ink=fn() { comma_ui::colors().text_secondary },
-                            ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                          })
-                        }
-                        let snippet = if draft.demo_html.length() > 160 {
-                          draft.demo_html.slice(0, 160).to_string() + "…"
-                        } else {
-                          draft.demo_html
-                        }
-                        if snippet != "" {
-                          let _ = stage.box(fn(code : view::View) -> Unit {
-                            let _ = code.fills_across(view::Live::Is(true))
-                              .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-                            comma_ui::face(
-                              code,
-                              fn() { comma_tokens::radius_md },
-                              fn() { comma_ui::colors().bg_primary },
-                              edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-                            )
-                            let _ = comma_ui::text_node(
-                              code,
-                              fn() { snippet },
-                              role=comma_tokens::type_scale_text_xs,
-                              ink=fn() { comma_ui::colors().text_tertiary },
-                            ).fills_across(view::Live::Is(true))
-                          })
-                        }
-                      })
-                      if draft.body_markdown.trim().to_string() != "" {
-                        render_preview_markdown_lines(doc, draft.body_markdown)
-                      }
-                    }
+                    })
                   }
-                  if model.local_panel_open.untracked() {
-                    render_local_run_panel(doc, model, cb)
-                  }
-                })
+                }
               })
-              // Single crisp hairline divider above footer
+              // Scoped local-run confirmation panel: normal-flow sibling below main_area so native macOS WKWebView
+              // never occludes it, while staying outside the Demo WebView switch_by so toggling never remounts WebView.
+              let _ = open_col.box(fn(local_host : view::View) -> Unit {
+                let _ = local_host.fills_across(view::Live::Is(true))
+                  .shrink(view::Live::Is(1.0))
+                  .min_height(view::Live::Is(Some(112.0)))
+                  .max_height(view::Live::Is(Some(240.0)))
+                  .clips(view::Live::Is(true))
+                  .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, comma_tokens::space_md)))
+                  .says(view::Live::Is(Some(view::said(view::Role::Region, label="proactive-local-panel"))))
+                  .laid_nowhere(view::Live::By(fn() { !model.local_panel_open.get() }))
+                local_host.switch_by(
+                  fn() {
+                    let open = model.local_panel_open.get()
+                    let lerr = model.local_error.get()
+                    let gen = model.local_panel_gen.get()
+                    let lr = model.local_run.get()
+                    (if open { "1" } else { "0" }) + "|" + lerr + "|" + gen.to_string() + "|" + preview_runtimes_key(lr)
+                  },
+                  fn(slot : view::View, _lkey : String) -> Unit {
+                    if model.local_panel_open.untracked() {
+                      let _ = slot.fills_across(view::Live::Is(true))
+                        .shrink(view::Live::Is(1.0))
+                        .min_height(view::Live::Is(Some(0.0)))
+                        .max_height(view::Live::Is(Some(232.0)))
+                        .clips(view::Live::Is(true))
+                        .scrolls(view::Scroll::new(), fn(inner : view::View) -> Unit {
+                          let _ = inner.fills_across(view::Live::Is(true))
+                            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                          render_local_run_panel(inner, model, cb)
+                        }, slop=ui::touch_slop())
+                    }
+                  },
+                )
+              })
+              // Scoped transient error / undo strip: normal-flow sibling above footer so native macOS WKWebView
+              // (whose NSView Z-order sits above Metal) never occludes it; laid_nowhere=true at rest so canvas stays 100% full.
+              let _ = open_col.box(fn(toast_host : view::View) -> Unit {
+                let _ = toast_host.fills_across(view::Live::Is(true))
+                  .shrink(view::Live::Is(0.0))
+                  .padding(view::Live::Is((comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl, comma_tokens::space_sm)))
+                  .says(view::Live::Is(Some(view::said(view::Role::Status, label="proactive-toast-strip"))))
+                  .laid_nowhere(view::Live::By(fn() {
+                    model.action_error.get() == "" && model.undo_state.get() is None
+                  }))
+                toast_host.switch_by(
+                  fn() {
+                    let undo = model.undo_state.get()
+                    let err = model.action_error.get()
+                    let undo_tag = match undo {
+                      Some(u) => u.draft_id + ":" + u.seconds_left.to_string()
+                      None => ""
+                    }
+                    undo_tag + "|" + err
+                  },
+                  fn(tslot : view::View, _tkey : String) -> Unit {
+                    let _ = tslot.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+                    let aerr = model.action_error.untracked()
+                    if aerr != "" {
+                      let _ = tslot.box(fn(er : view::View) -> Unit {
+                        let _ = er.fills_across(view::Live::Is(true))
+                          .row(view::Live::Is(true))
+                          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                          .gap(view::Live::Is(comma_tokens::space_xs))
+                          .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+                        comma_ui::face(
+                          er,
+                          fn() { comma_tokens::radius_md },
+                          fn() { comma_ui::colors().bg_secondary },
+                          edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+                        )
+                        let _ = comma_ui::icon_node(er, ic("ExclamationTriangleIcon"), 14.0, fn() { comma_ui::colors().text_error_primary })
+                        let _ = comma_ui::text_node(
+                          er,
+                          fn() { aerr },
+                          role=comma_tokens::type_scale_text_xs,
+                          ink=fn() { comma_ui::colors().text_error_primary },
+                        ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      })
+                    }
+                    match model.undo_state.untracked() {
+                      Some(u) => {
+                        let _ = tslot.box(fn(ur : view::View) -> Unit {
+                          let _ = ur.fills_across(view::Live::Is(true))
+                            .row(view::Live::Is(true))
+                            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                            .gap(view::Live::Is(comma_tokens::space_md))
+                            .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+                          comma_ui::face(
+                            ur,
+                            fn() { comma_tokens::radius_md },
+                            fn() { comma_ui::colors().bg_secondary },
+                            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+                          )
+                          let _ = comma_ui::text_node(
+                            ur,
+                            fn() { msg("ui_proactive_draft_discard") + " (" + u.seconds_left.to_string() + "s)" },
+                            role=comma_tokens::type_scale_text_xs,
+                            weight=comma_tokens::weight_medium,
+                            ink=fn() { comma_ui::colors().text_secondary },
+                            one_line=true,
+                          ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = comma_ui::button_node(
+                            ur,
+                            fn() { msg("home_review_undo") },
+                            fn() {
+                              (cb.on_undo_discard)()
+                            },
+                            hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                            size=comma_ui::Size::Small,
+                          )
+                        })
+                      }
+                      None => ()
+                    }
+                  },
+                )
+              })
+              // Single crisp 0.5pt hairline divider above footer
               let _ = comma_ui::divider_node(open_col)
-              // Footer action bar
+              // Less-is-More footer bar (scoped switch_by never remounts Demo WebView; busy_action is read reactively
+              // inside buttons so toggling busy never rebuilds buttons or drops keyboard focus)
               let _ = open_col.box(fn(footer : view::View) -> Unit {
                 let _ = footer.fills_across(view::Live::Is(true))
                   .shrink(view::Live::Is(0.0))
-                  .gap(view::Live::Is(comma_tokens::space_sm))
-                  .padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_md, comma_tokens::space_3xl, comma_tokens::space_md)))
+                  .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_md, comma_tokens::space_2xl, comma_tokens::space_md)))
                 comma_ui::face(footer, fn() { 0.0 }, fn() { comma_ui::colors().bg_primary })
-                let aerr = model.action_error.untracked()
-                if aerr != "" {
-                  let _ = footer.box(fn(er : view::View) -> Unit {
-                    let _ = er.fills_across(view::Live::Is(true))
-                      .row(view::Live::Is(true))
-                      .lines_up(view::Live::Is(Some(view::Along::Start)))
-                      .gap(view::Live::Is(comma_tokens::space_xs))
-                    let _ = comma_ui::icon_node(er, ic("ExclamationTriangleIcon"), 14.0, fn() { comma_ui::colors().text_error_primary })
-                    let _ = comma_ui::text_node(
-                      er,
-                      fn() { aerr },
-                      role=comma_tokens::type_scale_text_xs,
-                      ink=fn() { comma_ui::colors().text_error_primary },
-                    ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                  })
-                }
-                match model.undo_state.untracked() {
-                  Some(u) => {
-                    let _ = footer.box(fn(ur : view::View) -> Unit {
-                      let _ = ur.fills_across(view::Live::Is(true))
+                footer.switch_by(
+                  fn() {
+                    let target = model.selected_target.get()
+                    let lr = model.local_run.get()
+                    let target_tag = match target {
+                      ProactiveTaskTarget::Sandbox => "sandbox"
+                      ProactiveTaskTarget::Station(r) => "station:" + r
+                    }
+                    target_tag + "|" + preview_runtimes_key(lr)
+                  },
+                  fn(fslot : view::View, _fkey : String) -> Unit {
+                    let _ = fslot.fills_across(view::Live::Is(true))
+                    let lr = model.local_run.untracked()
+                    let is_busy = fn() { model.busy_action.get() != "" }
+                    let _ = fslot.box(fn(row : view::View) -> Unit {
+                      let _ = row.fills_across(view::Live::Is(true))
                         .row(view::Live::Is(true))
                         .lines_up(view::Live::Is(Some(view::Along::Middle)))
                         .gap(view::Live::Is(comma_tokens::space_md))
-                        .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
-                      comma_ui::face(
-                        ur,
-                        fn() { comma_tokens::radius_md },
-                        fn() { comma_ui::colors().bg_secondary },
-                        edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-                      )
-                      let _ = comma_ui::text_node(
-                        ur,
-                        fn() { msg("ui_proactive_draft_discard") + " (" + u.seconds_left.to_string() + "s)" },
-                        role=comma_tokens::type_scale_text_xs,
-                        weight=comma_tokens::weight_medium,
-                        ink=fn() { comma_ui::colors().text_secondary },
-                        one_line=true,
-                      ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        .wraps(view::Live::Is(Some(comma_tokens::space_sm)))
+                      // Left: standard Comma TertiaryGray Xs Discard button, optically inset left by space_md (8pt)
+                      // so label left edge aligns with title & card edge (1:1 ProactiveDraftPreview.css --comma-draft-preview-quiet-inset)
                       let _ = comma_ui::button_node(
-                        ur,
-                        fn() { msg("home_review_undo") },
+                        row,
+                        fn() { msg("ui_proactive_draft_discard") },
                         fn() {
-                          model.undo_state.set(None)
-                          (cb.on_undo_discard)()
-                        },
-                        hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                        size=comma_ui::Size::Xs,
-                      )
-                    })
-                  }
-                  None => ()
-                }
-                let lr = model.local_run.untracked()
-                let _ = footer.box(fn(row : view::View) -> Unit {
-                  let _ = row.fills_across(view::Live::Is(true))
-                    .row(view::Live::Is(true))
-                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                    .gap(view::Live::Is(comma_tokens::space_sm))
-                  let _ = comma_ui::button_node(
-                    row,
-                    fn() { msg("ui_proactive_draft_discard") },
-                    fn() {
-                      model.undo_state.set(Some(ProactivePreviewUndoState::{ draft_id: draft.draft_id, seconds_left: 10 }))
-                      (cb.on_discard)()
-                    },
-                    hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                    size=comma_ui::Size::Sm,
-                  )
-                  let _ = comma_ui::text_node(
-                    row,
-                    fn() { msg("ui_proactive_draft_closing") },
-                    role=comma_tokens::type_scale_text_xs,
-                    ink=fn() { comma_ui::colors().text_quaternary },
-                    one_line=true,
-                  )
-                  preview_spacer(row)
-                  if lr.runtimes.length() > 0 {
-                    let _ = comma_ui::button_node(
-                      row,
-                      fn() { proactive_target_label(model.selected_target.get()) },
-                      fn() {
-                        model.set_local_panel_open(!model.local_panel_open.get())
-                      },
-                      hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                      size=comma_ui::Size::Sm,
-                      trailing=ic("ChevronDownSmallIcon"),
-                    )
-                  }
-                  let _ = comma_ui::button_node(
-                    row,
-                    fn() { msg("ui_proactive_draft_save") },
-                    cb.on_save_local,
-                    hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                    size=comma_ui::Size::Sm,
-                  )
-                  let _ = comma_ui::button_node(
-                    row,
-                    fn() { msg("ui_proactive_draft_convert") },
-                    fn() {
-                      let target = model.selected_target.get()
-                      match target {
-                        ProactiveTaskTarget::Sandbox => (cb.on_convert_to_task)(ProactiveTaskTarget::Sandbox, "", false)
-                        ProactiveTaskTarget::Station(rt) => {
-                          // (only the remembered tool and folder run at once; any other opens the panel to confirm)
-                          let dir = model.picked_dir.get().trim().to_string()
-                          let here = model.local_run.untracked()
-                          if dir == "" || here.remembered_runtime != Some(rt) || here.remembered_dir != dir {
-                            model.set_local_panel_open(true)
-                          } else {
-                            (cb.on_convert_to_task)(target, dir, false)
+                          if model.busy_action.untracked() != "" {
+                            return
                           }
+                          (cb.on_discard)()
+                        },
+                        hierarchy=comma_ui::Hierarchy::TertiaryGray,
+                        size=comma_ui::Size::Small,
+                        disabled=is_busy,
+                      ).margin(view::Live::Is((-comma_tokens::space_md, 0.0, 0.0, 0.0)))
+                      // Right: [icon] Target ▾  [Save]  [Convert to Task]
+                      let _ = row.box(fn(actions_group : view::View) -> Unit {
+                        let _ = actions_group.row(view::Live::Is(true))
+                          .grow(view::Live::Is(1.0))
+                          .lies_along(view::Live::Is(view::Lies::End))
+                          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                          .gap(view::Live::Is(comma_tokens::space_md))
+                          .wraps(view::Live::Is(Some(comma_tokens::space_sm)))
+                          .shrink(view::Live::Is(1.0))
+                          .min_width(view::Live::Is(Some(0.0)))
+                        if lr.runtimes.length() > 0 {
+                          let target_now = model.selected_target.untracked()
+                          let _ = comma_ui::plain_button_node(
+                            actions_group,
+                            fn() { proactive_target_a11y_label(model.selected_target.get()) },
+                            fn() {
+                              if model.busy_action.untracked() != "" {
+                                return
+                              }
+                              comma_ui::cause(fn() {
+                                model.set_local_panel_open(!model.local_panel_open.get())
+                              })
+                            },
+                            fn(btn : view::View) -> Unit {
+                              let _ = btn.height(view::Live::Is(Some(comma_ui::Size::Small.height())))
+                                .shrink(view::Live::Is(0.0))
+                                .row(view::Live::Is(true))
+                                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                                .gap(view::Live::Is(comma_tokens::space_sm))
+                                .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+                                .alpha(view::Live::By(fn() { if is_busy() { 0.45 } else { 1.0 } }))
+                              render_target_icon(btn, target_now, comma_tokens::space_xl)
+                              let _ = comma_ui::text_node(
+                                btn,
+                                fn() { proactive_target_label(model.selected_target.get()) },
+                                role=comma_tokens::type_scale_text_sm,
+                                weight=comma_tokens::weight_medium,
+                                ink=fn() {
+                                  if !is_busy() && comma_ui::lit(btn, fn() { true }) {
+                                    comma_ui::colors().text_primary
+                                  } else {
+                                    comma_ui::colors().text_secondary
+                                  }
+                                },
+                                one_line=true,
+                              )
+                              let _ = comma_ui::icon_node(btn, ic("ChevronDownSmallIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary })
+                            },
+                            disabled=is_busy,
+                            hover_ground=true,
+                            radius=fn() { comma_tokens::radius_md },
+                          )
                         }
-                      }
-                    },
-                    hierarchy=comma_ui::Hierarchy::Primary,
-                    size=comma_ui::Size::Sm,
-                  )
-                })
+                        // Quiet Save button via comma_ui::button_node (SecondaryGray Xs)
+                        let _ = comma_ui::button_node(
+                          actions_group,
+                          fn() { msg("ui_proactive_draft_save") },
+                          fn() {
+                            if model.busy_action.untracked() != "" {
+                              return
+                            }
+                            (cb.on_save_local)()
+                          },
+                          hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                          size=comma_ui::Size::Small,
+                          disabled=is_busy,
+                        )
+                        // Standard Comma Primary Xs CTA button (#205BFF brand blue, 1:1 with ProactiveDraftPreview.tsx)
+                        let _ = comma_ui::button_node(
+                          actions_group,
+                          fn() { msg("ui_proactive_draft_convert") },
+                          fn() {
+                            if model.busy_action.untracked() != "" {
+                              return
+                            }
+                            let target = model.selected_target.get()
+                            match target {
+                              ProactiveTaskTarget::Sandbox => (cb.on_convert_to_task)(ProactiveTaskTarget::Sandbox, "", false)
+                              ProactiveTaskTarget::Station(rt) => {
+                                // (only the remembered tool and folder run at once; any other opens the panel to confirm)
+                                let dir = model.picked_dir.get().trim().to_string()
+                                let here = model.local_run.untracked()
+                                if dir == "" || here.remembered_runtime != Some(rt) || here.remembered_dir != dir {
+                                  comma_ui::cause(fn() { model.set_local_panel_open(true) })
+                                } else {
+                                  (cb.on_convert_to_task)(target, dir, false)
+                                }
+                              }
+                            }
+                          },
+                          hierarchy=comma_ui::Hierarchy::Primary,
+                          size=comma_ui::Size::Small,
+                          disabled=is_busy,
+                        )
+                      })
+                    })
+                  },
+                )
               })
             })
           }

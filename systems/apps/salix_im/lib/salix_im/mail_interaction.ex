@@ -13,12 +13,9 @@ defmodule SalixIM.MailInteraction do
   @automatic_overflow_evict_ms 60 * 60 * 1000
   @max_reason_chars 200
 
-  # Actionable reminders (`ordinary`, `reserve`, `code`, `prep`, `agent`,
-  # `agent_code`) and direct `link == "named"` signals have no daily pool caps
-  # or spacing budgets. Ambient non-`named` `signal` deliveries are capped at 1
-  # per rolling 24h in `ProactiveCheck.Delivery` against retained entries here.
-  # Delivery throttling is otherwise handled by night quiet hours, active meeting
-  # deferral, 24h/7d repeat deduplication, and the owner's proactive switch (`enabled?/2`).
+  # Proactive reminders have no daily pool caps or spacing budgets. Delivery
+  # throttling is handled by night quiet hours, active meeting deferral, 24h/7d
+  # repeat deduplication, and the owner's proactive switch (`enabled?/2`).
   #
   # Pool classifications (`ordinary`, `reserve`, `code`, `prep`, `signal`,
   # `agent`, `agent_code`) are retained as semantic priority and piercing
@@ -194,6 +191,204 @@ defmodule SalixIM.MailInteraction do
   @scope_dismiss_window_ms 14 * 86_400_000
   @scope_prompt_cooldown_ms 30 * 86_400_000
   @scope_rule_modes ~w(muted brief_only keep clear)
+  @max_quiet_window_ms 7 * 86_400_000
+  @max_quiet_window_future_ms 365 * 86_400_000
+  @max_quiet_window_reason_chars 120
+
+  @doc """
+  The owner's active or scheduled temporary quiet window (`until_ms > now_ms`)
+  stored on the Home Conversation, or `nil` when absent or expired.
+  """
+  def upcoming_or_active_quiet_window(
+        conversation,
+        owner,
+        now_ms \\ SystemsClock.system_time(:millisecond)
+      )
+
+  def upcoming_or_active_quiet_window(conversation, owner, now_ms)
+      when is_binary(owner) and owner != "" and is_integer(now_ms) do
+    case get_in(conversation, ["metadata", "proactive", owner, "quiet_window"]) do
+      %{"from_ms" => from_ms, "until_ms" => until_ms} = qw
+      when is_integer(from_ms) and is_integer(until_ms) and until_ms > from_ms and
+             until_ms > now_ms ->
+        %{
+          "from_ms" => from_ms,
+          "until_ms" => until_ms,
+          "reason" => normalize_quiet_window_reason(qw["reason"]),
+          "updated_at" => qw["updated_at"]
+        }
+
+      _ ->
+        nil
+    end
+  end
+
+  def upcoming_or_active_quiet_window(_conversation, _owner, _now_ms), do: nil
+
+  @doc """
+  The owner's currently active temporary quiet window (`from_ms <= now_ms < until_ms`),
+  or `nil` when absent, scheduled for the future, or expired.
+  """
+  def quiet_window(conversation, owner, now_ms \\ SystemsClock.system_time(:millisecond))
+
+  def quiet_window(conversation, owner, now_ms)
+      when is_binary(owner) and owner != "" and is_integer(now_ms) do
+    case upcoming_or_active_quiet_window(conversation, owner, now_ms) do
+      %{"from_ms" => from_ms, "until_ms" => until_ms} = qw
+      when from_ms <= now_ms and now_ms < until_ms ->
+        qw
+
+      _ ->
+        nil
+    end
+  end
+
+  def quiet_window(_conversation, _owner, _now_ms), do: nil
+
+  @doc """
+  Configures or clears the owner's temporary quiet window on the Home Conversation.
+
+  Enforces `until_ms > from_ms`, `until_ms > now_ms`, `until_ms - from_ms <= 7 days`,
+  and truncates `reason` to at most #{@max_quiet_window_reason_chars} characters.
+  Supports `clear: true` (or `until_ms: nil`) to remove any active or scheduled window.
+  When `from_ms` is omitted or `nil`, it defaults to `now_ms`.
+  """
+  def configure_quiet_window(conversation, owner, params, now_ms, timestamp \\ nil)
+
+  def configure_quiet_window(conversation, owner, params, now_ms, timestamp)
+      when is_map(conversation) and is_binary(owner) and owner != "" and is_map(params) and
+             is_integer(now_ms) do
+    owners = get_in(conversation, ["metadata", "proactive"]) || %{}
+    current = owners[owner] || %{}
+    request_id = fetch_param(params, "request_id", :request_id)
+
+    valid_request_id? =
+      is_nil(request_id) or (is_binary(request_id) and byte_size(request_id) in 1..128)
+
+    same_request? = is_binary(request_id) and current["quiet_window_request_id"] == request_id
+
+    default_from_ms =
+      if same_request? and is_map(current["quiet_window"]) and
+           is_integer(current["quiet_window"]["from_ms"]),
+         do: current["quiet_window"]["from_ms"],
+         else: now_ms
+
+    with true <- valid_request_id? || {:error, :invalid_proactive_quiet_window},
+         {:ok, next_qw} <- parse_quiet_window_params(params, now_ms, default_from_ms) do
+      cond do
+        same_request? ->
+          if same_quiet_window?(current["quiet_window"], next_qw) do
+            conversation
+          else
+            {:error, :mail_request_conflict}
+          end
+
+        map_size(owners) >= 16 and not Map.has_key?(owners, owner) ->
+          {:error, :mail_tracking_capacity}
+
+        true ->
+          base =
+            if is_nil(next_qw) do
+              Map.delete(current, "quiet_window")
+            else
+              Map.put(current, "quiet_window", next_qw)
+            end
+
+          preference =
+            base
+            |> Map.put("revision", (current["revision"] || 0) + 1)
+            |> then(fn map ->
+              if is_binary(request_id),
+                do: Map.put(map, "quiet_window_request_id", request_id),
+                else: map
+            end)
+
+          updated = put_owner(conversation, owners, owner, preference)
+          if is_nil(timestamp), do: updated, else: Map.put(updated, "updated_at", timestamp)
+      end
+    end
+  end
+
+  def configure_quiet_window(_, _, _, _, _), do: {:error, :invalid_proactive_quiet_window}
+
+  defp parse_quiet_window_params(params, now_ms, default_from_ms) do
+    clear? =
+      fetch_param(params, "clear", :clear) == true or
+        ((Map.has_key?(params, "until_ms") or Map.has_key?(params, :until_ms)) and
+           is_nil(fetch_param(params, "until_ms", :until_ms)))
+
+    if clear? do
+      {:ok, nil}
+    else
+      until_ms = fetch_param(params, "until_ms", :until_ms)
+      raw_from_ms = fetch_param(params, "from_ms", :from_ms)
+      from_ms = if is_nil(raw_from_ms), do: default_from_ms, else: raw_from_ms
+      raw_reason = fetch_param(params, "reason", :reason)
+
+      cond do
+        not is_integer(until_ms) or not is_integer(from_ms) ->
+          {:error, :invalid_proactive_quiet_window}
+
+        until_ms <= now_ms or until_ms <= from_ms ->
+          {:error, :invalid_proactive_quiet_window}
+
+        from_ms < 0 or from_ms > now_ms + @max_quiet_window_future_ms ->
+          {:error, :invalid_proactive_quiet_window}
+
+        until_ms - from_ms > @max_quiet_window_ms ->
+          {:error, :invalid_proactive_quiet_window}
+
+        not valid_unix_ms?(from_ms) or not valid_unix_ms?(until_ms) ->
+          {:error, :invalid_proactive_quiet_window}
+
+        not (is_nil(raw_reason) or is_binary(raw_reason)) ->
+          {:error, :invalid_proactive_quiet_window}
+
+        true ->
+          {:ok,
+           %{
+             "from_ms" => from_ms,
+             "until_ms" => until_ms,
+             "reason" => normalize_quiet_window_reason(raw_reason),
+             "updated_at" => now_ms
+           }}
+      end
+    end
+  end
+
+  defp valid_unix_ms?(ms) when is_integer(ms) do
+    match?({:ok, _}, DateTime.from_unix(ms, :millisecond))
+  end
+
+  defp normalize_quiet_window_reason(reason) when is_binary(reason) do
+    trimmed =
+      reason
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+      |> String.slice(0, @max_quiet_window_reason_chars)
+
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp normalize_quiet_window_reason(_), do: nil
+
+  defp same_quiet_window?(nil, nil), do: true
+
+  defp same_quiet_window?(%{} = a, %{} = b) do
+    a["from_ms"] == b["from_ms"] and
+      a["until_ms"] == b["until_ms"] and
+      a["reason"] == b["reason"]
+  end
+
+  defp same_quiet_window?(_, _), do: false
+
+  defp fetch_param(params, str_key, atom_key) do
+    cond do
+      Map.has_key?(params, str_key) -> Map.get(params, str_key)
+      Map.has_key?(params, atom_key) -> Map.get(params, atom_key)
+      true -> nil
+    end
+  end
 
   @doc "All raw proactive scope rules stored for `owner` on the Home Conversation."
   def scope_rules(conversation, owner) when is_binary(owner) and owner != "" do
@@ -2107,13 +2302,15 @@ defmodule SalixIM.MailInteraction do
         device = command["device_id"]
 
         cond do
-          not tr_draft?(tr, "draft_rev", command["draft_rev"]) ->
+          not (tr_draft?(tr, "draft_id", command["draft_id"]) and
+                   tr_draft_rev_allowed?(tr, command["draft_rev"])) ->
             {:error, :tr_draft_changed}
 
           not is_binary(device) ->
             {:error, :invalid_mail_action}
 
-          tr["delivered"] == epoch and tr["delivered_rev"] == command["draft_rev"] ->
+          tr["delivered"] == epoch and is_integer(tr["delivered_rev"]) and
+              command["draft_rev"] <= tr["delivered_rev"] ->
             {:error, :tr_already_delivered}
 
           true ->
@@ -2133,7 +2330,8 @@ defmodule SalixIM.MailInteraction do
         tr_accept(current, tr, command, now)
 
       action == "tr_save_ack" ->
-        if tr_draft?(tr, "draft_rev", command["draft_rev"]) do
+        if tr_draft?(tr, "draft_id", command["draft_id"]) and
+             tr_draft_rev_allowed?(tr, command["draft_rev"]) do
           {:ok,
            current
            |> Map.put("state", "handled")
@@ -2229,7 +2427,10 @@ defmodule SalixIM.MailInteraction do
           else: length(drafted) > @tr_rewrites_per_window
 
       cond do
-        same? and tr["draft"]["draft_rev"] == rev ->
+        is_map(tr["draft"]) and not same? ->
+          {:error, :tr_draft_changed}
+
+        same? and rev <= tr["draft"]["draft_rev"] ->
           {:ok, current}
 
         limit_exceeded? ->
@@ -2298,8 +2499,8 @@ defmodule SalixIM.MailInteraction do
 
     cond do
       lane == "R" and
-          not (tr_draft?(tr, "draft_rev", command["draft_rev"]) and
-                   tr_draft?(tr, "draft_id", command["draft_id"])) ->
+          not (tr_draft?(tr, "draft_id", command["draft_id"]) and
+                   tr_draft_rev_allowed?(tr, command["draft_rev"])) ->
         {:error, :tr_draft_changed}
 
       lane == "T" and not is_nil(command["draft_rev"]) ->
@@ -2393,6 +2594,11 @@ defmodule SalixIM.MailInteraction do
 
   defp tr_draft?(tr, field, value),
     do: is_map(tr["draft"]) and not is_nil(value) and tr["draft"][field] == value
+
+  defp tr_draft_rev_allowed?(tr, rev) do
+    is_map(tr["draft"]) and is_integer(rev) and rev >= 1 and
+      is_integer(tr["draft"]["draft_rev"]) and rev <= tr["draft"]["draft_rev"]
+  end
 
   defp tr_anchor_limit("outlook:" <> _, _), do: 264
   defp tr_anchor_limit(_, limit), do: limit

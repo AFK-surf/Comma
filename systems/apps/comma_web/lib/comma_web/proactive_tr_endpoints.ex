@@ -472,7 +472,12 @@ defmodule CommaWeb.ProactiveTrEndpoints do
   defp emit_stream_error(conn, reason) do
     code = if is_atom(reason), do: Atom.to_string(reason), else: "draft_failed"
 
-    case Plug.Conn.chunk(conn, sse_frame("error", %{error: code})) do
+    payload =
+      if CommaWeb.ProactiveRequest.non_retryable?(reason),
+        do: %{error: code, retryable: false},
+        else: %{error: code}
+
+    case Plug.Conn.chunk(conn, sse_frame("error", payload)) do
       {:ok, conn} -> conn
       {:error, _} -> conn
     end

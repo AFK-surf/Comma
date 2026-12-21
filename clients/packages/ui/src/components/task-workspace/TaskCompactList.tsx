@@ -17,7 +17,7 @@ const taskCompactListRowInteractive =
   "cursor-pointer hover:bg-sidebar-bg-item active:bg-quaternary-hover focus-visible:shadow-focus-gray";
 
 const taskCompactListRowIcon =
-  "comma-icon-slot inline-flex size-[18px] shrink-0 items-center justify-center [&_svg]:size-full";
+  "comma-icon-slot inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-full";
 
 const taskCompactListRowTitle = "min-w-0 flex-1 truncate font-medium text-primary";
 

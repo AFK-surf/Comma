@@ -120,7 +120,7 @@ export const aiInputMenuItem =
  * (ai-input-menu.css) so logos keep their original colors on both themes.
  */
 export const aiInputMenuItemIcon =
-  "comma-ai-input-menu-item-icon flex size-5 shrink-0 items-center justify-center text-markdown-icon-primary [&_img]:size-5 [&_svg]:size-5";
+  "comma-ai-input-menu-item-icon flex size-4 shrink-0 items-center justify-center text-markdown-icon-primary [&_img]:size-4 [&_svg]:size-4";
 
 export const aiInputMenuItemLabel = "min-w-0 flex-1 truncate text-sm text-primary";
 

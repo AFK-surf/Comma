@@ -17,6 +17,9 @@ fn sample_preview_draft(kind : ProactivePreviewKind) -> ProactivePreviewDraftMod
     kind,
     image_mime: "image/png",
     image_dimensions: "1280 x 800",
+    image_bytes: Bytes::new(0),
+    image_content_hash: "",
+    image_verified_dims: None,
     demo_html: "<!doctype html><html><body><h1>Interactive Preview</h1><script src=\"https://cdn.example.com/app.js\"></script></body></html>",
     demo_has_external_resources: true,
     snapshot_time_label: "14:20",
@@ -82,6 +85,7 @@ test "proactivity_preview_window: Markdown / Image / HTML Demo states, light & d
     let t = ui::Tester::tree(fn(root : view::View) {
       let _ = proactivity_preview_window_node(root, m, cb=cb)
     }, w=760.0, h=640.0)
+    t.set_a11y(true)
     t.run_for(64.0)
     debug_assert(preview_has_word(t, "macOS Proactivity One-Click Apply"), "renders draft title")
     debug_assert(preview_has_word(t, msg("ui_proactive_draft_hint_updated")), "renders updated discussion hint")
@@ -96,11 +100,17 @@ test "proactivity_preview_window: Markdown / Image / HTML Demo states, light & d
     t.run_for(32.0)
     debug_assert(preview_has_word(t, msg("ui_proactive_draft_image_label")), "renders image preview label")
     debug_assert(preview_has_word(t, "1280 x 800"), "renders image dimensions")
-    // Switch to HTML Demo kind
+    // Switch to HTML Demo kind with a mounted sandboxed web view
+    set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+      what is WebSlot::HtmlPreviewSlot(_, _, _)
+    }))
     m.draft.set(Some(sample_preview_draft(ProactivePreviewKind::Demo)))
     t.run_for(32.0)
-    debug_assert(preview_has_word(t, msg("ui_proactive_draft_demo_label")), "renders demo preview label")
+    debug_assert(t.query(view::Role::Region, label=msg("ui_proactive_draft_demo_label")).is_some(), "exposes demo preview region label")
+    debug_assert(!preview_has_word(t, "HTML sandbox"), "omits engineering-jargon HTML sandbox top bar")
+    debug_assert(!preview_has_word(t, msg("ui_proactive_draft_closing")), "omits redundant Closing discards it copy")
     debug_assert(preview_has_word(t, msg("file_preview_html_external_blocked")), "renders offline external-resource notice")
+    set_web_views(None)
     // Switch to PermissionUnverifiable and Unavailable
     m.status.set(ProactivePreviewStatus::PermissionUnverifiable)
     t.run_for(32.0)
@@ -143,15 +153,25 @@ test "proactivity_preview_window: Discard -> Undo countdown and Run on this Mac 
   t.run_for(16.0)
   debug_assert(saves.v == 1, "save callback invoked")
 
-  // Discard -> Undo countdown banner
+  // P2-4: Discard invokes callback without fabricating optimistic 10s undo; host/manager owns undo_state
   t.click(view::Role::Button, label=msg("ui_proactive_draft_discard"))
   t.run_for(16.0)
   debug_assert(discards.v == 1, "discard callback invoked")
-  debug_assert(preview_has_word(t, "10s"), "shows 10s undo countdown")
+  debug_assert(m.undo_state.get() is None && !preview_has_word(t, "10s"), "Discard does not fabricate optimistic 10s undo before server ACK")
+  // Delayed ACK arriving with 8s left displays 8s (never hardcoded 10s)
+  comma_ui::cause(fn() {
+    m.undo_state.set(Some(ProactivePreviewUndoState::{ draft_id: "draft-w3c-1", seconds_left: 8 }))
+  })
+  t.run_for(16.0)
+  debug_assert(preview_has_word(t, "8s") && !preview_has_word(t, "10s"), "delayed ACK displays real 8s remaining")
   t.click(view::Role::Button, label=msg("home_review_undo"))
   t.run_for(16.0)
   debug_assert(undos.v == 1, "undo callback invoked")
-  debug_assert(m.undo_state.get() is None, "undo banner cleared after click")
+  debug_assert(m.undo_state.get() is Some(_), "Undo click does not optimistically clear undo_state before host sync")
+  // Host clears undo_state (e.g., on undo completion or discard failure + opening another draft -> zero ghost undo)
+  comma_ui::cause(fn() { m.undo_state.set(None) })
+  t.run_for(16.0)
+  debug_assert(m.undo_state.get() is None && !preview_has_word(t, "8s"), "host clearing undo_state removes banner cleanly")
 
   // Expand "Run on this Mac" selector panel
   t.click(view::Role::Button, label=msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")]))
@@ -260,6 +280,911 @@ test "proactivity_preview_window: Convert runs only the remembered tool and fold
   ] })
   t.run_for(32.0)
   debug_assert(preview_has_word(t, "opencode") && !preview_has_word(t, "Codex"), "the tools now offered shown")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window (Wave 2b): Demo mounts html_preview_panel with UTF-8 bytes, single offline notice, >10MiB guard, and body_markdown" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let mounted : Array[(String, Bytes, (Double, Double, Double, Double))] = []
+  set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+    match what {
+      WebSlot::HtmlPreviewSlot(id, bytes, corners) => {
+        mounted.push((id, bytes, corners))
+        true
+      }
+      _ => false
+    }
+  }))
+  // 1. Normal HTML with UTF-8 CJK + external script + body_markdown coexisting, and exactly one offline notice
+  let html = "<!doctype html><html><head><script src=\"https://cdn.example.com/app.js\"></script></head><body><h1>发布检查单</h1><p>Interactive demo body</p></body></html>"
+  let draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Demo),
+    demo_html: html,
+    demo_has_external_resources: true,
+    body_markdown: "## Release notes\n- Coexists cleanly beneath the sandboxed demo",
+  }
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(draft), local_run=sample_local_run())
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=760.0, h=960.0)
+  t.run_for(48.0)
+  debug_assert(mounted.length() == 1, "mounted WebSlot::HtmlPreviewSlot once")
+  debug_assert(mounted[0].0 == "proactive-demo:draft-w3c-1:3", "slot id encodes draft id and rev")
+  debug_assert(mounted[0].1 == html.to_bytes(), "exact UTF-8 bytes forwarded to sandboxed web view")
+  let expected_r = comma_tokens::radius_xl - comma_tokens::border_width_0_5
+  debug_assert(mounted[0].2 == (expected_r, expected_r, 0.0, 0.0), "external-blocked demo keeps concentric top corners and square bottom above notice")
+  // Count offline notices across the view tree: must appear once (never duplicated)
+  let notice_text = msg("file_preview_html_external_blocked")
+  let mut notice_count = 0
+  for w in t.words() {
+    if w.0 == notice_text {
+      notice_count += 1
+    }
+  }
+  debug_assert(notice_count == 1, "offline notice rendered exactly once, got \{notice_count}")
+  debug_assert(preview_has_word(t, "Release notes"), "body_markdown coexists with demo preview")
+  t.dispose()
+
+  // 2. Clean HTML without external resources: no offline notice
+  mounted.clear()
+  let clean_html = "<!doctype html><html><body><h1>Self-contained</h1></body></html>"
+  let m_clean = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(ProactivePreviewDraftModel::{ ..draft, demo_html: clean_html, demo_has_external_resources: false }),
+    local_run=sample_local_run(),
+  )
+  let t_clean = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m_clean) }, w=760.0, h=960.0)
+  t_clean.run_for(48.0)
+  debug_assert(mounted.length() == 1, "clean HTML mounts sandboxed web view")
+  debug_assert(mounted[0].2 == (expected_r, expected_r, expected_r, expected_r), "clean demo passes concentric non-zero native corners on all four corners")
+  debug_assert(!preview_has_word(t_clean, notice_text), "clean HTML shows no offline blocked notice")
+  t_clean.dispose()
+
+  // 2b. Server-flagged external resources on static HTML still shows exactly one offline notice
+  mounted.clear()
+  let m_server_flag = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(ProactivePreviewDraftModel::{ ..draft, demo_html: clean_html, demo_has_external_resources: true }),
+    local_run=sample_local_run(),
+  )
+  let t_server_flag = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m_server_flag) }, w=760.0, h=960.0)
+  t_server_flag.run_for(48.0)
+  debug_assert(mounted.length() == 1, "server-flagged HTML mounts sandboxed web view")
+  let mut server_notice_count = 0
+  for w in t_server_flag.words() {
+    if w.0 == notice_text {
+      server_notice_count += 1
+    }
+  }
+  debug_assert(server_notice_count == 1, "server-flagged static HTML renders exactly one offline notice, got \{server_notice_count}")
+  t_server_flag.dispose()
+
+  // 3. >10 MiB guard: exact html_preview_max_bytes + 1 boundary rejects oversized demo HTML and never mounts WebView
+  mounted.clear()
+  let mut one_mib = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64 bytes
+  for _ in 0..<14 {
+    one_mib = one_mib + one_mib // 64 * 2^14 = 1 MiB
+  }
+  let mut oversized = ""
+  for _ in 0..<10 {
+    oversized = oversized + one_mib
+  }
+  oversized = oversized + "x"
+  debug_assert(oversized.to_bytes().length() == html_preview_max_bytes + 1, "exact 10 MiB + 1 byte boundary")
+  let m_big = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(ProactivePreviewDraftModel::{ ..draft, demo_html: oversized }),
+    local_run=sample_local_run(),
+  )
+  let t_big = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m_big) }, w=760.0, h=960.0)
+  t_big.run_for(48.0)
+  debug_assert(mounted.length() == 0, "oversized HTML (>10 MiB) must not mount WebView")
+  debug_assert(preview_has_word(t_big, msg("file_preview_too_large")), "oversized HTML shows 10 MiB size-limit message")
+  t_big.dispose()
+
+  // 4. Fallback when host has no WebView: renders highlighted HTML source (not 160-char snippet) + body_markdown
+  set_web_views(None)
+  let long_html = "<!doctype html><html><body><h1>Demo</h1><p>0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789</p><div id=\"tail-marker\">TAIL_VISIBLE</div></body></html>"
+  let m_fb = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(ProactivePreviewDraftModel::{ ..draft, demo_html: long_html }),
+    local_run=sample_local_run(),
+  )
+  let t_fb = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m_fb) }, w=760.0, h=960.0)
+  t_fb.run_for(48.0)
+  debug_assert(preview_has_word(t_fb, "TAIL_VISIBLE"), "fallback shows full highlighted HTML source past 160 chars")
+  debug_assert(preview_has_word(t_fb, "Release notes"), "body_markdown still renders in fallback mode")
+  t_fb.dispose()
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window (B1): footer/panel/undo/lease updates never remount Demo WebView; new draft_id or draft_rev does" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let mounted : Array[String] = []
+  set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+    match what {
+      WebSlot::HtmlPreviewSlot(id, _, _) => {
+        mounted.push(id)
+        true
+      }
+      _ => false
+    }
+  }))
+  let base_draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Demo),
+    draft_id: "draft-b1",
+    draft_rev: 1,
+    demo_html: "<!doctype html><html><body><h1>Stateful Demo</h1></body></html>",
+    demo_has_external_resources: false,
+    discussion_updated: false,
+    stale_unverified: false,
+  }
+  let m = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(base_draft),
+    local_run=sample_local_run(),
+  )
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=760.0, h=680.0)
+  t.set_a11y(true)
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1, "initial Demo WebView mounted once")
+
+  // Toggle local panel open/closed via user click: must not remount Demo WebView AND must have zero vertical overlap with WKWebView slot
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")]))
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1 && m.local_panel_open.get(), "opening local panel must not remount Demo WebView")
+  let html_rect_panel = match t.query(view::Role::Group, label="file-preview-html:proactive-demo:draft-b1:1") {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  let panel_folder_rect = match t.query(view::Role::Group, label=msg("ui_local_cli_consent_folder")) {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  debug_assert(html_rect_panel.3 > 0.0 && panel_folder_rect.3 > 0.0 && html_rect_panel.1 + html_rect_panel.3 <= panel_folder_rect.1 + 1.0, "local panel must not vertically overlap WKWebView slot: html_bottom=\{html_rect_panel.1 + html_rect_panel.3} panel_top=\{panel_folder_rect.1}")
+  t.click(view::Role::Button, label=msg("ui_local_cli_consent_cancel"))
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1 && !m.local_panel_open.get(), "closing local panel must not remount Demo WebView")
+
+  // Switch selected target (verify i18n Sandbox label)
+  comma_ui::cause(fn() { m.selected_target.set(ProactiveTaskTarget::Sandbox) })
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1, "switching target must not remount Demo WebView")
+  debug_assert(preview_has_word(t, msg("ui_proactive_draft_sandbox")), "Sandbox target uses localized i18n label")
+
+  // Host-owned Undo banner update (10 -> 9) must not remount Demo WebView and must have zero vertical overlap with WKWebView slot
+  comma_ui::cause(fn() { m.undo_state.set(Some(ProactivePreviewUndoState::{ draft_id: "draft-b1", seconds_left: 10 })) })
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1 && preview_has_word(t, "10s"), "undo banner must not remount Demo WebView")
+  let html_rect_undo = match t.query(view::Role::Group, label="file-preview-html:proactive-demo:draft-b1:1") {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  let undo_btn_rect = match t.query(view::Role::Button, label=msg("home_review_undo")) {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  debug_assert(html_rect_undo.3 > 0.0 && undo_btn_rect.3 > 0.0 && html_rect_undo.1 + html_rect_undo.3 <= undo_btn_rect.1 + 1.0, "undo banner must not vertically overlap WKWebView slot: html_bottom=\{html_rect_undo.1 + html_rect_undo.3} undo_top=\{undo_btn_rect.1}")
+  comma_ui::cause(fn() { m.undo_state.set(Some(ProactivePreviewUndoState::{ draft_id: "draft-b1", seconds_left: 9 })) })
+  t.run_for(200.0)
+  debug_assert(mounted.length() == 1 && preview_has_word(t, "9s"), "undo tick must not remount Demo WebView")
+
+  // Set action_error and busy_action
+  comma_ui::cause(fn() { m.action_error.set("Could not reach station") })
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1 && preview_has_word(t, "Could not reach station"), "action_error must not remount Demo WebView")
+  comma_ui::cause(fn() { m.busy_action.set("save") })
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1, "busy_action must not remount Demo WebView")
+
+  // Flip discussion_updated + source unread (lease_only metadata refresh)
+  let unread_sources = [
+    ProactivePreviewSourceItem::{
+      source_id: "src-1",
+      toolkit: "slack",
+      label: "#desktop-proactivity",
+      url: "https://example.com/slack/thread-1",
+      unread: true,
+    },
+  ]
+  m.draft.set(Some(ProactivePreviewDraftModel::{ ..base_draft, discussion_updated: true, sources: unread_sources }))
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 1 && preview_has_word(t, msg("ui_proactive_draft_hint_updated")), "discussion_updated refresh must update hint without remounting Demo WebView")
+  debug_assert(preview_has_word(t, msg("ui_proactive_draft_source_unread_note")), "source unread refresh updates header without remounting Demo WebView")
+
+  // Bump draft_rev -> must remount
+  m.draft.set(Some(ProactivePreviewDraftModel::{ ..base_draft, draft_rev: 2 }))
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 2 && mounted[1] == "proactive-demo:draft-b1:2", "draft_rev bump must remount Demo WebView")
+
+  // Switch draft_id -> must remount
+  m.draft.set(Some(ProactivePreviewDraftModel::{ ..base_draft, draft_id: "draft-b1-next", draft_rev: 1 }))
+  t.run_for(32.0)
+  debug_assert(mounted.length() == 3 && mounted[2] == "proactive-demo:draft-b1-next:1", "draft_id switch must remount Demo WebView")
+
+  set_web_views(None)
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window (NB1/NB6): narrow 520x640 and 840x640 full-canvas height, single-line footer, zero overflow" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool {
+    what is WebSlot::HtmlPreviewSlot(_, _, _)
+  }))
+  let draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Demo),
+    title: "Q4 export rollout planner",
+    body_markdown: "Interactive rollout matrix drafted from #eng-release.",
+    demo_html: "<!doctype html><html><body><h1>Q4 export rollout planner</h1></body></html>",
+    demo_has_external_resources: false,
+    discussion_updated: false,
+    stale_unverified: false,
+  }
+  for dims in [(520.0, 640.0), (840.0, 640.0)] {
+    let (vw, vh) = dims
+    let m = ProactivePreviewWindowModel::new(
+      status=ProactivePreviewStatus::Open,
+      draft=Some(draft),
+      local_run=sample_local_run(),
+    )
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=vw, h=vh)
+    t.set_a11y(true)
+    t.run_for(48.0)
+    let mut title_x = -1.0
+    let mut discard_x = -1.0
+    for w in t.words() {
+      debug_assert(w.1 >= -1.0 && w.1 + w.3 <= vw + 1.0, "horizontal overflow at \{vw}x\{vh}: \{w.0} x=\{w.1} w=\{w.3}")
+      debug_assert(w.2 >= -1.0 && w.2 + w.4 <= vh + 1.0, "vertical overflow at \{vw}x\{vh}: \{w.0} y=\{w.2} h=\{w.4}")
+      debug_assert(!w.0.contains("·"), "no middot concatenation in preview chrome: \{w.0}")
+      if w.0 == "Q4 export rollout planner" {
+        title_x = w.1
+      }
+      if w.0 == msg("ui_proactive_draft_discard") {
+        discard_x = w.1
+      }
+    }
+    debug_assert(preview_has_word(t, "Interactive rollout matrix drafted"), "P1-2: independent single-line Demo subtitle is preserved and never swallowed")
+    debug_assert(!preview_has_word(t, "HTML sandbox"), "no engineering-jargon top bar")
+    debug_assert(!preview_has_word(t, msg("ui_proactive_draft_closing")), "no Closing discards it copy")
+    debug_assert(title_x >= 0.0 && discard_x >= 0.0 && (discard_x - title_x).abs() <= 1.5, "Discard text aligns with title left edge at \{vw}x\{vh}: title_x=\{title_x} discard_x=\{discard_x}")
+    let discard_rect = match t.query(view::Role::Button, label=msg("ui_proactive_draft_discard")) {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    let target_rect = match t.query(view::Role::Button, label=msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")])) {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    let save_rect = match t.query(view::Role::Button, label=msg("ui_proactive_draft_save")) {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    let convert_rect = match t.query(view::Role::Button, label=msg("ui_proactive_draft_convert")) {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    debug_assert((discard_rect.1 - convert_rect.1).abs() <= 1.0 && (target_rect.1 - convert_rect.1).abs() <= 1.0 && (save_rect.1 - convert_rect.1).abs() <= 1.0, "footer stays on one crisp row at \{vw}x\{vh}: discard_y=\{discard_rect.1} target_y=\{target_rect.1} save_y=\{save_rect.1} convert_y=\{convert_rect.1}")
+    let convert_right = convert_rect.0 + convert_rect.2
+    let col_right = vw - comma_tokens::space_2xl
+    debug_assert(convert_rect.2 > 0.0 && (convert_right - col_right).abs() <= 1.0, "Convert to Task right edge aligns with content column at \{vw}x\{vh}: convert_right=\{convert_right} expected=\{col_right}")
+    // Verify Convert to Task uses standard Comma Primary fill (button_primary_bg)
+    let primary_bg = comma_ui::colors().button_primary_bg
+    let mut found_primary_fill = false
+    for d in t.drawn() {
+      if (d.x - convert_rect.0).abs() <= 1.5 && (d.y - convert_rect.1).abs() <= 1.5 && (d.w - convert_rect.2).abs() <= 1.5 && d.ground == primary_bg {
+        found_primary_fill = true
+        break
+      }
+    }
+    debug_assert(found_primary_fill, "Convert to Task renders standard Comma Primary fill (\{primary_bg}) at \{vw}x\{vh}")
+    // Verify Demo WebView canvas fills remaining vertical space (no 180pt void)
+    let html_rect = match t.query(view::Role::Group, label="file-preview-html:proactive-demo:draft-w3c-1:3") {
+      Some(n) => n.rect
+      None => (0.0, 0.0, 0.0, 0.0)
+    }
+    debug_assert(html_rect.3 >= vh - 160.0, "Demo canvas fills remaining vertical space alongside independent note at \{vw}x\{vh}: got h=\{html_rect.3}")
+    t.dispose()
+  }
+  set_web_views(None)
+  comma_ui::set_dark(None)
+}
+
+test "html_preview_panel: fallback_compact=false keeps Drive default xl inset/radius; fallback_compact=true uses md" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_web_views(None)
+  let bytes = "<!doctype html><html><body><p>hi</p></body></html>".to_bytes()
+  let measure_code_box = fn(compact : Bool) -> (Double, Double) {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      html_preview_panel(root, "fb-test", "demo.html", bytes, fill=false, fallback_compact=compact)
+    }, w=600.0, h=400.0)
+    t.run_for(32.0)
+    let mut best_x = -1.0
+    let mut best_r = -1.0
+    for d in t.drawn() {
+      if d.w > 400.0 && d.h > 20.0 && d.radius > 0.0 {
+        best_x = d.x
+        best_r = d.radius
+        break
+      }
+    }
+    t.dispose()
+    (best_x, best_r)
+  }
+  let (def_x, def_r) = measure_code_box(false)
+  let (cmp_x, cmp_r) = measure_code_box(true)
+  debug_assert((def_x - comma_tokens::space_xl).abs() <= 1.0 && (def_r - comma_tokens::radius_xl).abs() <= 0.5, "default fallback keeps Drive xl padding/radius: x=\{def_x} r=\{def_r}")
+  debug_assert((cmp_x - comma_tokens::space_md).abs() <= 1.0 && (cmp_r - comma_tokens::radius_md).abs() <= 0.5, "compact fallback uses md padding/radius: x=\{cmp_x} r=\{cmp_r}")
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window: busy_action blocks duplicate Discard, Save, and Convert clicks" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(sample_preview_draft(ProactivePreviewKind::Prd)),
+    local_run=sample_local_run(),
+  )
+  let discards = signals::ref_new(0)
+  let saves = signals::ref_new(0)
+  let converts = signals::ref_new(0)
+  let cb = ProactivePreviewWindowCallbacks::{
+    ..ProactivePreviewWindowCallbacks::noop(),
+    on_discard: fn() { discards.v += 1 },
+    on_save_local: fn() { saves.v += 1 },
+    on_convert_to_task: fn(_t : ProactiveTaskTarget, _dir : String, _c : Bool) { converts.v += 1 },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m, cb=cb) }, w=760.0, h=640.0)
+  t.run_for(32.0)
+  comma_ui::cause(fn() { m.busy_action.set("convert") })
+  t.run_for(16.0)
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_discard"))
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_save"))
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_convert"))
+  t.run_for(16.0)
+  debug_assert(discards.v == 0 && saves.v == 0 && converts.v == 0, "busy_action blocks all footer action callbacks")
+  comma_ui::cause(fn() { m.busy_action.set("") })
+  t.run_for(16.0)
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_convert"))
+  t.run_for(16.0)
+  debug_assert(converts.v == 1, "clearing busy_action re-enables footer action callbacks")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window: Loading state renders Comma thinking bubble with mark and progress text" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Loading)
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=760.0, h=640.0)
+  t.run_for(64.0)
+  debug_assert(preview_has_word(t, msg("ui_proactive_draft_loading")), "Loading bubble shows progress label")
+  let bubble_bg = comma_ui::colors().markdown_bg_message
+  let mut found_bubble = false
+  for d in t.drawn() {
+    if d.ground == bubble_bg && (d.h - 40.0).abs() <= 1.0 && (d.radius - 20.0).abs() <= 0.5 && d.w > 60.0 {
+      found_bubble = true
+      break
+    }
+  }
+  debug_assert(found_bubble, "Loading state renders 40pt/r20 Comma thinking bubble with markdown_bg_message ground")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+fn test_bytes_of(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  let mut i = 0
+  while i < xs.length() {
+    b[i] = xs[i].to_byte()
+    i += 1
+  }
+  b
+}
+
+test "proactivity_preview_window (P1-1/P1-2/P1-3/P2): real decodable PNG/JPEG/WebP render drawn pixels, equal-length swap frees old key, bombs & truncated/fake packets fail closed, and narrow/480x480 layouts hold" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  // 1. Real decodable 2x2 PNGs (exact equal 75B length, distinct pixel colors: red vs blue)
+  let png_red = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A,
+    0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xBC, 0xA3, 0xA1, 0xC1,
+    0xC0, 0xC0, 0xC0, 0xC4, 0x00, 0x06, 0x00, 0x0E, 0xEE, 0x01, 0x30, 0xFE, 0xF9, 0x88, 0x82, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+  let png_blue = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A,
+    0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x54, 0x88, 0xFE, 0xCF,
+    0xC0, 0xC0, 0xC0, 0xC4, 0x00, 0x06, 0x00, 0x11, 0x03, 0x01, 0x7E, 0x40, 0x7A, 0xEB, 0x9F, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+  // Clean standard 2x2 JPEG (exact 632B, zero stray bytes between DQT and SOF0)
+  let jpeg_green = test_bytes_of([
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07, 0x06, 0x05, 0x08,
+    0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0A, 0x0C, 0x14, 0x0D, 0x0C, 0x0B, 0x0B, 0x0C, 0x19, 0x12,
+    0x13, 0x0F, 0x14, 0x1D, 0x1A, 0x1F, 0x1E, 0x1D, 0x1A, 0x1C, 0x1C, 0x20, 0x24, 0x2E, 0x27, 0x20,
+    0x22, 0x2C, 0x23, 0x1C, 0x1C, 0x28, 0x37, 0x29, 0x2C, 0x30, 0x31, 0x34, 0x34, 0x34, 0x1F, 0x27,
+    0x39, 0x3D, 0x38, 0x32, 0x3C, 0x2E, 0x33, 0x34, 0x32, 0xFF, 0xDB, 0x00, 0x43, 0x01, 0x09, 0x09,
+    0x09, 0x0C, 0x0B, 0x0C, 0x18, 0x0D, 0x0D, 0x18, 0x32, 0x21, 0x1C, 0x21, 0x32, 0x32, 0x32, 0x32,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0xFF, 0xC0,
+    0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+    0x01, 0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+    0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+    0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+    0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xA1, 0x08, 0x23,
+    0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0A, 0x16, 0x17,
+    0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A,
+    0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A,
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A,
+    0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+    0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
+    0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5,
+    0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1,
+    0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFF, 0xC4, 0x00, 0x1F, 0x01, 0x00, 0x03,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x11, 0x00,
+    0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+    0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13,
+    0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23, 0x33, 0x52, 0xF0, 0x15,
+    0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1, 0x17, 0x18, 0x19, 0x1A, 0x26, 0x27,
+    0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+    0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
+    0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4,
+    0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE2,
+    0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9,
+    0xFA, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0x65,
+    0x14, 0x51, 0x5E, 0x69, 0xF0, 0x67, 0xFF, 0xD9,
+  ])
+  // Real decodable 2x2 lossless WebP (38B)
+  let webp_purple = test_bytes_of([
+    0x52, 0x49, 0x46, 0x46, 0x1E, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4C,
+    0x11, 0x00, 0x00, 0x00, 0x2F, 0x01, 0x40, 0x00, 0x00, 0x07, 0x50, 0x9E, 0xE2, 0x95, 0xBB, 0xFF,
+    0x81, 0x88, 0xE8, 0x7F, 0x00, 0x00,
+  ])
+  // Pre-verify all 4 positive fixtures decode cleanly to real RGBA pixels
+  debug_assert(png_red.length() == png_blue.length(), "equal-length PNG fixtures")
+  debug_assert(pixels::decode_png(png_red) is Some((2, 2, _)), "png_red decodes to 2x2")
+  debug_assert(pixels::decode_png(png_blue) is Some((2, 2, _)), "png_blue decodes to 2x2")
+  debug_assert(pixels::decode_jpeg(jpeg_green) is Some((2, 2, _)), "jpeg_green decodes to 2x2")
+  debug_assert(pixels::decode_webp(webp_purple) is Some((2, 2, _)), "webp_purple decodes to 2x2")
+
+  // 1. Valid PNG: renders Role::Image + drawn image with most=8192, omits engineering MIME/dimension row while keeping caption
+  let png_draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Image),
+    draft_id: "draft-img-png",
+    draft_rev: 1,
+    title: "Q4 architecture diagram",
+    image_mime: "image/png",
+    image_dimensions: "999 × 999",
+    image_bytes: png_red,
+    image_content_hash: "",
+    body_markdown: "Generated system topology.",
+  }
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(png_draft), local_run=sample_local_run())
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=760.0, h=640.0)
+  t.set_a11y(true)
+  t.run_for(32.0)
+  let key_1 = last_preview_img_key.v
+  debug_assert(key_1.starts_with("mem:proactive-preview-img/draft-img-png/1/"), "img_key uses mem: prefix: " + key_1)
+  debug_assert(ui::has_image(key_1), "key_1 registered in global image table")
+  let mut drew_img_1 = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, most)) && src == key_1 && most == 8192 && d.w > 100.0 && d.h >= 179.0 && d.alpha > 0.5 {
+      drew_img_1 = true
+    }
+  }
+  debug_assert(drew_img_1, "Role::Image actually paints drawn bitmap with most=8192")
+  debug_assert(!preview_has_word(t, "image/png (") && !preview_has_word(t, "999 × 999") && preview_has_word(t, "Generated system topology."), "real PNG hides MIME/dimension metadata row and keeps caption")
+
+  // 1b. P1-2: equal-length different PNG under SAME (draft_id, draft_rev) remounts with unique key and frees old key
+  m.draft.set(Some(ProactivePreviewDraftModel::{ ..png_draft, image_bytes: png_blue }))
+  t.run_for(32.0)
+  let key_2 = last_preview_img_key.v
+  debug_assert(key_2 != key_1 && !ui::has_image(key_1) && ui::has_image(key_2), "equal-length swap frees old key_1 and mounts unique key_2")
+  let mut drew_img_2 = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, most)) && src == key_2 && most == 8192 && d.alpha > 0.5 { drew_img_2 = true }
+  }
+  debug_assert(drew_img_2, "2nd PNG paints drawn bitmap with key_2 and most=8192")
+
+  // 2. Switch to real decodable JPEG -> frees key_2
+  m.draft.set(Some(ProactivePreviewDraftModel::{
+    ..png_draft,
+    draft_id: "draft-img-jpeg",
+    draft_rev: 2,
+    title: "Wireframe snapshot",
+    image_mime: "image/jpeg",
+    image_dimensions: "",
+    image_bytes: jpeg_green,
+  }))
+  t.run_for(32.0)
+  let key_jpg = last_preview_img_key.v
+  debug_assert(!ui::has_image(key_2) && ui::has_image(key_jpg), "switching to JPEG frees PNG key_2")
+  let mut drew_jpg = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, most)) && src == key_jpg && most == 8192 && d.alpha > 0.5 { drew_jpg = true }
+  }
+  debug_assert(drew_jpg, "JPEG paints drawn bitmap with key_jpg and most=8192")
+  debug_assert(t.query(view::Role::Image, label="Wireframe snapshot") is Some(_), "real JPEG renders Role::Image")
+  debug_assert(!preview_has_word(t, "image/jpeg (") && preview_has_word(t, "Generated system topology."), "real JPEG hides MIME metadata row and keeps caption")
+
+  // 3. Switch to real decodable WebP -> frees key_jpg
+  m.draft.set(Some(ProactivePreviewDraftModel::{
+    ..png_draft,
+    draft_id: "draft-img-webp",
+    draft_rev: 3,
+    title: "Chart export",
+    image_mime: "image/webp",
+    image_dimensions: "",
+    image_bytes: webp_purple,
+  }))
+  t.run_for(32.0)
+  let key_webp = last_preview_img_key.v
+  debug_assert(!ui::has_image(key_jpg) && ui::has_image(key_webp), "switching to WebP frees JPEG key")
+  let mut drew_webp = false
+  for d in t.drawn() {
+    if d.image is Some((src, _, most)) && src == key_webp && most == 8192 && d.alpha > 0.5 { drew_webp = true }
+  }
+  debug_assert(drew_webp, "WebP paints drawn bitmap with key_webp and most=8192")
+  debug_assert(t.query(view::Role::Image, label="Chart export") is Some(_), "real WebP renders Role::Image")
+  debug_assert(!preview_has_word(t, "image/webp (") && preview_has_word(t, "Generated system topology."), "real WebP hides MIME metadata row and keeps caption")
+
+  // 4. P1-1 adversarial fail-closed negative cases:
+  //    bad CRC/IDAT PNG, header-only fake JPEG, VP8X-only fake WebP, pixel bombs (20000x20000 and 8192x8192 > 32M px),
+  //    truncated prefixes, garbage & empty bytes
+  let bad_crc_png = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+    0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+  let header_only_jpg = test_bytes_of([
+    0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9,
+  ])
+  let vp8x_only_webp = test_bytes_of([
+    0x52, 0x49, 0x46, 0x46, 0x16, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+    0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x0F, 0x00, 0x00,
+  ])
+  // 20000x20000 PNG IHDR bomb (> MAX_PREVIEW_IMAGE_SIDE)
+  let bomb_20k_png = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x4E, 0x20, 0x00, 0x00, 0x4E, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ])
+  // 8192x8192 PNG IHDR bomb (67M px > 32M px MAX_PREVIEW_IMAGE_PIXELS)
+  let bomb_8k_sq_png = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  ])
+  let trunc_jpeg = test_bytes_of([0xFF, 0xD8, 0xFF, 0xE0])
+  let trunc_webp = test_bytes_of([0x52, 0x49, 0x46, 0x46, 0x1A, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20])
+  let seq_before_bad = preview_img_seq.v
+  for bad_case in [
+    ("bad-crc-png", "image/png", bad_crc_png),
+    ("header-only-jpg", "image/jpeg", header_only_jpg),
+    ("vp8x-only-webp", "image/webp", vp8x_only_webp),
+    ("bomb-20k", "image/png", bomb_20k_png),
+    ("bomb-8k-sq", "image/png", bomb_8k_sq_png),
+    ("trunc-jpg", "image/jpeg", trunc_jpeg),
+    ("trunc-webp", "image/webp", trunc_webp),
+    ("garbage", "image/png", "not-a-valid-image".to_bytes()),
+    ("empty", "image/png", Bytes::new(0)),
+  ] {
+    let (did, mime, raw) = bad_case
+    m.draft.set(Some(ProactivePreviewDraftModel::{
+      ..png_draft,
+      draft_id: did,
+      draft_rev: 4,
+      title: "Bad " + did,
+      image_mime: mime,
+      image_dimensions: "",
+      image_bytes: raw,
+    }))
+    t.run_for(32.0)
+    debug_assert(t.query(view::Role::Image, label="Bad " + did) is None, "adversarial payload must fail closed without Role::Image: " + did)
+    debug_assert(preview_has_word(t, msg("ui_proactive_draft_image_label")), "adversarial payload falls back to placeholder: " + did)
+  }
+  debug_assert(preview_img_seq.v == seq_before_bad, "no ui::add_image called for any adversarial payload")
+  debug_assert(!ui::has_image(key_webp), "previous valid WebP key freed upon switching to fallback")
+  t.dispose()
+
+  // 5. P2: narrow 520x640 with long multi-paragraph body_markdown keeps image stage >= 180pt and never overlaps footer
+  let long_md = "## Summary\n- Paragraph one describing rollout latency across every region and build target in detail.\n- Paragraph two covering p50, p95, and p99 variance before and after caching.\n- Paragraph three noting fallback telemetry and disk I/O ceilings.\n- Paragraph four confirming release readiness checks.\n- Paragraph five adding extra vertical lines to exceed 120pt caption height.\n- Paragraph six verifying scroll container containment."
+  let m_narrow = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(ProactivePreviewDraftModel::{ ..png_draft, draft_id: "draft-img-narrow", title: "Narrow image with long caption", body_markdown: long_md }),
+    local_run=sample_local_run(),
+  )
+  let t_narrow = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m_narrow) }, w=520.0, h=640.0)
+  t_narrow.set_a11y(true)
+  t_narrow.run_for(32.0)
+  let narrow_key = last_preview_img_key.v
+  let img_rect = match t_narrow.query(view::Role::Image, label="Narrow image with long caption") {
+    Some(n) => n.rect
+    None => { debug_assert(false, "narrow image renders Role::Image"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  let discard_rect = match t_narrow.query(view::Role::Button, label=msg("ui_proactive_draft_discard")) {
+    Some(n) => n.rect
+    None => { debug_assert(false, "narrow image renders Discard button"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  debug_assert(img_rect.3 >= 179.0, "narrow 520x640 image stage height >= 180pt, got \{img_rect.3}")
+  debug_assert(img_rect.1 + img_rect.3 < discard_rect.1, "image stage never overlaps footer Discard button")
+  t_narrow.dispose()
+  debug_assert(!ui::has_image(narrow_key), "unmounting narrow window frees narrow_key")
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window (P1-2): Demo preserves independent single-line notes, deduplicates exact title match, and bounds 50-line 4KiB notes without crushing stage" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool { what is WebSlot::HtmlPreviewSlot(_, _, _) }))
+  // 1. Independent single-line body is rendered
+  let single = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Demo),
+    draft_id: "draft-demo-note-1",
+    title: "Q4 pricing model",
+    body_markdown: "Excludes unsigned enterprise deals.",
+    demo_html: "<!doctype html><html><body><h1>Pricing</h1></body></html>",
+    demo_has_external_resources: false,
+  }
+  let m1 = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(single), local_run=sample_local_run())
+  let t1 = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m1) }, w=760.0, h=640.0)
+  t1.run_for(32.0)
+  debug_assert(preview_has_word(t1, "Excludes unsigned enterprise deals."), "independent single-line Demo note must render")
+  t1.dispose()
+
+  // 2. Exact case-insensitive duplicate of title is suppressed
+  let dup = ProactivePreviewDraftModel::{ ..single, draft_id: "draft-demo-note-2", body_markdown: "  q4 PRICING model  " }
+  let m2 = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(dup), local_run=sample_local_run())
+  let t2 = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m2) }, w=760.0, h=640.0)
+  t2.set_a11y(true)
+  t2.run_for(32.0)
+  debug_assert(t2.query(view::Role::ScrollArea, label="proactive-demo-notes") is None, "exact title duplicate suppresses notes area")
+  t2.dispose()
+
+  // 3. 50-line >4KiB body_markdown stays bounded <= 88pt and keeps Demo stage >= 180pt
+  let sb = StringBuilder::new()
+  for i in 0..<50 {
+    sb.write_string("- Line \{i}: detailed rollout assumption explaining quarterly enterprise licensing terms and edge cases.\n")
+  }
+  let long_body = sb.to_string()
+  debug_assert(long_body.to_bytes().length() >= 4096, "long demo notes >= 4096 bytes")
+  let m3 = ProactivePreviewWindowModel::new(
+    status=ProactivePreviewStatus::Open,
+    draft=Some(ProactivePreviewDraftModel::{ ..single, draft_id: "draft-demo-note-3", body_markdown: long_body }),
+    local_run=sample_local_run(),
+  )
+  let t3 = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m3) }, w=760.0, h=640.0)
+  t3.set_a11y(true)
+  t3.run_for(32.0)
+  let stage_rect = match t3.query(view::Role::Group, label="file-preview-html:proactive-demo:draft-demo-note-3:3") {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  let notes_rect = match t3.query(view::Role::ScrollArea, label="proactive-demo-notes") {
+    Some(n) => n.rect
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  debug_assert(stage_rect.3 >= 179.0, "50-line Demo notes must not crush stage, got \{stage_rect.3}")
+  debug_assert(notes_rect.3 > 0.0 && notes_rect.3 <= 89.0, "Demo notes bounded <= 88pt, got \{notes_rect.3}")
+  t3.dispose()
+  set_web_views(None)
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window (P1-A / P2-3): +14 overflow sources expand and open 16th unread URL; 480x480 worst-case (Image & Demo + 50-line notes + panel + error + undo + updated hint) has zero overlap and all controls reachable" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_web_views(Some(fn(_slot : view::View, what : WebSlot) -> Bool { what is WebSlot::HtmlPreviewSlot(_, _, _) }))
+  let sources : Array[ProactivePreviewSourceItem] = []
+  for i in 0..<16 {
+    sources.push(ProactivePreviewSourceItem::{
+      source_id: "src-\{i}",
+      toolkit: "slack",
+      label: if i == 15 { "#final-source-16" } else { "#very-long-channel-name-release-planning-\{i}" },
+      url: "https://example.com/slack/c-\{i}",
+      unread: i == 15 || i % 2 == 0,
+    })
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<50 {
+    sb.write_string("- Line \{i}: worst-case multi-paragraph note for 480x480 vertical budget verification.\n")
+  }
+  let long_notes = sb.to_string()
+  let opened_urls : Array[String] = []
+  let cb = ProactivePreviewWindowCallbacks::{
+    ..ProactivePreviewWindowCallbacks::noop(),
+    on_open_source: fn(u : String) { opened_urls.push(u) },
+  }
+
+  // 1. P1-A: clicking +14 expands overflow sources strip, displays 16th unread source, and clicking it invokes on_open_source with 16th URL
+  let demo_draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Demo),
+    draft_id: "draft-min-480-demo",
+    title: "Release readiness planner",
+    body_markdown: long_notes,
+    demo_html: "<!doctype html><html><body><h1>480x480</h1></body></html>",
+    demo_has_external_resources: false,
+    discussion_updated: true,
+    sources,
+  }
+  let m_src = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(demo_draft), local_run=sample_local_run())
+  let t_src = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m_src, cb=cb) }, w=480.0, h=480.0)
+  t_src.set_a11y(true)
+  t_src.run_for(48.0)
+  let label_16 = "#final-source-16 " + msg("ui_proactive_draft_source_unread_note")
+  debug_assert(t_src.query(view::Role::Button, label="+14") is Some(_), "+14 overflow chip is an interactive Button")
+  debug_assert(t_src.query(view::Role::Button, label=label_16) is None, "16th source hidden before expanding +14")
+  t_src.click(view::Role::Button, label="+14")
+  t_src.run_for(32.0)
+  debug_assert(m_src.sources_expanded.get(), "clicking +14 expands sources drawer")
+  debug_assert(t_src.query(view::Role::Button, label=label_16) is Some(_), "16th source with unread note becomes visible")
+  // Scroll overflow strip to bring the 16th item into the 64pt scroll viewport, then click it
+  let drawer_rect = match t_src.query(view::Role::ScrollArea, label="proactive-sources-overflow") {
+    Some(n) => n.rect
+    None => { debug_assert(false, "overflow sources ScrollArea exists"); (0.0, 0.0, 0.0, 0.0) }
+  }
+  t_src.wheel(drawer_rect.0 + 20.0, drawer_rect.1 + 20.0, 600.0)
+  t_src.run_for(48.0)
+  t_src.click(view::Role::Button, label=label_16)
+  t_src.run_for(16.0)
+  debug_assert(opened_urls == ["https://example.com/slack/c-15"], "clicking 16th source fires on_open_source with exact 16th URL")
+  t_src.dispose()
+
+  // 2. P2-3 worst-case 480x480 for BOTH Demo and Image: 16 sources + 50-line notes + local_panel_open + action_error + undo_state + discussion_updated
+  let png_2x2 = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A,
+    0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xBC, 0xA3, 0xA1, 0xC1,
+    0xC0, 0xC0, 0xC0, 0xC4, 0x00, 0x06, 0x00, 0x0E, 0xEE, 0x01, 0x30, 0xFE, 0xF9, 0x88, 0x82, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+  let img_draft = ProactivePreviewDraftModel::{
+    ..demo_draft,
+    draft_id: "draft-min-480-img",
+    kind: ProactivePreviewKind::Image,
+    image_mime: "image/png",
+    image_bytes: png_2x2,
+    image_verified_dims: Some((2, 2)),
+  }
+  for pair in [("demo", demo_draft, "proactive-demo-notes"), ("image", img_draft, "proactive-image-caption")] {
+    let (tag, d, cap_label) = pair
+    let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(d), local_run=sample_local_run())
+    m.set_local_panel_open(true)
+    m.action_error.set("Station offline")
+    m.undo_state.set(Some(ProactivePreviewUndoState::{ draft_id: d.draft_id, seconds_left: 7 }))
+    let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=480.0, h=480.0)
+    t.set_a11y(true)
+    t.run_for(48.0)
+    let mut title_w = 0.0
+    for w in t.words() {
+      debug_assert(w.1 >= -1.0 && w.1 + w.3 <= 481.0, "\{tag} 480x480 horizontal bound: \{w.0} x=\{w.1} w=\{w.3}")
+      if w.0.starts_with("Release") { title_w = w.3 }
+    }
+    debug_assert(title_w > 0.0, "\{tag}: title keeps positive width despite 16 sources + updated hint")
+    let cap_rect = match t.query(view::Role::ScrollArea, label=cap_label) {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: caption scroll area found"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    let panel_rect = match t.query(view::Role::Region, label="proactive-local-panel") {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: local panel region found"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    let toast_rect = match t.query(view::Role::Status, label="proactive-toast-strip") {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: toast strip found"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    let discard_rect = match t.query(view::Role::Button, label=msg("ui_proactive_draft_discard")) {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: Discard button found"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    let convert_rect = match t.query(view::Role::Button, label=msg("ui_proactive_draft_convert")) {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: Convert button found"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    let run_btn = t.query(view::Role::Button, label=msg("ui_local_cli_consent_confirm"))
+    debug_assert(run_btn is Some(_), "\{tag}: Run button exists in local panel")
+    debug_assert(cap_rect.3 > 0.0 && panel_rect.3 > 0.0 && toast_rect.3 > 0.0 && discard_rect.3 > 0.0 && convert_rect.3 > 0.0, "\{tag}: all worst-case sections have non-zero height")
+    debug_assert(cap_rect.1 + cap_rect.3 <= panel_rect.1 + 1.0, "\{tag}: caption.bottom (\{cap_rect.1 + cap_rect.3}) <= panel.top (\{panel_rect.1})")
+    debug_assert(panel_rect.1 + panel_rect.3 <= toast_rect.1 + 1.0, "\{tag}: panel.bottom (\{panel_rect.1 + panel_rect.3}) <= toast.top (\{toast_rect.1})")
+    debug_assert(toast_rect.1 + toast_rect.3 <= discard_rect.1 + 1.0, "\{tag}: toast.bottom (\{toast_rect.1 + toast_rect.3}) <= footer.top (\{discard_rect.1})")
+    debug_assert(discard_rect.1 + discard_rect.3 <= 481.0 && convert_rect.1 + convert_rect.3 <= 481.0, "\{tag}: footer bottom (\{convert_rect.1 + convert_rect.3}) <= 480")
+
+    // Bidirectional mutual exclusion in the SAME 480x480 window:
+    // Panel is open -> click +14 -> panel auto-closes, sources expand, caption stays tall (>= 40pt, not crushed to ~6pt)
+    t.click(view::Role::Button, label="+14")
+    t.run_for(32.0)
+    debug_assert(!m.local_panel_open.get() && m.sources_expanded.get(), "\{tag}: clicking +14 closes local panel and expands sources")
+    let cap_after_src = match t.query(view::Role::ScrollArea, label=cap_label) {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: caption still visible when sources expanded"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    debug_assert(cap_after_src.3 >= 40.0, "\{tag}: caption not crushed when sources expanded (got \{cap_after_src.3})")
+    // Re-open local panel -> sources auto-collapse, zero overlap, Run button & footer reachable
+    t.click(view::Role::Button, label=msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")]))
+    t.run_for(32.0)
+    debug_assert(m.local_panel_open.get() && !m.sources_expanded.get(), "\{tag}: opening local panel collapses sources")
+    let panel_re = match t.query(view::Role::Region, label="proactive-local-panel") {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: local panel reopened"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    let toast_re = match t.query(view::Role::Status, label="proactive-toast-strip") {
+      Some(n) => n.rect
+      None => { debug_assert(false, "\{tag}: toast visible after reopen"); (0.0, 0.0, 0.0, 0.0) }
+    }
+    debug_assert(panel_re.1 + panel_re.3 <= toast_re.1 + 1.0 && t.query(view::Role::Button, label=msg("ui_local_cli_consent_confirm")) is Some(_), "\{tag}: reopened panel has zero overlap and Run button reachable")
+    t.dispose()
+  }
+  set_web_views(None)
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window: Demo fallback with multibyte Chinese and Emoji past 160 bytes preserves UTF-8 boundaries" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  set_web_views(None)
+  // Craft >160 UTF-8 bytes with 3-byte Chinese chars and 4-byte emoji straddling byte 160
+  let cjk_html = "<!doctype html><html><body><h1>第四季度发布检查清单与风险评估报告</h1><p>这是一段包含多字节中文字符与🚀🎉表情符号的交互原型正文内容，用于验证无宿主 WebView 降级展示时绝不会在 160 字节处截断破坏 UTF-8 标量边界，结尾标记：完整保留。</p></body></html>"
+  debug_assert(cjk_html.to_bytes().length() > 160, "test fixture exceeds 160 UTF-8 bytes")
+  let draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Demo),
+    draft_id: "draft-demo-cjk",
+    draft_rev: 1,
+    demo_html: cjk_html,
+    demo_has_external_resources: false,
+  }
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(draft), local_run=sample_local_run())
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=760.0, h=640.0)
+  t.run_for(48.0)
+  debug_assert(preview_has_word(t, "第四季度发布检查清单与风险评估报告"), "CJK heading preserved in Demo fallback")
+  debug_assert(preview_has_word(t, "完整保留"), "multibyte CJK past 160 bytes rendered intact without UTF-8 slicing corruption")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+test "proactivity_preview_window: valid Image hides MIME metadata row while placeholder keeps it" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let valid_png = test_bytes_of([
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xFD, 0xD4, 0x9A,
+    0x73, 0x00, 0x00, 0x00, 0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xBC, 0xA3, 0xA1, 0xC1,
+    0xC0, 0xC0, 0xC0, 0xC4, 0x00, 0x06, 0x00, 0x0E, 0xEE, 0x01, 0x30, 0xFE, 0xF9, 0x88, 0x82, 0x00,
+    0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  ])
+  let valid_draft = ProactivePreviewDraftModel::{
+    ..sample_preview_draft(ProactivePreviewKind::Image),
+    draft_id: "draft-img-meta-regression",
+    draft_rev: 1,
+    image_mime: "image/png",
+    image_dimensions: "1280 x 800",
+    image_bytes: valid_png,
+    body_markdown: "Caption remains visible beneath real pixels.",
+  }
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(valid_draft), local_run=sample_local_run())
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m) }, w=760.0, h=640.0)
+  t.run_for(32.0)
+  debug_assert(!preview_has_word(t, "image/png ("), "valid PNG omits redundant MIME/dimension row")
+  debug_assert(preview_has_word(t, "Caption remains visible beneath real pixels."), "valid PNG keeps body_markdown caption")
+
+  // Placeholder state (empty image_bytes) still shows image/png (1280 x 800) inside the placeholder card
+  m.draft.set(Some(ProactivePreviewDraftModel::{ ..valid_draft, image_bytes: Bytes::new(0) }))
+  t.run_for(32.0)
+  debug_assert(preview_has_word(t, "image/png (1280 x 800)"), "placeholder state retains MIME and dimensions")
+  debug_assert(preview_has_word(t, "Caption remains visible beneath real pixels."), "placeholder state keeps body_markdown caption")
   t.dispose()
   comma_ui::set_dark(None)
 }

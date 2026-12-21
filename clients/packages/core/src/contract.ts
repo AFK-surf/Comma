@@ -2575,13 +2575,12 @@ export type AgentRequest =
   | AgentLocationRequest
   | AgentPhoneRequest
   | AgentPluginRequest
-  | AgentTaskCreateRequest
-  | AgentPersonalImSendRequest;
+  | AgentTaskCreateRequest;
 
 interface AgentRequestBase {
   id: string;
-  /** `executing`: server claimed the request and is sending. `expired`: its deadline passed with no decision. `cancelled`: the Agent withdrew it. */
-  status: "pending" | "executing" | "completed" | "expired" | "cancelled" | "failed";
+  /** `expired`: its deadline passed with no decision. `cancelled`: the Agent withdrew it. */
+  status: "pending" | "completed" | "expired" | "cancelled" | "failed";
   /** Unix milliseconds. */
   expiresAt: number | null;
   createdAt: number | null;
@@ -2658,67 +2657,6 @@ export interface AgentTaskCreateRequest extends AgentRequestBase {
     title: string | null;
     result: AgentTaskCreateResult | null;
   };
-}
-
-/**
- * A Router asks the sole Workspace owner to confirm sending a Feishu or Lark
- * message as their own signed-in user account (`personal_im.send_message`).
- */
-export interface AgentPersonalImSendRequest extends AgentRequestBase {
-  type: "personal_im_send";
-  outcome: "sent" | "declined" | "failed" | null;
-  personalImSend: {
-    provider: "feishu" | "lark" | "slack";
-    senderOpenId: string | null;
-    senderName: string | null;
-    targetType: "chat_id" | "open_id";
-    targetId: string;
-    targetLabel: string | null;
-    targetLabelVerified: boolean;
-    replyToMessageId: string | null;
-    replyInThread: boolean;
-    text: string;
-    textPreview: string | null;
-    contentSha256: string;
-    attributionApplied: boolean;
-    attributionText: string | null;
-    messageId?: string | null | undefined;
-    error?: string | null | undefined;
-  };
-}
-
-export interface PersonalImTrustedTarget {
-  provider: "feishu" | "lark" | "slack";
-  targetType: "chat_id" | "open_id";
-  targetId: string;
-  label: string;
-  addedAt: string;
-}
-
-export interface PersonalImSettings {
-  attributionSuffixEnabled: boolean;
-  orgAttributionSuffixForced: boolean;
-  orgPolicyUnavailable: boolean;
-  effectiveAttributionSuffix: boolean;
-  attributionLocale: "zh_Hans" | "en";
-  trustedTargets: PersonalImTrustedTarget[];
-}
-
-export interface PersonalImSendAudit {
-  id: string;
-  provider: "feishu" | "lark" | "slack";
-  senderOpenId: string | null;
-  targetType: "chat_id" | "open_id";
-  targetId: string;
-  replyToMessageId: string | null;
-  contentSha256: string;
-  attributionApplied: boolean;
-  approvalMode: string;
-  requestId: string | null;
-  status: string;
-  providerMessageId: string | null;
-  errorCode: string | null;
-  insertedAt: string;
 }
 
 export interface AgentOAuthRequest extends AgentRequestBase {
@@ -8030,48 +7968,6 @@ export interface Calls {
     params: { group: string; conversation: string; request: string; approved: boolean };
     result: null;
   };
-  /** The sole Workspace owner approves or declines a pending personal IM send confirmation card. */
-  "agentRequests.decidePersonalImSend": {
-    params: {
-      group: string;
-      conversation: string;
-      request: string;
-      approved: boolean;
-      trustTarget?: boolean;
-      contentSha256?: string;
-    };
-    result: null;
-  };
-  /** Reads the sole owner's personal IM settings (3A attribution suffix & 1A trusted target allowlist). */
-  "personalIm.getSettings": {
-    params: { group: string };
-    result: PersonalImSettings;
-  };
-  /** Updates the sole owner's personal IM settings. */
-  "personalIm.updateSettings": {
-    params: {
-      group: string;
-      attributionSuffixEnabled?: boolean;
-      attributionLocale?: "zh_Hans" | "en";
-      trustedTargets?: PersonalImTrustedTarget[];
-    };
-    result: PersonalImSettings;
-  };
-  /** Atomically removes a single trusted target from the sole owner's allowlist. */
-  "personalIm.removeTrustedTarget": {
-    params: {
-      group: string;
-      provider: "feishu" | "lark" | "slack";
-      targetType: "chat_id" | "open_id";
-      targetId: string;
-    };
-    result: PersonalImSettings;
-  };
-  /** Lists immutable personal IM send audit records for the sole owner's group. */
-  "personalIm.listAudits": {
-    params: { group: string; limit?: number };
-    result: PersonalImSendAudit[];
-  };
   /** Records the Task, request, or collaborative Task created from a New task card; the Agent's waiting call returns it. */
   "agentRequests.completeTaskCreate": {
     params: {
@@ -9621,6 +9517,7 @@ export type ChatViewValue = {
   session: ChatSessionIdentity;
   revision: number;
   draftEpoch: number | null;
+  hosted?: boolean;
   lease: { leaseId: string; subscriberId: string } | null;
   state: ConversationChannelState | null;
 };

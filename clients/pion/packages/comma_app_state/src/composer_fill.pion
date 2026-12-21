@@ -1,0 +1,50 @@
+import "signals"
+
+///|
+/// Puts `words` in `thread`'s composer in place of what it holds, as a follow-up taken in does (AppAction
+/// AcceptSuggestion): through the composer's own way in (`composer_fill`), Home's as its draft (`ui.draft`) too.
+pub fn AppModel::fill_composer(self : AppModel, thread : String, words : String) -> Unit {
+  self.composer_fill.set((self.next_fill(), thread, words))
+  if thread == "home" {
+    self.ui.draft.set((self.ui.next(), words))
+  }
+}
+
+// (the send under `key` now `state`, `why`: every one going kept, of those ended the newest 16)
+fn AppModel::direct_send_set(self : AppModel, key : String, state : Int, why : String) -> Unit {
+  let now = signals::untracked(fn() { self.direct_sends.get() })
+  let all : Array[(String, Int, String)] = []
+  for d in now {
+    if d.0 != key {
+      all.push(d)
+    }
+  }
+  all.push((key, state, why))
+  let mut ended = 0
+  for d in all {
+    if d.1 != 0 {
+      ended += 1
+    }
+  }
+  let next : Array[(String, Int, String)] = []
+  for d in all {
+    if d.1 != 0 && ended > 16 {
+      ended -= 1
+      continue
+    }
+    next.push(d)
+  }
+  self.direct_sends.set(next)
+}
+
+///|
+/// How the send made under `key` (AppAction::SendDirect) stands: Some((0 going / 1 taken / 2 failed, why)), None not
+/// made. Read where it is called (tracked).
+pub fn AppModel::direct_send_state(self : AppModel, key : String) -> Option[(Int, String)] {
+  for d in self.direct_sends.get() {
+    if d.0 == key {
+      return Some((d.1, d.2))
+    }
+  }
+  None
+}

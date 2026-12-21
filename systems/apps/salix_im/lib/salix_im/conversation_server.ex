@@ -724,6 +724,17 @@ defmodule SalixIM.ConversationServer do
     )
   end
 
+  def configure_proactive_quiet_window(group_id, conversation_id, owner_id, params)
+      when is_map(params) do
+    command = %{
+      :internal_quiet_window => true,
+      "action" => "configure_quiet_window",
+      "params" => params
+    }
+
+    call(group_id, conversation_id, {:mail_interaction, owner_id, nil, command})
+  end
+
   def desktop_meeting(group_id, conversation_id, owner_id, command, message \\ nil),
     do: call(group_id, conversation_id, {:desktop_meeting, owner_id, command, message})
 

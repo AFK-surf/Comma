@@ -9,7 +9,11 @@ defmodule CommaWeb.HomeMail do
          {:ok, conversation} <- Conversations.get_group_conversation_record(group, home),
          {:ok, monitors} <- CommaWeb.ProactiveWatch.status(ctx) do
       entries = sources(conversation, user["id"])
+      now_ms = SystemsClock.system_time(:millisecond)
       scope_rules = MailInteraction.active_scope_rules(conversation, user["id"])
+
+      quiet_window =
+        MailInteraction.upcoming_or_active_quiet_window(conversation, user["id"], now_ms)
 
       {:ok,
        %{
@@ -28,6 +32,9 @@ defmodule CommaWeb.HomeMail do
        }
        |> then(fn map ->
          if map_size(scope_rules) > 0, do: Map.put(map, "scope_rules", scope_rules), else: map
+       end)
+       |> then(fn map ->
+         if is_map(quiet_window), do: Map.put(map, "quiet_window", quiet_window), else: map
        end)
        |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
     end
@@ -798,9 +805,16 @@ defmodule CommaWeb.HomeMail do
            ) do
       value = MailInteraction.entries(conversation)[payload["key"]]
 
+      pending_req_id =
+        if is_map(value), do: get_in(value, ["pending", "command", "request_id"]), else: nil
+
       pending_due =
-        is_map(value) and
-          get_in(value, ["pending", "command", "request_id"]) == "due:" <> opts[:schedule_id]
+        is_binary(pending_req_id) and
+          pending_req_id in [
+            "due:" <> opts[:schedule_id],
+            "quiet:" <> opts[:schedule_id],
+            "qw-resched:hm:" <> opts[:schedule_id]
+          ]
 
       cond do
         pending_due ->
@@ -809,8 +823,20 @@ defmodule CommaWeb.HomeMail do
                {:ok, _} <-
                  resume_pending(workspace, ctx, home, value["owner_id"], value,
                    enqueue_direct_fallback?: true
-                 ),
-               do: {:ok, :fired}
+                 ) do
+            if pending_req_id == "quiet:" <> opts[:schedule_id] do
+              reconcile_quiet_snooze(
+                workspace,
+                ctx,
+                home,
+                payload["key"],
+                value,
+                opts[:schedule_id]
+              )
+            else
+              {:ok, :fired}
+            end
+          end
 
         is_map(value) and value["state"] == "snoozed" and
           value["generation"] == payload["generation"] and
@@ -827,7 +853,7 @@ defmodule CommaWeb.HomeMail do
 
             if is_map(fresh) and fresh["state"] == "snoozed" and
                  fresh["schedule_id"] == opts[:schedule_id] do
-              run_followup(ctx, home, payload["key"], fresh, opts)
+              run_followup(ctx, home, payload["key"], fresh, fresh_conv, opts)
             else
               {:ok, :fired}
             end
@@ -839,7 +865,8 @@ defmodule CommaWeb.HomeMail do
     end
   end
 
-  defp run_followup(ctx, home, key, value, opts) do
+  @doc false
+  def run_followup(ctx, home, key, value, conversation, opts) do
     unnotified_automatic? = value["automatic"] == true and is_nil(value["decision"])
 
     with {:ok, workspace, owner} <- ProactiveMail.scope(ctx) do
@@ -852,46 +879,110 @@ defmodule CommaWeb.HomeMail do
             owner,
             value,
             value["pool"] || "ordinary",
-            now_ms
+            now_ms,
+            conversation: conversation,
+            owner_id: owner
           )
         else
           nil
         end
 
       if is_integer(quiet_until_ms) do
-        snooze_cmd = %{
-          "action" => "snooze",
-          "key" => key,
-          "generation" => value["generation"],
-          "request_id" => "quiet:" <> opts[:schedule_id],
-          "run_at" => quiet_until_ms,
-          "reason" => "quiet_hours"
-        }
-
-        case ConversationServer.mail_interaction(
-               ctx.group_id,
-               home,
-               value["owner_id"],
-               ctx.agent_id,
-               snooze_cmd
-             ) do
-          {:ok, _} ->
-            {:ok, :fired}
-
-          {:error, reason}
-          when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
-            {:ok, :fired}
-
-          error ->
-            error
-        end
+        snooze_for_quiet_hours(workspace, ctx, home, key, value, quiet_until_ms, opts)
       else
-        execute_followup(ctx, home, key, value, owner, opts)
+        execute_followup(workspace, ctx, home, key, value, owner, opts)
       end
     end
   end
 
-  defp execute_followup(ctx, home, key, value, owner, opts) do
+  defp snooze_for_quiet_hours(workspace, ctx, home, key, value, quiet_until_ms, opts) do
+    snooze_cmd = %{
+      "action" => "snooze",
+      "key" => key,
+      "generation" => value["generation"],
+      "request_id" => "quiet:" <> opts[:schedule_id],
+      "due_schedule_id" => opts[:schedule_id],
+      "run_at" => quiet_until_ms,
+      "reason" => "quiet_hours"
+    }
+
+    case ConversationServer.mail_interaction(
+           ctx.group_id,
+           home,
+           value["owner_id"],
+           ctx.agent_id,
+           snooze_cmd
+         ) do
+      {:ok, snoozed_entry} ->
+        reconcile_quiet_snooze(workspace, ctx, home, key, snoozed_entry, opts[:schedule_id])
+
+      {:error, reason}
+      when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
+        {:ok, :fired}
+
+      error ->
+        error
+    end
+  end
+
+  defp reconcile_quiet_snooze(workspace, ctx, home, key, snoozed_entry, schedule_id)
+       when is_map(snoozed_entry) and is_binary(schedule_id) do
+    recheck_now_ms = SystemsClock.system_time(:millisecond)
+
+    latest_until_ms =
+      CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+        workspace["id"],
+        snoozed_entry["owner_id"],
+        snoozed_entry,
+        snoozed_entry["pool"] || "ordinary",
+        recheck_now_ms,
+        group_id: ctx.group_id,
+        home_id: home
+      )
+
+    latest_run_at = max(latest_until_ms || recheck_now_ms, recheck_now_ms + 1_000)
+
+    if is_integer(snoozed_entry["run_at"]) and latest_run_at < snoozed_entry["run_at"] do
+      pull_cmd = %{
+        "action" => "snooze",
+        "key" => key,
+        "generation" => snoozed_entry["generation"],
+        "request_id" => "qw-resched:hm:" <> schedule_id,
+        "run_at" => latest_run_at,
+        "reason" => "quiet_hours"
+      }
+
+      case ConversationServer.mail_interaction(
+             ctx.group_id,
+             home,
+             snoozed_entry["owner_id"],
+             ctx.agent_id,
+             pull_cmd
+           ) do
+        {:ok, _} ->
+          {:ok, :fired}
+
+        {:error, reason}
+        when reason in [
+               :mail_source_changed,
+               :mail_source_handled,
+               :mail_operation_pending,
+               :proactive_disabled
+             ] ->
+          {:ok, :fired}
+
+        {:error, _} = error ->
+          error
+      end
+    else
+      {:ok, :fired}
+    end
+  end
+
+  defp reconcile_quiet_snooze(_workspace, _ctx, _home, _key, _snoozed_entry, _schedule_id),
+    do: {:ok, :fired}
+
+  defp execute_followup(workspace, ctx, home, key, value, owner, opts) do
     result =
       with {:ok, mail} <- followup_source(ctx, home, key, value),
            {:ok, history} <-
@@ -903,9 +994,13 @@ defmodule CommaWeb.HomeMail do
         {:ok, choice}
       end
 
-    latest =
-      with {:ok, conversation} <- Conversations.get_group_conversation_record(ctx.group_id, home),
-           do: MailInteraction.entries(conversation)[key]
+    latest_conv =
+      case Conversations.get_group_conversation_record(ctx.group_id, home) do
+        {:ok, %{} = conv} -> conv
+        _ -> nil
+      end
+
+    latest = if is_map(latest_conv), do: MailInteraction.entries(latest_conv)[key], else: nil
 
     result =
       case task_stopped(if(is_map(latest), do: latest, else: value), ctx) do
@@ -937,31 +1032,54 @@ defmodule CommaWeb.HomeMail do
           {"present", followup_present_extra(value, due_text(value, locale, false))}
       end
 
-    command =
-      Map.merge(extra, %{
-        "action" => action,
-        "key" => key,
-        "generation" => value["generation"],
-        "request_id" => "due:" <> opts[:schedule_id],
-        "due_schedule_id" => opts[:schedule_id]
-      })
+    unnotified_automatic? = value["automatic"] == true and is_nil(value["decision"])
 
-    case ConversationServer.mail_interaction(
-           ctx.group_id,
-           home,
-           value["owner_id"],
-           ctx.agent_id,
-           command
-         ) do
-      {:ok, _} ->
-        {:ok, :fired}
+    commit_quiet_until_ms =
+      if action == "present" and unnotified_automatic? do
+        now_ms = SystemsClock.system_time(:millisecond)
 
-      {:error, reason}
-      when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
-        {:ok, :fired}
+        CommaWeb.ProactiveCheck.owner_quiet_hours_until_ms(
+          workspace["id"],
+          owner,
+          value,
+          value["pool"] || "ordinary",
+          now_ms,
+          conversation: latest_conv,
+          owner_id: owner
+        )
+      else
+        nil
+      end
 
-      error ->
-        error
+    if is_integer(commit_quiet_until_ms) do
+      snooze_for_quiet_hours(workspace, ctx, home, key, value, commit_quiet_until_ms, opts)
+    else
+      command =
+        Map.merge(extra, %{
+          "action" => action,
+          "key" => key,
+          "generation" => value["generation"],
+          "request_id" => "due:" <> opts[:schedule_id],
+          "due_schedule_id" => opts[:schedule_id]
+        })
+
+      case ConversationServer.mail_interaction(
+             ctx.group_id,
+             home,
+             value["owner_id"],
+             ctx.agent_id,
+             command
+           ) do
+        {:ok, _} ->
+          {:ok, :fired}
+
+        {:error, reason}
+        when reason in [:mail_source_changed, :mail_source_handled, :proactive_disabled] ->
+          {:ok, :fired}
+
+        error ->
+          error
+      end
     end
   end
 

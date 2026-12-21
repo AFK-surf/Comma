@@ -68,6 +68,13 @@ pub struct SurfaceLink {
   // Documents being saved over their files: (core write key, what to tell once written or refused).
   doc_saves : Array[(String, (Int, String) -> Unit)]
   mut doc_save_serial : Int
+  // Pictures put in a document, kept beside it in the hosted Drive: their bytes by their Drive id, as they were put in,
+  // till the Drive's own read of them comes.
+  doc_pictures : Map[String, Bytes]
+  // The upload of each picture put in a document: its core write key and path, by its Drive id.
+  doc_picture_writes : Map[String, (String, String)]
+  // Document saves waiting on the uploads of the pictures they name (their Drive ids).
+  doc_saves_waiting : Array[(comma_app::DocSave, Array[String])]
   // Desktop local Drive (Synchronicity) host hooks: None on web/mobile.
   mut local_drive : Option[(comma_app_state::SurfaceFx) -> Bool]
   mut local_drive_upload : Option[(String, Array[String], Array[(Int, String, Bytes)]) -> Bool]
@@ -103,6 +110,9 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     uploads_kept: [],
     doc_saves: [],
     doc_save_serial: 0,
+    doc_pictures: Map::new(),
+    doc_picture_writes: Map::new(),
+    doc_saves_waiting: [],
     local_drive: None,
     local_drive_upload: None,
     local_drive_drop_paths: None,
@@ -117,6 +127,9 @@ fn SurfaceLink::forget(self : SurfaceLink) -> Unit {
   self.drive_uploads.clear()
   self.uploads_kept.clear()
   self.doc_saves.clear()
+  self.doc_pictures.clear()
+  self.doc_picture_writes.clear()
+  self.doc_saves_waiting.clear()
   self.saves.clear()
   self.batches.clear()
   self.batch_order.clear()
@@ -945,7 +958,8 @@ fn Bridge::drive_node_enroll(self : Bridge, ws : String) -> Unit {
 ///|
 /// The previews' bytes read through this bridge (comma_app's `set_file_reader`), asked for before a preview opens
 /// (`set_file_asker`: a picture's thumbnail in Drive's list, read through the core unless it holds it), and
-/// `set_drive_writer` so writable hosted Organization Drive spaces delete through the core (`CoreCmd::DeleteDriveFile`).
+/// `set_drive_writer` so writable hosted Organization Drive spaces delete through the core (`CoreCmd::DeleteDriveFile`),
+/// and a document's saver and pictures (`keep_document_pictures`).
 pub fn Bridge::read_files(self : Bridge) -> Unit {
   comma_app::set_file_asker(Some(fn(id : String) {
     if !self.document_here(id) {
@@ -979,12 +993,228 @@ pub fn Bridge::read_files(self : Bridge) -> Unit {
   // newer one (`expected_etag`))
   comma_app::set_document_saver(Some(comma_app::DocumentSaver::{
     accepts: fn(space : String) { space == comma_protocol::DRIVE_HOSTED_SPACE },
+    // (a document naming pictures still uploading waits on them; one whose upload failed is uploaded again and waited
+    // on: the document is saved once they are all written, refused (its edits kept) where one is refused again)
     save: fn(s : comma_app::DocSave) {
-      self.surf.doc_save_serial = self.surf.doc_save_serial + 1
-      let key = "doc-save:\{self.surf.doc_save_serial}:" + s.file
-      self.surf.doc_saves.push((key, s.done))
-      (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(key, s.path, to_imm(s.text.to_bytes()), if s.etag == "" { None } else { Some(s.etag) }))
+      let ids = self.doc_picture_refs(s.file, s.text)
+      let failed : Array[String] = []
+      let mut waits = false
+      for id in ids {
+        match self.doc_picture_state(id) {
+          Some(comma_core::DriveWriteState::WriteFailed(_)) => {
+            failed.push(id)
+            waits = true
+          }
+          Some(comma_core::DriveWriteState::Writing) => waits = true
+          _ => ()
+        }
+      }
+      if !waits {
+        self.doc_save_now(s)
+        return
+      }
+      // (put in the waiting first, then the uploads again, then looked at at once: an upload told done before the
+      // save waits on it never leaves it waiting)
+      self.surf.doc_saves_waiting.push((s, ids))
+      for id in failed {
+        self.doc_picture_upload(id)
+      }
+      self.doc_saves_after_pictures()
     },
+  }))
+  // (the pictures a document holds, kept beside it in the same Drive)
+  self.keep_document_pictures()
+}
+
+// (a document written over its file: told once written, or why not, as the bridge syncs)
+fn Bridge::doc_save_now(self : Bridge, s : comma_app::DocSave) -> Unit {
+  self.surf.doc_save_serial = self.surf.doc_save_serial + 1
+  let key = "doc-save:\{self.surf.doc_save_serial}:" + s.file
+  self.surf.doc_saves.push((key, s.done))
+  (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(key, s.path, to_imm(s.text.to_bytes()), if s.etag == "" { None } else { Some(s.etag) }))
+}
+
+// (the Drive ids of the pictures put in through this bridge that document `file`'s text names)
+fn Bridge::doc_picture_refs(self : Bridge, file : String, text : String) -> Array[String] {
+  let out : Array[String] = []
+  let (_front, blocks) = comma_app_state::document_blocks(text)
+  for b in blocks {
+    if b.kind != comma_app_state::DocKind::DocRaw {
+      continue
+    }
+    match comma_app::doc_picture_of(b.text) {
+      Some(pic) =>
+        match self.doc_picture_at(file, pic.src) {
+          Some((_, id)) => if self.surf.doc_picture_writes.contains(id) && !out.contains(id) { out.push(id) }
+          None => ()
+        }
+      None => ()
+    }
+  }
+  out
+}
+
+// (where the upload of picture `id` stands: None where it was not put in through this bridge)
+fn Bridge::doc_picture_state(self : Bridge, id : String) -> Option[comma_core::DriveWriteState] {
+  match self.surf.doc_picture_writes.get(id) {
+    Some((key, _)) =>
+      match self.ports.core.drive_write(key) {
+        Some(st) => Some(st)
+        None => Some(comma_core::DriveWriteState::Writing)
+      }
+    None => None
+  }
+}
+
+// (picture `id` uploaded (again) from the bytes held for it, under a new write key)
+fn Bridge::doc_picture_upload(self : Bridge, id : String) -> Unit {
+  match (self.surf.doc_picture_writes.get(id), self.surf.doc_pictures.get(id)) {
+    (Some((_, path)), Some(bytes)) => {
+      self.surf.doc_save_serial = self.surf.doc_save_serial + 1
+      let key = "doc-picture:\{self.surf.doc_save_serial}:" + id
+      self.surf.doc_picture_writes.set(id, (key, path))
+      (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(key, path, to_imm(bytes), None))
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The document saves waiting on their pictures' uploads, as the bridge syncs: saved once every picture they name is
+/// written; refused (status 2, `picture_upload_failed`: the edits kept, Save again uploads it again) where one failed.
+pub fn Bridge::doc_saves_after_pictures(self : Bridge) -> Unit {
+  if self.surf.doc_saves_waiting.length() == 0 {
+    return
+  }
+  let still : Array[(comma_app::DocSave, Array[String])] = []
+  let ready : Array[comma_app::DocSave] = []
+  let refused : Array[comma_app::DocSave] = []
+  for w in self.surf.doc_saves_waiting {
+    let (s, ids) = w
+    let mut failed = false
+    let mut writing = false
+    for id in ids {
+      match self.doc_picture_state(id) {
+        Some(comma_core::DriveWriteState::WriteFailed(_)) => failed = true
+        Some(comma_core::DriveWriteState::Writing) => writing = true
+        _ => ()
+      }
+    }
+    if failed {
+      refused.push(s)
+    } else if writing {
+      still.push(w)
+    } else {
+      ready.push(s)
+    }
+  }
+  self.surf.doc_saves_waiting.clear()
+  for w in still {
+    self.surf.doc_saves_waiting.push(w)
+  }
+  for s in refused {
+    (s.done)(2, "picture_upload_failed")
+  }
+  for s in ready {
+    self.doc_save_now(s)
+  }
+}
+
+// (a picture of document `file`'s, named `name`: its path and Drive id beside the document in the hosted Drive; None
+// where the document is no hosted Drive file)
+fn Bridge::doc_picture_at(self : Bridge, file : String, name : String) -> Option[(String, String)] {
+  match comma_app_state::find_file(signals::untracked(fn() { self.model.files.get() }), file) {
+    Some(fl) if fl.space == comma_protocol::DRIVE_HOSTED_SPACE => {
+      let parts = fl.path.copy()
+      parts.push(name)
+      let path = parts.join("/")
+      Some((path, "synch:" + comma_protocol::DRIVE_HOSTED_SPACE + ":" + path))
+    }
+    _ => None
+  }
+}
+
+// (a name for a picture not yet beside the document: `name`, or `name-2` … `name-1000` where one is there already;
+// None once all of them are taken: never over a file that is there)
+fn Bridge::doc_picture_free(self : Bridge, file : String, name : String) -> Option[String] {
+  let files = signals::untracked(fn() { self.model.files.get() })
+  let taken = fn(n : String) -> Bool {
+    match self.doc_picture_at(file, n) {
+      Some((_, id)) => comma_app_state::find_file(files, id) is Some(_) || self.surf.doc_picture_writes.contains(id)
+      None => true
+    }
+  }
+  if !taken(name) {
+    return Some(name)
+  }
+  let dot = { let mut k = name.length() - 1; while k > 0 && name.code_unit_at(k) != 0x2E { k -= 1 }; k }
+  let (stem, ext) = if dot > 0 { (name.slice(0, dot).to_string(), name.slice(dot, name.length()).to_string()) } else { (name, "") }
+  for i in 2..=doc_picture_names_max {
+    let n = stem + "-\{i}" + ext
+    if !taken(n) {
+      return Some(n)
+    }
+  }
+  None
+}
+
+///|
+/// The most names a picture of a document is tried under (`name`, `name-2` … `name-1000`).
+pub let doc_picture_names_max : Int = 1000
+
+///|
+/// The pictures put in a document kept as files beside it in the hosted Drive (comma_app's `set_document_pictures`,
+/// DocumentImagesContext over Drive): put in, each uploaded beside the document under a name not taken there
+/// (`CoreCmd::UploadDriveFile`, its write followed: a save naming it waits on it) and held till the Drive reads it back; read, the held bytes or the Drive's read of the
+/// file beside the document (`CoreCmd::ReadDriveFile`, asked once), `ui.reads` moving as reads come. A document that is
+/// no hosted Drive file takes none.
+pub fn Bridge::keep_document_pictures(self : Bridge) -> Unit {
+  comma_app::set_document_pictures(Some(comma_app::DocumentPictures::{
+    add: fn(file : String, files : Array[(String, Bytes)]) -> Array[String] {
+      let names : Array[String] = []
+      for f in files {
+        let (name, bytes) = f
+        match self.doc_picture_free(file, name) {
+          Some(free) =>
+            match self.doc_picture_at(file, free) {
+              Some((path, id)) => {
+                self.surf.doc_pictures.set(id, bytes)
+                self.surf.doc_picture_writes.set(id, ("", path))
+                self.doc_picture_upload(id)
+                names.push(free)
+              }
+              None => ()
+            }
+          // (every name taken: not put in, nothing written over)
+          None => ()
+        }
+      }
+      names
+    },
+    read: fn(file : String, name : String) -> Option[Bytes] {
+      match self.doc_picture_at(file, name) {
+        Some((_, id)) =>
+          match self.document(id) {
+            // (read back from Drive: the bytes held for it let go, its upload done with)
+            Some(Ok((b, _))) => {
+              let done = match self.doc_picture_state(id) { None | Some(comma_core::DriveWriteState::Written(_)) => true; _ => false }
+              if done && self.surf.doc_pictures.contains(id) {
+                self.surf.doc_pictures.remove(id)
+              }
+              Some(b)
+            }
+            _ => self.surf.doc_pictures.get(id)
+          }
+        None => None
+      }
+    },
+    ask: fn(file : String, name : String) {
+      match self.doc_picture_at(file, name) {
+        Some((_, id)) => if !self.document_here(id) && !self.surf.doc_pictures.contains(id) { (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id)) }
+        None => ()
+      }
+    },
+    seen: fn() { self.model.ui.reads.get() },
   }))
 }
 

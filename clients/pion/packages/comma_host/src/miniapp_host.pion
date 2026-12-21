@@ -625,8 +625,8 @@ fn MiniAppHost::window_prompt(self : MiniAppHost, parent : view::View, id : Stri
             }
             let _ = card.box(fn(row : view::View) -> Unit {
               let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
-              let _ = comma_ui::button_node(row, deny, fn() { comma_app::answer_app_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-              let _ = comma_ui::button_node(row, fn() { allow }, fn() { comma_app::answer_app_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+              let _ = comma_ui::button_node(row, deny, fn() { comma_app::answer_app_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+              let _ = comma_ui::button_node(row, fn() { allow }, fn() { comma_app::answer_app_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
             })
           })
         }
@@ -797,7 +797,7 @@ fn MiniAppHost::page_notice(self : MiniAppHost, parent : view::View, id : String
         centered_words(d, why, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
       })
     }
-    let _ = comma_ui::button_node(n, fn() { comma_app::msg("mini_app_reload") }, fn() { self.reload_ended(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+    let _ = comma_ui::button_node(n, fn() { comma_app::msg("mini_app_reload") }, fn() { self.reload_ended(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
   })
 }
 

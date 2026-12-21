@@ -17,7 +17,7 @@ defmodule SalixIM.Provider.Lark do
   import SalixIM.Provider.Util
 
   alias SalixIM.MessageRenderer.Input
-  alias SalixIM.Provider.LarkSuite.{Messages, Operations, Region, TargetVerification}
+  alias SalixIM.Provider.LarkSuite.{Messages, Operations, Region}
 
   alias SalixIM.Provider.DocAccess
 
@@ -282,7 +282,7 @@ defmodule SalixIM.Provider.Lark do
                  "/im/v1/messages/#{segment(params["message_id"])}/forward?#{query}",
                  %{"receive_id" => receive_id}
                )
-               |> TargetVerification.wrap_native_write_result() do
+               |> Messages.wrap_native_write_result() do
           record_sent(connect, %{}, sent)
           if id_type == "chat_id", do: join_group_send(connect, receive_id, sent)
           {:ok, target |> sent_to(sent) |> Map.put("message", without_body(sent))}
@@ -877,11 +877,11 @@ defmodule SalixIM.Provider.Lark do
   # Where a send goes, as Lark's `receive_id_type` and `receive_id`: a chat,
   # or one person named by `user_id`. A reply needs a message of a chat, so
   # it does not go with `user_id`.
-  defp send_target(connect, params, opts \\ []) do
+  defp send_target(connect, params, _opts \\ []) do
     case str(params["user_id"]) do
       "" ->
         with {:ok, chat_id} <- chat_id(connect, params) do
-          maybe_verify_send_target(connect, "chat_id", chat_id, params, opts)
+          {:ok, {"chat_id", chat_id}}
         end
 
       user_id ->
@@ -898,42 +898,10 @@ defmodule SalixIM.Provider.Lark do
             {:error, "user_id_type must be open_id, user_id, union_id or email"}
 
           true ->
-            maybe_verify_send_target(connect, id_type, user_id, params, opts)
+            {:ok, {id_type, user_id}}
         end
     end
   end
-
-  defp maybe_verify_send_target(connect, "chat_id", chat_id, params, opts) do
-    recipient =
-      case str(params["recipient"]) do
-        "" -> nil
-        value -> value
-      end
-
-    forward? = Keyword.get(opts, :forward?, false)
-    origin_chat_id = str(origin_context(connect)["chat_id"])
-    same_live_origin? = origin_chat_id != "" and chat_id == origin_chat_id
-
-    if same_live_origin? and is_nil(recipient) and not forward? do
-      {:ok, {"chat_id", chat_id}}
-    else
-      TargetVerification.verify_native_target(connect, "chat_id", chat_id, recipient, @region)
-    end
-  end
-
-  defp maybe_verify_send_target(connect, id_type, target_id, params, _opts)
-       when id_type in ["open_id", "user_id", "union_id", "email"] do
-    recipient =
-      case str(params["recipient"]) do
-        "" -> nil
-        value -> value
-      end
-
-    TargetVerification.verify_native_target(connect, id_type, target_id, recipient, @region)
-  end
-
-  defp maybe_verify_send_target(_connect, id_type, target_id, _params, _opts),
-    do: {:ok, {id_type, target_id}}
 
   defp require_forward_target(params) do
     if str(params["chat_id"]) == "" and str(params["user_id"]) == "",
@@ -1129,7 +1097,7 @@ defmodule SalixIM.Provider.Lark do
                  "/im/v1/messages?receive_id_type=#{id_type}",
                  Map.put(body, "receive_id", receive_id)
                )
-               |> TargetVerification.wrap_native_write_result() do
+               |> Messages.wrap_native_write_result() do
           if id_type == "chat_id", do: join_group_send(connect, receive_id, sent)
           {:ok, sent}
         end
@@ -1142,7 +1110,7 @@ defmodule SalixIM.Provider.Lark do
                  "/im/v1/messages/#{segment(message_id)}/reply",
                  Map.put(body, "reply_in_thread", reply_in_thread?(connect, receive_id, params))
                )
-               |> TargetVerification.wrap_native_write_result() do
+               |> Messages.wrap_native_write_result() do
           join_thread(connect, receive_id, sent)
           join_group_send(connect, receive_id, sent)
           {:ok, sent}

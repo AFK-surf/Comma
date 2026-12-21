@@ -269,4 +269,51 @@ defmodule SalixAgent.VisibleReplyScopeTest do
 
     assert :none = VisibleReplyScope.derive(tampered, [@source_id])
   end
+
+  test "activation_candidate excludes passive no_wake proactive context while staying fail-closed for active non-Home sources" do
+    proactive_passive = %{
+      id: 1,
+      role: "user",
+      name: "Comma",
+      content: "proactive context",
+      no_wake: true,
+      source_message_id: "proactive-direct-ctx:msg1_2134874862894710784"
+    }
+
+    home_msg = trusted_user_message(2, @source_id, @message_id)
+
+    # 1) Passive no_wake context + Home user_chat -> derives Home scope for streaming draft & activity
+    with_passive = session([proactive_passive, home_msg], 0)
+
+    assert {:ok, scope} =
+             SalixVerifiedKernel.Session.Query.Reply.activation_candidate(with_passive)
+
+    assert scope["source_message_ids"] == [@source_id]
+
+    # 2) Passive no_wake context alone (no waking input) -> :none
+    passive_only = session([proactive_passive], 0)
+
+    assert :none = SalixVerifiedKernel.Session.Query.Reply.activation_candidate(passive_only)
+
+    # 3) Passive context + active non-Home internal source (agent_task) + Home -> :none (fail-closed)
+    task_msg = %{
+      id: 3,
+      role: "user",
+      content: "task update",
+      source_message_id: "groupconv:cnv1_other:msg1_task:ptp1_task",
+      trusted_origin: %{
+        "provider" => "internal",
+        "agent_group_id" => @group_id,
+        "conversation_id" => "cnv1_other",
+        "conversation_kind" => "agent_task",
+        "message_id" => "msg1_task",
+        "participant_id" => "ptp1_task",
+        "source_actor_type" => "agent"
+      }
+    }
+
+    mixed_active = session([proactive_passive, home_msg, task_msg], 0)
+
+    assert :none = SalixVerifiedKernel.Session.Query.Reply.activation_candidate(mixed_active)
+  end
 end

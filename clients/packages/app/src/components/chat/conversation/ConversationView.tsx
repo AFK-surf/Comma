@@ -2197,7 +2197,7 @@ export const ConversationView = memo(function ConversationView({
             hierarchy="secondary-gray"
             isDisabled={isAcceptingTask || reviewLeaving}
             onPress={handleAcceptTask}
-            size="sm"
+            size="medium"
           >
             {isAcceptingTask
               ? messages.tasks_accepting_result()

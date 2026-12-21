@@ -547,7 +547,7 @@ fn sh_timeline_overview(
           zoom.set(Some((ns, ne)))
           range.set(None)
         })
-      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { !zoomable() })
+      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { !zoomable() })
       let _ = comma_ui::button_node(bar, fn() { msg("session_timeline_zoom_out") }, fn() {
         let (_, base_axis) = signals::untracked(fn() { tl_memo.get() })
         let ax = signals::untracked(fn() { active_axis.get() })
@@ -564,17 +564,17 @@ fn sh_timeline_overview(
           }
           range.set(None)
         })
-      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { zoom.get().is_none() })
+      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { zoom.get().is_none() })
       let _ = comma_ui::button_node(bar, fn() { msg("session_timeline_zoom_all") }, fn() {
         comma_ui::cause(fn() {
           zoom.set(None)
           range.set(None)
         })
-      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { zoom.get().is_none() })
+      }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { zoom.get().is_none() })
       bar.show(fn() { range.get().is_some() }, fn(rst : view::View) {
         let _ = comma_ui::button_node(rst, fn() { msg("session_timeline_reset") }, fn() {
           comma_ui::cause(fn() { range.set(None) })
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
       })
     })
 
@@ -1162,7 +1162,7 @@ pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, 
                 let cur = signals::untracked(fn() { feed_memo.get() })
                 let before = if cur.next_before != "" { Some(cur.next_before) } else { None }
                 m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadSessionHistory(conv, part, before))))
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
             } else if !has_more {
               let _ = words_node(slot, fn() { if count > 0 { msg("session_history_start") } else { msg("session_history_empty") } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary })
             }

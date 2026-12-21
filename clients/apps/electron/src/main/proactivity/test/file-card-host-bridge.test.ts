@@ -335,4 +335,117 @@ describe("FileCardHostBridge: lanes R and T's rows", () => {
       "[windowCorner] trigger=show frontmost=com.apple.Safari pid=42 match=layer0 win=1200x800@80,82 card=976,98 screens=1"
     );
   });
+
+  it("supports inline preview NDJSON outbound messages and validates new proposalAction actions", () => {
+    const host = fakeHost();
+    const events: FileCardHostEvent[] = [];
+    const bridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: host.spawn,
+      onEvent: (event) => events.push(event),
+    });
+
+    bridge.showProposals({ ...rows, locale: "zh", canPause: true });
+    host.say({ type: "ready" });
+    bridge.showProposalPreview({
+      itemId: "mail-1#2",
+      mailKey: "mail-1",
+      draftId: "draft-1",
+      title: "Draft PRD",
+      streaming: true,
+      verified: false,
+      steerBusy: false,
+    });
+    bridge.updateProposalPreview({
+      itemId: "mail-1#2",
+      draftRev: 2,
+      bodyMarkdown: "# Refined",
+      streaming: false,
+      verified: true,
+      steerBusy: false,
+      steerError: "",
+    });
+    bridge.proposalCopied("mail-1#2");
+    bridge.collapseProposalPreview();
+
+    expect(host.written).toEqual([
+      { type: "showProposals", ...rows, locale: "zh", canPause: true },
+      {
+        type: "showProposalPreview",
+        itemId: "mail-1#2",
+        mailKey: "mail-1",
+        draftId: "draft-1",
+        title: "Draft PRD",
+        streaming: true,
+        verified: false,
+        steerBusy: false,
+      },
+      {
+        type: "updateProposalPreview",
+        itemId: "mail-1#2",
+        draftRev: 2,
+        bodyMarkdown: "# Refined",
+        streaming: false,
+        verified: true,
+        steerBusy: false,
+        steerError: "",
+      },
+      { type: "proposalCopied", itemId: "mail-1#2" },
+      { type: "collapseProposalPreview" },
+    ]);
+
+    // Valid new proposalAction variants
+    host.say({ type: "proposalAction", action: "pop_out", itemId: "mail-1#2" });
+    host.say({ type: "proposalAction", action: "copy_draft", itemId: "mail-1#2" });
+    host.say({ type: "proposalAction", action: "insert_back", itemId: "mail-1#2" });
+    host.say({ type: "proposalAction", action: "create_task", itemId: "mail-1#2" });
+    host.say({ type: "proposalAction", action: "collapse", itemId: "mail-1#2" });
+    host.say({
+      type: "proposalAction",
+      action: "pause_30m",
+      itemId: "mail-1#2",
+      mailKey: "mail-1",
+    });
+    host.say({
+      type: "proposalAction",
+      action: "mute_site",
+      itemId: "mail-1#2",
+      siteHost: "acme.feishu.cn",
+    });
+    host.say({
+      type: "proposalAction",
+      action: "steer",
+      itemId: "mail-1#2",
+      instruction: "Make it shorter",
+    });
+
+    // Invalid steer (missing instruction, >500 UTF-8 bytes, NUL byte) & invalid mute_site (missing siteHost)
+    host.say({ type: "proposalAction", action: "steer", itemId: "mail-1#2" });
+    host.say({
+      type: "proposalAction",
+      action: "steer",
+      itemId: "mail-1#2",
+      instruction: "中".repeat(167), // 501 UTF-8 bytes
+    });
+    host.say({
+      type: "proposalAction",
+      action: "steer",
+      itemId: "mail-1#2",
+      instruction: "bad\u0000text",
+    });
+    host.say({ type: "proposalAction", action: "mute_site", itemId: "mail-1#2" });
+
+    expect(
+      events.map((e) => (e.type === "proposalAction" ? e.action : e.type))
+    ).toEqual([
+      "pop_out",
+      "copy_draft",
+      "insert_back",
+      "create_task",
+      "collapse",
+      "pause_30m",
+      "mute_site",
+      "steer",
+    ]);
+  });
 });

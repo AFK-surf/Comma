@@ -238,7 +238,7 @@ export const InboxRow = memo(function InboxRow({
         aria-haspopup="menu"
         aria-label={messages.inbox_item_actions()}
         className={cx(
-          "absolute bottom-md right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary",
+          "absolute bottom-md right-lg inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-quaternary-hover hover:text-sidebar-icon-primary focus-visible:shadow-focus-gray aria-expanded:bg-quaternary-hover aria-expanded:text-sidebar-icon-primary [&_svg]:size-3.5",
           menu.isOpen
             ? "opacity-100"
             : "pointer-events-none opacity-0 group-hover/inbox-row:pointer-events-auto group-hover/inbox-row:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100"

@@ -186,7 +186,7 @@ load_lock_library() {
   library="$(dirname "${BASH_SOURCE[0]}")/synch-lock.sh"
   if [[ ! -f "$library" ]]; then
     library="$RUNNER_TEMP/synch-lock.sh"
-    curl --fail --silent --show-error --retry 3 --connect-timeout 10 --max-time 60 \
+    curl --fail --silent --show-error --retry 3 --retry-all-errors --connect-timeout 10 --max-time 60 \
       -H "Authorization: Bearer ${GH_TOKEN:-}" -H "Accept: application/vnd.github.raw+json" \
       "${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY/contents/scripts/synch-lock.sh?ref=$GITHUB_SHA" \
       -o "$library" 2>/dev/null || return 1

@@ -865,7 +865,7 @@ defmodule CommaWeb.ProactiveTrImageTest do
     [j1] = Fake.calls(:enqueue)
     assert j1.changes.args["artifact_kind"] == "image"
 
-    # Turn image off and re-trigger same evidence_rev after cooldown: MUST stay "image" (NOT flip to "prd")!
+    # Turn image off and re-trigger same evidence_rev after cooldown: P2-8 degrades cached "image" to "prd" (since r_bp >= bar)!
     SystemsRuntime.put_env(:comma_core, :proactive_image_enabled, false)
     Fake.put(:now, @t0 + 6 * 60_000)
 
@@ -879,7 +879,7 @@ defmodule CommaWeb.ProactiveTrImageTest do
 
     assert r2["lane"] == "R"
     [_, j2] = Fake.calls(:enqueue)
-    assert j2.changes.args["artifact_kind"] == "image"
+    assert j2.changes.args["artifact_kind"] == "prd"
 
     # Fresh eval while image is OFF: Decide questions must NOT include "image".
     Fake.put(:now, @t0 + 12 * 60_000)
@@ -939,7 +939,7 @@ defmodule CommaWeb.ProactiveTrImageTest do
             }
           }
         end,
-        read: fn _op, %{"key" => @root_key}, _scope ->
+        read: fn _op, %{"key" => "slack:acme/C0IMAGE001/" <> _}, _scope ->
           {:ok,
            %{
              "title" => "Architecture diagram",
@@ -1020,6 +1020,70 @@ defmodule CommaWeb.ProactiveTrImageTest do
       end,
       worker_anchors: fn _group -> [] end
     }
+  end
+
+  test "P1-1: background image drafts retain usage reservation (2/day cap + same-evidence dedup)",
+       ctx do
+    # 1st image draft succeeds and consumes 1 of 2 daily image slots
+    {200, %{"lane" => "R"}} =
+      post_json(
+        ctx,
+        "/v1/comma/proactive/anchor-trigger",
+        trigger_body(ctx, "dev_img_1", "window_switch"),
+        ["proactive-image"]
+      )
+
+    job1 = List.last(Fake.calls(:enqueue))
+    assert job1.changes.args["artifact_kind"] == "image"
+    assert :ok = ProactiveDraftWorker.perform(%Oban.Job{args: job1.changes.args, attempt: 1})
+
+    # Same evidence_rev must be deduped in ProactiveTrUsage (:already_dispatched)
+    now_dt = DateTime.from_unix!(@t0 * 1000, :microsecond)
+
+    assert {:error, :already_dispatched} =
+             Comma.ProactiveTrUsage.reserve_draft(
+               ctx.user["id"],
+               ctx.workspace.id,
+               "image",
+               job1.changes.args["root_key"],
+               job1.changes.args["evidence_rev"],
+               now_dt
+             )
+
+    # 2nd image draft on a different root succeeds and consumes 2 of 2 daily image slots
+    Fake.put(:now, @t0 + 200_000)
+    root2 = "slack:acme/C0IMAGE001/1796900000.000200"
+
+    {200, %{"lane" => "R"}} =
+      post_json(
+        ctx,
+        "/v1/comma/proactive/anchor-trigger",
+        %{trigger_body(ctx, "dev_img_2", "window_switch") | "anchor_key" => root2},
+        ["proactive-image"]
+      )
+
+    job2 = List.last(Fake.calls(:enqueue))
+    assert job2.changes.args["artifact_kind"] == "image"
+    assert :ok = ProactiveDraftWorker.perform(%Oban.Job{args: job2.changes.args, attempt: 1})
+
+    # 3rd image draft must hit the 2/day image cap (snoozed, 0 image_gen calls!)
+    Fake.put(:now, @t0 + 400_000)
+    root3 = "slack:acme/C0IMAGE001/1796900000.000300"
+
+    {200, %{"lane" => "R"}} =
+      post_json(
+        ctx,
+        "/v1/comma/proactive/anchor-trigger",
+        %{trigger_body(ctx, "dev_img_3", "window_switch") | "anchor_key" => root3},
+        ["proactive-image"]
+      )
+
+    job3 = List.last(Fake.calls(:enqueue))
+    assert job3.changes.args["artifact_kind"] == "image"
+    gen_before_3 = length(Fake.calls(:image_gen))
+    assert {:snooze, secs} = ProactiveTr.draft(job3.changes.args)
+    assert secs > 60
+    assert length(Fake.calls(:image_gen)) == gen_before_3
   end
 
   defp auth_headers(ctx, caps) do

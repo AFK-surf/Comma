@@ -22,6 +22,7 @@ defmodule SalixWeb.LiveControl.AdapterB do
   Use "handoff" ONLY for explicit multi-file/history/background/approval/unsafe tasks with reason in complex|multi_file|history|background|approval|unsafe; never handoff when unclear.
   Add "done":true,"say":"..." ONLY when this single action deterministically finishes the whole command (open_app, open_url, system, single shortcut/scroll, or clicking one named button/switch).
   Never add "done":true on multi-step commands, search/filter steps needing selection, or uncertain clicks. Match "say" briefly to the user's language (e.g. 已打开/好了 or Done).
+  For a deterministic 1-6 step sequence, you may emit {"type":"batch","steps":[...],"done"?:true,"say"?:...} (supports "key" with "repeat":1..20 and "wait" with "until":"screen_changed"|"ax_contains"|"ax_absent"); keep single-step actions as a single object.
   {"type":"click","x":320,"y":240}
   {"type":"double_click","x":320,"y":240}
   {"type":"right_click","x":320,"y":240}
@@ -81,10 +82,11 @@ defmodule SalixWeb.LiveControl.AdapterB do
   def next_action(s, text, f, history) do
     select(s, &ModelChoice.resolve_llm/2, fn llm, space ->
       ctx = SalixWeb.LLMProxy.meter_context(s.agent_id, llm, %{entrypoint: "live_control"})
+      msgs = messages(space, text, f, history)
 
-      metered(ctx, llm, fn admit ->
+      metered(ctx, llm, fn admit, delta, reset_scanner, started? ->
         opts = Map.put(llm, :platform_admit, admit)
-        stream(opts, space, messages(space, text, f, history), s[:session_id])
+        stream(opts, space, msgs, s[:session_id], delta, reset_scanner, started?)
       end)
     end)
   end
@@ -203,12 +205,87 @@ defmodule SalixWeb.LiveControl.AdapterB do
     end
   end
 
-  defp stream(opts, space, messages, session_id) do
-    first = Atomics.new(1, [])
-    delta = fn _ -> Atomics.compare_exchange(first, 1, 0, now()) end
-    call = &SalixLlm.Provider.complete_stream(messages, [], delta, config(&1, space, session_id))
-    result = AccountPool.dispatch(opts, call, fn -> Atomics.get(first, 1) != 0 end)
-    {result, Atomics.get(first, 1)}
+  @doc false
+  def json_scanner_new do
+    %{state: :before, depth: 0, in_string: false, escape: false, buf: []}
+  end
+
+  @doc false
+  def json_scanner_feed(%{state: :aborted} = scanner, _chunk), do: {scanner, :cont}
+
+  def json_scanner_feed(scanner, chunk) when is_binary(chunk) do
+    scan_bytes(chunk, scanner)
+  end
+
+  def json_scanner_feed(scanner, _), do: {scanner, :cont}
+
+  defp scan_bytes(<<>>, scanner), do: {scanner, :cont}
+  defp scan_bytes(_rest, %{state: :aborted} = scanner), do: {scanner, :cont}
+
+  defp scan_bytes(<<"{", rest::binary>>, %{state: :before} = scanner) do
+    scan_bytes(rest, %{
+      scanner
+      | state: :in_object,
+        depth: 1,
+        in_string: false,
+        escape: false,
+        buf: ["{"]
+    })
+  end
+
+  defp scan_bytes(<<b, _rest::binary>>, %{state: :before} = scanner) when b in [?[, ?}] do
+    {%{scanner | state: :aborted}, :cont}
+  end
+
+  defp scan_bytes(<<_b, rest::binary>>, %{state: :before} = scanner) do
+    scan_bytes(rest, scanner)
+  end
+
+  defp scan_bytes(<<b, rest::binary>>, %{state: :in_object, in_string: true, escape: true} = s) do
+    scan_bytes(rest, %{s | escape: false, buf: [<<b>> | s.buf]})
+  end
+
+  defp scan_bytes(<<"\\", rest::binary>>, %{state: :in_object, in_string: true} = s) do
+    scan_bytes(rest, %{s | escape: true, buf: ["\\" | s.buf]})
+  end
+
+  defp scan_bytes(<<"\"", rest::binary>>, %{state: :in_object, in_string: true} = s) do
+    scan_bytes(rest, %{s | in_string: false, buf: ["\"" | s.buf]})
+  end
+
+  defp scan_bytes(<<b, rest::binary>>, %{state: :in_object, in_string: true} = s) do
+    scan_bytes(rest, %{s | buf: [<<b>> | s.buf]})
+  end
+
+  defp scan_bytes(<<"\"", rest::binary>>, %{state: :in_object, in_string: false} = s) do
+    scan_bytes(rest, %{s | in_string: true, buf: ["\"" | s.buf]})
+  end
+
+  defp scan_bytes(<<"{", rest::binary>>, %{state: :in_object, in_string: false, depth: d} = s) do
+    scan_bytes(rest, %{s | depth: d + 1, buf: ["{" | s.buf]})
+  end
+
+  defp scan_bytes(<<"}", _rest::binary>>, %{state: :in_object, in_string: false, depth: 1} = s) do
+    candidate = IO.iodata_to_binary(Enum.reverse(["}" | s.buf]))
+    {%{s | state: :aborted, depth: 0, buf: []}, {:complete, candidate}}
+  end
+
+  defp scan_bytes(<<"}", rest::binary>>, %{state: :in_object, in_string: false, depth: d} = s)
+       when d > 1 do
+    scan_bytes(rest, %{s | depth: d - 1, buf: ["}" | s.buf]})
+  end
+
+  defp scan_bytes(<<b, rest::binary>>, %{state: :in_object, in_string: false} = s) do
+    scan_bytes(rest, %{s | buf: [<<b>> | s.buf]})
+  end
+
+  defp stream(opts, space, messages, session_id, delta, reset_scanner, started?) do
+    call = fn route ->
+      reset_scanner.()
+      SalixLlm.Provider.complete_stream(messages, [], delta, config(route, space, session_id))
+    end
+
+    AccountPool.dispatch(opts, call, started?)
   end
 
   @doc false
@@ -225,18 +302,30 @@ defmodule SalixWeb.LiveControl.AdapterB do
   end
 
   @doc false
-  def metered(ctx, llm, call) do
+  def metered(ctx, llm, call, opts \\ [])
+
+  def metered(ctx, llm, call, _opts) when is_function(call, 1) do
     with {:ok, fact} <-
            LLMMetering.admit(ctx, tenant_funded: LLMMetering.tenant_funded_route?(llm)) do
       start = now()
       caller = Proc.self()
-      guard = Proc.spawn(fn -> settle(caller, fact, start) end)
+      obs_ctx = SystemsObservability.Context.capture()
+
+      guard =
+        Proc.spawn(fn ->
+          SystemsObservability.Context.run(obs_ctx, fn -> settle(caller, fact, start) end)
+        end)
+
       {result, first} = invoke(call, fact)
       elapsed = now() - start
-      safe = if elem(result, 0) == :final, do: result, else: {:error, :provider}
+
+      safe =
+        if is_tuple(result) and elem(result, 0) == :final, do: result, else: {:error, :provider}
+
       Proc.send(guard, {:settle, LLM.dispatch_meter_result(fact, safe, elapsed)})
 
-      with :final <- elem(result, 0), {:ok, a} <- Protocol.action(elem(result, 1)) do
+      with true <- is_tuple(result) and elem(result, 0) == :final,
+           {:ok, a} <- Protocol.action(elem(result, 1)) do
         {:ok, a, %{ttft_ms: if(first != 0, do: first - start), elapsed_ms: elapsed}}
       else
         _ -> {:error, :model_response}
@@ -244,10 +333,207 @@ defmodule SalixWeb.LiveControl.AdapterB do
     end
   end
 
+  def metered(ctx, llm, call, opts) when is_function(call, 2) or is_function(call, 4) do
+    with {:ok, fact} <-
+           LLMMetering.admit(ctx, tenant_funded: LLMMetering.tenant_funded_route?(llm)) do
+      start = now()
+      caller = Proc.self()
+      ref = Proc.make_ref()
+      drain_ms = Keyword.get(opts, :drain_timeout_ms, 2_000)
+      obs_ctx = SystemsObservability.Context.capture()
+
+      guard =
+        Proc.spawn(fn ->
+          SystemsObservability.Context.run(obs_ctx, fn ->
+            run_stream_guard(caller, ref, fact, llm, start, drain_ms, call, obs_ctx)
+          end)
+        end)
+
+      guard_ref = Proc.monitor(guard)
+
+      SystemsRuntime.Proc.receive do
+        {^ref, :early_action, action, early_elapsed, first_ts} ->
+          Proc.demonitor(guard_ref, [:flush])
+
+          {:ok, action,
+           %{ttft_ms: if(first_ts != 0, do: first_ts - start), elapsed_ms: early_elapsed}}
+
+        {^ref, :stream_done, result, elapsed, first_ts} ->
+          Proc.demonitor(guard_ref, [:flush])
+
+          with true <- is_tuple(result) and elem(result, 0) == :final,
+               {:ok, a} <- Protocol.action(elem(result, 1)) do
+            {:ok, a, %{ttft_ms: if(first_ts != 0, do: first_ts - start), elapsed_ms: elapsed}}
+          else
+            _ -> {:error, :model_response}
+          end
+
+        {:DOWN, ^guard_ref, :process, _, _} ->
+          {:error, :model_response}
+      end
+    end
+  end
+
+  defp run_stream_guard(caller, ref, fact, llm, start, drain_ms, call, obs_ctx) do
+    Proc.trap_exit(true)
+    caller_ref = Proc.monitor(caller)
+    guard_pid = Proc.self()
+    first = Atomics.new(1, [])
+    early_sent = Atomics.new(1, [])
+
+    stream_pid =
+      Proc.spawn_link(fn ->
+        SystemsObservability.Context.run(obs_ctx, fn ->
+          scan_key = {__MODULE__, :json_scanner, Proc.make_ref()}
+          reset_scanner = fn -> Process.put(scan_key, json_scanner_new()) end
+          started? = fn -> Atomics.get(first, 1) != 0 end
+          reset_scanner.()
+
+          delta = fn chunk ->
+            Atomics.compare_exchange(first, 1, 0, now())
+
+            if Atomics.get(early_sent, 1) == 0 do
+              case json_scanner_feed(Process.get(scan_key), chunk) do
+                {next, {:complete, candidate}} ->
+                  Process.put(scan_key, next)
+
+                  case Protocol.action(candidate) do
+                    {:ok, action} ->
+                      if Atomics.compare_exchange(early_sent, 1, 0, 1) == :ok do
+                        Proc.send(
+                          guard_pid,
+                          {ref, :early_action, action, candidate, now() - start,
+                           Atomics.get(first, 1)}
+                        )
+                      end
+
+                    {:error, _} ->
+                      :ok
+                  end
+
+                {next, :cont} ->
+                  Process.put(scan_key, next)
+              end
+            end
+
+            :ok
+          end
+
+          result =
+            try do
+              invoke_stream(call, fact, delta, reset_scanner, started?)
+            after
+              Process.delete(scan_key)
+            end
+
+          Proc.send(guard_pid, {ref, :stream_done, result, now() - start, Atomics.get(first, 1)})
+        end)
+      end)
+
+    stream_ref = Proc.monitor(stream_pid)
+
+    await_initial(
+      caller,
+      caller_ref,
+      stream_pid,
+      stream_ref,
+      ref,
+      fact,
+      llm,
+      start,
+      drain_ms,
+      first
+    )
+  end
+
+  defp await_initial(
+         caller,
+         caller_ref,
+         stream_pid,
+         stream_ref,
+         ref,
+         fact,
+         llm,
+         start,
+         drain_ms,
+         first
+       ) do
+    SystemsRuntime.Proc.receive do
+      {^ref, :early_action, action, candidate, early_elapsed, first_ts} ->
+        Proc.demonitor(caller_ref, [:flush])
+        Proc.send(caller, {ref, :early_action, action, early_elapsed, first_ts})
+        timer = SystemsClock.start_timer(drain_ms, Proc.self(), {ref, :drain_timeout})
+        await_drain(stream_pid, stream_ref, ref, timer, fact, llm, start, candidate)
+
+      {^ref, :stream_done, result, elapsed, first_ts} ->
+        Proc.demonitor(stream_ref, [:flush])
+        Proc.demonitor(caller_ref, [:flush])
+        Proc.send(caller, {ref, :stream_done, result, elapsed, first_ts})
+
+        safe =
+          if is_tuple(result) and elem(result, 0) == :final, do: result, else: {:error, :provider}
+
+        LLMMetering.after_llm_call(LLM.dispatch_meter_result(fact, safe, elapsed))
+
+      {:DOWN, ^stream_ref, :process, _, _} ->
+        Proc.demonitor(caller_ref, [:flush])
+        elapsed = now() - start
+
+        Proc.send(
+          caller,
+          {ref, :stream_done, {:error, :provider}, elapsed, Atomics.get(first, 1)}
+        )
+
+        LLMMetering.after_llm_call(LLM.dispatch_meter_result(fact, {:error, :provider}, elapsed))
+
+      {:DOWN, ^caller_ref, :process, _, _} ->
+        Proc.exit(stream_pid, :kill)
+        Proc.demonitor(stream_ref, [:flush])
+
+        LLMMetering.after_llm_call(
+          LLM.dispatch_meter_result(fact, {:error, :cancelled}, now() - start)
+        )
+    end
+  end
+
+  defp await_drain(stream_pid, stream_ref, ref, timer, fact, llm, start, candidate) do
+    fallback = fn ->
+      {:final, candidate, %{"model" => llm["model"], "usage" => %{"usage_reported" => false}}}
+    end
+
+    SystemsRuntime.Proc.receive do
+      {^ref, :stream_done, result, full_elapsed, _first_ts} ->
+        SystemsClock.cancel_timer(timer)
+        Proc.demonitor(stream_ref, [:flush])
+        safe = if is_tuple(result) and elem(result, 0) == :final, do: result, else: fallback.()
+        LLMMetering.after_llm_call(LLM.dispatch_meter_result(fact, safe, full_elapsed))
+
+      {:DOWN, ^stream_ref, :process, _, _} ->
+        SystemsClock.cancel_timer(timer)
+        LLMMetering.after_llm_call(LLM.dispatch_meter_result(fact, fallback.(), now() - start))
+
+      {:timeout, ^timer, {^ref, :drain_timeout}} ->
+        Proc.exit(stream_pid, :kill)
+        Proc.demonitor(stream_ref, [:flush])
+        LLMMetering.after_llm_call(LLM.dispatch_meter_result(fact, fallback.(), now() - start))
+    end
+  end
+
   defp invoke(call, fact) do
     call.(LLMMetering.platform_admit_fun(fact))
   catch
     _, _ -> {{:error, :provider}, 0}
+  end
+
+  defp invoke_stream(call, fact, delta, reset_scanner, started?) do
+    admit = LLMMetering.platform_admit_fun(fact)
+
+    case call do
+      fun when is_function(fun, 2) -> fun.(admit, delta)
+      fun when is_function(fun, 4) -> fun.(admit, delta, reset_scanner, started?)
+    end
+  catch
+    _, _ -> {:error, :provider}
   end
 
   # The meter owner receives no image and settles even if a new command kills the caller.

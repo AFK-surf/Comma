@@ -267,7 +267,7 @@ export function AscReviewView({
           hierarchy="secondary-gray"
           iconTrailing={<ArrowUpRightIcon />}
           onPress={openAsc}
-          size="sm"
+          size="medium"
         >
           {messages.asc_review_open_asc()}
         </Button>
@@ -368,19 +368,24 @@ export function AscReviewView({
           key="fill"
           hierarchy="primary-gray"
           onPress={() => setEditing(true)}
-          size="sm"
+          size="medium"
         >
           {messages.asc_review_fill_info()}
         </Button>
       ) : (
-        <Button key="submit" hierarchy="primary-gray" onPress={submit} size="sm">
+        <Button key="submit" hierarchy="primary-gray" onPress={submit} size="medium">
           {messages.asc_review_submit()}
         </Button>
       )
     );
   } else if (state === "WAITING_FOR_REVIEW") {
     actions.push(
-      <Button key="withdraw" hierarchy="secondary-gray" onPress={withdraw} size="sm">
+      <Button
+        key="withdraw"
+        hierarchy="secondary-gray"
+        onPress={withdraw}
+        size="medium"
+      >
         {messages.asc_review_withdraw()}
       </Button>
     );
@@ -391,7 +396,7 @@ export function AscReviewView({
         hierarchy="primary-gray"
         iconTrailing={<ArrowUpRightIcon />}
         onPress={openAsc}
-        size="sm"
+        size="medium"
       >
         {messages.asc_review_read_message()}
       </Button>,
@@ -400,7 +405,7 @@ export function AscReviewView({
         hierarchy="secondary-gray"
         isDisabled={missing.length > 0}
         onPress={submit}
-        size="sm"
+        size="medium"
       >
         {messages.asc_review_resubmit()}
       </Button>
@@ -582,7 +587,7 @@ export function AscReviewView({
                                     iconLeading={<XIcon />}
                                     iconOnly
                                     onPress={() => remove(item)}
-                                    size="xs"
+                                    size="small"
                                   />
                                 </Tooltip>
                               </span>

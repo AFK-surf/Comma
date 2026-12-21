@@ -724,7 +724,7 @@ export function PdfFilePreview({
       hierarchy="tertiary-gray"
       iconLeading={<PanelLeftIcon />}
       iconOnly
-      size="xs"
+      size="small"
       onPress={() => setRailOpen((open) => !open)}
     />
   );
@@ -736,7 +736,7 @@ export function PdfFilePreview({
           className="tabular-nums"
           hierarchy="tertiary-gray"
           iconTrailing={<ChevronDownSmallIcon />}
-          size="xs"
+          size="small"
         >
           {`${percent}%`}
         </Button>

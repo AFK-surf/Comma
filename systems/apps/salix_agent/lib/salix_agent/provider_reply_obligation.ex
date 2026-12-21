@@ -25,9 +25,9 @@ defmodule SalixAgent.ProviderReplyObligation do
   @doc """
   Kernel helper `normalize_obligation`: the canonical target, or nil.
 
-  The card identity is the Task conversation alone: the Router may publish the
-  card to any thread it owns, so channel/thread there are only the suggested
-  source and never part of the resolution key.
+  The card identity is the Task conversation alone: the resolution key tracks
+  the conversation itself, while card destination coordinates are enforced
+  server-side against the Task's `task_reply_source` when present.
   """
   def normalize(raw), do: InternalSession.normalize_obligation(raw)
 

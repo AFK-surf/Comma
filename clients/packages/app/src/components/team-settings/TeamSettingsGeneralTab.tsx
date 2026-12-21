@@ -300,7 +300,7 @@ function editButton(label: string, value: string, onPress: () => void) {
       hierarchy="link-gray"
       iconTrailing={<ChevronRightSmallIcon className="size-4 shrink-0" />}
       onPress={onPress}
-      size="sm"
+      size="medium"
     >
       <span className="max-w-64 truncate tabular-nums">{value}</span>
     </Button>
@@ -404,7 +404,7 @@ export function useTeamSettingsGeneralTab(
               disabled={iconPending}
               hierarchy="link-gray"
               onPress={() => fileInput.current?.click()}
-              size="md"
+              size="normal"
             >
               {iconTile}
             </Button>

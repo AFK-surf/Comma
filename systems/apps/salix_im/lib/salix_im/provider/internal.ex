@@ -6231,9 +6231,14 @@ defmodule SalixIM.Provider.Internal do
              do: ctx["activation_source_message_ids"],
              else: []
            ),
+         passive =
+           if(is_list(ctx["passive_source_message_ids"]),
+             do: MapSet.new(ctx["passive_source_message_ids"]),
+             else: MapSet.new()
+           ),
          sources =
            (act ++ tool_context_source_message_ids(ctx))
-           |> Enum.filter(&(is_binary(&1) and &1 != ""))
+           |> Enum.filter(&(is_binary(&1) and &1 != "" and not MapSet.member?(passive, &1)))
            |> Enum.uniq(),
          [_ | _] = ids <- resolve_all_conversation_source_ids(sources, cid) do
       put_message_metadata(attrs, "source_message_ids", ids)

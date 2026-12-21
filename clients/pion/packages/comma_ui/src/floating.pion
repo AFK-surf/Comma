@@ -373,8 +373,9 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
   let _ = r
   .row(view::Live::Is(true))
   .lines_up(view::Live::Is(Some(view::Along::Middle)))
-  .gap(view::Live::Is(comma_tokens::space_lg))
-  .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+  .min_height(view::Live::Is(Some(tw(7.0))))
+  .gap(view::Live::Is(comma_tokens::space_md))
+  .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
   .radius(view::Live::Is(comma_tokens::radius_sm))
   .cursor(view::Live::By(fn() { interactive_cursor(disabled=fn() { it.disabled() }) }))
   .ground(view::Live::By(fn() {
@@ -396,7 +397,7 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
       let _ = lead.alpha(view::Live::Is(lead_alpha))
     }
     match item.icon {
-      Some(i) => { let _ = icon_node(lead, i, comma_tokens::space_xl, fn() { menu_icon_ink(colors(), danger=item.danger, disabled=item.disabled, hovered=lit(r, fn() { !it.disabled() })) }) }
+      Some(i) => { let _ = icon_node(lead, i, tw(3.5), fn() { menu_icon_ink(colors(), danger=item.danger, disabled=item.disabled, hovered=lit(r, fn() { !it.disabled() })) }) }
       None => ()
     }
     match item.leading {
@@ -445,7 +446,7 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
   }
   // (an icon in the shortcut's slot: `size-4`, `text-quaternary`)
   match item.end_icon {
-    Some(i) => { let _ = icon_node(r, i, tw(4.0), fn() { colors().text_quaternary }) }
+    Some(i) => { let _ = icon_node(r, i, tw(3.5), fn() { colors().text_quaternary }) }
     None => ()
   }
   if item.checked {
@@ -460,7 +461,7 @@ pub fn menu_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, ch
   }
   // (a submenu's `shortcut={<ChevronRightSmallIcon className="size-4" />}`)
   if chevron {
-    let _ = icon_node(r, comma_icons::outlined_chevron_right_small, tw(4.0), fn() { colors().text_quaternary })
+    let _ = icon_node(r, comma_icons::outlined_chevron_right_small, tw(3.5), fn() { colors().text_quaternary })
   }
   // (menuItemClasses.focused: `shadow-focus-gray` while keyboard-focused; pointer hover calls ask_focus() with visible=false)
   ring_node(r, ink=focus_ink_gray())
@@ -510,13 +511,13 @@ pub fn select_row_look(r : view::View, it : headless::MenuItem, item : MenuRow, 
   })
   let _ = r.box(fn(slot : view::View) -> Unit {
     let _ = slot
-    .width(view::Live::Is(Some(tw(5.0))))
-    .height(view::Live::Is(Some(tw(5.0))))
+    .width(view::Live::Is(Some(tw(4.0))))
+    .height(view::Live::Is(Some(tw(4.0))))
     .shrink(view::Live::Is(0.0))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
     if item.checked {
-      let _ = icon_node(slot, comma_icons::outlined_checkmark_1, tw(5.0), fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
+      let _ = icon_node(slot, comma_icons::outlined_checkmark_1, tw(4.0), fn() { let c = colors(); if item.disabled { c.fg_disabled } else { c.fg_brand_primary } })
     }
   })
 }
@@ -782,7 +783,7 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     subs.clear()
     let e = opening(m, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = m.beside(anchor.id(), side=side, along=along, offset=comma_tokens::space_xs)
-    let _ = m.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+    let _ = m.width(view::Live::Is(Some(width))).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs)))
     // (its laid size told to `laid` as it changes while open: a window fitted to it)
     match laid {
       Some(tell) => m.reacts(fn() { m.laid_size_told() }, fn(sz : Option[(Double, Double)]) { match sz { Some((w, hh)) => tell(w, hh); None => () } })
@@ -886,7 +887,7 @@ pub fn dropdown_node(parent : view::View, layer : Layer, options : Array[String]
       .ink(view::Live::By(fn() { let c = colors(); if disabled() { c.text_disabled } else if value() != "" { c.text_primary } else { c.text_placeholder } }))
     })
     // (Dropdown.tsx: the chevron stays as it is while open)
-    let _ = icon_node(t, comma_icons::outlined_chevron_down_small, comma_tokens::space_2xl, fn() { colors().fg_quaternary })
+    let _ = icon_node(t, comma_icons::outlined_chevron_down_small, comma_tokens::space_xl, fn() { colors().fg_quaternary })
     ring_node(t)
     disabled_cursor_overlay(t, disabled)
   })
@@ -1220,7 +1221,7 @@ pub fn dialog_action_node(parent : view::View, label : () -> String, press : () 
     None => dialog_shortcut_of(hierarchy)
   }
   let on_primary = hierarchy == Hierarchy::Primary || hierarchy == Hierarchy::Destructive
-  let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Md, disabled=disabled, adornment=fn(v : view::View) {
+  let b = button_node(parent, label, press, hierarchy=hierarchy, size=Size::Normal, disabled=disabled, adornment=fn(v : view::View) {
     match key {
       Some(k) => if keycap { let _ = dialog_shortcut_node(v, k, on_primary, muted=fn() { hierarchy == Hierarchy::Primary && disabled() }) }
       None => ()

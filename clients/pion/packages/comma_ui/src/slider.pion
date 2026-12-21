@@ -515,7 +515,7 @@ pub fn settings_slider_field_node(
         commit_if_changed(default_val)
       },
       hierarchy=Hierarchy::SecondaryGray,
-      size=Size::Sm,
+      size=Size::Medium,
       disabled=fn() { disabled() || (value() - default_val).abs() < 0.5 },
     )
     // (`trailing`: controls after the Reset button, as Notch width's Preview on notch)

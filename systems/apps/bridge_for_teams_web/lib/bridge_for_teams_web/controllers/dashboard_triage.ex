@@ -84,7 +84,17 @@ defmodule BridgeForTeamsWeb.DashboardTriage do
           item <- result.retained_context,
           do:
             item
-            |> Map.take([:id, :kind, :name, :content, :confidence, :source_count, :updated_at_ms])
+            |> Map.take([
+              :id,
+              :kind,
+              :source_kind,
+              :name,
+              :content,
+              :confidence,
+              :source_count,
+              :next_check_at_ms,
+              :updated_at_ms
+            ])
             |> stringify()
         ),
       "usage" => if(result.usage_status == :available, do: "available", else: "unavailable"),

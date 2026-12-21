@@ -417,7 +417,7 @@ function RunNext({
         iconLeading={<ReloadIcon />}
         isDisabled={busy}
         onPress={onRerun}
-        size="sm"
+        size="medium"
       >
         {messages.asc_xc_rerun()}
       </Button>
@@ -687,7 +687,7 @@ export function AscXcodeCloudView({
                       iconLeading={<PlayIcon />}
                       isDisabled={busy}
                       onPress={() => askStart(workflow)}
-                      size="xs"
+                      size="small"
                     >
                       {messages.asc_xc_start()}
                     </Button>

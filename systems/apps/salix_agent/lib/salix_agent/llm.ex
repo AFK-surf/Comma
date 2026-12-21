@@ -4,10 +4,10 @@ defmodule SalixAgent.LLM do
   a scriptable mock for tests; `salix_llm` implements chat-completions,
   responses, Anthropic, and streaming providers through the same boundary.
 
-  The round supplies a resident Session and request-local facts. Lean produces
+  The round supplies a resident Session and request-local facts. The kernel produces
   the final provider body before dispatch and archival.
   Providers that implement `request_config/1` receive an encoded request.
-  Other providers receive a message list from the same Lean projection.
+  Other providers receive a message list from the same kernel projection.
   List-based callers retain their existing interface.
 
   Completion callbacks receive that request and the available tools, and return one of:
@@ -179,7 +179,14 @@ defmodule SalixAgent.LLM do
   @type identity :: keyword() | map()
 
   def generate_image(prompt, opts, identity) do
+    {on_dispatch, identity} = pop_on_dispatch(identity)
+
     with {:ok, route, call} <- resolve_image_dispatch(prompt, Keyword.fetch!(opts, :config), opts) do
+      wrapped_call = fn resolved ->
+        notify_dispatch(on_dispatch)
+        call.(resolved)
+      end
+
       route =
         route
         |> Map.put("billing_context", opt(identity, :billing_context) || %{})
@@ -198,7 +205,7 @@ defmodule SalixAgent.LLM do
           }
         end)
 
-      metered_call(:generate_image, route, call, nil, %{
+      metered_call(:generate_image, route, wrapped_call, nil, %{
         messages: [
           %{
             "role" => "user",
@@ -349,10 +356,13 @@ defmodule SalixAgent.LLM do
   @doc "Dispatch to the configured LLM module (default: the scriptable mock)."
   @spec complete(request(), [map()], llm_opts(), identity()) :: result()
   def complete(messages, tools, llm_opts \\ [], identity \\ []) do
+    {on_dispatch, identity} = pop_on_dispatch(identity)
     llm_opts = put_prompt_cache_key(llm_opts, identity)
     mod = impl()
 
     call = fn llm_opts ->
+      notify_dispatch(on_dispatch)
+
       if has_opts?(llm_opts) and exported?(mod, :complete, 3) do
         mod.complete(messages, tools, llm_opts)
       else
@@ -374,6 +384,7 @@ defmodule SalixAgent.LLM do
   @spec complete_stream(request(), [map()], on_delta(), llm_opts(), identity()) :: result()
   def complete_stream(messages, tools, on_delta, llm_opts \\ [], identity \\ [])
       when is_function(on_delta, 1) do
+    {on_dispatch, identity} = pop_on_dispatch(identity)
     llm_opts = put_prompt_cache_key(llm_opts, identity)
     mod = impl()
     started = SystemsClock.monotonic_time()
@@ -408,6 +419,8 @@ defmodule SalixAgent.LLM do
     has_opts = has_opts?(llm_opts)
 
     call = fn llm_opts ->
+      notify_dispatch(on_dispatch)
+
       cond do
         has_opts and exported?(mod, :complete_stream, 4) ->
           mod.complete_stream(messages, tools, measured_delta, llm_opts)
@@ -430,6 +443,13 @@ defmodule SalixAgent.LLM do
       identity: identity
     })
   end
+
+  defp pop_on_dispatch(identity) when is_list(identity), do: Keyword.pop(identity, :on_dispatch)
+  defp pop_on_dispatch(identity) when is_map(identity), do: Map.pop(identity, :on_dispatch)
+  defp pop_on_dispatch(identity), do: {nil, identity}
+
+  defp notify_dispatch(fun) when is_function(fun, 0), do: fun.()
+  defp notify_dispatch(_), do: :ok
 
   @doc """
   Provider-owned context compaction. Implemented only by providers with a native

@@ -40,8 +40,8 @@
    kept at 20 on purpose, so the model failure and the send failure carry the
    same visual weight. Change it here or not at all. */
 .comma-chat-notice-card-icon {
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   flex: none;
   color: var(--color-fg-error-primary);
 }

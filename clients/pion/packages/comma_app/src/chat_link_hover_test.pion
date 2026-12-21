@@ -1,0 +1,151 @@
+// A chat message's web link previewed under the pointer (ChatLinkHoverCard.tsx): 250ms on, the destination tile (the
+// app, its words, `App · host/path`); 180ms after the pointer leaves, gone; a press opens the link and closes it; an
+// email's link read only as its card first opens, its skeleton meanwhile; a Task's link shows none.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn clh_model(words : String) -> comma_app_state::AppModel {
+  comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "Where are the notes?"), ctc_reply("a-1", 5L, words)], tasks=[])
+}
+
+// (the middle of the drawn words holding `needle`)
+fn clh_at(t : ui::Tester, needle : String) -> (Double, Double) {
+  match ctc_words(t, needle) {
+    Some(d) => (d.x + d.w * 0.5, d.y + d.h * 0.5)
+    None => {
+      debug_assert(false, "\{needle} drawn")
+      (0.0, 0.0)
+    }
+  }
+}
+
+test "Link preview: an address's app, its destination and what the tile says under the link's words" {
+  debug_assert(link_provider("https://github.com/acme/app/pull/7") == Some(("github", "GitHub")), "GitHub")
+  debug_assert(link_provider("https://ACME.slack.com/archives/C1") == Some(("slack", "Slack")), "Slack, in any case")
+  debug_assert(link_provider("https://www.google.com/calendar/event?eid=1") == Some(("googlecalendar", "Google Calendar")), "a Calendar event on google.com")
+  debug_assert(link_provider("https://example.com/a") == None, "anything else: none")
+  debug_assert(chat_link_destination("https://user@example.com:8443/docs/start/?q=1#top") == "example.com:8443/docs/start", "host and path, its last slash and the query gone")
+  debug_assert(chat_link_destination("https://example.com?next=/docs") == "example.com", "a slash in the query is no path: \{chat_link_destination("https://example.com?next=/docs")}")
+  debug_assert(chat_link_destination("https://example.com#/route") == "example.com", "nor one in the fragment")
+  debug_assert(link_tile_url("https://example.com?next=/docs", "the sign-in") == "example.com", "the tile says the host alone")
+  debug_assert(link_tile_url("https://github.com/acme/app/pull/7", "the fix") == "GitHub · github.com/acme/app/pull/7", "an app's: App · destination")
+  debug_assert(link_tile_url("https://www.example.com/", "example.com") == "", "words that already say it: nothing more")
+  debug_assert(link_tile_url("https://example.com/docs", "the docs") == "example.com/docs", "else the destination")
+  debug_assert(link_is_web("HTTPS://example.com") && !link_is_web("comma:task/t-1") && !link_is_web("mailto:lin@example.com"), "web addresses alone")
+}
+
+test "Link preview: 250ms on a reply's link its tile shows under it; 180ms after the pointer leaves it goes; pressed, the link opens and the card closes" {
+  let m = clh_model("[the fix](https://github.com/acme/app/pull/7)")
+  let t = page(m)
+  t.run_for(600.0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let (x, y) = clh_at(t, "the fix")
+  let tile = "GitHub · github.com/acme/app/pull/7"
+  t.move_to(x, y)
+  t.run_for(150.0)
+  debug_assert(ctc_words(t, tile) is None, "nothing before 250ms")
+  t.run_for(300.0)
+  let d = match ctc_words(t, tile) { Some(d) => d; None => { debug_assert(false, "the tile after 250ms"); return } }
+  debug_assert(d.y > y, "under the link: \{d.y} vs \{y}")
+  // (the pointer off the link and the card: gone once its 180ms and its way out are over)
+  t.move_to(5.0, 5.0)
+  t.run_for(100.0)
+  debug_assert(ctc_words(t, tile) is Some(_), "held 180ms")
+  t.run_for(400.0)
+  debug_assert(ctc_words(t, tile) is None, "gone after the pointer left")
+  // (pressed: the card closes at once, the link opens)
+  let fx = cas_effects(m)
+  t.move_to(x, y)
+  t.run_for(450.0)
+  debug_assert(ctc_words(t, tile) is Some(_), "open again")
+  t.tap(x, y)
+  t.run_for(300.0)
+  debug_assert(ctc_words(t, tile) is None, "a press closes it")
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl("https://github.com/acme/app/pull/7"))), "the press opened the link: \{fx.length()} effects")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Link preview: dark as light, the tile on the popup's surface; an email's link is read only as its card opens, its skeleton meanwhile" {
+  for dark in [false, true] {
+    let m = clh_model("[the invite](https://mail.google.com/mail/u/0/#inbox/abc)")
+    let t = page(m)
+    comma_ui::set_dark(Some(dark))
+    t.run_for(600.0)
+    ui::set_pointing(Some(ui::Pointing::Mouse))
+    let href = "https://mail.google.com/mail/u/0/#inbox/abc"
+    let fx = cas_effects(m)
+    let read = comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ReadLink(href, "", false)))
+    let (x, y) = clh_at(t, "the invite")
+    t.move_to(x, y)
+    t.run_for(150.0)
+    debug_assert(!fx.contains(read), "nothing read before the card opens (dark \{dark})")
+    t.run_for(300.0)
+    debug_assert(fx.contains(read), "read as its card opens (dark \{dark})")
+    debug_assert(t.query(view::Role::Status, label=msg("common_loading")) is Some(_), "its skeleton while it is read (dark \{dark})")
+    let ground = comma_ui::colors().bg_popup_primary
+    let mut card = false
+    for dr in t.drawn() {
+      if dr.ground == ground && dr.y > y && dr.w >= 300.0 {
+        card = true
+      }
+    }
+    debug_assert(card, "on the popup's surface (dark \{dark})")
+    ui::set_pointing(None)
+    comma_ui::set_dark(Some(false))
+    t.dispose()
+  }
+}
+
+test "Link preview: a Task's link in a reply shows no card" {
+  let m = clh_model("See [the report](comma:task/t-1) when it is in.")
+  let t = page(m)
+  t.run_for(600.0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let d = match ctc_words(t, "See the report") { Some(d) => d; None => { debug_assert(false, "the reply drawn"); return } }
+  let groups_before = t.all(view::Role::Group, label="the report").length()
+  // (on "the report": past "See " (four of its characters) into the link's own words)
+  t.move_to(d.x + d.w * 0.2, d.y + d.h * 0.5)
+  t.run_for(500.0)
+  debug_assert(t.all(view::Role::Group, label="the report").length() == groups_before, "no card for a Task's link")
+  debug_assert(ctc_words(t, "comma:task") is None && t.query(view::Role::Status, label=msg("common_loading")) is None, "nothing of it said")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Link preview: from a web link straight onto a Task's link in the same words, the web link's card goes as when the pointer leaves" {
+  let m = clh_model("[the fix](https://github.com/acme/app/pull/7) [the report](comma:task/t-1)")
+  let t = page(m)
+  t.run_for(600.0)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let d = match ctc_words(t, "the fix the report") { Some(d) => d; None => { debug_assert(false, "the reply drawn"); return } }
+  let tile = "GitHub · github.com/acme/app/pull/7"
+  // ("the fix" in the first fifth of the words, "the report" in the last third)
+  t.move_to(d.x + d.w * 0.15, d.y + d.h * 0.5)
+  t.run_for(450.0)
+  debug_assert(ctc_words(t, tile) is Some(_), "the web link's card")
+  t.move_to(d.x + d.w * 0.8, d.y + d.h * 0.5)
+  t.run_for(100.0)
+  debug_assert(ctc_words(t, tile) is Some(_), "held 180ms as for leaving")
+  t.run_for(400.0)
+  debug_assert(ctc_words(t, tile) is None, "gone on the Task's link")
+  // (a web link pointed and left before 250ms: no card ever)
+  t.move_to(d.x + d.w * 0.15, d.y + d.h * 0.5)
+  t.run_for(150.0)
+  t.move_to(d.x + d.w * 0.8, d.y + d.h * 0.5)
+  t.run_for(400.0)
+  debug_assert(ctc_words(t, tile) is None, "left before its delay: none")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "CH2 scheme only web addresses get a preview" {
+  for href in ["javascript://github.com/%0aalert(1)", "file://github.com/a", "ftp://github.com/x"] {
+    debug_assert(link_provider(href) == None && chat_link_destination(href) == "", "no preview")
+  }
+  debug_assert(link_provider("HtTpS://github.com") == Some(("github", "GitHub")), "mixed case")
+  debug_assert(chat_link_destination("HTTP://example.com/x") == "example.com/x", "HTTP")
+}

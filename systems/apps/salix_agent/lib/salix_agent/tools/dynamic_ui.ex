@@ -68,8 +68,41 @@ defmodule SalixAgent.Tools.DynamicUI do
     [
       {"ui.create", String.trim(@description), &__MODULE__.create/2,
        SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds(),
-       roles: ["worker"], safety: "write"}
+       roles: ["router", "worker"], safety: "write"}
     ]
+  end
+
+  def router_summary do
+    "Show a structured or interactive result as native declarative Comma UI (`view` + optional `state` + `summary`)."
+  end
+
+  def router_schema do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ["view", "summary"],
+      "properties" => %{
+        "view" => %{
+          "type" => "object",
+          "description" =>
+            "Native declarative view tree (Level 4). Root node with `type`: stack, row, grid, surface, divider, text, metric, badge, progress, kv, table, chart, diff, range_bar, svg, tabs, collapse, toggle, slider, stepper, segmented, button, or link. Supports `when` conditions (key, !key, key=val, key!=val), `{expr}` interpolation over state keys, and button actions (set, toggle, inc, request, openUrl)."
+        },
+        "state" => %{
+          "type" => "object",
+          "description" =>
+            "Optional initial flat JSON object of scalar values (string, number, boolean, null; <= 128 keys, <= 32 KiB) for declarative `view` interactivity."
+        },
+        "summary" => %{
+          "type" => "string",
+          "description" => "Standalone plain-text answer, at most 4000 characters."
+        },
+        "previous_ui_ref" => %{
+          "type" => ["string", "null"],
+          "description" =>
+            "Optional prior ui_ref for provenance. It grants no access. Use message reply IDs for the visible version chain."
+        }
+      }
+    }
   end
 
   @views_manual """
@@ -81,19 +114,21 @@ defmodule SalixAgent.Tools.DynamicUI do
   few nodes; do not restyle them. State keys hold scalars; `{expr}` reads them in any text.
   - surface {title?, subtitle?, meta?, badge?, tone?, source?, observedAt?, children}: the one frame.
     Do not nest surfaces.
-  - stack {gap?, align?, children}, row {gap?, align?, justify?, wrap?, children},
-    grid {cols 1..4, gap?, children}, divider.
+  - stack {gap?, align? start|center|end|stretch, children}, row {gap?, align? start|center|end,
+    justify? start|between|end, wrap?, children}, grid {cols 1..4, gap?, children}, divider.
   - text {text, role? title|heading|body|caption|mono, tone?, muted?, bold?}.
   - metric {label, value, unit?, delta? {value, direction?, good?}, caption?}: a headline
     figure. Several metrics sit in a grid.
   - kv {items: [{label, value, mono?, tone?, badge?}]} (1..24), table {columns (1..6),
-    rows (0..24), align?}, badge {label, tone?}, progress {label?, value, max?, valueText?, tone?}.
+    rows (0..24, each row matching columns length), align? [left|center|right] matching columns
+    length}, badge {label, tone?}, progress {label?, value, max?, valueText?, tone?}.
   - chart {chart bar|line, labels (1..64), values | series (1..4 {name, values, tone?}),
     title?, unit?}: a line is a smooth ink curve with its latest point marked; bars are
     pills with the peak solid. Values close together start from a floor under them.
   - diff {title?, segments: [{kind same|add|del, text}]}: a draft against its revision.
-  - range_bar {label?, min, max, ranges: [{label?, start, end, tone?}] (1..8), ticks?}: one
-    row per range on a shared scale, such as working hours across time zones.
+  - range_bar {label?, min, max, ranges: [{label?, start, end, tone?}] (1..8),
+    ticks?: [string] (<=13, <=24 chars)}: one row per range on a shared scale, such as working
+    hours across time zones.
   - svg {viewBox "minX minY w h", ariaLabel?, shapes (1..64)}: a small diagram. Shapes:
     path {d}, circle {cx, cy, r}, line {x1, y1, x2, y2}, rect {x, y, width, height, rx?},
     polyline|polygon {points}, text {x, y, text, anchor?, size?}; each with tone? (neutral,
@@ -103,11 +138,19 @@ defmodule SalixAgent.Tools.DynamicUI do
     count, slider {bind, label, min, max, step?, unit?} for a wide range,
     segmented {bind, options: [{value, label}] (2..6), label?} to switch what `when` shows,
     toggle {bind, label, note?, style? switch|check}, tabs {id, bind?, active?, items:
-    [{id, label, body}]}, collapse {title, subtitle?, open?, bind?, body}.
-  - button {label, variant? primary|secondary|ghost, action: set|toggle|inc {by, min, max}|
-    request|openUrl}: one primary button at most. link {label, href, detail?}.
-  - card {kind, data, variant?}: a frozen card template inside the tree.
+    [{id, label, body: [node]}]}, collapse {title, subtitle?, open?, bind?, body: [node]}.
+  - button {label, variant? primary|secondary|ghost, action: single object
+    {set|toggle|inc {by, min, max}|request|openUrl}}: one primary button at most.
+    link {label, href, detail?}.
   """
+
+  def router_manual do
+    String.trim("""
+    #{router_summary()}
+    #{@views_manual}
+    Returns `{"ui_ref", "content"}`. Put the returned `content` block unchanged into `im_api.internal.send_message`'s `content` array alongside a brief conclusion (do not duplicate widget rows in text). After one validation repair failure, deliver plain text instead.
+    """)
+  end
 
   def schema do
     %{
@@ -158,7 +201,7 @@ defmodule SalixAgent.Tools.DynamicUI do
   end
 
   def create(args, ctx) do
-    case validate(args) do
+    case validate(args, declarative_only: router_role?(ctx)) do
       {:ok, payload} ->
         persist(payload, ctx)
 
@@ -172,15 +215,40 @@ defmodule SalixAgent.Tools.DynamicUI do
     end
   end
 
-  def validate(args) when is_map(args) do
-    if Map.has_key?(args, "view") and not is_nil(args["view"]) do
-      validate_declarative(args)
+  def validate(args, opts \\ [])
+
+  def validate(args, opts) when is_map(args) and is_list(opts) do
+    if Keyword.get(opts, :declarative_only, false) do
+      has_legacy_keys = Enum.any?(~w(html script data), &Map.has_key?(args, &1))
+
+      if has_legacy_keys or not is_map(args["view"]) or map_size(args["view"]) == 0 do
+        {:error, "view",
+         "Router ui.create requires a declarative view (html, script, and data are not allowed)",
+         "Pass view, optional flat scalar state, and summary"}
+      else
+        validate_declarative(args)
+      end
     else
-      validate_legacy(args)
+      if Map.has_key?(args, "view") and not is_nil(args["view"]) do
+        validate_declarative(args)
+      else
+        validate_legacy(args)
+      end
     end
   end
 
-  def validate(_), do: {:error, "payload", "An object is required", "Use the ui.create schema"}
+  def validate(_args, opts) when is_list(opts) do
+    if Keyword.get(opts, :declarative_only, false) do
+      {:error, "view",
+       "Router ui.create requires a declarative view (html, script, and data are not allowed)",
+       "Pass view, optional flat scalar state, and summary"}
+    else
+      {:error, "payload", "An object is required", "Use the ui.create schema"}
+    end
+  end
+
+  defp router_role?(ctx) when is_map(ctx), do: ctx[:role] == "router" or ctx["role"] == "router"
+  defp router_role?(_ctx), do: false
 
   defp validate_declarative(args) do
     has_legacy_markup =
@@ -704,8 +772,8 @@ defmodule SalixAgent.Tools.DynamicUI do
       ## Cards (frozen)
 
       The card templates below are frozen for compatibility: no kind is added. Prefer a
-      `view` tree for a new widget; embed a card as {type: "card", kind, data} only when a
-      kind already fits the result.
+      `view` tree for a new widget; a `view` tree has no `card` node. Use `comma.card`
+      only in legacy `html`/`script`/`data` widgets when a frozen kind already fits the result.
 
       A card presents any result that fits a kind below. Comma renders it natively: layout,
       type, color, icons, theme and narrow widths come from the template, the same in every

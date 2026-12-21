@@ -51,6 +51,7 @@ param(
   [switch]$DrillOnly,
   [switch]$StagingFull,
   [switch]$RawSetup,
+  [switch]$SkipStrip,
   [ValidateSet("lzma", "zlib")][string]$Compressor = "lzma",
   [string]$AudioDir = ""
 )
@@ -120,10 +121,22 @@ $Utf8 = New-Object System.Text.UTF8Encoding($false)
 $ElectronSetupMiB = 271.0
 
 # The program: built here, or the one given.
-$Unstripped = Join-Path $OutDir "comma_desktop.unstripped.exe"
+$Name = "Comma-windows-x86_64"
+$Pkg = Join-Path $OutDir $Name
 if ($Exe) {
-  Copy-Item -LiteralPath $Exe -Destination $Unstripped -Force
+  # Resolve and validate -Exe before any deletion under $OutDir: reject inputs inside $OutDir (including $Pkg),
+  # then clean $Pkg and copy once directly into $Pkg\$ExeName (the caller's $Exe is never modified or deleted).
+  $Unstripped = (Resolve-Path -LiteralPath $Exe).Path
+  $OutPrefix = $OutDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+  if ($Unstripped.StartsWith($OutPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "package-win: -Exe '$Unstripped' must not be inside -OutDir '$OutDir'"
+  }
+  if (Test-Path -LiteralPath $Pkg) { Remove-Item -Recurse -Force -LiteralPath $Pkg }
+  New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources") | Out-Null
+  $Program = Join-Path $Pkg $ExeName
+  Copy-Item -LiteralPath $Unstripped -Destination $Program -Force
 } else {
+  $Unstripped = Join-Path $OutDir "comma_desktop.unstripped.exe"
   if (-not $env:PIONC) { throw "package-win: set PIONC to pionc2.exe, or pass -Exe" }
   # The program's resources for this channel and build (assets/comma.rc, assets/invar.env), put back after the build.
   $RcFile = Join-Path $Here "assets/comma.rc"
@@ -157,11 +170,19 @@ if ($Exe) {
     [System.IO.File]::WriteAllText($RcFile, $RcWas, $Utf8)
     [System.IO.File]::WriteAllText($EnvFile, $EnvWas, $Utf8)
   }
+  $Program = Join-Path $OutDir "comma_desktop.exe"
+  Copy-Item -LiteralPath $Unstripped -Destination $Program -Force
 }
-$Program = Join-Path $OutDir "comma_desktop.exe"
-Copy-Item -LiteralPath $Unstripped -Destination $Program -Force
-$Strip = Find-Tool "llvm-strip" @("C:\Program Files\LLVM\bin\llvm-strip.exe")
-if ($Strip) { Invoke-Checked $Strip @("--strip-all", $Program) } else { Write-Host "package-win: no llvm-strip, the program is kept as built" }
+$Stripped = $false
+if (-not $SkipStrip) {
+  $Strip = Find-Tool "llvm-strip" @("C:\Program Files\LLVM\bin\llvm-strip.exe")
+  if ($Strip) {
+    Invoke-Checked $Strip @("--strip-all", $Program)
+    $Stripped = $true
+  } else {
+    Write-Host "package-win: no llvm-strip, the program is kept as built"
+  }
+}
 
 # Velopack's lifecycle hooks (`--veloapp-updated` and the others) answered with exit 0 before anything starts: no data
 # directory, no window, no station (src/opts.pion `velopack_hook`).
@@ -271,11 +292,11 @@ $Build = [ordered]@{ version = $Version; versionCode = [int]$VersionCode; channe
 [System.IO.File]::WriteAllText($BuildJson, (($Build | ConvertTo-Json) + "`n"), $Utf8)
 
 # The portable folder and its zip.
-$Name = "Comma-windows-x86_64"
-$Pkg = Join-Path $OutDir $Name
-if (Test-Path -LiteralPath $Pkg) { Remove-Item -Recurse -Force -LiteralPath $Pkg }
-New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources") | Out-Null
-Copy-Item -LiteralPath $Program -Destination (Join-Path $Pkg $ExeName)
+if (-not $Exe) {
+  if (Test-Path -LiteralPath $Pkg) { Remove-Item -Recurse -Force -LiteralPath $Pkg }
+  New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources") | Out-Null
+  Copy-Item -LiteralPath $Program -Destination (Join-Path $Pkg $ExeName)
+}
 Copy-Item -Recurse -LiteralPath $Fonts -Destination (Join-Path $Pkg "resources/fonts")
 # (Blender's bridge script and render job, the Electron app's own: installed into Blender by src/blender_serve.pion)
 New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources/blender") | Out-Null
@@ -891,7 +912,7 @@ function Row([string]$What, [long]$Bytes) {
 Write-Host "== build $Version ($VersionCode, $Channel, $Packed)"
 Write-Host "== sizes"
 Row "comma_desktop.exe (as built)" (SizeOf $Unstripped)
-Row "comma_desktop.exe (stripped)" (SizeOf $Program)
+Row $(if ($Stripped) { "comma_desktop.exe (stripped)" } elseif ($SkipStrip) { "comma_desktop.exe (strip skipped)" } else { "comma_desktop.exe (unstripped)" }) (SizeOf $Program)
 foreach ($f in Get-ChildItem -LiteralPath $Fonts -File) { Row "font $($f.Name)" $f.Length }
 Row "icon.ico (in the program)" (SizeOf $Icon)
 if ($StationBytes -gt 0) { Row "comma-station bundle" $StationBytes }

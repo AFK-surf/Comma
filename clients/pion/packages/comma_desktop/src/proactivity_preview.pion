@@ -207,8 +207,9 @@ fn utf8_well_formed(s : String) -> Bool {
 
 ///|
 /// A Demo's HTML the preview takes (`isValidDemoHtml`, native-bridge): not empty, well-formed (no lone surrogate, no
-/// malformed byte) and at most `PROACTIVE_DEMO_HTML_MAX_BYTES` in UTF-8. Its content is never run here: the window
-/// shows it as text.
+/// malformed byte) and at most `PROACTIVE_DEMO_HTML_MAX_BYTES` in UTF-8. Rendered inside an offline sandboxed WebView
+/// (`mount_html_preview`, CSP `default-src 'none'`, `connect-src 'none'`, `form-action 'none'`), falling back to
+/// syntax-highlighted HTML source when the host provides no WebView.
 pub fn is_valid_demo_html(value : String) -> Bool {
   value.length() >= 1 && value.length() <= PROACTIVE_DEMO_HTML_MAX_BYTES && utf8_well_formed(value)
 }
@@ -392,6 +393,9 @@ pub struct ProactiveDraftPreview {
   artifact_kind : PreviewArtifactKind
   artifact_mime : String
   image_base64 : String
+  image_bytes : ImmBytes
+  image_content_hash : String
+  image_verified_dims : Option[(Int, Int)]
   demo_html : String
   snapshot_at_ms : Int64
   valid_until_ms : Int64
@@ -554,6 +558,7 @@ struct LoadingPreview {
   draft_id : String
   draft_rev : Option[Int]
   mut closed : Bool
+  mut discarded_rev : Option[Int]
 }
 
 struct UndoBannerState {
@@ -913,6 +918,7 @@ pub fn EphemeralPreviewManager::preview_draft(
   if !(self.deps.is_current_workspace)(workspace_id) {
     return done(preview_failed("stale_workspace"))
   }
+  self.remove_pending_discard_for(workspace_id, draft_id)
   let epoch = self.deps.fence.epoch
   (self.deps.open_window)()
   match self.open {
@@ -931,7 +937,7 @@ pub fn EphemeralPreviewManager::preview_draft(
   if self.open is None {
     self.publish(ProactiveDraftPreviewState::Loading(workspace_id, draft_id, known_rev))
   }
-  let loading = LoadingPreview::{ workspace_id, draft_id, draft_rev: known_rev, closed: false }
+  let loading = LoadingPreview::{ workspace_id, draft_id, draft_rev: known_rev, closed: false, discarded_rev: None }
   self.loading = Some(loading)
   (self.deps.api.preview)(workspace_id, draft_id, known_rev, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[ProactiveDraftPreview, PreviewApiError]) {
     match self.loading {
@@ -968,6 +974,18 @@ pub fn EphemeralPreviewManager::preview_draft(
         if seq != self.seq || !self.deps.fence.is_current(epoch) {
           return done(preview_failed("aborted"))
         }
+        // If an in-flight discard for this same draft completed on the server while we were loading, do not open a dead draft.
+        if loading.discarded_rev == Some(p.draft_rev) {
+          self.clear_open(
+            error_code=Some("draft_discarded"),
+            retryable=Some(false),
+            ws=Some(workspace_id),
+            did=Some(draft_id),
+            drev=Some(p.draft_rev),
+          )
+          return done(preview_failed("draft_discarded", retryable=Some(false)))
+        }
+        self.remove_pending_discard_for(workspace_id, draft_id)
         self.flush_pending_discards()
         match self.open {
           Some(prev) => cancel_open_lease(prev)
@@ -1076,6 +1094,58 @@ fn EphemeralPreviewManager::remove_pending_discard(self : EphemeralPreviewManage
   }
 }
 
+fn EphemeralPreviewManager::remove_pending_discard_for(self : EphemeralPreviewManager, workspace_id : String, draft_id : String) -> Unit {
+  let mut i = 0
+  while i < self.pending_discards.length() {
+    let item = self.pending_discards[i]
+    if item.workspace_id == workspace_id && item.draft_id == draft_id {
+      let _ = self.pending_discards.remove(i)
+    } else {
+      i += 1
+    }
+  }
+}
+
+fn EphemeralPreviewManager::has_pending_discard_for(self : EphemeralPreviewManager, workspace_id : String, draft_id : String) -> Bool {
+  for item in self.pending_discards {
+    if item.workspace_id == workspace_id && item.draft_id == draft_id {
+      return true
+    }
+  }
+  false
+}
+
+fn EphemeralPreviewManager::is_active_draft(self : EphemeralPreviewManager, workspace_id : String, draft_id : String) -> Bool {
+  match self.open {
+    Some(o) if o.workspace_id == workspace_id && o.shown.draft_id == draft_id => return true
+    _ => ()
+  }
+  match self.loading {
+    Some(l) if l.workspace_id == workspace_id && l.draft_id == draft_id && !l.closed => return true
+    _ => ()
+  }
+  false
+}
+
+fn EphemeralPreviewManager::invalidate_open_if_discarded(self : EphemeralPreviewManager, workspace_id : String, draft_id : String, draft_rev : Int) -> Unit {
+  match self.loading {
+    Some(l) if l.workspace_id == workspace_id && l.draft_id == draft_id && !l.closed =>
+      l.discarded_rev = Some(draft_rev)
+    _ => ()
+  }
+  match self.open {
+    Some(o) if o.workspace_id == workspace_id && o.shown.draft_id == draft_id && o.shown.draft_rev == draft_rev =>
+      self.end(
+        error_code=Some("draft_discarded"),
+        retryable=Some(false),
+        ws=Some(workspace_id),
+        did=Some(draft_id),
+        drev=Some(draft_rev),
+      )
+    _ => ()
+  }
+}
+
 fn EphemeralPreviewManager::keep_discard(self : EphemeralPreviewManager, d : PendingDiscard) -> Unit {
   self.remove_pending_discard(d.draft_id)
   self.pending_discards.push(d)
@@ -1098,13 +1168,14 @@ fn EphemeralPreviewManager::discard_internal(
     }
     match result {
       Err(err) => {
-        if err.retryable || err.error_code == "network" || err.error_code == "aborted" {
+        if (err.retryable || err.error_code == "network" || err.error_code == "aborted") && !self.is_active_draft(workspace_id, draft_id) {
           self.keep_discard(PendingDiscard::{ workspace_id, draft_id, draft_rev, epoch })
         }
         done(discard_failed())
       }
       Ok(ack) => {
         self.remove_pending_discard(draft_id)
+        self.invalidate_open_if_discarded(workspace_id, draft_id, draft_rev)
         let now = (self.deps.clock.now)()
         let max_window = if ack.undo_window_ms > 0L { ack.undo_window_ms } else { DEFAULT_UNDO_WINDOW_MS }
         let raw_remaining = ack.burn_at_ms - now
@@ -1169,6 +1240,11 @@ fn EphemeralPreviewManager::flush_from(self : EphemeralPreviewManager, snapshot 
     self.remove_pending_discard(d.draft_id)
     return self.flush_from(snapshot, i + 1)
   }
+  // Skip if cancelled (e.g. draft was reopened) before sending over the network.
+  if !self.has_pending_discard_for(d.workspace_id, d.draft_id) || self.is_active_draft(d.workspace_id, d.draft_id) {
+    self.remove_pending_discard_for(d.workspace_id, d.draft_id)
+    return self.flush_from(snapshot, i + 1)
+  }
   (self.deps.api.discard)(d.workspace_id, d.draft_id, d.draft_rev, PREVIEW_REQUEST_TIMEOUT_MS, fn(result : Result[DiscardAck, PreviewApiError]) {
     // (an answer from before an account switch: `reset` already ended this flush, and a newer one may be running)
     if !self.deps.fence.is_current(d.epoch) {
@@ -1176,7 +1252,15 @@ fn EphemeralPreviewManager::flush_from(self : EphemeralPreviewManager, snapshot 
     }
     match result {
       Err(err) if err.retryable || err.error_code == "network" => {
+        if self.is_active_draft(d.workspace_id, d.draft_id) {
+          self.remove_pending_discard_for(d.workspace_id, d.draft_id)
+        }
         self.flushing = false
+      }
+      Ok(_) => {
+        self.remove_pending_discard(d.draft_id)
+        self.invalidate_open_if_discarded(d.workspace_id, d.draft_id, d.draft_rev)
+        self.flush_from(snapshot, i + 1)
       }
       _ => {
         self.remove_pending_discard(d.draft_id)
@@ -1378,6 +1462,64 @@ pub fn EphemeralPreviewManager::save_draft_local(
   })
 }
 
+fn is_url_boundary_before(c : Int) -> Bool {
+  !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A))
+}
+
+fn is_url_stop_char(c : Int) -> Bool {
+  c <= 0x20 || c >= 0x80 || c == 0x3C || c == 0x3E || c == 0x22 || c == 0x27 || c == 0x60 ||
+    c == 0x5B || c == 0x5D || c == 0x7B || c == 0x7D || c == 0x7C || c == 0x5C
+}
+
+fn is_trailing_url_punct(c : Int) -> Bool {
+  c == 0x2E || c == 0x2C || c == 0x3B || c == 0x3A || c == 0x21 || c == 0x3F ||
+    c == 0x2A || c == 0x5F || c == 0x7E || c == 0x27
+}
+
+fn extract_markdown_urls(md : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = md.length()
+  let mut i = 0
+  while i < n {
+    let rem = n - i
+    let is_https = rem >= 8 && md.slice(i, i + 8).to_string() == "https://"
+    let is_http = !is_https && rem >= 7 && md.slice(i, i + 7).to_string() == "http://"
+    if (is_https || is_http) && (i == 0 || is_url_boundary_before(md.code_unit_at(i - 1))) {
+      let mut j = i + (if is_https { 8 } else { 7 })
+      let mut paren_depth = 0
+      while j < n {
+        let c = md.code_unit_at(j)
+        if is_url_stop_char(c) {
+          break
+        }
+        if c == 0x28 {
+          paren_depth += 1
+        } else if c == 0x29 {
+          if paren_depth == 0 {
+            break
+          }
+          paren_depth -= 1
+        }
+        j += 1
+      }
+      let mut end = j
+      while end > i && is_trailing_url_punct(md.code_unit_at(end - 1)) {
+        end -= 1
+      }
+      if end > i + (if is_https { 8 } else { 7 }) {
+        let candidate = md.slice(i, end).to_string()
+        if !out.contains(candidate) {
+          out.push(candidate)
+        }
+      }
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  out
+}
+
 pub fn EphemeralPreviewManager::open_external_source(self : EphemeralPreviewManager, url : String) -> Bool {
   let open = match self.open {
     Some(o) => o
@@ -1386,7 +1528,7 @@ pub fn EphemeralPreviewManager::open_external_source(self : EphemeralPreviewMana
   if !is_openable_source_url(url) {
     return false
   }
-  let mut own = open.shown.body_markdown.contains(url)
+  let mut own = extract_markdown_urls(open.shown.body_markdown).contains(url)
   if !own {
     for src in open.shown.contributing_sources {
       if src.url == url {

@@ -49,7 +49,7 @@ export function HostedModelsView({ model }: { model: HostedModelsModel }) {
             hierarchy="secondary-gray"
             isDisabled={busy}
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_reload()}
           </Button>
@@ -89,7 +89,7 @@ export function HostedModelsView({ model }: { model: HostedModelsModel }) {
                       isDisabled={busy}
                       key={key}
                       onPress={() => run(model.select(key))}
-                      size="sm"
+                      size="medium"
                     >
                       {hostedModelPlanLabel(key)}
                     </Button>
@@ -175,7 +175,7 @@ export function HostedPolicyEditorView({
             onPress={() =>
               run(editor.setMode(allowlist ? "unrestricted" : "allowlist"))
             }
-            size="sm"
+            size="medium"
           >
             {allowlist
               ? messages.admin_hosted_make_unrestricted()
@@ -185,7 +185,7 @@ export function HostedPolicyEditorView({
             hierarchy="secondary-gray"
             isDisabled={busy}
             onPress={() => run(editor.applyPreset)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_hosted_apply_preset()}
           </Button>
@@ -222,7 +222,7 @@ export function HostedPolicyEditorView({
                   hierarchy="secondary-gray"
                   isDisabled={busy}
                   onPress={() => run(editor.toggleFamily(family))}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.admin_hosted_remove()}
                 </Button>
@@ -375,7 +375,7 @@ function HostedPreviewRows({
                 hierarchy="secondary-gray"
                 isDisabled={busy}
                 onPress={() => onDefault(model.id)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_hosted_make_default()}
               </Button>
@@ -385,7 +385,7 @@ function HostedPreviewRows({
                 hierarchy="secondary-gray"
                 isDisabled={busy}
                 onPress={() => onRemove(model.id)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_hosted_remove()}
               </Button>
@@ -424,7 +424,7 @@ export function OrganizationHostedModelsSection({
                 hierarchy="secondary-gray"
                 isDisabled={busy}
                 onPress={() => run(model.edit)}
-                size="sm"
+                size="medium"
               >
                 {view.organization.override
                   ? messages.admin_hosted_edit_override()
@@ -435,7 +435,7 @@ export function OrganizationHostedModelsSection({
                   hierarchy="secondary-gray"
                   isDisabled={busy}
                   onPress={() => run(model.reviewRemove)}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.admin_hosted_remove_override()}
                 </Button>
@@ -455,7 +455,7 @@ export function OrganizationHostedModelsSection({
             <Button
               hierarchy="secondary-gray"
               onPress={() => run(model.reload)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_reload()}
             </Button>
@@ -491,7 +491,7 @@ export function OrganizationHostedModelsSection({
                 hierarchy="secondary-gray"
                 isDisabled={busy}
                 onPress={() => run(model.cancelEdit)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_hosted_cancel()}
               </Button>
@@ -524,7 +524,7 @@ function OrganizationHostedSaveButton({
       hierarchy="primary"
       isDisabled={busy || !hostedPolicyChanged(state) || !hostedPolicySavable(state)}
       onPress={onSave}
-      size="sm"
+      size="medium"
     >
       {messages.admin_hosted_save()}
     </Button>

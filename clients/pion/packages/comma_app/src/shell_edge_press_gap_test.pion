@@ -2,8 +2,10 @@
 // glyphs' press (icon-press-motion.css `.comma-icon-press`), and the gap between Drive's spaces (`gap-xxs`).
 
 import "comma_app_state"
+import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "signals"
 import "ui"
 import "view"
 
@@ -69,8 +71,8 @@ test "left rail places: icon-only 44px rail shows tooltips immediately on hover 
   debug_assert(comma_app_state::left_rail_width == 44.0 && comma_ui::left_rail_width == 44.0, "rail width is 44px")
   let inbox = t.get(view::Role::Button, label=msg("nav_inbox"))
   let (ix, iy, iw, ih) = inbox.rect
-  // (icon-only row: width 44 - 8 = 36 centred in 44px rail => x=4..40; height py-xs(4)*2 + icon slot 32 = 40)
-  debug_assert((ix - 4.0).abs() < 0.01 && (iw - 36.0).abs() < 0.01 && (ih - 40.0).abs() < 0.01, "icon-only row geometry: \{ix} \{iw} \{ih}")
+  // (icon-only row: width 44 - 8 = 36 centred in 44px rail => x=4..40; height matches the 28px slot)
+  debug_assert((ix - 4.0).abs() < 0.01 && (iw - 36.0).abs() < 0.01 && (ih - 28.0).abs() < 0.01, "icon-only row geometry: \{ix} \{iw} \{ih}")
   // (no text label drawn inside the left rail)
   for d in t.drawn() {
     if d.words == msg("nav_home") || d.words == msg("nav_inbox") || d.words == msg("nav_tasks") {
@@ -82,9 +84,9 @@ test "left rail places: icon-only 44px rail shows tooltips immediately on hover 
   let tip = msg("nav_go_inbox")
   let (bx, by, _bw, bh, ba) = sep_bubble(t, tip)
   debug_assert(ba == 1.0, "the Inbox's tooltip drawn whole on first frame: \{ba}")
-  // (`placement="right"` of the icon slot (`triggerRef`), level with the 32px slot centred in the 40px row)
+  // (`placement="right"` of the icon slot (`triggerRef`), level with the 28px slot)
   debug_assert(bx > ix + iw * 0.5 && bx < comma_app_state::left_rail_width + 12.0, "to the right of the slot: \{bx}")
-  debug_assert((by + bh / 2.0 - (iy + comma_tokens::space_xs + 16.0)).abs() < 0.6, "level with the icon slot: \{by} \{bh} \{iy} \{ih}")
+  debug_assert((by + bh / 2.0 - (iy + 14.0)).abs() < 0.6, "level with the icon slot: \{by} \{bh} \{iy} \{ih}")
   let caps = comma_app_state::binding_caps(comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::GoInbox), m.platform)
   debug_assert(caps.length() > 0 && sep_caps(t, tip) == caps.join(" "), "the Inbox's shortcut's keycaps: \{sep_caps(t, tip)}")
   // (the next place's at once, the first one's gone: the handoff every tooltip has)
@@ -97,10 +99,11 @@ test "left rail places: icon-only 44px rail shows tooltips immediately on hover 
   t.run_for(300.0)
   debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the press goes to the Inbox")
   debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "no tooltip left over the page")
-  // (selected nav slot is a 32x32 square centred inside the 36x40 row: x=6..38, y=iy+4..iy+36)
+  // (selected nav slot is a 28x28 square centred in the row: x=8..36, y=iy..iy+28)
   let lit_bg = comma_ui::colors().sidebar_bg_item
   let (sx, sy, sw, sh, sr) = sep_lit_slot(t, inbox.rect, lit_bg)
-  debug_assert((sw - 32.0).abs() < 0.01 && (sh - 32.0).abs() < 0.01 && (sx - 6.0).abs() < 0.01 && (sy - (iy + comma_tokens::space_xs)).abs() < 0.01 && (sr - comma_tokens::radius_sm).abs() < 0.01, "selected nav slot is 32x32 square: \{sx} \{sy} \{sw}x\{sh} r=\{sr}")
+  debug_assert((sw - 28.0).abs() < 0.01 && (sh - 28.0).abs() < 0.01 && (sx - 8.0).abs() < 0.01 && (sy - iy).abs() < 0.01 && (sr - comma_tokens::radius_sm).abs() < 0.01, "selected nav slot is 28x28 square: \{sx} \{sy} \{sw}x\{sh} r=\{sr}")
+  debug_assert((sep_glyph(t, msg("nav_inbox")).0 - 13.0).abs() < 0.01, "18px inbox icon sits at x=13")
   t.dispose()
 }
 
@@ -117,44 +120,48 @@ test "left rail bottom items: call and avatar align at 22px centre with immediat
   // (all 7 nav items + call + avatar share centre x = 22 and row width 36)
   let home = t.get(view::Role::Button, label=msg("nav_home")).rect
   let tasks = t.get(view::Role::Button, label=msg("nav_tasks")).rect
-  debug_assert((tasks.1 - home.1 - rail_pitch).abs() < 0.01 && (rail_pitch - 44.0).abs() < 0.01, "rail_pitch matches real row pitch (44px): \{tasks.1 - home.1} vs \{rail_pitch}")
+  debug_assert((tasks.1 - home.1 - rail_pitch).abs() < 0.01 && (rail_pitch - 32.0).abs() < 0.01, "rail_pitch matches real row pitch (32px): \{tasks.1 - home.1} vs \{rail_pitch}")
   let call_label = msg("voice_call_start")
   let call_btn = t.get(view::Role::Button, label=call_label).rect
   let acct_btn = t.get(view::Role::Button, label="Personal").rect
+  let rail = t.get(view::Role::Navigation, label=msg("nav_primary")).rect
+  debug_assert((home.1 - rail.1 - 8.0).abs() < 0.01 && (rail.1 + rail.3 - acct_btn.1 - acct_btn.3 - 8.0).abs() < 0.01, "8px top and bottom rail insets")
+  debug_assert((acct_btn.1 - call_btn.1 - call_btn.3 - 4.0).abs() < 0.01, "4px gap between call and account")
   for r in [home, call_btn, acct_btn] {
     debug_assert((r.0 + r.2 * 0.5 - 22.0).abs() < 0.01 && (r.2 - 36.0).abs() < 0.01, "centred at 22 with 36px width: \{r.0} \{r.2}")
   }
-  debug_assert((call_btn.3 - 40.0).abs() < 0.01 && (acct_btn.3 - 40.0).abs() < 0.01, "call 40px and avatar 40px row heights kept: \{call_btn.3} \{acct_btn.3}")
+  debug_assert((call_btn.3 - 28.0).abs() < 0.01 && (acct_btn.3 - 28.0).abs() < 0.01, "call and account rows are 28px tall: \{call_btn.3} \{acct_btn.3}")
+  debug_assert((sep_glyph(t, call_label).0 - 13.0).abs() < 0.01, "18px call icon sits at x=13")
   // (24px avatar sits at x=10..34 inside 36px button at x=4..40)
   let mut avatar_seen = false
   for d in t.drawn() {
     if (d.w - 24.0).abs() < 0.5 && (d.h - 24.0).abs() < 0.5 && d.x >= acct_btn.0 && d.x + d.w <= acct_btn.0 + acct_btn.2 && d.y >= acct_btn.1 && d.y + d.h <= acct_btn.1 + acct_btn.3 + 1.0 {
       avatar_seen = true
-      debug_assert((d.x - 10.0).abs() < 0.5, "24px avatar centred at 10..34: \{d.x}..\{d.x + d.w}")
+      debug_assert((d.x - 10.0).abs() < 0.5 && (d.y - acct_btn.1 - 2.0).abs() < 0.5, "24px avatar centred in the slot: \{d.x}, \{d.y}")
     }
   }
   debug_assert(avatar_seen, "24px avatar rendered inside account button")
-  // (phone and avatar tooltips open immediately on cold hover-in; call stays a 32x32 square, avatar is a 32x32 circle)
+  // (phone and avatar tooltips open immediately on cold hover-in; call stays a 28x28 square, avatar is a 28x28 circle)
   let lit_bg = comma_ui::colors().sidebar_bg_item
   t.move_to(call_btn.0 + call_btn.2 * 0.5, call_btn.1 + call_btn.3 * 0.5)
   debug_assert(sep_bubble(t, call_label).4 == 1.0, "call tooltip opens on first frame")
   t.run_shown(100.0)
   let (cx, cy, cw, ch, cr) = sep_lit_slot(t, call_btn, lit_bg)
-  debug_assert((cw - 32.0).abs() < 0.01 && (ch - 32.0).abs() < 0.01 && (cx - 6.0).abs() < 0.01 && (cy - (call_btn.1 + comma_tokens::space_xs)).abs() < 0.01 && (cr - comma_tokens::radius_sm).abs() < 0.01, "call hover slot is 32x32 square: \{cx} \{cy} \{cw}x\{ch} r=\{cr}")
+  debug_assert((cw - 28.0).abs() < 0.01 && (ch - 28.0).abs() < 0.01 && (cx - 8.0).abs() < 0.01 && (cy - call_btn.1).abs() < 0.01 && (cr - comma_tokens::radius_sm).abs() < 0.01, "call hover slot is 28x28 square: \{cx} \{cy} \{cw}x\{ch} r=\{cr}")
   t.move_to(700.0, 400.0)
   t.run_for(500.0)
   t.move_to(acct_btn.0 + acct_btn.2 * 0.5, acct_btn.1 + acct_btn.3 * 0.5)
   debug_assert(sep_bubble(t, "Personal").4 == 1.0, "avatar tooltip opens on first frame")
   t.run_shown(100.0)
   let (ax, ay, aw, ah, ar) = sep_lit_slot(t, acct_btn, lit_bg)
-  debug_assert((aw - 32.0).abs() < 0.01 && (ah - 32.0).abs() < 0.01 && (ax - 6.0).abs() < 0.01 && (ay - (acct_btn.1 + comma_tokens::space_xs)).abs() < 0.01 && ar >= aw * 0.5 - 0.01, "avatar hover slot is 32x32 circle: \{ax} \{ay} \{aw}x\{ah} r=\{ar}")
-  // (open account menu keeps the 32x32 circular selected slot even after the pointer leaves)
+  debug_assert((aw - 28.0).abs() < 0.01 && (ah - 28.0).abs() < 0.01 && (ax - 8.0).abs() < 0.01 && (ay - acct_btn.1).abs() < 0.01 && ar >= aw * 0.5 - 0.01, "avatar hover slot is 28x28 circle: \{ax} \{ay} \{aw}x\{ah} r=\{ar}")
+  // (open account menu keeps the 28x28 circular selected slot even after the pointer leaves)
   t.tap(acct_btn.0 + acct_btn.2 * 0.5, acct_btn.1 + acct_btn.3 * 0.5)
   t.move_to(700.0, 400.0)
   t.run_for(100.0)
   let (oax, oay, oaw, oah, oar) = sep_lit_slot(t, acct_btn, lit_bg)
-  debug_assert((oaw - 32.0).abs() < 0.01 && (oah - 32.0).abs() < 0.01 && (oax - 6.0).abs() < 0.01 && (oay - (acct_btn.1 + comma_tokens::space_xs)).abs() < 0.01 && oar >= oaw * 0.5 - 0.01, "avatar open slot is 32x32 circle: \{oax} \{oay} \{oaw}x\{oah} r=\{oar}")
-  // (invitation unread dot sits on the button overlay at exact inset right=4, top=2 from the 32x32 slot)
+  debug_assert((oaw - 28.0).abs() < 0.01 && (oah - 28.0).abs() < 0.01 && (oax - 8.0).abs() < 0.01 && (oay - acct_btn.1).abs() < 0.01 && oar >= oaw * 0.5 - 0.01, "avatar open slot is 28x28 circle: \{oax} \{oay} \{oaw}x\{oah} r=\{oar}")
+  // (invitation unread dot sits at exact inset right=4, top=2 from the 28x28 slot)
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Invitations([
     comma_app_state::TeamInvitationRow::{ binding_id: "b-inv-1", binding_version: 1L, org_name: "Northwind Labs", invited_by: "Ray Ortiz", comma_email: "lin@example.com", invited_by_email: "ray@example.com" },
   ], []))))
@@ -169,16 +176,65 @@ test "left rail bottom items: call and avatar align at 22px centre with immediat
     }
   }
   debug_assert(dot_found, "invitation unread dot drawn on account button")
-  debug_assert((dot_rect.0 + dot_rect.2 - (ax + aw - 4.0)).abs() < 0.05 && (dot_rect.1 - (ay + 2.0)).abs() < 0.05, "invitation dot keeps exact screen position (right=34, top=ay+2): got (\{dot_rect.0}, \{dot_rect.1}, \{dot_rect.2}x\{dot_rect.3}), expected right=\{ax + aw - 4.0} top=\{ay + 2.0}")
+  debug_assert((dot_rect.0 + dot_rect.2 - (ax + aw - 4.0)).abs() < 0.05 && (dot_rect.1 - (ay + 2.0)).abs() < 0.05, "invitation dot keeps exact screen position (right=32, top=ay+2): got (\{dot_rect.0}, \{dot_rect.1}, \{dot_rect.2}x\{dot_rect.3}), expected right=\{ax + aw - 4.0} top=\{ay + 2.0}")
   t.dispose()
 }
 
-// (the glyph of the window bar's button named `label`: where it is drawn and its ink)
+test "left rail drag reorders places using the compact row positions" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  sep_pref(m, rail_order_pref, "nav_home,nav_tasks,nav_inbox,nav_drive,nav_apps,nav_plugins")
+  let t = sep_page(m)
+  let home = t.get(view::Role::Button, label=msg("nav_home")).rect
+  let inbox = t.get(view::Role::Button, label=msg("nav_inbox")).rect
+  let x = home.0 + home.2 * 0.5
+  t.drag(x, home.1 + 14.0, x, inbox.1 + 14.0)
+  t.run_for(300.0)
+  let moved = t.get(view::Role::Button, label=msg("nav_home")).rect
+  debug_assert((moved.1 - inbox.1).abs() < 0.01, "Home drops in Inbox's former slot: \{moved.1} vs \{inbox.1}")
+  t.dispose()
+}
+
+test "left rail unread dot cuts through the selected slot and glyph on a translucent window" {
+  comma_ui::set_dark(Some(false))
+  comma_ui::set_window_transparency(comma_ui::window_transparency_default)
+  comma_ui::set_window_translucency(false)
+  let chosen = signals::signal(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::left_rail_node(root, [comma_ui::rail_item("Inbox", comma_icons::outlined_box_2, badge=true)], chosen)
+  }, w=100.0, h=200.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_window_backdrop_supported(true)
+  comma_ui::set_window_translucency(true)
+  t.run_for(300.0)
+  debug_assert(comma_ui::window_translucency_translucent_now(), "test shows the translucent rail")
+  let (_, y, _, _) = t.get(view::Role::Button, label="Inbox").rect
+  let mut dot_count = 0
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().bg_brand_solid && (d.w - 7.2).abs() < 0.05 {
+      debug_assert((d.x + d.w / 2.0 - 28.4).abs() < 0.05 && (d.y + d.h / 2.0 - y - 5.6).abs() < 0.05, "the badge is centered on the cutout")
+      dot_count += 1
+    }
+  }
+  let mut cuts = 0
+  for instance in t.drawn_instances() {
+    // Invar stores the exclusion bounds at 40..43 and its negative radius at 44.
+    if instance[44] < 0.0 {
+      let x = (instance[40] + instance[42]) / 2.0
+      let cy = (instance[41] + instance[43]) / 2.0
+      debug_assert((x - 28.4).abs() < 0.05 && (cy - y - 5.6).abs() < 0.05 && (instance[44] + 5.1).abs() < 0.05, "cutout matches the badge center and radius")
+      cuts += 1
+    }
+  }
+  debug_assert(dot_count == 1 && cuts == 2, "the slot fill and glyph carry the cutout and the badge stays drawn")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+// (the 14px/18px glyph of the shell button named `label`: where it is drawn and its ink)
 fn sep_glyph(t : ui::Tester, label : String) -> (Double, Int64) {
   let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
   let mut out = (-1.0, 0L)
   for d in t.drawn() {
-    if (d.w - 20.0).abs() < 0.01 && (d.h - 20.0).abs() < 0.01 && d.x >= bx - 4.0 && d.x + d.w <= bx + bw + 4.0 && d.y >= by && d.y + d.h <= by + bh {
+    if (((d.w - 14.0).abs() < 0.01 && (d.h - 14.0).abs() < 0.01) || ((d.w - 18.0).abs() < 0.01 && (d.h - 18.0).abs() < 0.01)) && d.x >= bx - 4.0 && d.x + d.w <= bx + bw + 4.0 && d.y >= by && d.y + d.h <= by + bh {
       out = (d.x, d.tint)
     }
   }
@@ -202,7 +258,7 @@ test "window bar history: a press slides the glyph the way it points and lights 
     let (label, toward) = way
     let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
     let (rest_x, rest_ink) = sep_glyph(t, label)
-    debug_assert((rest_x - (bx + 4.0)).abs() < 0.01 && rest_ink == c.sidebar_icon_primary, "\{label} at rest: centred, sidebar-icon-primary: \{rest_x} \{rest_ink}")
+    debug_assert((rest_x - (bx + 5.0)).abs() < 0.01 && rest_ink == c.sidebar_icon_primary, "\{label} at rest: centred, sidebar-icon-primary: \{rest_x} \{rest_ink}")
     t.press_at(bx + bw * 0.5, by + bh * 0.5)
     // (half way down its 50ms: on its way, neither at rest nor there)
     t.run_shown(25.0)
@@ -214,7 +270,7 @@ test "window bar history: a press slides the glyph the way it points and lights 
     debug_assert(held_ink == c.fg_primary, "\{label} held: fg-primary: \{held_ink}")
     // (no scale of the button: its box stays its `size-7`)
     let (_hx, _hy, hw, hh) = t.get(view::Role::Button, label=label).rect
-    debug_assert(hw == comma_ui::tw(7.0) && hh == comma_ui::tw(7.0), "\{label} keeps its size while held")
+    debug_assert(hw == comma_ui::tw(6.0) && hh == comma_ui::tw(6.0), "\{label} keeps its size while held")
     // (let go off the button, so the press goes nowhere: the glyph recoils over 150ms, past rest on its way)
     t.hold_move(bx + bw * 0.5, by + 300.0)
     t.release(bx + bw * 0.5, by + 300.0)
@@ -354,7 +410,7 @@ test "Drive's spaces: gap-xxs between the rows, each its own ground, their names
   }
   // (`px-md py-sm` round a 20 line: 32 tall; `gap-xxs` from one row's foot to the next one's top)
   for i in 0..<rows.length() {
-    debug_assert((rows[i].3 - (comma_tokens::type_small.line + 2.0 * comma_tokens::space_sm)).abs() < 0.01, "row \{i} is 32 tall: \{rows[i].3}")
+    debug_assert((rows[i].3 - comma_ui::tw(7.0)).abs() < 0.01, "row \{i} is 28 tall: \{rows[i].3}")
     if i > 0 {
       let gap = rows[i].1 - (rows[i - 1].1 + rows[i - 1].3)
       debug_assert((gap - comma_tokens::space_xxs).abs() < 0.01, "gap-xxs between row \{i - 1} and row \{i}: \{gap}")

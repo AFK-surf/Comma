@@ -209,7 +209,7 @@ export function ScheduleList({
               aria-label={t.filterStatus}
               items={statusItems}
               onChange={filter("status")}
-              size="sm"
+              size="medium"
               value={
                 filters.status === "attention" && summary.attention === 0
                   ? allSchedules
@@ -312,7 +312,7 @@ export function ScheduleList({
           <div className="bft-sched-empty-state">
             <p className="bft-quiet">{t.noScheduleMatches}</p>
             {isFiltered ? (
-              <Button hierarchy="secondary-gray" onPress={resetAll} size="xs">
+              <Button hierarchy="secondary-gray" onPress={resetAll} size="small">
                 {t.resetFilters}
               </Button>
             ) : null}
@@ -720,7 +720,7 @@ function ScheduleRowView({
                 className="bft-sched-menu-trigger"
                 hierarchy="tertiary-gray"
                 isDisabled={writing}
-                size="xs"
+                size="small"
               >
                 <MoreHorizontalIcon className="bft-sched-menu-icon" />
               </Button>
@@ -834,7 +834,7 @@ function ScheduleRowView({
                       hierarchy="secondary-gray"
                       isDisabled={writing}
                       onPress={onEdit}
-                      size="xs"
+                      size="small"
                     >
                       {t.edit}
                     </Button>
@@ -844,7 +844,7 @@ function ScheduleRowView({
                       hierarchy="secondary-gray"
                       isDisabled={writing}
                       onPress={() => onPause(schedule.status === "active")}
-                      size="xs"
+                      size="small"
                     >
                       {paused ? t.resume : t.pause}
                     </Button>
@@ -855,7 +855,7 @@ function ScheduleRowView({
                       hierarchy="tertiary-gray"
                       isDisabled={writing}
                       onPress={onDelete}
-                      size="xs"
+                      size="small"
                     >
                       {loop ? t.end : t.delete}
                     </Button>

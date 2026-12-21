@@ -4,10 +4,13 @@ defmodule SalixStore.SlackRouterThreadParticipations do
 
   One exact `(group, connect, workspace, bot, channel, thread)` row stores
   `participating`, `not_participating`, or `left`; an absent or expired row means
-  `unknown`. Participating rows use a renewable 30-day idle TTL. Confirmed
-  not-participating rows use a fixed 24-hour TTL that reads never renew. A
-  Router that left a thread on request (`mark_left/6`) is stored as
-  `left` with a fixed 30-day TTL. While the leave is active, only a new human mention can restore participation. History observations and outbound replies cannot undo a leave.
+  `unknown`. Participating rows use a 30-day TTL renewed on write
+  (`mark_participating/6`, `mark_mentioned/6`); read hits (`status/7`) never
+  renew it. Confirmed not-participating rows use a fixed 24-hour TTL that reads
+  never renew. A Router that left a thread on request (`mark_left/6`) is stored
+  as `left` with a fixed 30-day TTL. While the leave is active, only a new human
+  mention can restore participation. History observations and outbound replies
+  cannot undo a leave.
 
   The original `expires_at` column also supports historical participation rows.
   An active leave takes precedence over that column.
@@ -146,55 +149,31 @@ defmodule SalixStore.SlackRouterThreadParticipations do
   @status_sql """
   WITH cache_clock AS (
     SELECT timezone('UTC', clock_timestamp()) AS now
-  ),
-  renewed_participating AS (
-    UPDATE slack_router_thread_participations AS participation
-    SET
-      participation_status = 'participating',
-      last_active_at = GREATEST(participation.last_active_at, cache_clock.now),
-      expires_at = GREATEST(
-        participation.expires_at,
-        cache_clock.now + interval '#{@participating_ttl_days} days'
-      ),
-      status_expires_at = GREATEST(
-        COALESCE(participation.status_expires_at, participation.expires_at),
-        cache_clock.now + interval '#{@participating_ttl_days} days'
-      )
-    FROM cache_clock
-    WHERE participation.group_id = $1
-      AND participation.connect_id = $2
-      AND participation.workspace_id = $3
-      AND participation.bot_user_id = $4
-      AND participation.channel_id = $5
-      AND participation.thread_ts = $6
-      AND participation.participation_status <> 'left'
-      AND (
-        participation.expires_at > cache_clock.now
-        OR (
-          participation.participation_status = 'participating'
-          AND COALESCE(participation.status_expires_at, participation.expires_at) > cache_clock.now
+  )
+  SELECT
+    CASE
+      WHEN participation.participation_status <> 'left'
+        AND (
+          participation.expires_at > cache_clock.now
+          OR (
+            participation.participation_status = 'participating'
+            AND COALESCE(participation.status_expires_at, participation.expires_at) > cache_clock.now
+          )
         )
-      )
-    RETURNING participation.participation_status
-  ),
-  cached_not_participating AS (
-    SELECT participation.participation_status
-    FROM slack_router_thread_participations AS participation, cache_clock
-    WHERE participation.group_id = $1
-      AND participation.connect_id = $2
-      AND participation.workspace_id = $3
-      AND participation.bot_user_id = $4
-      AND participation.channel_id = $5
-      AND participation.thread_ts = $6
-      AND participation.participation_status IN ('not_participating', 'left')
-      AND participation.expires_at <= cache_clock.now
-      AND COALESCE(participation.status_expires_at, participation.expires_at) > cache_clock.now
-  )
-  SELECT COALESCE(
-    (SELECT participation_status FROM renewed_participating),
-    (SELECT participation_status FROM cached_not_participating),
-    'unknown'
-  )
+      THEN 'participating'
+      WHEN participation.participation_status IN ('not_participating', 'left')
+        AND participation.expires_at <= cache_clock.now
+        AND COALESCE(participation.status_expires_at, participation.expires_at) > cache_clock.now
+      THEN participation.participation_status
+      ELSE 'unknown'
+    END
+  FROM slack_router_thread_participations AS participation, cache_clock
+  WHERE participation.group_id = $1
+    AND participation.connect_id = $2
+    AND participation.workspace_id = $3
+    AND participation.bot_user_id = $4
+    AND participation.channel_id = $5
+    AND participation.thread_ts = $6
   """
 
   @cleanup_sql """
@@ -355,9 +334,9 @@ defmodule SalixStore.SlackRouterThreadParticipations do
   @doc """
   Return `:participating`, `:not_participating`, `:left`, or `:unknown` for one exact key.
 
-  A participating hit renews its 30-day idle TTL. A not-participating hit never
-  renews its fixed 24-hour TTL. Database failure and invalid identity return
-  `:unknown`.
+  Read hits never renew `expires_at` or `status_expires_at`; write paths
+  (`mark_participating/6`, `mark_mentioned/6`) still renew the 30-day TTL.
+  Database failure and invalid identity return `:unknown`.
   """
   @spec status(String.t(), String.t(), String.t(), String.t(), String.t(), String.t(), keyword()) ::
           :participating | :not_participating | :left | :unknown

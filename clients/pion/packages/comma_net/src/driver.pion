@@ -57,6 +57,7 @@ pub enum HostCall {
   Download(Int, WireRequest, String)
   // id, a picture's web address, the most bytes kept (`Effect::WebGet`)
   WebGet(Int, String, Int)
+  MediaGet(Int, String, String, Int)
   // `Abort` and `CloseStream`: stop it now.
   Cancel(Int)
   SetTimer(Int, Int64)
@@ -120,6 +121,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::HttpFile(id, r, f, _) => HostCall::HttpFile(id, wire(base, r), f.path, f.offset, f.length, f.size)
     comma_core::Effect::Abort(id) => HostCall::Cancel(id)
     comma_core::Effect::Download(id, r, name) => HostCall::Download(id, wire(base, r), name)
+    comma_core::Effect::MediaGet(id, url, range, max) => HostCall::MediaGet(id, url, range, max)
     comma_core::Effect::WebGet(id, url, max) => HostCall::WebGet(id, url, max)
     comma_core::Effect::CloseStream(id) => HostCall::Cancel(id)
     comma_core::Effect::SetTimer(id, at) => HostCall::SetTimer(id, at)
@@ -565,6 +567,7 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
     Some(j) => send_mesh_job(j, MeshJob::Stop)
     None => ()
   }
+  self.store.close()
 }
 
 // What arrives, as the host's thread sees it first: a bearer in an auth answer goes into the vault (the core gets a
@@ -621,7 +624,8 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
     HostCall::Http(id, req, stream) => self.start_exchange(w, s, id, req, stream)
     HostCall::HttpFile(id, req, path, offset, length, size) => self.start_exchange(w, s, id, req, false, slice=Some((path, offset, length, size)))
     HostCall::Download(id, req, name) => self.start_download(w, s, id, req, name)
-    HostCall::WebGet(id, url, max) => self.start_web_get(w, s, id, url, max)
+    HostCall::WebGet(id, url, max) => self.start_web_get(w, s, id, url, max, None)
+    HostCall::MediaGet(id, url, range, max) => self.start_web_get(w, s, id, url, max, Some(range))
     HostCall::Cancel(id) => self.cancel(id)
     HostCall::SetTimer(id, at) => { let _ = self.clock.send(ClockOp::Set(id, at)) }
     HostCall::CancelTimer(id) => { let _ = self.clock.send(ClockOp::Cancel(id)) }
@@ -896,12 +900,73 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
   })
 }
 
-// A picture of the web read whole (`Effect::WebGet`): a GET with no credential and no cookie (the vault is never
-// asked), `accept: image/*`, stopped at one byte past `max` (failed `too_large`). Its host is checked where it is
-// dialed (web_pin.pion): a name that is this machine's or a private network's (`web_host_refused`), then every address
-// it resolves to, and only a public one is dialed, by its number, on a connection of its own. Redirects come back to
-// the core as they are, which follows only those `web_image_redirect` allows, each one checked here again.
-fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : String, max : Int) -> Unit {
+// No vault, cookies or API headers. A signed object asks for its range, a web picture for an image.
+fn web_get_request(origin : Origin, path : String, media_range : Option[String]) -> Result[Bytes, String] {
+  let headers = match media_range {
+    Some(range) => [("range", range)]
+    None => [("accept", "image/*")]
+  }
+  encode_request(origin, "GET", path, headers, None, None, keep_alive=false)
+}
+
+struct WebReply {
+  media : Bool
+  max : Int
+  mut status : Int
+  mut headers : Array[(String, String)]
+  body : StringBuilder
+  mut length : Int
+  mut over : Bool
+  mut head_only : Bool
+}
+
+fn WebReply::new(media : Bool, max : Int) -> WebReply {
+  WebReply::{ media, max, status: 0, headers: [], body: StringBuilder::new(), length: 0, over: false, head_only: false }
+}
+
+// False closes this hop immediately. The core alone decides what to do with a redirect or refusal.
+fn WebReply::feed(self : WebReply, ev : ResponseEvent) -> Bool {
+  match ev {
+    ResponseEvent::Head(st, hs) => {
+      self.status = st
+      self.headers = hs
+      self.head_only = if self.media {
+        st != 200 && st != 206
+      } else {
+        comma_protocol::web_image_redirect_status(st) && comma_protocol::header_value(hs, "location").is_some()
+      }
+      if self.head_only {
+        return false
+      }
+      self.over = self.media && download_total(hs) > self.max.to_int64()
+    }
+    ResponseEvent::Body(b) => {
+      self.over = b.length() > self.max - self.length
+      if !self.over {
+        self.length = self.length + b.length()
+        self.body.write_string(b.to_string())
+      }
+    }
+    ResponseEvent::End => ()
+  }
+  !self.over
+}
+
+fn WebReply::finish(self : WebReply, id : Int, exchange : Result[Unit, String]) -> NetEvent {
+  if self.over {
+    return NetEvent::HttpFailed(id, "too_large")
+  }
+  if self.head_only {
+    return NetEvent::Http(id, self.status, self.headers.to_imm(), "")
+  }
+  match exchange {
+    Err(why) => NetEvent::HttpFailed(id, why)
+    Ok(_) => NetEvent::Http(id, self.status, self.headers.to_imm(), self.body.to_string())
+  }
+}
+
+// Both GETs check the host and all resolved addresses before dialing one public address on a fresh connection.
+fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : String, max : Int, media_range : Option[String]) -> Unit {
   let events = self.events
   let (origin, path) = match web_target(url) {
     Ok(t) => t
@@ -914,7 +979,8 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
     events.send(NetEvent::HttpFailed(id, "refused"))
     return
   }
-  let encoded = match encode_request(origin, "GET", path, [("accept", "image/*")], None, None, keep_alive=false) {
+  let media = media_range.is_some()
+  let encoded = match web_get_request(origin, path, media_range) {
     Ok(b) => b.to_string()
     Err(why) => {
       events.send(NetEvent::HttpFailed(id, why))
@@ -965,37 +1031,8 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
       }
     }
     let _ = dials.fetch_add(1)
-    let mut status = 0
-    let hs_box : Array[(String, String)] = Array::with_capacity(12)
-    let body = StringBuilder::new()
-    let mut body_len = 0
-    let mut over = false
-    let mut redirected = false
-    let on_event = fn(ev : ResponseEvent) -> Bool {
-      match ev {
-        ResponseEvent::Head(st, hs) => {
-          status = st
-          for h in hs {
-            hs_box.push(h)
-          }
-          // (a redirect the core follows: its body is not read, the connection let go at once)
-          if comma_protocol::web_image_redirect_status(st) && comma_protocol::header_value(hs_box, "location") is Some(_) {
-            redirected = true
-            return false
-          }
-        }
-        ResponseEvent::Body(b) =>
-        if body_len + b.length() > max {
-          over = true
-          return false
-        } else {
-          body_len = body_len + b.length()
-          body.write_string(b.to_string())
-        }
-        ResponseEvent::End => ()
-      }
-      !intr.fired()
-    }
+    let reply = WebReply::new(media, max)
+    let on_event = fn(ev : ResponseEvent) -> Bool { reply.feed(ev) && !intr.fired() }
     let r = if served > 0 {
       exchange_pinned(w, Origin::{ scheme: origin.scheme, host: origin.host, port: served }, "127.0.0.1", encoded, intr, WEB_CONNECT_TIMEOUT_MS, on_event)
     } else {
@@ -1004,18 +1041,7 @@ fn NetHost::start_web_get(self : NetHost, w : World, s : Scope, id : Int, url : 
     if intr.fired() {
       return
     }
-    if over {
-      events.send(NetEvent::HttpFailed(id, "too_large"))
-      return
-    }
-    if redirected {
-      events.send(NetEvent::Http(id, status, hs_box.to_imm(), ""))
-      return
-    }
-    match r {
-      Err(why) => events.send(NetEvent::HttpFailed(id, why))
-      Ok(_) => events.send(NetEvent::Http(id, status, hs_box.to_imm(), body.to_string()))
-    }
+    events.send(reply.finish(id, r))
   })
 }
 

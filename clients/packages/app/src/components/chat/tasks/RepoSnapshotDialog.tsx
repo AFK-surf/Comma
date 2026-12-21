@@ -244,7 +244,7 @@ export function RepoSnapshotDialog({
             <Button
               hierarchy="link-gray"
               onPress={() => setBranchesTry((n) => n + 1)}
-              size="sm"
+              size="medium"
             >
               {messages.common_retry()}
             </Button>

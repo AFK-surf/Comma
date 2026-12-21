@@ -767,6 +767,7 @@ pub fn follow_electron_handoff(
   stop : () -> Bool,
   tell : ((String, String), Bool) -> Unit,
   log~ : (String) -> Unit = fn(_ : String) { () },
+  retry_every_ms~ : Int = HANDOFF_RETRY_EVERY_MS,
 ) -> (String, String) {
   // (not located: no try within the launch either; the next launch looks again)
   let electron = match electron_user_data_located(os, fn(k : String) { env_get(w, k) }, channel) {
@@ -790,7 +791,7 @@ pub fn follow_electron_handoff(
     let left = started_ms + HANDOFF_RETRY_WINDOW_MS - handoff_now_ms()
     fs_write_journal(journal, text, retries=if left <= 0L { 0 } else { (left / 200L).to_int() })
   }
-  handoff_follow(place, HandoffHooks::none(), journal, write, first, started_ms, handoff_now_ms, fn(ms : Int) { ls_sleep_ms(ms) }, stop, tell)
+  handoff_follow(place, HandoffHooks::none(), journal, write, first, started_ms, handoff_now_ms, fn(ms : Int) { ls_sleep_ms(ms) }, stop, tell, retry_every_ms~)
 }
 
 ///| The journal at `journal` as this launch starts from it: Ok (a new one where there is none), or Err with what the
@@ -1011,11 +1012,13 @@ pub fn handoff_follow(
   sleep : (Int) -> Unit,
   stop : () -> Bool,
   tell : ((String, String), Bool) -> Unit,
+  retry_every_ms~ : Int = HANDOFF_RETRY_EVERY_MS,
 ) -> (String, String) {
   let mut views = first
   let until = started_ms + HANDOFF_RETRY_WINDOW_MS
-  while handoff_waits(views) && !stop() && now() + HANDOFF_RETRY_EVERY_MS.to_int64() < until {
-    sleep(HANDOFF_RETRY_EVERY_MS)
+  let every = if retry_every_ms > 0 { retry_every_ms } else { HANDOFF_RETRY_EVERY_MS }
+  while handoff_waits(views) && !stop() && now() + every.to_int64() < until {
+    sleep(every)
     if stop() || now() >= until {
       break
     }

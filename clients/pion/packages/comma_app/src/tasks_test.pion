@@ -1,0 +1,4 @@
+test "tasks: unknown pull state matches the open icon" {
+  debug_assert(pull_state_label("future_state_xyz") == msg("recommendations_pr_state_open"), "open")
+  debug_assert(pull_state_label("merged") == msg("recommendations_pr_state_merged"), "known state")
+}

@@ -39,6 +39,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   require Logger
 
   alias SalixIM.{GroupTriage, ProviderConnects}
+  alias SalixIM.GroupTriage.{TeamMemoryView, Telemetry}
   alias SalixIM.Ports.GroupTriageScope
   alias SalixStore.{CredentialRedaction, TriageProductRuntime}
 
@@ -62,6 +63,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   # cut by count, from the end, until the rest fits; if the first alone does
   # not fit, nothing is delivered.
   @max_mention_delivery_bytes (@max_context_subject_chars + @max_context_value_chars) * 6 + 1_024
+  @max_pre_delivery_bytes 32_768
   @default_knowledge_context_limit 50
   @max_knowledge_context_limit 99
 
@@ -151,6 +153,10 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp read_entries(_project_id, "", _opts), do: []
 
   defp read_entries(project_id, query, opts) do
+    query_entries(project_id, query, @read_kinds, @max_knowledge_entries, opts, false)
+  end
+
+  defp query_entries(project_id, query, kinds, limit, opts, include_source_chats?) do
     channel = Keyword.get(opts, :channel)
     reader = Keyword.get(opts, :context_reader, &TriageProductRuntime.list_active_context/2)
 
@@ -159,20 +165,20 @@ defmodule SalixIM.GroupTriage.Knowledge do
 
     case reader.(
            project_id,
-           [
-             query: query,
-             limit: @max_knowledge_entries,
-             kinds: @read_kinds,
-             knowledge_scopes: scopes
-           ] ++ read_opts
+           [query: query, limit: limit, kinds: kinds, knowledge_scopes: scopes] ++ read_opts
          ) do
       {:ok, entries} when is_list(entries) ->
         for entry <- entries, shareable_entry?(entry, channel), item <- project_entry(entry) do
-          if opts[:include_scope?],
-            do: Map.put(item, "scope", entry.payload["knowledge_scope"]),
+          item =
+            if opts[:include_scope?],
+              do: Map.put(item, "scope", entry.payload["knowledge_scope"]),
+              else: item
+
+          if include_source_chats?,
+            do: Map.put(item, "source_chat_keys", extract_source_chat_keys(entry.payload)),
             else: item
         end
-        |> Enum.take(@max_knowledge_entries)
+        |> Enum.take(limit)
 
       _unavailable ->
         []
@@ -326,7 +332,70 @@ defmodule SalixIM.GroupTriage.Knowledge do
     end
   end
 
-  defp mention_target(group, router_agent, metadata, source_message_id, opts) do
+  def channel_pre_deliveries(group, router_agent, metadata, source_message_id, opts) do
+    if not TeamMemoryView.enabled?(opts) do
+      List.wrap(mention_pre_delivery(group, router_agent, metadata, source_message_id, opts))
+    else
+      case mention_target(group, router_agent, metadata, source_message_id, opts, false) do
+        %{} = target -> run_channel_pre_deliveries(target, opts)
+        nil -> []
+      end
+    end
+  end
+
+  defp run_channel_pre_deliveries(target, opts) do
+    ms = Keyword.get(opts, :channel_knowledge_timeout_ms, 800)
+    deadline = SystemsClock.monotonic_time(:millisecond) + ms
+    fits? = pre_deliveries_fits_fn(opts)
+    m_opts = Keyword.put(opts, :channel_knowledge_fits?, &fits?.([&1]))
+
+    {m_del, m_ep} =
+      if has_query_source?(opts),
+        do: run_bounded_read(ms, {nil, nil}, fn -> mention_knowledge(target, m_opts, true) end),
+        else: {nil, nil}
+
+    base = List.wrap(m_del)
+    rem_ms = deadline - SystemsClock.monotonic_time(:millisecond)
+    excl = mention_delivery_keys(m_del)
+
+    case if(rem_ms > 0,
+           do:
+             run_bounded_read(rem_ms, :timeout, fn ->
+               read_standing_view(target, base, excl, m_ep, opts, fits?)
+             end),
+           else: :timeout
+         ) do
+      :revoked ->
+        []
+
+      :timeout ->
+        base
+
+      {:ok, v_del, stats} ->
+        if is_map(stats), do: Telemetry.emit_team_memory_view_async(target.provider, stats)
+        base ++ List.wrap(v_del)
+    end
+  end
+
+  defp run_bounded_read(timeout_ms, default, fun) do
+    task =
+      SystemsRuntime.Task.async(fn ->
+        try do
+          fun.()
+        rescue
+          _ -> default
+        catch
+          _, _ -> default
+        end
+      end)
+
+    case SystemsClock.yield(task, timeout_ms) || SystemsRuntime.Task.shutdown(task, :brutal_kill) do
+      {:ok, res} -> res
+      _ -> default
+    end
+  end
+
+  defp mention_target(group, router_agent, metadata, source_message_id, opts, req_q? \\ true) do
     provider = text(metadata["provider"])
     event_type = text(metadata["event_type"])
     event_id = text(metadata["event_id"])
@@ -361,7 +430,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
     if provider in @knowledge_ingress_providers and
          event_type not in @excluded_event_types and
          not String.starts_with?(event_id, "interaction:") and
-         has_query_source?(opts) and
+         (not req_q? or has_query_source?(opts)) and
          Enum.all?(required, &(is_binary(&1) and &1 != "")) and
          has_message_sender?(metadata, source_message_id),
        do: target
@@ -399,7 +468,7 @@ defmodule SalixIM.GroupTriage.Knowledge do
   defp first_binary(_a, b) when is_binary(b), do: b
   defp first_binary(_a, _b), do: nil
 
-  defp mention_knowledge(target, opts) do
+  defp mention_knowledge(target, opts, with_epoch? \\ false) do
     read = &ProviderConnects.get_active_connect_by_id(&1.group_id, &1.connect_id, &1.provider)
     read_opts = Keyword.take(opts, [:context_reader])
 
@@ -444,10 +513,83 @@ defmodule SalixIM.GroupTriage.Knowledge do
         if byte_size(delivery.content) <= @max_mention_delivery_bytes and fits?.(delivery),
           do: delivery
       end)
+      |> then(&if(with_epoch?, do: {&1, if(&1, do: snap_epoch)}, else: &1))
     else
-      _no_knowledge -> nil
+      _no_knowledge -> if(with_epoch?, do: {nil, nil}, else: nil)
     end
   end
+
+  defp read_standing_view(t, base, excl, exp_ep, opts, fits?) do
+    cfg = TeamMemoryView.config(opts)
+    read = &ProviderConnects.get_active_connect_by_id(&1.group_id, &1.connect_id, &1.provider)
+
+    with {:ok, %{"tenant_id" => tid} = c} when tid == t.tenant_id <- read.(t),
+         true <- connect_active_for_knowledge?(c),
+         {:ok, ep} when is_nil(exp_ep) or ep == exp_ep <- normalize_connect_epoch(c),
+         {:ok, %{project_id: pid}} = scope <- resolve_scope(t, opts),
+         snap = capture_channel_authority_snapshot(t, c, scope),
+         eo =
+           if(is_map(snap), do: [channel: snap], else: []) ++
+             [include_scope?: true] ++ Keyword.take(opts, [:context_reader]),
+         v_entries = read_view_entries(pid, cfg, eo),
+         {:ok, :ok} <- recheck_mention_entries(t, scope, snap, ep, :ok) do
+      ck = if(t.chat_id == "", do: t.provider, else: "#{t.provider}:#{t.chat_id}")
+
+      v_opts = [
+        team_memory_view: cfg,
+        source_message_id: t.id,
+        chat_key: ck,
+        exclude_keys: excl,
+        fits?: &fits?.(base ++ [&1])
+      ]
+
+      {v_del, stats} = TeamMemoryView.build_view(v_entries, v_opts)
+      {:ok, v_del, stats}
+    else
+      _ -> :revoked
+    end
+  end
+
+  defp mention_delivery_keys(%{content: @mention_frame <> json}) do
+    case Jason.decode(json) do
+      {:ok, %{"entries" => es}} when is_list(es) -> MapSet.new(es, &TeamMemoryView.entry_key/1)
+      _ -> MapSet.new()
+    end
+  end
+
+  defp mention_delivery_keys(_), do: MapSet.new()
+
+  defp read_view_entries(pid, cfg, eo) do
+    prio = Enum.filter(cfg.kinds, &(&1 in ~w(decision follow_up)))
+
+    groups =
+      if(prio != [] and "project_fact" in cfg.kinds,
+        do: [prio, ["project_fact"]],
+        else: [cfg.kinds]
+      )
+
+    Enum.flat_map(groups, &query_entries(pid, nil, &1, cfg.max_entries, eo, true))
+  end
+
+  defp pre_deliveries_fits_fn(opts) do
+    {many, one} = {opts[:pre_deliveries_fits?], opts[:channel_knowledge_fits?]}
+
+    fn list ->
+      match?({:ok, j} when byte_size(j) <= @max_pre_delivery_bytes, Jason.encode(list)) and
+        (not is_function(many, 1) or many.(list)) and
+        (not is_function(one, 1) or Enum.all?(list, one))
+    end
+  end
+
+  defp extract_source_chat_keys(%{"source_refs" => refs}) when is_list(refs) do
+    for ref when is_binary(ref) <- refs,
+        [p, rest] when p != "" <- [String.split(ref, "://", parts: 2)],
+        [_cid, chat | _] when chat != "" <- [String.split(rest, "/")],
+        uniq: true,
+        do: "#{p}:#{chat}"
+  end
+
+  defp extract_source_chat_keys(_), do: []
 
   defp recheck_mention_entries(target, scope, snap, snap_epoch, initial_entries) do
     with {:ok, live} <-

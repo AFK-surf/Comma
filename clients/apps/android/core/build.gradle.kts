@@ -4,6 +4,7 @@
 // (clients/packages/mesh/native), linked into the engine.
 // The app's `bundleCore` task compiles the core's script to Hermes bytecode (app/build.gradle.kts).
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
 
 plugins {
     alias(libs.plugins.android.library)
@@ -44,7 +45,11 @@ abstract class MeshNative @Inject constructor(private val exec: ExecOperations) 
         out.parentFile.mkdirs()
         val now = if (got) "linked" else "none"
         if (got) {
-            File(said.toString().trim(), "libcomma_mesh.a").copyTo(out, overwrite = true)
+            val src = File(said.toString().trim(), "libcomma_mesh.a")
+            // Ninja relinks the engine when the archive timestamp changes.
+            if (!out.exists() || src.length() != out.length() || Files.mismatch(src.toPath(), out.toPath()) != -1L) {
+                src.copyTo(out, overwrite = true)
+            }
         } else {
             out.delete()
             logger.warn("The phones' iroh (client-mesh) is not prebuilt for this source: this build reaches no station.")

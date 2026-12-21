@@ -205,14 +205,14 @@ fn add_people_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, b
   })
   list_foot(p, fn(b : view::View) {
     let _ = spring_node(b)
-    let _ = comma_ui::button_node(b, fn() { msg("people_cancel") }, back, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { pending.get() })
+    let _ = comma_ui::button_node(b, fn() { msg("people_cancel") }, back, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { pending.get() })
     let _ = comma_ui::button_node(b, fn() { let n = picked.get().length(); if n > 0 { msg("people_member_add_confirm", args=[("count", n.to_string())]) } else { msg("people_member_add") } }, fn() {
       let ids = signals::untracked(fn() { picked.get() })
       if ids.length() > 0 && !signals::untracked(fn() { pending.get() }) {
         pending.set(true)
         m.ask_work(comma_app_state::WorkCmd::AddPeople(v.task, ids))
       }
-    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { picked.get().length() == 0 || pending.get() })
+    }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { picked.get().length() == 0 || pending.get() })
   })
 }
 
@@ -240,7 +240,7 @@ fn member_list_node(p : view::View, f : Frame, v : comma_app_state::TaskPeople, 
     if v.open {
       let left = v.left()
       list_foot(p, fn(b : view::View) {
-        let _ = comma_ui::button_node(b, fn() { msg("people_member_add") }, add, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() { left == 0 })
+        let _ = comma_ui::button_node(b, fn() { msg("people_member_add") }, add, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, leading=ic("PlusIcon"), disabled=fn() { left == 0 })
         let _ = spring_node(b)
         let _ = words_node(b, fn() { if left == 0 { msg("people_member_add_full") } else { msg("people_member_add_spots", args=[("count", left.to_string()), ("limit", v.limit.to_string())]) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
       })

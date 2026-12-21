@@ -267,7 +267,7 @@ pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, k
               let (i, n) = h
               let _ = comma_ui::button_node(b, fn() { msg("artifact_notes_edit") + " \{i + 1}" }, fn() {
                 open_draft(NoteDraft::{ start: n.start, end: n.end, quote: n.quote, id: n.id, line: li }, n.body)
-              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, words_shown=fn() { (i + 1).to_string() })
+              }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, words_shown=fn() { (i + 1).to_string() })
             }
           })
         })
@@ -341,7 +341,7 @@ pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, k
         .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("artifact_notes_body")))))
         comma_ui::face(f, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
         let _ = f.on_key_first(fn(k : view::Key) -> Bool {
-          if k.code == ui::key_escape {
+          if k.code == ui::key_escape && !field.composing() {
             cancel()
             true
           } else {
@@ -359,8 +359,8 @@ pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, k
         let _ = area.ask_focus()
         let _ = f.box(fn(acts : view::View) -> Unit {
           let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_sm))
-          let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_cancel") }, cancel, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-          let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_save") }, save, size=comma_ui::Size::Sm, disabled=fn() { !can_save() })
+          let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_cancel") }, cancel, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+          let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_save") }, save, size=comma_ui::Size::Medium, disabled=fn() { !can_save() })
         })
       })
     })
@@ -402,7 +402,7 @@ pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, k
             let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
             let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_edit") }, fn() {
               open_draft(NoteDraft::{ start: n.start, end: n.end, quote: n.quote, id: n.id, line: line_of(n.start) }, n.body)
-            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
             let _ = comma_ui::button_node(acts, fn() { msg("artifact_notes_delete") }, fn() {
               let next : Array[ArtifactNote] = []
               for x in signals::untracked(fn() { notes.get() }) {
@@ -415,7 +415,7 @@ pub fn artifact_annotations_node(parent : view::View, layer : comma_ui::Layer, k
                 Some(dd) if dd.id == n.id => comma_ui::cause(fn() { draft.set(None) })
                 _ => ()
               }
-            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
           })
         })
       }

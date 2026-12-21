@@ -741,39 +741,6 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
         name: if title != "" { title } else { prompt },
       }
     }
-    // (PersonalImSendRequestCard: titled by its provider, marked with its logo)
-    comma_protocol::AgentRequestKind::PersonalImSend(s) => {
-      let im = comma_app_state::PersonalImAsk::{
-        provider: s.provider,
-        sender_name: s.sender_name.unwrap_or(""),
-        sender_open_id: s.sender_open_id.unwrap_or(""),
-        target_type: s.target_type,
-        target_id: s.target_id,
-        target_label: s.target_label.unwrap_or(""),
-        target_label_verified: s.target_label_verified,
-        reply_to: s.reply_to_message_id.unwrap_or(""),
-        reply_in_thread: s.reply_in_thread,
-        text: s.text,
-        attribution_applied: s.attribution_applied,
-        attribution_text: s.attribution_text.unwrap_or(""),
-        content_sha256: s.content_sha256,
-        message_id: s.message_id.unwrap_or(""),
-        error: s.error.unwrap_or(""),
-      }
-      let im_title_key = if s.provider == "slack" {
-        "agent_request_personal_im_title_slack"
-      } else if s.provider == "lark" {
-        "agent_request_personal_im_title_lark"
-      } else {
-        "agent_request_personal_im_title_feishu"
-      }
-      comma_app_state::AgentAsk::{
-        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPersonalIm(im), comma_app::msg(im_title_key)),
-        brand: s.provider,
-        icon: "GlobeIcon",
-        name: provider_name(s.provider),
-      }
-    }
   }
   let mut failure = ""
   for f in cards.request_failures {
@@ -944,11 +911,6 @@ fn Bridge::ask_effect(self : Bridge, fx : comma_app_state::AskFx) -> Unit {
         }
         send(comma_core::CoreCmd::CompleteTaskCreate(group, conv, req, kind, all.to_imm()))
       }
-      None => ()
-    }
-    comma_app_state::AskFx::PersonalImSend(id, approved, trust, sha) =>
-    match request(id) {
-      Some((group, conv, req)) => send(comma_core::CoreCmd::DecidePersonalImSend(group, conv, req, approved, trust, sha))
       None => ()
     }
   }
@@ -1162,17 +1124,35 @@ fn Bridge::marks_from_core(self : Bridge, conv : String) -> Unit {
 
 // What became of a chat's cards as the core knows it (`refs` what they answer to): a question answered (its picks
 // and Other words, as its receipt says them; skipped or dismissed), a request no longer pending.
+// (a card closed however it closed, answered, skipped, replied to or replaced: its images go, their bytes with them,
+// conversationChannel.ts `withoutClosedCardImages`)
+fn Bridge::drop_card_images(self : Bridge, id : String) -> Unit {
+  let held = comma_app_state::card_thread(id)
+  if self.more.attachments.of(held).items.length() > 0 {
+    self.more.attachments = self.more.attachments.with(held, comma_app_state::Attachments::new())
+  }
+}
+
 fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -> Array[comma_app_state::CardMark] {
   let cards = self.ports.core.chat_cards(conv)
   // (Home's: its folded threads' questions too, what became of each as the chat's are told)
   let questions = cards.questions.copy()
   if physical_equal(refs, self.home_refs) && conv == self.rt.conv {
+    // (a card the chat shows is marked as the chat decides it; a thread's own questions as their thread does)
+    let main_ids : Map[String, Bool] = Map::new()
+    for q in cards.questions {
+      main_ids.set(q.card.message_id, true)
+    }
     for q in self.rt_thread_questions() {
-      questions.push(q)
+      if !main_ids.contains(q.card.message_id) {
+        questions.push(q)
+      }
     }
   }
   let marks : Array[comma_app_state::CardMark] = []
+  let seen : Map[String, Bool] = Map::new()
   for q in questions {
+    seen.set(q.card.message_id, true)
     match q.state {
       comma_core::CardState::Answered(a) => {
         let pick = if a.choice_ids.length() > 0 { a.choice_ids[0] } else { "" }
@@ -1187,18 +1167,18 @@ fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -
           other: other,
         }
         marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: state })
-        // (closed: its images go, their bytes with them, conversationChannel.ts:1310 `withoutClosedCardImages`)
-        let held = comma_app_state::card_thread(q.card.message_id)
-        if self.more.attachments.of(held).items.length() > 0 {
-          self.more.attachments = self.more.attachments.with(held, comma_app_state::Attachments::new())
-        }
+        self.drop_card_images(q.card.message_id)
       }
       // Its answer refused: the card open again with what was sent (its picks, its Other words), its images kept
       // under the card for the answer sent again (QuestionCard.tsx `failed`, conversationChannel.ts:1295).
-      comma_core::CardState::Replaced =>
+      comma_core::CardState::Replaced => {
         marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Replaced } })
-      comma_core::CardState::Replied =>
+        self.drop_card_images(q.card.message_id)
+      }
+      comma_core::CardState::Replied => {
         marks.push(comma_app_state::CardMark::{ id: q.card.message_id, state: comma_app_state::CardState::{ ..comma_app_state::card_state_blank(), answer: comma_app_state::CardAnswer::Replied } })
+        self.drop_card_images(q.card.message_id)
+      }
       comma_core::CardState::AnswerFailed(_) => {
         let (pick, picks, other_on, other) = match self.ports.core.card_answer_sent(q.card.message_id) {
           Some(a) =>
@@ -1214,6 +1194,19 @@ fn Bridge::marks_of(self : Bridge, conv : String, refs : Map[String, CardRef]) -
       }
       _ => ()
     }
+  }
+  // (a card off the chat's page answered where `scope=main` folds it: its images go too)
+  let off : Array[String] = []
+  for t in self.more.attachments.by {
+    if t.0.starts_with("card:") {
+      let id = t.0.slice(5, t.0.length()).to_string()
+      if !seen.contains(id) && self.ports.core.chat_question_decided(conv, id) {
+        off.push(id)
+      }
+    }
+  }
+  for id in off {
+    self.drop_card_images(id)
   }
   marks
 }

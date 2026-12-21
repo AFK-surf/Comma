@@ -1,5 +1,5 @@
 defmodule SalixLlm.OpenAIChat do
-  @moduledoc "OpenAI Chat transport entry point. Lean owns the protocol."
+  @moduledoc "OpenAI Chat transport entry point. The verified kernel owns the protocol."
 
   def complete(messages, tools, opts \\ nil),
     do: SalixLlm.Http.complete("chat", messages, tools, opts)

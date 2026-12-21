@@ -75,7 +75,7 @@ export function MiniAppChrome({
         hierarchy="tertiary-gray"
         iconLeading={<MoreHorizontalIcon />}
         iconOnly
-        size="xs"
+        size="small"
       />
       <MenuPopover
         className={cx("w-fit min-w-44 overflow-hidden", menuSurfaceClasses)}
@@ -190,7 +190,7 @@ export function MiniAppChrome({
               aria-hidden
               className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-tertiary"
             >
-              <SquareGridCircleIcon className="size-5 text-fg-quaternary" />
+              <SquareGridCircleIcon className="size-4 text-fg-quaternary" />
             </span>
           )}
           <span className="flex min-w-0 flex-1 flex-col">

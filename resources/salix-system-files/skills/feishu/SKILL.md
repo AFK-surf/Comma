@@ -69,14 +69,11 @@ it sends directly without confirmation cards, allowlists, or attribution
 suffixes — including from Comma App, WeChat, Telegram, schedules/loops, and
 allowed owner Workers — while still refusing foreign users, passive proactive
 handoffs, triage/meeting/collaboration/task-request turns, and `privacy` Groups.
-In a Team Workspace, it is Router-only: by default it shows a pre-send
-confirmation card in the owner's Comma home chat bound to the content SHA-256
-digest (targets in the owner's trusted allowlist send directly, including in
-unattended owner schedules/loops; Workers, creator-less schedules/loops,
-colleague task requests, external-user turns and external/collaboration/triage
-task reports, passive proactive handoffs, and `privacy` Groups are refused;
-every attempt is recorded in immutable send audits, with optional personal or
-org-enforced attribution suffix). If `im_speak` (`im:message` + `im:message.send_as_user`) is
+In a Team Workspace, it is Router-only and sends directly (Workers,
+creator-less schedules/loops, colleague task requests, external-user turns and
+external/collaboration/triage task reports, passive proactive handoffs, and
+`privacy` Groups are refused; org-enforced attribution suffix applies when
+configured). If `im_speak` (`im:message` + `im:message.send_as_user`) is
 missing, call `oauth.request_authorization(provider: "feishu", capabilities:
 ["im_speak"])` first. If the member's sign-in expired or lacks a scope, ask them
 to reconnect the Feishu plugin in Comma (or call `oauth.request_authorization`
@@ -159,22 +156,12 @@ Connect the person's account once and let Comma keep it:
    `im:message:send` or `im:message:send_as_bot`). The app must offer
    each one as a user scope, have the redirect URL the card shows, and have
    "Refresh user_access_token" on.
-3. In a Team Workspace, when a `feishu-member` credential holds IM send scopes
-   (`im:message` or `im:message.send_as_user`), `comma exec` / `compute.exec`
-   never injects the raw `u-...` token into the sandbox. Instead, Comma
-   automatically mints a short-lived controlled egress proxy token (`cpx1....`)
-   and injects `FEISHU_API_BASE_URL`.
-   - For Base, spreadsheet, document, wiki, calendar, or Drive API calls from
-     scripts (`curl`, Python, Node), send `Authorization: Bearer "$TOKEN"` to
-     `"$FEISHU_API_BASE_URL/open-apis/..."` (never hardcode
-     `https://open.feishu.cn`).
-   - Do not pass `cpx1.` proxy tokens to `lark-cli`; when the injected token
-     starts with `cpx1.`, call `$FEISHU_API_BASE_URL/open-apis/...` directly
-     from HTTP scripts. The proxy blocks IM write endpoints — use
-     `personal_im.send_message` to send IM messages as the user.
-   - In an active sole-owner personal Workspace, for read-only `feishu-member`
-     grants (without IM send scopes), or for personal custom aliases, Comma
-     injects the user's token directly and you may also run `lark-cli`:
+3. In a Team Workspace, when the organization disables any personal IM
+   capability (or policy is unavailable), `comma exec` / `compute.exec` refuses
+   to inject `<provider>-member` credentials into commands — use
+   `web.http_request` or `im_api.feishu.*` instead. Otherwise (and in an active
+   sole-owner personal Workspace), Comma injects the user's token directly and
+   you may run `lark-cli`:
 
    ```sh
    comma exec \

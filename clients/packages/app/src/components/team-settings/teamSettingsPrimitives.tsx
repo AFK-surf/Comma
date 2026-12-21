@@ -204,7 +204,7 @@ export function consoleTitleAction(
       hierarchy="link-gray"
       iconTrailing={<ArrowUpRightIcon className="size-4" />}
       onPress={() => openExternal(url)}
-      size="sm"
+      size="medium"
     >
       {label}
     </Button>

@@ -127,6 +127,93 @@ defmodule SalixStore.CutoverMarkers do
   @spec forwarded_blob_isolation_marker() :: String.t()
   def forwarded_blob_isolation_marker, do: @forwarded_blob_isolation_marker
 
+  @doc """
+  True only when `forwarded_blob_isolation_v1` reached `phase == "complete"`,
+  `failed == 0`, `post_apply_verified == true`, and
+  `post_apply_live_shared_blob_uuids == 0`.
+  """
+  @spec forwarded_blob_isolation_complete?() :: boolean()
+  def forwarded_blob_isolation_complete? do
+    case get(@forwarded_blob_isolation_marker) do
+      %{
+        "phase" => "complete",
+        "failed" => 0,
+        "post_apply_verified" => true,
+        "post_apply_live_shared_blob_uuids" => 0
+      } ->
+        true
+
+      _ ->
+        false
+    end
+  end
+
+  @doc """
+  Atomically claims exclusive ownership of a `forwarded_blob_isolation_v1` apply
+  run, revoking any prior `"complete"` marker to `"running"` before scanning.
+  """
+  @spec claim_forwarded_blob_isolation_run(String.t()) :: :ok | {:error, :already_running}
+  def claim_forwarded_blob_isolation_run(run_id) when is_binary(run_id) and run_id != "" do
+    evidence = %{"phase" => "running", "run_id" => run_id}
+
+    %{num_rows: count} =
+      Repo.query!(
+        """
+        INSERT INTO salix_cutover_markers (name, completed_at, evidence)
+        VALUES ($1, now(), $2)
+        ON CONFLICT (name) DO UPDATE
+        SET completed_at = now(),
+            evidence = EXCLUDED.evidence
+        WHERE salix_cutover_markers.evidence->>'phase' IS DISTINCT FROM 'running'
+           OR salix_cutover_markers.completed_at < now() - interval '35 minutes'
+        RETURNING name
+        """,
+        [@forwarded_blob_isolation_marker, evidence]
+      )
+
+    if count == 1, do: :ok, else: {:error, :already_running}
+  end
+
+  @doc """
+  Atomically finalizes a claimed `forwarded_blob_isolation_v1` run only if
+  `run_id` still owns the marker row. Writing `phase == "complete"` also
+  requires the 35-minute running lease to still be active.
+  """
+  @spec finish_forwarded_blob_isolation_run(String.t(), map()) ::
+          :ok | {:error, :run_lost_ownership}
+  def finish_forwarded_blob_isolation_run(run_id, evidence)
+      when is_binary(run_id) and run_id != "" and is_map(evidence) do
+    evidence = Map.put(evidence, "run_id", run_id)
+
+    sql =
+      if Map.get(evidence, "phase") == "complete" do
+        """
+        UPDATE salix_cutover_markers
+        SET completed_at = now(),
+            evidence = $3
+        WHERE name = $1
+          AND evidence->>'run_id' = $2
+          AND evidence->>'phase' = 'running'
+          AND completed_at >= now() - interval '35 minutes'
+        RETURNING name
+        """
+      else
+        """
+        UPDATE salix_cutover_markers
+        SET completed_at = now(),
+            evidence = $3
+        WHERE name = $1
+          AND evidence->>'run_id' = $2
+        RETURNING name
+        """
+      end
+
+    %{num_rows: count} =
+      Repo.query!(sql, [@forwarded_blob_isolation_marker, run_id, evidence])
+
+    if count == 1, do: :ok, else: {:error, :run_lost_ownership}
+  end
+
   @doc "Returns the stored evidence map for marker `name`, or `nil` when absent."
   @spec get(String.t()) :: map() | nil
   def get(name) when is_binary(name) and name != "" do

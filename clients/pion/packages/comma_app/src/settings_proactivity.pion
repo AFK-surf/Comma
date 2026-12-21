@@ -47,7 +47,7 @@ fn proactivity_status(parent : view::View, label : () -> String, tone : () -> co
 
 // (a quiet row button: SettingsPanel's `tone: "quiet"`, a link-gray sm `Button`, its `ariaLabel`)
 fn proactivity_quiet(parent : view::View, label : String, press : () -> Unit, aria~ : String = "", disabled~ : () -> Bool = fn() { false }) -> Unit {
-  let b = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, disabled~)
+  let b = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled~)
   if aria != "" {
     let _ = b.says(view::Live::Is(Some(view::said(view::Role::Button, label=aria))))
   }
@@ -55,7 +55,7 @@ fn proactivity_quiet(parent : view::View, label : String, press : () -> Unit, ar
 
 // (SettingsAddButton: a section title's secondary-gray sm button with its PlusSmallIcon, `h-auto px-lg py-xs text-xs`)
 fn proactivity_add(parent : view::View, label : String, press : () -> Unit, disabled : () -> Bool) -> Unit {
-  let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusSmallIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs), words=comma_tokens::type_mini, disabled~)
+  let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("PlusSmallIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs), words=comma_tokens::type_mini, disabled~)
 }
 
 // (the hairline under a row that is not the card's last, for a row drawn whole here)
@@ -187,7 +187,7 @@ fn proactivity_category(c : view::View, f : Frame) -> Unit {
       } else {
         // (`titleAction`: a secondary-gray sm Button, `settingsCompactButtonClassName -my-xxs`)
         section_with(ss, msg("settings_proactivity_local_cli"), fn(a : view::View) {
-          let _ = comma_ui::button_node(a, fn() { msg("settings_proactivity_local_cli_manage_action") }, open_devices, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs), words=comma_tokens::type_mini)
+          let _ = comma_ui::button_node(a, fn() { msg("settings_proactivity_local_cli_manage_action") }, open_devices, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, comma_tokens::space_xs), words=comma_tokens::type_mini)
         }, fn(card : view::View) {
           proactivity_local_cli(card, f)
         })
@@ -487,7 +487,7 @@ pub fn proactive_file_card_preview(parent : view::View, inactive : () -> Bool, t
       let _ = ctl.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
       match try {
         Some(go) => {
-          let _ = comma_ui::button_node(ctl, fn() { msg("settings_proactivity_preview_try") }, fn() { go(if signals::untracked(image) { "image" } else { "file" }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(ctl, fn() { msg("settings_proactivity_preview_try") }, fn() { go(if signals::untracked(image) { "image" } else { "file" }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         }
         None => ()
       }

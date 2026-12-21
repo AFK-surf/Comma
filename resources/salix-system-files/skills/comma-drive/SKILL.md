@@ -25,8 +25,16 @@ promise anything.
 
 ## Rules
 
-- Call `drive.status` first when a task depends on the Drive. If it is not
-  available, say so and use the workspace instead. Do not retry in a loop.
+- Call `drive.status` first when a task depends on the Drive. If the personal
+  cloud `/drive` mount is not available, check whether the user has an online
+  connected desktop computer (`device.list` / `device.get`) with Comma Desktop
+  local sync enabled — its default local sync folder is `~/Comma Drive` on
+  macOS/Linux (`%USERPROFILE%\Comma Drive` on Windows; older or custom installs
+  may use `~/Drive` or the path in `comma-drive-settings.json`) — before
+  telling the user their personal Drive is unavailable. Do not fall back to a
+  personal computer's `~/Comma Drive` for a Team Workspace or CFT Swarm's
+  organization `/org` Drive. If neither cloud mount nor local sync is
+  reachable, say so and use the workspace instead. Do not retry in a loop.
 - In a Team Workspace or CFT Swarm the organization's shared Drive is `/org`,
   not `/drive`. When `drive.status` lists `organization_drive` as available,
   that is the Drive people mean: use `/org/...` with the same file tools

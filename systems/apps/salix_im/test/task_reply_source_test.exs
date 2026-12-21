@@ -92,4 +92,166 @@ defmodule SalixIM.TaskReplySourceTest do
     context = Map.put(context("CA", "1.000001", "source-a"), "person_source_superseded", true)
     assert TaskReplySource.source_refs(%{group_id: "group"}, context) == %{}
   end
+
+  test "validate_task_card_target enforces Slack original reply source and allows missing source" do
+    err = {:error, "Task card destination must match the Task's original reply source"}
+
+    slack_task = %{
+      "source_refs" => %{
+        "task_reply_source" => %{
+          "provider" => "slack",
+          "connect_id" => "sl-1",
+          "channel" => "C1",
+          "thread_ts" => "100.000001"
+        }
+      }
+    }
+
+    assert :ok ==
+             TaskReplySource.validate_task_card_target(slack_task, "slack", %{
+               "connect_id" => "sl-1",
+               "channel" => "C1",
+               "thread_ts" => "100.000001"
+             })
+
+    assert err ==
+             TaskReplySource.validate_task_card_target(slack_task, "slack", %{
+               "connect_id" => "sl-2",
+               "channel" => "C1",
+               "thread_ts" => "100.000001"
+             })
+
+    assert err ==
+             TaskReplySource.validate_task_card_target(slack_task, "slack", %{
+               "connect_id" => "sl-1",
+               "channel" => "C2",
+               "thread_ts" => "100.000001"
+             })
+
+    assert err ==
+             TaskReplySource.validate_task_card_target(slack_task, "slack", %{
+               "connect_id" => "sl-1",
+               "channel" => "C1",
+               "thread_ts" => "200.000001"
+             })
+
+    assert :ok ==
+             TaskReplySource.validate_task_card_target(slack_task, "slack", %{
+               "connect_id" => " sl-1 ",
+               "channel" => " C1 ",
+               "thread_ts" => " 100.000001 "
+             })
+
+    assert err ==
+             TaskReplySource.validate_task_card_target(slack_task, "feishu", %{
+               "connect_id" => "sl-1",
+               "chat_id" => "C1",
+               "message_id" => "100.000001"
+             })
+
+    assert err ==
+             TaskReplySource.validate_task_card_target(slack_task, "qq", %{
+               "connect_id" => "qq-1",
+               "chat_id" => "group:123"
+             })
+
+    # Tasks without task_reply_source (e.g. slash command without thread_ts or QQ/non-IM Task) pass.
+    assert :ok ==
+             TaskReplySource.validate_task_card_target(%{"source_refs" => %{}}, "slack", %{
+               "connect_id" => "sl-1",
+               "channel" => "C1",
+               "thread_ts" => "100.000001"
+             })
+
+    assert :ok ==
+             TaskReplySource.validate_task_card_target(%{"source_refs" => %{}}, "qq", %{
+               "connect_id" => "qq-1",
+               "chat_id" => "group:123"
+             })
+
+    # Malformed non-nil task_reply_source fails closed.
+    for bad_source <- [%{}, %{"provider" => nil}, %{"provider" => "   "}, "corrupt"] do
+      assert err ==
+               TaskReplySource.validate_task_card_target(
+                 %{"source_refs" => %{"task_reply_source" => bad_source}},
+                 "slack",
+                 %{"connect_id" => "sl-1", "channel" => "C1", "thread_ts" => "100.000001"}
+               )
+    end
+  end
+
+  for provider <- ~w(feishu lark) do
+    test "validate_task_card_target enforces #{provider} original reply source including root_message_id" do
+      provider = unquote(provider)
+      other_provider = if provider == "feishu", do: "lark", else: "feishu"
+      err = {:error, "Task card destination must match the Task's original reply source"}
+
+      task = %{
+        "source_refs" => %{
+          "task_reply_source" => %{
+            "provider" => provider,
+            "connect_id" => "con-1",
+            "chat_id" => "oc_1",
+            "message_id" => "om_source",
+            "root_message_id" => "om_root"
+          }
+        }
+      }
+
+      assert :ok ==
+               TaskReplySource.validate_task_card_target(task, provider, %{
+                 "connect_id" => "con-1",
+                 "chat_id" => "oc_1",
+                 "message_id" => "om_source"
+               })
+
+      assert {:ok,
+              %{
+                "connect_id" => "con-1",
+                "chat_id" => "oc_1",
+                "message_id" => "om_root",
+                "allowed_message_ids" => ["om_root", "om_source"]
+              }} ==
+               TaskReplySource.resolve_task_card_target(task, provider, %{
+                 "connect_id" => " con-1 ",
+                 "chat_id" => " oc_1 ",
+                 "message_id" => " om_source "
+               })
+
+      assert :ok ==
+               TaskReplySource.validate_task_card_target(task, provider, %{
+                 "connect_id" => "con-1",
+                 "chat_id" => "oc_1",
+                 "message_id" => "om_root"
+               })
+
+      assert err ==
+               TaskReplySource.validate_task_card_target(task, other_provider, %{
+                 "connect_id" => "con-1",
+                 "chat_id" => "oc_1",
+                 "message_id" => "om_source"
+               })
+
+      assert err ==
+               TaskReplySource.validate_task_card_target(task, provider, %{
+                 "connect_id" => "con-2",
+                 "chat_id" => "oc_1",
+                 "message_id" => "om_source"
+               })
+
+      assert err ==
+               TaskReplySource.validate_task_card_target(task, provider, %{
+                 "connect_id" => "con-1",
+                 "chat_id" => "oc_other",
+                 "message_id" => "om_source"
+               })
+
+      assert err ==
+               TaskReplySource.validate_task_card_target(task, provider, %{
+                 "connect_id" => "con-1",
+                 "chat_id" => "oc_1",
+                 "message_id" => "om_other"
+               })
+    end
+  end
 end

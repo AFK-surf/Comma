@@ -701,7 +701,8 @@ defmodule CommaWeb.ProactiveLaneKillswitchesTest do
       post_json(
         ctx,
         "/v1/comma/proactive/anchor-trigger",
-        trigger_body(ctx, "tab_switch", key_demo)
+        trigger_body(ctx, "tab_switch", key_demo),
+        [{"x-comma-client-capabilities", "proactive-demo"}]
       )
 
     job_demo = List.last(Fake.calls(:enqueue))
@@ -728,7 +729,8 @@ defmodule CommaWeb.ProactiveLaneKillswitchesTest do
       post_json(
         ctx,
         "/v1/comma/proactive/anchor-trigger",
-        trigger_body(ctx, "tab_switch", key_img)
+        trigger_body(ctx, "tab_switch", key_img),
+        [{"x-comma-client-capabilities", "proactive-image"}]
       )
 
     job_img = List.last(Fake.calls(:enqueue))
@@ -1132,8 +1134,14 @@ defmodule CommaWeb.ProactiveLaneKillswitchesTest do
 
   defp auth_headers(ctx), do: [{"authorization", "Bearer " <> ctx.session["token"]}]
 
-  defp post_json(ctx, path, body) do
-    {:ok, resp} = Req.post(ctx.base <> path, json: body, headers: auth_headers(ctx), retry: false)
+  defp post_json(ctx, path, body, extra_headers \\ []) do
+    {:ok, resp} =
+      Req.post(ctx.base <> path,
+        json: body,
+        headers: auth_headers(ctx) ++ extra_headers,
+        retry: false
+      )
+
     {resp.status, resp.body}
   end
 

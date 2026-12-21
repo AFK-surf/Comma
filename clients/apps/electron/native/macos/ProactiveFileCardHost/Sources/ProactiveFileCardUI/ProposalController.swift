@@ -2,12 +2,13 @@ import AppKit
 import ProactiveFileCardCore
 import SwiftUI
 
-/// Shows the proposal rows (lanes R and T, and a discarded draft's undo) for Main,
-/// 16pt inside the focused window's bottom-right corner, and reports what the person
-/// does with them.
+/// Shows the proposal rows (lanes R and T, and a discarded draft's undo) for Main on one
+/// solid plate, 8pt below the person's selection or 16pt inside the focused window's
+/// bottom-right corner, grows a ready draft's row in place into its preview, and reports
+/// what the person does with them.
 ///
 /// The file suggestion's rules hold here too: the panel never takes the keyboard or
-/// focus, takes the pointer only over a control (an action or a ×), lets a scroll reach
+/// focus, takes the pointer only over a control (or the open preview's and menu's own surface), lets a scroll reach
 /// the window below, never taps the trackpad, and leaves without a sound. While no row
 /// is shown, nothing runs: no timer and no monitor.
 ///
@@ -22,8 +23,8 @@ package final class ProposalController {
     let panel: CardPanel
     let hostingView: ProposalHostingView
     private let container: ProposalContainerView
-    private(set) var field: FieldLayers
-    private var fieldStyle: FieldStyle
+    /// The refine field's editor, over the drawn field while it has the keyboard.
+    private(set) var inputEditor: ProposalInputField?
     private let emit: (ProposalEvent) -> Void
     /// Each show and leave; work scheduled before a newer one does nothing.
     private var generation = 0
@@ -39,8 +40,10 @@ package final class ProposalController {
     private var scrollPassThrough = false
     private var scrollTimer: CardTimer?
     private var lastPress: [ProposalTarget: TimeInterval] = [:]
-    private var masksKey: (size: CGSize, scale: CGFloat)?
-    private var currentMasks: FieldMetrics.Masks?
+    private var collapseTimer: CardTimer?
+    /// While the refine field has the keyboard: clicks anywhere else, and the panel losing key.
+    private var focusMonitors: [Any] = []
+    nonisolated(unsafe) private var resignObserver: NSObjectProtocol?
     /// Each timed row's clock: what is left of its time, and since when it runs, if it does.
     private struct RowClock {
         /// The state and time it was given; a new one starts the clock over.
@@ -55,6 +58,8 @@ package final class ProposalController {
     /// Where controls just left without the person asking (screen points), and until when.
     private var shields: [(rect: CGRect, until: TimeInterval)] = []
     private var shieldTimer: CardTimer?
+    /// Copy says Copied for a moment.
+    private var copiedTimer: CardTimer?
     /// The rows faded out while a shield still stood: the panel goes when it falls.
     private var leftUnderShield = false
     /// The rows are on their way to another window: Main's latest list for it, shown there
@@ -69,7 +74,6 @@ package final class ProposalController {
     }
     var primaryScreenHeight: () -> CGFloat = { NSScreen.screens.first?.frame.height ?? 0 }
     var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    var reduceTransparency: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
     var increaseContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
     var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
     var pressedMouseButtons: () -> Int = { NSEvent.pressedMouseButtons }
@@ -104,19 +108,46 @@ package final class ProposalController {
     /// its own end's grace for a host that stopped answering (10 s), so one late line never
     /// lets it take a row the person is on.
     static let holdRenewal: TimeInterval = 5
+    /// The row grows into its preview on this spring; it goes back faster, on a plain ease out.
+    static let expandResponse: Double = 0.28
+    static let expandDamping: Double = 0.92
+    static let collapseDuration: TimeInterval = 0.18
+    /// With Reduce Motion: a plain cross-fade.
+    static let reducedMorph: TimeInterval = 0.14
 
     package init(emit: @escaping (ProposalEvent) -> Void) {
         self.emit = emit
         panel = CardPanel()
         hostingView = ProposalHostingView(rootView: ProposalRoot(model: model))
-        fieldStyle = .backdrop
-        field = FieldLayers(style: .backdrop)
-        container = ProposalContainerView(field: field, hostingView: hostingView)
+        container = ProposalContainerView(hostingView: hostingView)
         container.frame = NSRect(origin: .zero, size: panel.frame.size)
         container.autoresizingMask = [.width, .height]
         panel.contentView = container
         hostingView.controller = self
         model.activate = { [weak self] target in self?.activate(target) }
+        // The field laid out again (Refine's trigger became the field, a narrow bar widened): the editor follows.
+        model.partsChanged = { [weak self] in
+            guard let self else { return }
+            // The draft's room or height changed under a still pointer: whether it keeps the scroll is decided again
+            // (kept once the draft grew past its room, let go once it fits); with no draft shown, let go.
+            if self.isShowing, self.switching == nil, self.model.expanded {
+                self.syncPointerPassThrough(at: self.pointerLocation())
+            } else if self.panel.capturesScroll {
+                self.panel.releaseScrollCapture()
+            }
+            guard self.model.editorShown else { return }
+            self.positionInputEditor()
+        }
+        // Key lost any way at all (another app, another window): the field lets go.
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.unfocusInput() }
+        }
+    }
+
+    deinit {
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
     }
 
     var isShowing: Bool { model.content != nil && !isExiting }
@@ -144,7 +175,84 @@ package final class ProposalController {
             } else {
                 beginLeaving()
             }
+        case let .showPreview(preview):
+            expand(preview)
+        case let .updatePreview(patch):
+            guard isShowing else { return }
+            model.updatePreview(patch)
+            // A refinement on its way takes no more words.
+            if model.preview?.steerBusy == true { unfocusInput() }
+            // A draft no longer whole and checked is no draft that was copied.
+            if model.preview?.actionsUnlocked != true { forgetPreviewPresses() }
+            if model.expanded { rowsChanged() }
+        case .collapsePreview:
+            collapse()
+        case let .copied(itemId):
+            // Main's word that the clipboard has the draft: Copied, for a moment, on this preview alone.
+            guard isShowing, model.expanded, let preview = model.preview, preview.itemId == itemId,
+                  preview.actionsUnlocked
+            else { return }
+            model.copied = true
+            copiedTimer?.cancel()
+            copiedTimer = after(1.5) { [weak self] in
+                self?.copiedTimer = nil
+                self?.model.copied = false
+            }
         }
+    }
+
+    // MARK: The preview
+
+    /// The row grows in place into its draft's preview: the panel takes the preview's room at
+    /// once, and the plate grows into it on a spring (a cross-fade with Reduce Motion).
+    func expand(_ preview: ProposalExpandedPreview) {
+        guard isShowing, switching == nil, model.item(preview.itemId) != nil || model.preview?.itemId == preview.itemId
+        else { return }
+        collapseTimer?.cancel()
+        collapseTimer = nil
+        // Another draft: nothing of the last one's Copied or presses carries over.
+        if model.preview?.itemId != preview.itemId { forgetPreviewPresses() }
+        model.reduceMotion = reduceMotion()
+        let animation: Animation = model.reduceMotion
+            ? .easeInOut(duration: Self.reducedMorph)
+            : .spring(response: Self.expandResponse, dampingFraction: Self.expandDamping)
+        // The side of the selection the row stands on is the preview's too, for as long as it is open.
+        if model.lockedSide == nil {
+            model.lockedSide = switch model.pin {
+            case .belowSelection: .below
+            case .aboveSelection: .above
+            case .corner: nil
+            }
+        }
+        model.expand(preview)
+        withAnimation(animation) { model.morph = 1 }
+        model.hovered = nil
+        model.pressed = nil
+        rowsChanged()
+        updateRowClocks()
+    }
+
+    /// The preview goes back into its row, faster than it came: from its first frame it takes no
+    /// click, and the keyboard goes back where it was.
+    func collapse() {
+        guard model.preview != nil, model.expanded else { return }
+        unfocusInput()
+        forgetPreviewPresses()
+        model.collapse()
+        panel.releaseScrollCapture()
+        panel.ignoresMouseEvents = true
+        let duration = model.reduceMotion ? Self.reducedMorph : Self.collapseDuration
+        withAnimation(.easeOut(duration: duration)) { model.morph = 0 }
+        let collapsing = generation
+        collapseTimer?.cancel()
+        collapseTimer = after(duration) { [weak self] in
+            guard let self, self.generation == collapsing else { return }
+            self.collapseTimer = nil
+            self.model.dropPreview()
+            self.rowsChanged()
+        }
+        rowsChanged()
+        updateRowClocks()
     }
 
     /// Whether Main's list would change which rows show, their order, or their window.
@@ -187,7 +295,6 @@ package final class ProposalController {
         model.reduceMotion = reduceMotion()
         model.increasedContrast = increaseContrast()
         panel.appearance = CardController.appearance(content.appearance)
-        let restyled = useFieldStyle(reduceTransparency() || model.increasedContrast ? .plate : .backdrop)
         let now = wallClock()
         if wasShowing {
             withAnimation(.spring(response: 0.32, dampingFraction: 1)) { model.load(content, now: now) }
@@ -196,16 +303,17 @@ package final class ProposalController {
             instant.disablesAnimations = true
             withTransaction(instant) { model.load(content, now: now) }
         }
+        // The draft whose preview is open left Main's list: the preview goes back with it.
+        if let preview = model.preview, model.expanded, model.item(preview.itemId) == nil { collapse() }
         scheduleUndoExpiry()
         syncRowClocks()
-        guard let placed = place(content.anchorRect) else {
+        guard let placed = place(content) else {
             FileHandle.standardError.write(Data("ProactiveFileCardHost: no room for the proposal rows\n".utf8))
             closeNow()
             return
         }
 
         if wasShowing {
-            if restyled { setPresented(true) }
             relayout(to: placed)
             orderAbove(content.targetWindowNumber)
         } else {
@@ -231,6 +339,7 @@ package final class ProposalController {
     }
 
     private func switchWindow(to content: ProposalsContent) {
+        unfocusInput()
         switching = content
         generation += 1
         let moving = generation
@@ -244,6 +353,8 @@ package final class ProposalController {
         model.hovered = nil
         model.pressed = nil
         updateRowClocks()
+        // (the scroll kept over the draft on this window is not carried to the other)
+        panel.releaseScrollCapture()
         panel.ignoresMouseEvents = true
         animatePresented(false, duration: Self.switchExit, curve: CardMotion.exitCurve)
         switchTimer = after(Self.switchExit) { [weak self] in
@@ -257,16 +368,26 @@ package final class ProposalController {
     /// The rows come in at a window they were not on: laid out and placed there while
     /// unseen, then in.
     private func arrive(_ content: ProposalsContent) {
+        unfocusInput()
         model.reduceMotion = reduceMotion()
         model.increasedContrast = increaseContrast()
         panel.appearance = CardController.appearance(content.appearance)
-        useFieldStyle(reduceTransparency() || model.increasedContrast ? .plate : .backdrop)
         var instant = Transaction()
         instant.disablesAnimations = true
         withTransaction(instant) { model.load(content, now: wallClock()) }
+        // A preview whose row did not come along is let go at once: it never shows on the other window.
+        if let preview = model.preview, model.item(preview.itemId) == nil {
+            collapseTimer?.cancel()
+            collapseTimer = nil
+            withTransaction(instant) {
+                model.collapse()
+                model.morph = 0
+                model.dropPreview()
+            }
+        }
         scheduleUndoExpiry()
         syncRowClocks()
-        guard let placed = place(content.anchorRect) else {
+        guard let placed = place(content) else {
             closeNow()
             return
         }
@@ -282,14 +403,56 @@ package final class ProposalController {
         updateRowClocks()
     }
 
-    /// The rows' frame for the window, or nil when it has no screen or no room.
-    private func place(_ anchor: AnchorRect) -> CGRect? {
-        let window = CardPlacementSolver.appKitRect(fromAccessibility: anchor, primaryScreenHeight: primaryScreenHeight())
+    /// The surface's frame for the window (and the selection in it), or nil when it has no
+    /// screen or no room.
+    private func place(_ content: ProposalsContent) -> CGRect? {
+        place(content.anchorRect, selection: content.selectionRect)
+    }
+
+    private func place(_ anchor: AnchorRect, selection: AnchorRect?) -> CGRect? {
+        let height = primaryScreenHeight()
+        let window = CardPlacementSolver.appKitRect(fromAccessibility: anchor, primaryScreenHeight: height)
+        let selected = selection.map { CardPlacementSolver.appKitRect(fromAccessibility: $0, primaryScreenHeight: height) }
+        let previewing = model.expanded && model.preview != nil
+        // A preview stays on the side of the selection its row was on, as tall as that side has room for.
+        if previewing, let selected, let side = model.lockedSide,
+           let screen = CardPlacementSolver.screen(for: window, among: screens())?.visibleFrame {
+            let inset = ProposalPlacementSolver.screenInset, gap = ProposalPlacementSolver.selectionGap
+            let room = side == .below
+                ? selected.minY - gap - (screen.minY + inset)
+                : (screen.maxY - inset) - (selected.maxY + gap)
+            model.previewHeightCap = max(SurfaceMetrics.previewMinHeight, min(SurfaceMetrics.previewMaxHeight, room))
+        } else {
+            model.previewHeightCap = nil
+        }
+        // Rows that may grow into a preview stand on a side where the preview fits too.
+        let required = !previewing && model.canGrowIntoPreview ? SurfaceMetrics.previewMinHeight : 0
         guard case let .success(frame) = ProposalPlacementSolver.place(
-            stackSize: model.contentSize, window: window, screens: screens()
+            stackSize: model.contentSize, window: window, selection: selected,
+            stayNearSelection: previewing, lockedSide: previewing ? model.lockedSide : nil,
+            requiredHeight: required, screens: screens()
         ) else { return nil }
+        // The corner the surface keeps as it grows: the one nearest what it stands by.
+        let pin: SurfacePin = if selected != nil, previewing, let side = model.lockedSide {
+                side == .below ? .belowSelection : .aboveSelection
+            } else if let selected, frame.maxY <= selected.minY { .belowSelection }
+            else if let selected, frame.minY >= selected.maxY { .aboveSelection }
+            else if selected != nil, previewing { .belowSelection }
+            else { .corner }
+        if model.pin != pin { model.pin = pin }
         return frame
     }
+
+    /// A surface `size` big standing where `placed` (another size's frame) stands, by the corner it keeps.
+    private func pinned(_ size: CGSize, at placed: CGRect) -> CGRect {
+        let x = model.pin.leading ? placed.minX : placed.maxX - size.width
+        // AppKit y up: a surface hanging below a selection keeps its top.
+        let y = model.pin.top ? placed.maxY - size.height : placed.minY
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    /// The panel's room around the surface: the shadows', and the open menu's above.
+    var insets: NSEdgeInsets { model.insets }
 
     /// The window moved or was resized: the rows go with its corner in this frame, the
     /// field with them (they are one window). No spring, no new entrance.
@@ -304,25 +467,39 @@ package final class ProposalController {
         }
         guard isShowing else { return }
         model.reanchor(anchor, targetWindowNumber: targetWindowNumber)
-        guard let placed = place(anchor) else {
+        // A moved window moves the text in it: the selection no longer says where it is.
+        guard let placed = place(anchor, selection: nil) else {
             beginLeaving()
             return
         }
         // The window grew or shrank past the rows' room: they fit it again, at once (after a
-        // leaving row's fade, when one is fading: its room closes then).
-        if shrinkTimer == nil, let laid = laidOutSize, laid != model.contentSize {
-            layOut(size: model.contentSize, content: placed)
+        // leaving row's fade, when one is fading: its room closes then). Moved where the menu's way
+        // is another (the screen's left edge, its foot), the panel is laid out again too.
+        let sizeChanged = shrinkTimer == nil && laidOutSize != nil && laidOutSize != model.contentSize
+        let targetSize = sizeChanged ? model.contentSize : (laidOutSize ?? model.contentSize)
+        let targetFrame = sizeChanged ? placed : pinned(targetSize, at: placed)
+        let menuDirectionChanged = menuCanOpenLeft(for: targetFrame) != model.menuCanOpenLeft
+            || (model.menuOwner != nil && !menuFitsBelow(for: targetFrame) != model.menuOpensUp)
+        if sizeChanged || menuDirectionChanged {
+            layOut(size: targetSize, content: targetFrame)
             if let targetWindowNumber { orderAbove(targetWindowNumber) }
             syncPointerPassThrough(at: pointerLocation())
             return
         }
-        let size = laidOutSize ?? model.contentSize
-        let frame = CGRect(x: placed.maxX - size.width, y: placed.minY, width: size.width, height: size.height)
+        let frame = targetFrame
         contentFrame = frame
-        let insets = ProposalField.insets
+        let insets = self.insets
         panel.setFrameOrigin(CGPoint(x: frame.minX - insets.left, y: frame.minY - insets.bottom))
         if let targetWindowNumber { orderAbove(targetWindowNumber) }
         syncPointerPassThrough(at: pointerLocation())
+    }
+
+    /// A point of the host view over the draft's room, and not over the open menu.
+    func overBody(_ viewPoint: CGPoint) -> Bool {
+        guard model.expanded, let region = model.region(.preview(.body)) else { return false }
+        if inMenu(viewPoint) { return false }
+        let origin = rowsOrigin
+        return region.offsetBy(dx: origin.x, dy: origin.y).contains(viewPoint)
     }
 
     /// The rows changed or moved: a larger room is made at once; a smaller one only
@@ -338,15 +515,14 @@ package final class ProposalController {
             return
         }
         // Keep the larger room, at the window's corner, while the leaving rows fade.
-        let held = CGRect(
-            x: placed.maxX - max(current.width, size.width), y: placed.minY,
-            width: max(current.width, size.width), height: max(current.height, size.height)
+        let held = pinned(
+            CGSize(width: max(current.width, size.width), height: max(current.height, size.height)), at: placed
         )
         layOut(size: held.size, content: held)
         let shrinking = generation
         shrinkTimer = after(Self.rowExit) { [weak self] in
             guard let self, self.generation == shrinking, self.isShowing, let content = self.model.content,
-                  let placed = self.place(content.anchorRect)
+                  let placed = self.place(content)
             else { return }
             self.shrinkTimer = nil
             self.layOut(size: self.model.contentSize, content: placed)
@@ -354,24 +530,13 @@ package final class ProposalController {
         }
     }
 
-    /// Sizes the panel and the field for rows `size` big, their frame on screen `content`.
+    /// Sizes the panel for a surface `size` big, its frame on screen `content`.
     private func layOut(size: CGSize, content: CGRect) {
-        let scale = max(panel.backingScaleFactor, 1)
-        let masks: FieldMetrics.Masks
-        if let key = masksKey, key.size == size, key.scale == scale, let current = currentMasks {
-            masks = current
-        } else {
-            masks = ProposalField.masks(content: size, scale: scale)
-            currentMasks = masks
-            masksKey = (size, scale)
-        }
-        let insets = ProposalField.insets
-        let dark = (panel.appearance ?? NSApp.effectiveAppearance).isDark
-        field.configure(
-            size: ProposalField.size(content: size),
-            content: CGRect(origin: CGPoint(x: insets.left, y: insets.top), size: size),
-            masks: masks, tone: FieldTone.of(dark: dark)
-        )
+        // Whether a corner deck's menu has room on the screen at its left, and an open menu below its `···`, decided
+        // with the panel's frame (never as the menu opens: the panel keeps its frame either way).
+        model.menuCanOpenLeft = menuCanOpenLeft(for: content)
+        if model.menuOwner != nil { model.menuOpensUp = !menuFitsBelow(for: content) }
+        let insets = self.insets
         laidOutSize = size
         contentFrame = content
         panel.setFrame(
@@ -430,7 +595,8 @@ package final class ProposalController {
         let time = now()
         for id in Array(rowClocks.keys) {
             guard var clock = rowClocks[id] else { continue }
-            let waits = isHeld || isExiting || switching != nil
+            // An open preview holds every row: none leaves while the person reads its draft.
+            let waits = isHeld || isExiting || switching != nil || (model.expanded && model.preview != nil)
                 || (model.item(id).map { $0.state == .applying } ?? true)
             if waits {
                 if let started = clock.startedAt {
@@ -528,8 +694,7 @@ package final class ProposalController {
     private func screenRect(of target: ProposalTarget) -> CGRect? {
         guard let region = model.region(target) else { return nil }
         let origin = rowsOrigin
-        let slop = CardMetrics.targetSlop
-        let inView = region.offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -slop, dy: -slop)
+        let inView = region.offsetBy(dx: origin.x, dy: origin.y)
         return panel.convertToScreen(hostingView.convert(inView, to: nil))
     }
 
@@ -567,8 +732,9 @@ package final class ProposalController {
             beginLeaving(shielding: !closedByPerson)
             return
         }
-        guard let placed = place(content.anchorRect) else { return }
+        guard let placed = place(content) else { return }
         relayout(to: placed)
+        positionInputEditor()
         syncPointerPassThrough(at: pointerLocation())
     }
 
@@ -602,6 +768,9 @@ package final class ProposalController {
     func beginLeaving(shielding: Bool = true) {
         switching = nil
         guard model.content != nil, !isExiting else { return }
+        // The first frame of the exit takes no click: what is under the surface gets it.
+        panel.ignoresMouseEvents = true
+        unfocusInput()
         if shielding { shieldControls(model.targets) }
         isExiting = true
         generation += 1
@@ -629,6 +798,7 @@ package final class ProposalController {
 
     func finishLeaving() {
         cancelTimers()
+        unfocusInput()
         switching = nil
         shields = []
         shieldTimer?.cancel()
@@ -637,7 +807,10 @@ package final class ProposalController {
         heldCommand = nil
         stopPointerWatch()
         panel.ignoresMouseEvents = true
+        panel.releaseScrollCapture()
         panel.orderOut(nil)
+        copiedTimer?.cancel()
+        copiedTimer = nil
         model.clear()
         contentFrame = nil
         laidOutSize = nil
@@ -648,6 +821,8 @@ package final class ProposalController {
     private func cancelTimers() {
         shrinkTimer?.cancel()
         shrinkTimer = nil
+        collapseTimer?.cancel()
+        collapseTimer = nil
         switchTimer?.cancel()
         switchTimer = nil
         renewTimer?.cancel()
@@ -661,72 +836,100 @@ package final class ProposalController {
         scrollPassThrough = false
     }
 
-    // MARK: The field
-
-    @discardableResult
-    private func useFieldStyle(_ style: FieldStyle) -> Bool {
-        guard style != fieldStyle else { return false }
-        fieldStyle = style
-        field = FieldLayers(style: style)
-        container.fieldView.field = field
-        masksKey = nil
-        return true
-    }
+    // MARK: Entering and leaving
 
     private func setPresented(_ presented: Bool) {
-        field.apply(presented: presented, content: hostingView.layer)
+        guard let layer = hostingView.layer else {
+            hostingView.alphaValue = presented ? 1 : 0
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAnimation(forKey: "opacity")
+        layer.opacity = presented ? 1 : 0
+        CATransaction.commit()
         hostingView.alphaValue = presented ? 1 : 0
     }
 
+    /// The surface fades as one group (plate, words and shadow together), from wherever it is.
     private func animatePresented(
         _ presented: Bool, duration: Double, curve: (Double, Double, Double, Double),
         completion: (@MainActor () -> Void)? = nil
     ) {
-        field.animate(
-            presented: presented, content: hostingView.layer, duration: duration, curve: curve, completion: completion
+        guard let layer = hostingView.layer else {
+            hostingView.alphaValue = presented ? 1 : 0
+            completion?()
+            return
+        }
+        let target: Float = presented ? 1 : 0
+        let from = (layer.animation(forKey: "opacity") != nil ? layer.presentation()?.opacity : nil) ?? layer.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let completion { CATransaction.setCompletionBlock { MainActor.assumeIsolated(completion) } }
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = from
+        animation.toValue = target
+        animation.duration = duration
+        animation.timingFunction = CAMediaTimingFunction(
+            controlPoints: Float(curve.0), Float(curve.1), Float(curve.2), Float(curve.3)
         )
-        hostingView.alphaValue = presented ? 1 : 0
+        animation.fillMode = .backwards
+        layer.opacity = target
+        layer.add(animation, forKey: "opacity")
+        CATransaction.commit()
+        hostingView.alphaValue = 1
     }
 
     // MARK: Pointer
 
-    /// The rows' top-left corner in the host view (top-left origin): pinned to the
-    /// panel's bottom-right corner, as the rows are (ProposalRoot).
+    /// The surface's top-left corner in the host view (top-left origin): pinned to the panel's corner it keeps,
+    /// as the surface is (ProposalRoot).
     private var rowsOrigin: CGPoint {
-        let insets = ProposalField.insets
-        let layout = model.layout
+        let insets = self.insets
+        let size = model.expanded && model.preview != nil ? model.previewSize : model.pillSize
         let bounds = hostingView.bounds
         return CGPoint(
-            x: bounds.width - insets.right - layout.width,
-            y: bounds.height - insets.bottom - layout.height
+            x: model.pin.leading ? insets.left : bounds.width - insets.right - size.width,
+            y: model.pin.top ? insets.top : bounds.height - insets.bottom - size.height
         )
     }
 
-    /// Which control is at a point of the host view: each reaches at most 4pt past
-    /// what it draws, and an action and its × each reach half the room between them.
+    /// Which control is at a point of the host view: the topmost whose frame holds it. A card's `···` and × are
+    /// controls only while the pointer is on that card (ProposalModel.targets), so at rest the card takes the click.
     func regionTarget(at viewPoint: CGPoint) -> ProposalTarget? {
         let origin = rowsOrigin
         let point = CGPoint(x: viewPoint.x - origin.x, y: viewPoint.y - origin.y)
-        let slop = CardMetrics.targetSlop
-        let half = CardMetrics.dismissGap / 2
-        func reach(_ rect: CGRect, left: CGFloat, right: CGFloat) -> CGRect {
-            CGRect(x: rect.minX - left, y: rect.minY - slop, width: rect.width + left + right, height: rect.height + slop * 2)
+        // Over the open menu, only its choices: its edge takes the click, nothing under it does.
+        if model.menuOwner != nil, let plate = model.parts[ProposalPartsKey.menuRow]?[.menuPlate], plate.contains(point) {
+            for choice in model.menuChoices {
+                if let region = model.region(.menuChoice(choice)), region.contains(point) { return .menuChoice(choice) }
+            }
+            return .surface
         }
         for target in model.targets {
-            guard let region = model.region(target) else { continue }
-            let area: CGRect
-            switch target {
-            case .primary: area = reach(region, left: slop, right: half)
-            case .dismiss: area = reach(region, left: half, right: slop)
-            case .undo: area = reach(region, left: slop, right: slop)
-            }
-            if area.contains(point) { return target }
+            if let region = model.region(target), region.contains(point) { return target }
         }
+        // No control here: the preview's or the open menu's own surface still takes the click.
+        if model.expanded, model.preview != nil,
+           CGRect(origin: .zero, size: model.previewSize).insetBy(dx: -1, dy: -1).contains(point) {
+            return .surface
+        }
+        if model.menuOwner != nil, let plate = model.parts[ProposalPartsKey.menuRow]?[.menuPlate], plate.contains(point) {
+            return .surface
+        }
+        // Between spread cards: still the deck, so it stays spread under the pointer.
+        if model.deckSpread, CGRect(origin: .zero, size: model.pillSize).contains(point) { return .surface }
         return nil
     }
 
+    private func inMenu(_ viewPoint: CGPoint) -> Bool {
+        let origin = rowsOrigin
+        let point = CGPoint(x: viewPoint.x - origin.x, y: viewPoint.y - origin.y)
+        return model.parts[ProposalPartsKey.menuRow]?[.menuPlate]?.contains(point) ?? false
+    }
+
     func target(at viewPoint: CGPoint) -> ProposalTarget? {
-        guard isShowing, switching == nil else { return nil }
+        guard isShowing, switching == nil, collapseTimer == nil || model.expanded else { return nil }
         // What took a control's place a moment ago takes no click yet.
         if !shields.isEmpty, shielded(panel.convertPoint(toScreen: hostingView.convert(viewPoint, to: nil))) {
             return nil
@@ -751,7 +954,10 @@ package final class ProposalController {
     @discardableResult
     func pressBegan(at viewPoint: CGPoint) -> ProposalTarget? {
         guard !isExiting else { return nil }
-        let target = target(at: viewPoint).flatMap { model.isEnabled($0) ? $0 : nil }
+        let hit = target(at: viewPoint)
+        // A press on the surface outside the open menu closes it, as Comma's menus do.
+        if hit == .surface, model.menuOwner != nil, !inMenu(viewPoint) { setMenu(nil) }
+        let target = hit.flatMap { model.isEnabled($0) ? $0 : nil }
         model.pressed = target
         model.hovered = target
         updateRowClocks()
@@ -777,7 +983,20 @@ package final class ProposalController {
         guard isShowing, model.isEnabled(target) else { return }
         if let last = lastPress[target], now - last <= Self.repeatWindow { return }
         lastPress[target] = now
+        // Anything but the menu's own `···` and choices closes an open menu.
         switch target {
+        case .menu, .menuChoice, .preview(.menu), .surface: break
+        default: if model.menuOwner != nil { setMenu(nil) }
+        }
+        switch target {
+        case .surface:
+            break
+        case let .menu(id):
+            setMenu(model.menuOwner == id ? nil : id)
+        case let .menuChoice(choice):
+            chooseFromMenu(choice)
+        case let .preview(control):
+            activatePreview(control)
         case let .primary(id):
             guard let item = model.item(id) else { return }
             emit(.action(.primary(item)))
@@ -796,6 +1015,233 @@ package final class ProposalController {
             guard let undo = model.content?.undo else { return }
             emit(.action(.undo(undo)))
         }
+    }
+
+    /// The sheet's Copied and its controls' last presses belong to the draft that was open.
+    private func forgetPreviewPresses() {
+        copiedTimer?.cancel()
+        copiedTimer = nil
+        model.copied = false
+        lastPress = lastPress.filter { key, _ in if case .preview = key { false } else { true } }
+    }
+
+    // MARK: The menu
+
+    /// Whether the open menu has room below its `···` on the screen (as Comma's menus, it opens down when it can).
+    private func menuFitsBelow() -> Bool {
+        guard let frame = contentFrame else { return true }
+        return menuFitsBelow(for: frame)
+    }
+
+    /// Whether the open menu has room below its `···` on the screen, the surface standing at `frame`.
+    private func menuFitsBelow(for frame: CGRect) -> Bool {
+        guard let anchor = model.menuAnchor else { return true }
+        let screen = CardPlacementSolver.screen(for: frame, among: screens())?.visibleFrame ?? frame
+        // AppKit y up: the menu's foot, from the surface's top.
+        let foot = frame.maxY - (anchor.maxY + SurfaceMetrics.menuGap + model.menuHeight)
+        return foot >= screen.minY + ProposalPlacementSolver.screenInset
+    }
+
+    /// Whether a corner deck's menu has room on the screen left of the surface standing at `frame`.
+    private func menuCanOpenLeft(for frame: CGRect) -> Bool {
+        let screen = CardPlacementSolver.screen(for: frame, among: screens())?.visibleFrame ?? frame
+        return frame.minX - (SurfaceMetrics.menuWidth(room: model.surfaceRoom) + SurfaceMetrics.menuGap)
+            >= screen.minX + ProposalPlacementSolver.screenInset
+    }
+
+    /// Opens a `···` menu (or closes it), below its button when the screen has room, else above: the panel makes
+    /// room for whatever of it lies past the surface.
+    private func setMenu(_ owner: String?) {
+        guard model.menuOwner != owner else { return }
+        model.openMenu(owner)
+        model.menuOpensUp = owner != nil && !menuFitsBelow()
+        if case .menuChoice? = model.hovered { model.hovered = nil }
+        rowsChanged()
+        syncPointerPassThrough(at: pointerLocation())
+    }
+
+    private func chooseFromMenu(_ choice: ProposalMenuChoice) {
+        guard let owner = model.menuOwner else { return }
+        let previewOwned = owner == ProposalModel.previewMenuOwner
+        let kind: ProposalActionKind = switch choice {
+        case .popOut: .popOut
+        case .pause: .pause30m
+        case .mute: .muteSite
+        }
+        setMenu(nil)
+        if previewOwned, let preview = model.preview {
+            emit(.action(.of(kind, preview)))
+            return
+        }
+        guard choice != .popOut, let item = model.item(owner) else { return }
+        emit(.action(.of(kind, item)))
+    }
+
+    private func activatePreview(_ control: PreviewControl) {
+        guard let preview = model.preview else { return }
+        switch control {
+        case .menu:
+            setMenu(model.menuOwner == ProposalModel.previewMenuOwner ? nil : ProposalModel.previewMenuOwner)
+        case .close:
+            emit(.action(.of(.collapse, preview)))
+            collapse()
+        case .input:
+            // Refine turns the bar into the field; a click on the field keeps it.
+            model.refining = true
+            focusInput()
+        case .send:
+            steer(model.inputText, preview)
+        case .copy:
+            // Copied waits for Main's `proposalCopied`: a copy Main refuses never says it was copied.
+            emit(.action(.of(.copyDraft, preview)))
+        case .insert:
+            emit(.action(.of(.insertBack, preview)))
+        case .createTask:
+            emit(.action(.of(.createTask, preview)))
+        case .body:
+            break
+        }
+    }
+
+    /// A refinement: Main hears it, and the field waits until Main says how it went.
+    private func steer(_ words: String, _ preview: ProposalExpandedPreview) {
+        // Too long for the server: nothing is sent, the words stay in the field, and the field says why (in the
+        // refinement's own error line).
+        guard ProposalAction.instructionFits(words) else {
+            model.updatePreview(ProposalPreviewPatch(itemId: preview.itemId, steerError: model.strings.instructionTooLong))
+            return
+        }
+        let action = ProposalAction.of(.steer, preview, instruction: words)
+        guard action.instruction != nil else { return }
+        emit(.action(action))
+        model.inputText = ""
+        inputEditor?.stringValue = ""
+        unfocusInput()
+        // Sent: the bar goes back to its actions, however the field let go, and the draft being refined is no draft
+        // that was copied: Copied goes now, not when Main answers.
+        model.refining = false
+        forgetPreviewPresses()
+        model.updatePreview(ProposalPreviewPatch(itemId: preview.itemId, steerBusy: true, steerError: ""))
+    }
+
+    // MARK: The refine field
+
+    /// The person clicked the refine field: only now may the panel take the keyboard, and only
+    /// the field in it.
+    func focusInput() {
+        guard isShowing, model.expanded, model.isEnabled(.preview(.input)) else { return }
+        let editor = inputEditor ?? {
+            let editor = ProposalInputField(controller: self)
+            container.addSubview(editor)
+            inputEditor = editor
+            return editor
+        }()
+        editor.stringValue = model.inputText
+        // The same size and colors as the drawn words, so a click changes nothing but the caret.
+        let dark = (panel.appearance ?? NSApp.effectiveAppearance).isDark
+        let palette = SurfacePalette.of(dark ? .dark : .light, increasedContrast: model.increasedContrast)
+        let composer = ComposerPalette.of(dark: palette.dark)
+        let font = NSFont.systemFont(ofSize: SurfaceMetrics.bodySize)
+        editor.font = font
+        editor.textColor = NSColor(composer.text)
+        editor.caret = NSColor(composer.caret)
+        editor.placeholderAttributedString = NSAttributedString(
+            string: model.strings.placeholder,
+            attributes: [.font: font, .foregroundColor: NSColor(composer.placeholder)]
+        )
+        editor.isHidden = false
+        model.inputFocused = true
+        model.editorShown = true
+        positionInputEditor()
+        panel.acceptsKey = true
+        panel.makeKey()
+        panel.makeFirstResponder(editor)
+        watchClicksAway()
+    }
+
+    /// The field gives the keyboard back: collapsing, leaving, sending, a click elsewhere, or the panel
+    /// losing key. Nothing in the panel keeps the first responder, and the panel stops being key by being
+    /// ordered again without it (never by calling `resignKey`, which is AppKit's to call).
+    func unfocusInput() {
+        guard model.inputFocused || panel.acceptsKey else { return }
+        stopWatchingClicksAway()
+        if let editor = inputEditor {
+            model.inputText = editor.stringValue
+            editor.isHidden = true
+        }
+        model.inputFocused = false
+        model.editorShown = false
+        // Left with nothing typed, the bar goes back to its actions.
+        if model.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.refining = false }
+        panel.makeFirstResponder(nil)
+        panel.acceptsKey = false
+        if panel.isKeyWindow {
+            let target = model.content?.targetWindowNumber ?? 0
+            panel.orderOut(nil)
+            if isShowing || isExiting { orderAbove(target) }
+        }
+    }
+
+    /// While the field has the keyboard: a click outside it, in this panel or any other app, lets it go.
+    private func watchClicksAway() {
+        guard focusMonitors.isEmpty else { return }
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in
+            MainActor.assumeIsolated { self?.unfocusInput() }
+        }) {
+            focusMonitors.append(global)
+        }
+        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.clickedWhileTyping(event) }
+            return event
+        }) {
+            focusMonitors.append(local)
+        }
+    }
+
+    private func stopWatchingClicksAway() {
+        focusMonitors.forEach(NSEvent.removeMonitor)
+        focusMonitors.removeAll()
+    }
+
+    /// A click in this app while the field has the keyboard: on the field it stays, anywhere else it lets go.
+    func clickedWhileTyping(_ event: NSEvent) {
+        guard model.inputFocused, let editor = inputEditor else { return }
+        if event.window === panel {
+            if editor.frame.contains(container.convert(event.locationInWindow, from: nil)) { return }
+            // On the send the press goes on to send what was typed (on its release): the field keeps it till then.
+            if target(at: hostingView.convert(event.locationInWindow, from: nil)) == .preview(.send) { return }
+        }
+        unfocusInput()
+    }
+
+    /// The editor sits exactly over the drawn field.
+    private func positionInputEditor() {
+        guard let editor = inputEditor, model.inputFocused, let region = model.region(.preview(.input)) else { return }
+        let origin = rowsOrigin
+        // The field's words start where it starts and sit on its middle line.
+        let field = region.offsetBy(dx: origin.x, dy: origin.y)
+        let inView = CGRect(x: field.minX - 2, y: field.midY - 9, width: max(field.width, 20), height: 18)
+        editor.frame = container.convert(inView, from: hostingView)
+    }
+
+    func inputChanged(_ text: String) {
+        model.inputText = text
+    }
+
+    func inputSubmitted() {
+        guard let preview = model.preview else { return }
+        model.inputText = inputEditor?.stringValue ?? model.inputText
+        steer(model.inputText, preview)
+    }
+
+    // MARK: Scrolling the draft
+
+    /// A scroll over the draft's body moves the draft; anywhere else it is the window's below.
+    func scroll(_ event: NSEvent, at viewPoint: CGPoint) -> Bool {
+        guard isShowing, model.expanded, overBody(viewPoint) else { return false }
+        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 12
+        return model.scrollBody(by: delta)
     }
 
     // MARK: Letting the pointer through
@@ -823,6 +1269,8 @@ package final class ProposalController {
     }
 
     private func canGuaranteeScrollPassThrough() -> Bool {
+        // A capture left from before is not this arrival's.
+        panel.releaseScrollCapture()
         if canPostEvents() { return true }
         return panel.verifyInteractiveScrollMask()
     }
@@ -832,16 +1280,20 @@ package final class ProposalController {
     func syncPointerPassThrough(at screenPoint: NSPoint) {
         // Where a control just left, the panel still takes the click, and does nothing with it.
         if !shields.isEmpty, panel.isVisible, shielded(screenPoint) {
+            // (a shield takes the click, never the scroll: one kept from before goes)
+            panel.releaseScrollCapture()
             if panel.ignoresMouseEvents { panel.ignoresMouseEvents = false }
             if model.hovered != nil { model.hovered = nil }
             return
         }
         guard isShowing, switching == nil else {
+            panel.releaseScrollCapture()
             panel.ignoresMouseEvents = true
             return
         }
         // Another app's press or drag passing over a control is not ours to catch.
         if pressedMouseButtons() != 0, model.pressed == nil {
+            panel.releaseScrollCapture()
             panel.ignoresMouseEvents = true
             return
         }
@@ -849,6 +1301,10 @@ package final class ProposalController {
         let viewPoint = hostingView.convert(windowPoint, from: nil)
         let target = target(at: viewPoint)
         let ignore = target == nil || scrollPassThrough
+        // Over the draft's body the panel keeps the scroll for itself.
+        // Over the draft's room (its words or its shown actions alike) the panel keeps the scroll, to move the draft.
+        // Only a draft longer than its room has anything to scroll: a short one's scroll is the window's below.
+        panel.capturesScroll = target != nil && overBody(viewPoint) && model.bodyScrollable
         if !ignore {
             if panel.ignoresMouseEvents {
                 panel.ignoresMouseEvents = false
@@ -856,7 +1312,7 @@ package final class ProposalController {
                 panel.ensureScrollMaskedIfInteractive()
             }
             // Fail closed: never accept the pointer if a scroll could be swallowed.
-            if !panel.scrollMaskedAtWindowServer && !canPostEvents() {
+            if !panel.scrollMaskedAtWindowServer && !panel.capturesScroll && !canPostEvents() {
                 panel.ignoresMouseEvents = true
                 model.hovered = nil
                 return
@@ -903,26 +1359,77 @@ package final class ProposalController {
 
     /// For tests: whether anything is left running.
     var isIdle: Bool {
-        monitors.isEmpty && shrinkTimer == nil && undoTimer == nil && scrollTimer == nil && shieldTimer == nil
-            && switchTimer == nil && renewTimer == nil && rowClocks.isEmpty
+        monitors.isEmpty && focusMonitors.isEmpty && shrinkTimer == nil && undoTimer == nil && scrollTimer == nil && shieldTimer == nil
+            && switchTimer == nil && renewTimer == nil && rowClocks.isEmpty && collapseTimer == nil
     }
 }
 
-/// The proposal panel's content: the field's layers behind, the rows in front. Neither
-/// takes a click anywhere but on a control.
+/// The refine field's real editor: a borderless text field over the drawn one, so typing
+/// (input methods included) works as anywhere else on the Mac. Return sends; Escape gives the
+/// keyboard back.
+final class ProposalInputField: NSTextField, NSTextFieldDelegate {
+    weak var controller: ProposalController?
+    /// Comma's caret (`fg_brand_primary`), given to the field editor whenever it takes the field.
+    var caret: NSColor?
+
+    override func becomeFirstResponder() -> Bool {
+        let took = super.becomeFirstResponder()
+        if took, let caret, let editor = currentEditor() as? NSTextView { editor.insertionPointColor = caret }
+        return took
+    }
+
+    init(controller: ProposalController) {
+        self.controller = controller
+        super.init(frame: .zero)
+        isBordered = false
+        isBezeled = false
+        drawsBackground = false
+        focusRingType = .none
+        usesSingleLineMode = true
+        lineBreakMode = .byTruncatingTail
+        cell?.isScrollable = true
+        isHidden = true
+        delegate = self
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func controlTextDidChange(_ notification: Notification) {
+        MainActor.assumeIsolated { controller?.inputChanged(stringValue) }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        MainActor.assumeIsolated {
+            switch selector {
+            case #selector(NSResponder.insertNewline(_:)):
+                controller?.inputSubmitted()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                controller?.unfocusInput()
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    func controlTextDidEndEditing(_ notification: Notification) {
+        MainActor.assumeIsolated { controller?.unfocusInput() }
+    }
+}
+
+/// The proposal panel's content: the surface, and the refine field's editor over it while
+/// it has the keyboard. Nothing takes a click anywhere but on a control.
 final class ProposalContainerView: NSView {
-    let fieldView: FieldView
     let hostingView: ProposalHostingView
 
-    init(field: FieldLayers, hostingView: ProposalHostingView) {
-        fieldView = FieldView(field: field)
+    init(hostingView: ProposalHostingView) {
         self.hostingView = hostingView
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
-        fieldView.autoresizingMask = [.width, .height]
         hostingView.autoresizingMask = [.width, .height]
-        addSubview(fieldView)
         addSubview(hostingView)
     }
 
@@ -1007,8 +1514,9 @@ final class ProposalHostingView: NSHostingView<ProposalRoot> {
 
     override func rightMouseDown(with event: NSEvent) {}
 
-    /// A scroll over the rows belongs to the window under them.
+    /// A scroll over the draft's body scrolls it; anywhere else it belongs to the window under the surface.
     override func scrollWheel(with event: NSEvent) {
+        if controller?.scroll(event, at: convert(event.locationInWindow, from: nil)) == true { return }
         controller?.letScrollThrough(event)
     }
 }

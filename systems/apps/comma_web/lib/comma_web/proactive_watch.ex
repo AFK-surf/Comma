@@ -181,7 +181,9 @@ defmodule CommaWeb.ProactiveWatch do
             owner,
             %{},
             "ordinary",
-            SystemsClock.system_time(:millisecond)
+            SystemsClock.system_time(:millisecond),
+            conversation: conversation,
+            owner_id: owner
           )
         else
           nil
@@ -194,20 +196,20 @@ defmodule CommaWeb.ProactiveWatch do
           {:ok, :duplicate}
 
         is_integer(quiet_until_ms) ->
-          _ =
-            CommaWeb.ProactiveDeferredDelivery.enqueue_implicit_watch(
-              %{
-                "workspace_id" => workspace["id"],
-                "group_id" => ctx.group_id,
-                "home_id" => home,
-                "owner_id" => owner,
-                "router_agent_id" => ctx.agent_id,
-                "command" => command
-              },
-              quiet_until_ms
-            )
-
-          {:ok, :created}
+          case CommaWeb.ProactiveDeferredDelivery.enqueue_implicit_watch(
+                 %{
+                   "workspace_id" => workspace["id"],
+                   "group_id" => ctx.group_id,
+                   "home_id" => home,
+                   "owner_id" => owner,
+                   "router_agent_id" => ctx.agent_id,
+                   "command" => command
+                 },
+                 quiet_until_ms
+               ) do
+            {:ok, _} -> {:ok, :created}
+            {:error, reason} -> {:error, reason}
+          end
 
         true ->
           with {:ok, command} <- CommaWeb.HomeMail.retire_completed_task(command, ctx, home) do

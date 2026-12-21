@@ -12,10 +12,15 @@ defmodule SalixVoice.LiveControl.Protocol do
     "open_app" => ~w(name),
     "open_url" => ~w(url),
     "system" => ~w(action),
-    "wait" => ~w(ms),
+    "wait" => [],
+    "batch" => ~w(steps),
     "done" => ~w(say),
     "handoff" => ~w(reason summary)
   }
+  @batch_step_types ~w(
+    click double_click right_click drag scroll type key open_app open_url system wait
+  )
+  @wait_conditions ~w(screen_changed ax_contains ax_absent)
   @system_actions ~w(
     volume_up volume_down mute unmute set_volume
     brightness_up brightness_down play_pause next_track previous_track
@@ -53,17 +58,8 @@ defmodule SalixVoice.LiveControl.Protocol do
   defp valid_audio?(_), do: false
 
   def action(raw) when is_binary(raw) do
-    with {:ok, %Jason.OrderedObject{values: pairs}} <- decode_action(String.trim(raw)),
-         %{"type" => type} = a <- Map.new(pairs),
-         true <- map_size(a) == length(pairs),
-         fields when is_list(fields) <- @fields[type],
-         true <- Enum.all?(fields, &Map.has_key?(a, &1)),
-         [] <- Map.keys(a) -- ["type" | fields ++ optional_fields(type)],
-         true <- type == "done" or not Map.has_key?(a, "say") or a["done"] == true,
-         true <- Map.has_key?(a, "x") == Map.has_key?(a, "y"),
-         true <- valid_system?(a),
-         true <- Enum.all?(a, &valid?/1) do
-      {:ok, if(type == "wait", do: Map.put(a, "ms", min(2000, max(0, a["ms"]))), else: a)}
+    with {:ok, %Jason.OrderedObject{} = obj} <- decode_action(String.trim(raw)) do
+      validate_action_object(obj, true)
     else
       _ -> {:error, :invalid_action}
     end
@@ -71,14 +67,120 @@ defmodule SalixVoice.LiveControl.Protocol do
 
   def action(_), do: {:error, :invalid_action}
 
+  defp validate_action_object(%Jason.OrderedObject{values: pairs}, top_level?) do
+    with %{"type" => type} = a <- Map.new(pairs),
+         true <- map_size(a) == length(pairs),
+         fields when is_list(fields) <- @fields[type],
+         true <- top_level? or type in @batch_step_types,
+         opt =
+           if(top_level?, do: optional_fields(type), else: optional_fields(type) -- ~w(done say)),
+         true <- Enum.all?(fields, &Map.has_key?(a, &1)),
+         [] <- Map.keys(a) -- ["type" | fields ++ opt],
+         true <-
+           not top_level? or type == "done" or not Map.has_key?(a, "say") or a["done"] == true,
+         true <- Map.has_key?(a, "x") == Map.has_key?(a, "y"),
+         true <- valid_system?(a),
+         true <- valid_wait?(a) do
+      if type == "batch" do
+        validate_batch(a)
+      else
+        if Enum.all?(a, &valid?/1),
+          do: {:ok, normalize_action(a)},
+          else: {:error, :invalid_action}
+      end
+    else
+      _ -> {:error, :invalid_action}
+    end
+  end
+
+  defp validate_action_object(_, _), do: {:error, :invalid_action}
+
+  defp validate_batch(%{"steps" => steps} = a) when is_list(steps) do
+    with true <- length(steps) in 1..6,
+         true <- Enum.all?(Map.delete(a, "steps"), &valid?/1),
+         {:ok, normalized_steps} <- validate_batch_steps(steps) do
+      {:ok, Map.put(a, "steps", normalized_steps)}
+    else
+      _ -> {:error, :invalid_action}
+    end
+  end
+
+  defp validate_batch(_), do: {:error, :invalid_action}
+
+  defp validate_batch_steps(steps) do
+    last_idx = length(steps) - 1
+
+    steps
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {step, idx}, {:ok, acc} ->
+      case validate_action_object(step, false) do
+        {:ok, %{"type" => t}} when t in ~w(open_app open_url) and idx < last_idx ->
+          {:halt, {:error, :invalid_action}}
+
+        {:ok, valid_step} ->
+          {:cont, {:ok, [valid_step | acc]}}
+
+        {:error, _} = err ->
+          {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      err -> err
+    end
+  end
+
+  defp normalize_action(%{"type" => "wait", "ms" => ms} = a),
+    do: Map.put(a, "ms", min(2000, max(0, ms)))
+
+  defp normalize_action(%{"type" => "wait", "until" => _} = a) do
+    timeout = Map.get(a, "timeout_ms", 1500)
+    Map.put(a, "timeout_ms", min(2000, max(100, timeout)))
+  end
+
+  defp normalize_action(a), do: a
+
   defp optional_fields("type"), do: ~w(x y submit done say)
   defp optional_fields("system"), do: ~w(value done say)
+  defp optional_fields("key"), do: ~w(repeat done say)
+  defp optional_fields("wait"), do: ~w(ms until timeout_ms text)
+  defp optional_fields("batch"), do: ~w(done say)
 
   defp optional_fields(type)
-       when type in ~w(click double_click right_click drag scroll key open_app open_url),
+       when type in ~w(click double_click right_click drag scroll open_app open_url),
        do: ~w(done say)
 
   defp optional_fields(_), do: []
+
+  defp valid_wait?(%{"type" => "wait"} = a) do
+    has_ms? = Map.has_key?(a, "ms")
+    has_until? = Map.has_key?(a, "until")
+
+    cond do
+      has_ms? and not has_until? ->
+        is_integer(a["ms"]) and not Map.has_key?(a, "timeout_ms") and not Map.has_key?(a, "text")
+
+      has_until? and not has_ms? ->
+        timeout_ok? = not Map.has_key?(a, "timeout_ms") or is_integer(a["timeout_ms"])
+
+        case a["until"] do
+          "screen_changed" ->
+            timeout_ok? and not Map.has_key?(a, "text")
+
+          u when u in ~w(ax_contains ax_absent) ->
+            timeout_ok? and is_binary(a["text"]) and byte_size(a["text"]) <= 128 and
+              String.trim(a["text"]) != ""
+
+          _ ->
+            false
+        end
+
+      true ->
+        false
+    end
+  end
+
+  defp valid_wait?(_), do: true
 
   defp valid_system?(%{"type" => "system", "action" => "set_volume"} = a),
     do: is_integer(a["value"]) and a["value"] in 0..100
@@ -108,6 +210,9 @@ defmodule SalixVoice.LiveControl.Protocol do
   defp valid?({"done", v}), do: is_boolean(v)
   defp valid?({"submit", v}), do: is_boolean(v)
   defp valid?({"ms", v}), do: is_integer(v)
+  defp valid?({"timeout_ms", v}), do: is_integer(v)
+  defp valid?({"until", v}), do: v in @wait_conditions
+  defp valid?({"repeat", v}), do: is_integer(v) and v in 1..20
   defp valid?({"value", v}), do: is_integer(v) and v in 0..100
   defp valid?({k, v}) when k in ~w(x y x2 y2 dx dy), do: number?(v)
   defp valid?({_, v}), do: text?(v)
@@ -141,6 +246,20 @@ defmodule SalixVoice.LiveControl.Protocol do
   end
 
   defp clamp_screen(o, c, v, s), do: min(o + v / s * c, o + c - min(1.0e-3, c / 2))
+
+  def project(%{"type" => "batch", "steps" => steps} = a, space, f) when is_list(steps) do
+    steps
+    |> Enum.reduce_while({:ok, []}, fn step, {:ok, acc} ->
+      case project(step, space, f) do
+        {:ok, projected} -> {:cont, {:ok, [projected | acc]}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, projected} -> {:ok, %{a | "steps" => Enum.reverse(projected)}}
+      {:error, _} = err -> err
+    end
+  end
 
   def project(a, space, f) do
     with {:ok, a} <- point(a, space, f, "x", "y"), do: point(a, space, f, "x2", "y2")

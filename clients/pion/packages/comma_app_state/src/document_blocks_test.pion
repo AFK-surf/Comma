@@ -83,3 +83,40 @@ test "Document model: a revision cut at line starts, the title from the file's n
   debug_assert(document_file_title("plan.v2.md") == "plan.v2" && document_file_title(".env") == ".env", "the name without its extension")
   debug_assert(document_opens_with_title("\n# Title\nx") && !document_opens_with_title("## Sub") && !document_opens_with_title("text"), "a first-level heading first")
 }
+
+test "CH1 divider pairs survive editing and export while YAML stays separate" {
+  let (front, blocks) = document_blocks("***\n\nImportant paragraph\n\n***\n\n# Heading 1\n")
+  let saved = document_markdown(front, blocks)
+  let (again, reopened) = document_blocks(saved)
+  debug_assert(again == "" && reopened.length() == 4 && reopened[1].text == "Important paragraph", "divider pair swallowed the paragraph: \{again}")
+  debug_assert(document_markdown(again, reopened) == saved, "stable export")
+  for yaml in ["---\ntitle: Hi\ntags:\n  - a\n---\n", "---\r\n# details\r\ntitle: Hi\r\n...\r\n"] {
+    debug_assert(document_parts(yaml + "Body") == (yaml, "Body"), "keep YAML verbatim")
+  }
+  for prose in ["Important paragraph", "title: Hi\nordinary prose", "https://example.com", "# heading", "- list"] {
+    let md = "---\n" + prose + "\n---\nBody"
+    debug_assert(document_parts(md) == ("", md), "preserve \{prose}")
+  }
+}
+
+test "CH1 R2 a divider pair keeps mapping-like prose in the document" {
+  for md in ["***\n\nNote: keep me\n\n***\n\nBody", "***\n\n# Heading\n\nNote: details\n\n***"] {
+    let (front, blocks) = document_blocks(md)
+    let saved = document_markdown(front, blocks)
+    let (meta, page) = document_parts(saved)
+    debug_assert(meta == "" && page == saved && page.contains("Note: "), "body hidden as metadata: \{meta}")
+    let (again, reopened) = document_blocks(saved)
+    debug_assert(reopened.length() == blocks.length() && document_markdown(again, reopened) == saved, "stable export")
+  }
+}
+
+test "CH1 R2 multiline YAML collections, quotes and quoted keys stay in front matter" {
+  for mapping in ["tags: [\n  alpha,\n  beta\n]", "title: \"Hello\nworld\"", "title: 'Hello\nit''s me'", "\"foo:bar\": 1", "'a:b': 2", "tags: [ # ]\n  {name: \"a]b\", values: [1, 2]},\n  'c['\n]", "author: O'Brien\nlabel: hello # ["] {
+    let yaml = "---\n" + mapping + "\n---\n"
+    debug_assert(document_parts(yaml + "Body") == (yaml, "Body"), "keep \{mapping}")
+  }
+  for broken in ["tags: [\n  a", "title: \"open", "tags: [{]}"] {
+    let md = "---\n" + broken + "\n---\nBody"
+    debug_assert(document_parts(md) == ("", md), "incomplete YAML remains visible")
+  }
+}

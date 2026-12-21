@@ -321,83 +321,6 @@ defmodule Comma.ReleaseNoDowntimeMigrationsTest do
     refute_received :provider_executed_while_legacy_pending
   end
 
-  test "the audited legacy-upgrade executor requires its dedicated carrier" do
-    plan = legacy_upgrade_plan()
-    parent = SystemsRuntime.Proc.self()
-
-    assert_raise RuntimeError,
-                 "legacy upgrade execution requires the audited upgrade carrier",
-                 fn ->
-                   Comma.Release.execute_legacy_upgrade_stage(
-                     "cutover",
-                     plan.manifestDigest,
-                     plan.pendingIDs,
-                     plan: fn -> plan end,
-                     legacy_upgrade_authorized: false,
-                     cutover_executor: fn ids ->
-                       SystemsRuntime.Proc.send(
-                         parent,
-                         {:unauthorized_legacy_upgrade_executed, ids}
-                       )
-
-                       :ok
-                     end
-                   )
-                 end
-
-    refute_received {:unauthorized_legacy_upgrade_executed, _ids}
-  end
-
-  test "the audited legacy-upgrade executor runs only the three reserved migrations" do
-    plan = legacy_upgrade_plan()
-    parent = SystemsRuntime.Proc.self()
-    {:ok, converged?} = Agent.start_link(fn -> false end)
-
-    plan_fun = fn ->
-      if Agent.get(converged?, & &1), do: %{plan | pendingSteps: []}, else: plan
-    end
-
-    assert :ok =
-             Comma.Release.execute_legacy_upgrade_stage(
-               "cutover",
-               plan.manifestDigest,
-               plan.pendingIDs,
-               plan: plan_fun,
-               legacy_upgrade_authorized: true,
-               cutover_executor: fn ids ->
-                 Agent.update(converged?, fn _ -> true end)
-                 SystemsRuntime.Proc.send(parent, {:legacy_upgrade_executed, ids})
-                 :ok
-               end
-             )
-
-    assert_received {:legacy_upgrade_executed,
-                     [
-                       "salix-20260728000103",
-                       "salix-20260729000001",
-                       "salix-20260729000002"
-                     ]}
-  end
-
-  test "the audited legacy-upgrade executor rejects an unreserved legacy migration" do
-    plan = legacy_upgrade_plan()
-
-    unsafe_plan =
-      Map.update!(plan, :pendingSteps, fn steps ->
-        steps ++ [%{"id" => "salix-unaudited", "phase" => "legacy"}]
-      end)
-
-    assert_raise RuntimeError, "legacy upgrade plan contains an unaudited legacy step", fn ->
-      Comma.Release.execute_legacy_upgrade_stage(
-        "cutover",
-        unsafe_plan.manifestDigest,
-        unsafe_plan.pendingIDs,
-        plan: fn -> unsafe_plan end,
-        legacy_upgrade_authorized: true
-      )
-    end
-  end
-
   defp facts(overrides \\ %{}) do
     steps = Comma.ReleaseManifestV2.manifest()["steps"]
 
@@ -435,18 +358,5 @@ defmodule Comma.ReleaseNoDowntimeMigrationsTest do
       {_old_status, ^version, name} -> {status, version, name}
       fact -> fact
     end)
-  end
-
-  defp legacy_upgrade_plan do
-    current = facts()
-
-    salix =
-      Enum.reduce(@legacy_salix_versions, current.salix, fn version, migration_facts ->
-        set_status(migration_facts, version, :down)
-      end)
-
-    assert {:ok, plan} = Comma.ReleasePlan.plan(facts: fn -> facts(%{salix: salix}) end)
-    assert plan.requiredMode == "blocked_legacy"
-    plan
   end
 end

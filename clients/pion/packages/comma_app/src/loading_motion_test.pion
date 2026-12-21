@@ -66,17 +66,20 @@ fn check_zoom(fab : Bool) -> Unit {
       let _ = comma_logo_animation_node(root, 20.0, fn() { 0xFF0000FFL })
     }
   }, w=180.0, h=160.0, scale=2.0, time=0.0, theme=comma_ui::ui_theme, platform=0)
+  let expected_size = if fab { 16.0 } else { 20.0 }
+  let samples = if fab { 32 } else { 40 }
+  let min_ink = if fab { 180 } else { 300 }
   for ms in [0.0, 500.0, 1000.0, 1500.0, 1700.0, 2000.0] {
     t.frame_at(ms)
     let (x, y, w, h) = t.get(view::Role::Image, label="Animated Comma logo").rect
-    debug_assert(w == 20.0 && h == 20.0, "20 by 20 mark")
+    debug_assert(w == expected_size && h == expected_size, "\{expected_size} by \{expected_size} mark")
     let mut ink = 0
-    for j in 0..<40 {
-      for i in 0..<40 {
+    for j in 0..<samples {
+      for i in 0..<samples {
         if t.shape_cover(x + 0.25 + i.to_double() / 2.0, y + 0.25 + j.to_double() / 2.0) > 0.5 { ink += 1 }
       }
     }
-    debug_assert(ink > 300, "ink inside the mark at \{ms} ms: \{ink} pixels")
+    debug_assert(ink > min_ink, "ink inside the mark at \{ms} ms: \{ink} pixels")
   }
   t.dispose()
 }

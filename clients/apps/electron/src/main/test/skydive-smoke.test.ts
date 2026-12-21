@@ -31,9 +31,19 @@ it.each([
   { mic_on: false, mic_frames_sent: 0, requireMic: true, ok: false },
   { mic_on: true, mic_frames_sent: 0, requireMic: false, ok: false },
   { mic_on: true, mic_frames_sent: 2, requireMic: true, ok: true },
+  ...[false, true].map((offline) => ({
+    mic_on: true,
+    mic_frames_sent: 2,
+    requireMic: false,
+    ok: !offline,
+    offline,
+  })),
 ])(
   "dry run with mic=$mic_on frames=$mic_frames_sent required=$requireMic",
-  async ({ mic_on, mic_frames_sent, requireMic, ok }) => {
+  async (scenario) => {
+    const { mic_on, mic_frames_sent, requireMic, ok } = scenario;
+    const done = "offline" in scenario;
+    const offline = done && scenario.offline;
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(),
       stdout: new PassThrough(),
@@ -95,6 +105,10 @@ it.each([
       submission_id: sent.at(-1)?.submission_id,
       status: "accepted",
     });
+    if (done) {
+      for (const online of offline ? [true, false, false] : [true])
+        emit({ type: "snapshot", phase: "done", online, dry_run: true });
+    }
     timers.get(50)?.();
     const summary = await result;
     expect(child.stdout.destroyed).toBe(true);
@@ -109,11 +123,11 @@ it.each([
       ...(!mic_on ? { mic_unavailable: true } : {}),
       frames_sent: 6,
       follow_up_acked: true,
-      phases: ["connecting", "working"],
-      disconnects: 0,
+      phases: done ? ["connecting", "working", "done"] : ["connecting", "working"],
+      disconnects: offline ? 1 : 0,
       connect_ms: expect.any(Number),
       first_frame_ms: expect.any(Number),
-      errors: ok ? [] : ["missing_mic_audio"],
+      errors: offline ? ["incomplete_session"] : ok ? [] : ["missing_mic_audio"],
     });
   }
 );

@@ -23,8 +23,8 @@
 # the BEAM tests do not read (clients, other workflows, docs) select nothing.
 # Any other path selects every app. Prints the GitHub Actions matrix as JSON.
 # The selected apps' recorded test time decides the number of jobs: one per
-# @max_partitions processes of @target_seconds each. A job costs its setup
-# whatever it runs, so the shards fill whole jobs: every group of selected
+# @max_partitions processes of @target_seconds each. Target one process per
+# CPU on the largest runner within that budget. Each group of selected
 # apps gets one, and the rest go to the groups with the most time per shard,
 # up to one shard per @target_seconds of a group. A shard holds files of one
 # group only, so the apps that share a `mix test` VM are the apps that always
@@ -45,13 +45,18 @@
 #
 #   elixir scripts/ci/beam_test_shard.exs --timings JOB_LOG...
 defmodule BeamTestShard do
-  @timings_path Path.join(__DIR__, "beam_test_timings.json")
   @default_seconds 1.0
   @file_overhead_seconds 0.3
+  @app_overhead_seconds 1.0
   @target_seconds 95
+  @target_partitions 8
   @max_partitions 10
   @systems_dir Path.expand("../..", __DIR__)
-  @apps_dir Path.expand("../../apps", __DIR__)
+
+  defp systems_dir, do: System.get_env("BEAM_TEST_SHARD_SYSTEMS_DIR", @systems_dir)
+  defp apps_dir, do: Path.join(systems_dir(), "apps")
+  defp timings_path, do: Path.join(systems_dir(), "scripts/ci/beam_test_timings.json")
+
   # Paths outside an umbrella app that can change a BEAM test result: the rest
   # of systems/, the build and CI inputs of the BEAM jobs, and Storage's MinIO.
   @beam_inputs ~r{^(systems/|\.github/actions/|\.github/scripts/|\.github/workflows/systems-ci\.yml$|scripts/synch-lock\.sh$|selfhost/Storage\.Dockerfile$|Makefile$)}
@@ -92,7 +97,7 @@ defmodule BeamTestShard do
     timings =
       recorded_timings()
       |> Map.merge(recorded)
-      |> Map.filter(fn {file, _} -> File.regular?(Path.join(@systems_dir, file)) end)
+      |> Map.filter(fn {file, _} -> File.regular?(Path.join(systems_dir(), file)) end)
 
     body =
       timings
@@ -101,8 +106,8 @@ defmodule BeamTestShard do
         ~s(  "#{file}": #{Float.round(seconds, 1)})
       end)
 
-    File.write!(@timings_path, "{\n" <> body <> "\n}\n")
-    IO.puts("Recorded #{map_size(recorded)} test files in #{@timings_path}")
+    File.write!(timings_path(), "{\n" <> body <> "\n}\n")
+    IO.puts("Recorded #{map_size(recorded)} test files in #{timings_path()}")
   end
 
   def main(["--batch", dir, shards]) do
@@ -187,13 +192,15 @@ defmodule BeamTestShard do
           files: length(files),
           raw_load: raw_load,
           eff_load: eff_load,
+          app_overhead: length(dirs) * @app_overhead_seconds,
           most: most,
           count: 1
         }
       end
 
     total = groups |> Enum.map(& &1.raw_load) |> Enum.sum()
-    processes = max(1, ceil(total / (@target_seconds * @max_partitions))) * @max_partitions
+    target_jobs = max(1, ceil(total / (@target_seconds * @max_partitions)))
+    processes = target_jobs * @target_partitions
 
     shards =
       groups
@@ -245,7 +252,8 @@ defmodule BeamTestShard do
     if open == [] or Enum.sum(Enum.map(groups, & &1.count)) >= processes do
       groups
     else
-      next = Enum.max_by(open, &(&1.eff_load / &1.count))
+      # Each process starts the apps again, even when it runs fewer files.
+      next = Enum.max_by(open, &(&1.eff_load / &1.count + &1.app_overhead))
 
       groups
       |> Enum.map(&if(&1.group == next.group, do: %{&1 | count: &1.count + 1}, else: &1))
@@ -284,8 +292,9 @@ defmodule BeamTestShard do
         |> Enum.filter(fn {index, _} -> quota[index] > 0 end)
         |> Enum.min_by(fn {index, job} -> {job.firsts, job.load, length(job.shards), index} end)
 
-      others = for {index, n} <- Enum.sort(quota), _ <- 1..n//1, do: index
-      slots = [first | List.delete(others, first)]
+      # Rotate from the first owner so consecutive heavy shards land on different jobs.
+      order = Enum.sort_by(1..count, &Integer.mod(&1 - first, count))
+      slots = for round <- 1..ceil(length(group) / count), index <- order, quota[index] >= round, do: index
 
       group
       |> Enum.zip(slots)
@@ -306,9 +315,9 @@ defmodule BeamTestShard do
   defp runner(_partitions), do: "blacksmith-8vcpu-ubuntu-2404"
 
   defp tested_apps do
-    @apps_dir
+    apps_dir()
     |> File.ls!()
-    |> Enum.filter(&File.dir?(Path.join([@apps_dir, &1, "test"])))
+    |> Enum.filter(&File.dir?(Path.join([apps_dir(), &1, "test"])))
     |> MapSet.new()
   end
 
@@ -342,8 +351,8 @@ defmodule BeamTestShard do
   # `app` and every app that depends on it, directly or through others.
   defp with_dependents(app) do
     dependents =
-      for dir <- File.ls!(@apps_dir),
-          mix = Path.join([@apps_dir, dir, "mix.exs"]),
+      for dir <- File.ls!(apps_dir()),
+          mix = Path.join([apps_dir(), dir, "mix.exs"]),
           File.exists?(mix),
           [_, dep] <- Regex.scan(~r/\{:(\w+),\s*in_umbrella: true/, File.read!(mix)),
           reduce: %{} do
@@ -372,7 +381,7 @@ defmodule BeamTestShard do
   end
 
   defp recorded_timings do
-    if File.exists?(@timings_path), do: @timings_path |> File.read!() |> JSON.decode!(), else: %{}
+    if File.exists?(timings_path()), do: timings_path() |> File.read!() |> JSON.decode!(), else: %{}
   end
 
   # SystemsClock.Formatter's `beam-test-file apps/APP/test/FILE SECONDS`.
@@ -388,4 +397,4 @@ defmodule BeamTestShard do
   end
 end
 
-BeamTestShard.main(System.argv())
+unless System.get_env("BEAM_TEST_SHARD_NO_MAIN") == "1", do: BeamTestShard.main(System.argv())

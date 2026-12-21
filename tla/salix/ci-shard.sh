@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Four shards: all configs round-robin over four.
-# CI runs each shard on its own runner.
+# Balance the first shard against the other three plus the non-Salix suites.
+# Shard 4 collects short checks and new configurations.
 # The check.sh manifest remains the only coverage roster, including new configs.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -14,11 +14,14 @@ case "${2:-}" in
 esac
 roster="$(./check.sh --list)"
 configs=()
-index=0
 while read -r cfg; do
   [[ -n "$cfg" ]] || continue
-  owner=$((index % 4 + 1))
-  index=$((index + 1))
+  case "$cfg" in
+    HeadCommit|SessionHotArchive_DeepFaults) owner=1 ;;
+    Lease|RpcDeliver_ExecutionWitness) owner=2 ;;
+    SessionHotArchive_Safety|RpcDeliver_Safety) owner=3 ;;
+    *) owner=4 ;;
+  esac
   if [[ "$owner" == "$shard" ]]; then configs+=("$cfg"); fi
 done <<< "$roster"
 if [[ ${#configs[@]} -eq 0 ]]; then

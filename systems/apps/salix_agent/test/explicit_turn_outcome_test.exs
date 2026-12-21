@@ -211,8 +211,8 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
   # A Worker that checked a Loop run and had nothing to report settles the
   # wake silently, and the Task's owner records it through the Loop's port
   # (`SalixAgent.Loops.TaskOwner.quiet/4`), not through telemetry. Only an
-  # activation that held nothing but wakes of that Task's Loop reaches it.
-  test "a silent end_turn reports a quiet run only for an activation of its Loop wakes", %{
+  # activation that held nothing but one Task's Messages reaches it.
+  test "a silent end_turn reports a quiet run only for an activation of one Task's Messages", %{
     agent_id: agent_id
   } do
     previous_owner = SystemsRuntime.get_env(:salix_agent, :loop_task_owner_mod)
@@ -252,6 +252,32 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     respond!(silent_end_turn("finish-quiet-person"))
     await_settled!(agent_id)
 
+    # A Message in the same Task (a Router follow-up) goes to the Task's owner
+    # too, which decides whether it may be settled silently.
+    follow_up_source = "groupconv:cnv1_quiet_task:msg1_follow_up:ptp1_quiet_worker"
+
+    assert {:ok, :created} =
+             SalixAgent.deliver(
+               agent_id,
+               %{
+                 content: "Thanks, looks good.",
+                 session_id: @session_id,
+                 role: "user",
+                 trusted_origin: %{
+                   "provider" => "internal",
+                   "conversation_kind" => "agent_task",
+                   "conversation_id" => "cnv1_quiet_task",
+                   "agent_group_id" => "grp1_quiet_task",
+                   "source_message_id" => follow_up_source
+                 },
+                 created_at: SystemsClock.system_time(:second)
+               },
+               source_message_id: follow_up_source
+             )
+
+    respond!(silent_end_turn("finish-follow-up"))
+    await_settled!(agent_id)
+
     # The Round reports before it ends, so the next activation's request follows it.
     deliver!(agent_id, "turn-outcome:after-quiet", "next")
     {llm_pid, _messages, _tools} = await_request!()
@@ -259,6 +285,10 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     assert_received {:task_loop_quiet,
                      %{"group_id" => "grp1_quiet_task", "conversation_id" => "cnv1_quiet_task"},
                      ^agent_id, @session_id, ["loop:lop1_quiet:run-1"]}
+
+    assert_received {:task_loop_quiet,
+                     %{"group_id" => "grp1_quiet_task", "conversation_id" => "cnv1_quiet_task"},
+                     ^agent_id, @session_id, [^follow_up_source]}
 
     refute_received {:task_loop_quiet, _loop, _agent_id, _session_id, _source_ids}
 

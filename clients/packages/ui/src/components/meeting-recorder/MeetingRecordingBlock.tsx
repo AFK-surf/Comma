@@ -80,7 +80,7 @@ export function MeetingRecordingBlock({
       >
         <div className="flex items-center gap-md" data-recorder-drag-handle>
           <CommaMark
-            className="size-5 shrink-0 text-primary"
+            className="size-4 shrink-0 text-primary"
             viewBox="3.75 4.44 40.56 40.56"
           />
           <span className="min-w-0 flex-1 truncate text-mini comma-shiny-text">
@@ -112,7 +112,7 @@ export function MeetingRecordingBlock({
         data-phase="error"
       >
         <div className="flex items-center gap-md" data-recorder-drag-handle>
-          <span className="inline-flex size-5 shrink-0 items-center justify-center">
+          <span className="inline-flex size-4 shrink-0 items-center justify-center">
             <ExclamationTriangleIcon className="size-4 text-error-primary" />
           </span>
           <span className="min-w-0 flex-1 truncate text-mini font-medium text-error-primary">
@@ -141,7 +141,7 @@ export function MeetingRecordingBlock({
               <div className={hasTwo ? "grid grid-cols-2 gap-sm" : "flex"}>
                 {onOpenRecordingsFolder && (
                   <Button
-                    size="xs"
+                    size="small"
                     hierarchy="secondary-gray"
                     className="h-7 min-w-0 flex-1 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                     iconLeading={<FolderIcon />}
@@ -152,7 +152,7 @@ export function MeetingRecordingBlock({
                 )}
                 {onRetry && (
                   <Button
-                    size="xs"
+                    size="small"
                     hierarchy="primary"
                     className="h-7 min-w-0 flex-1 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                     iconLeading={<ReloadIcon />}
@@ -165,7 +165,7 @@ export function MeetingRecordingBlock({
             )}
             {onRebindRetry && (
               <Button
-                size="xs"
+                size="small"
                 hierarchy="secondary-gray"
                 className="h-7 w-full min-w-0 rounded-sm px-sm text-xs [&_.comma-icon-slot]:size-3.5"
                 iconLeading={<ReloadIcon />}
@@ -191,7 +191,7 @@ export function MeetingRecordingBlock({
       data-paused={paused || undefined}
     >
       <div className="flex items-center gap-md" data-recorder-drag-handle>
-        <CommaMark className="size-5 text-primary" viewBox="3.75 4.44 40.56 40.56" />
+        <CommaMark className="size-4 text-primary" viewBox="3.75 4.44 40.56 40.56" />
         <span
           className={paused ? "text-mini text-disabled" : "text-mini comma-shiny-text"}
         >
@@ -217,7 +217,7 @@ export function MeetingRecordingBlock({
           </span>
           {onOpenPermissionSettings && (
             <Button
-              size="xs"
+              size="small"
               hierarchy="link-color"
               className="shrink-0 text-xs"
               onPress={onOpenPermissionSettings}
@@ -239,7 +239,7 @@ export function MeetingRecordingBlock({
       ) : null}
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)] gap-xs">
         <Button
-          size="xs"
+          size="small"
           hierarchy="secondary-gray"
           className="h-[26px] min-w-0 px-xs"
           iconLeading={paused ? <PlayIcon /> : <PauseIcon />}
@@ -250,7 +250,7 @@ export function MeetingRecordingBlock({
             : m.ui_meeting_recorder_block_pause()}
         </Button>
         <Button
-          size="xs"
+          size="small"
           hierarchy="destructive"
           className="h-[26px] min-w-0 px-xs"
           iconLeading={<StopIcon />}

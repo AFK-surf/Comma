@@ -513,7 +513,7 @@ export function CodingRepoPicker({
           hierarchy="secondary-gray"
           iconLeading={triggerLeading}
           isDisabled={isDisabled}
-          size="xs"
+          size="small"
         >
           {value ? codingRepoKey(value) : label}
         </Button>
@@ -668,7 +668,7 @@ export function CodingRepoPicker({
                 <Button
                   hierarchy="link-gray"
                   onPress={() => setRetryCounter((n) => n + 1)}
-                  size="xs"
+                  size="small"
                 >
                   {messages.common_retry()}
                 </Button>

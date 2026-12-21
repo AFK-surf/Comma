@@ -224,6 +224,108 @@ defmodule SalixWeb.PreviewTest do
              AgentWorkspace.read(a, "/.salix/websites/stable-site/_versions/v0001/old.js")
   end
 
+  test "directory publish and backup emit commit-time vfs_copy so source isolation before commit stays consistent",
+       %{agent: a} do
+    work_root = "/.salix/websites/copy-site/_work"
+    seed!(a, work_root <> "/index.html", "<html><body>v1</body></html>")
+    {:ok, old_src_entry} = AgentWorkspace.entry(a, work_root <> "/index.html")
+    old_uuid = old_src_entry["ref"]["uuid"]
+
+    {_output, events} =
+      Preview.publish_html_preview(
+        %{"source_root" => work_root, "site_name" => "copy-site"},
+        %{agent_id: a, tool_call_id: "publish-vfs-copy"}
+      )
+
+    assert Enum.any?(events, fn ev ->
+             ev["type"] == "vfs_copy" and
+               ev["from"] == work_root <> "/index.html" and
+               ev["to"] == "/.salix/websites/copy-site/index.html"
+           end)
+
+    # Simulate backfill isolating the source file to a new blob UUID before the
+    # preview batch commits. Because Preview emitted `vfs_copy`, the commit
+    # copies the NEW isolated ref rather than resurrecting the old UUID.
+    {:ok, isolate_ev} =
+      AgentWorkspace.prepare_write(
+        a,
+        work_root <> "/index.html",
+        "<html><body>v1-isolated</body></html>"
+      )
+
+    commit_workspace!(a, "preview-isolate-source", [isolate_ev])
+    {:ok, new_src_entry} = AgentWorkspace.entry(a, work_root <> "/index.html")
+    new_uuid = new_src_entry["ref"]["uuid"]
+    assert new_uuid != old_uuid
+
+    commit_workspace!(a, "preview-vfs-copy-commit", events)
+
+    {:ok, published_entry} = AgentWorkspace.entry(a, "/.salix/websites/copy-site/index.html")
+    assert published_entry["ref"]["uuid"] == new_uuid
+
+    assert {:ok, "<html><body>v1-isolated</body></html>"} =
+             AgentWorkspace.read(a, "/.salix/websites/copy-site/index.html")
+  end
+
+  test "nested source_root inside site_root publishes without self-overwrite via snapshot vfs_copy",
+       %{agent: a} do
+    seed!(a, "/.salix/websites/foo/a/index.html", "A")
+    seed!(a, "/.salix/websites/foo/a/a/index.html", "B")
+
+    {_output, events} =
+      Preview.publish_html_preview(
+        %{"source_root" => "/.salix/websites/foo/a", "site_name" => "foo"},
+        %{agent_id: a, tool_call_id: "publish-nested"}
+      )
+
+    commit_workspace!(a, "preview-publish-nested", events)
+
+    assert {:ok, "A"} = AgentWorkspace.read(a, "/.salix/websites/foo/index.html")
+    assert {:ok, "B"} = AgentWorkspace.read(a, "/.salix/websites/foo/a/index.html")
+  end
+
+  test "deleting source_root/index.html after planning fails both commit_operation and prepare_operation with :missing_source",
+       %{agent: a} do
+    seed!(a, "/.salix/websites/target/index.html", "<html><body>live</body></html>")
+    seed!(a, "/staging/index.html", "<html><body>staged</body></html>")
+
+    {_output, events} =
+      Preview.publish_html_preview(
+        %{"source_root" => "/staging", "site_name" => "target"},
+        %{agent_id: a, tool_call_id: "publish-missing-src"}
+      )
+
+    # Delete source_root/index.html before committing the planned batch.
+    commit_workspace!(a, "delete-staged-index", [
+      AgentWorkspace.prepare_delete("/staging/index.html")
+    ])
+
+    assert {:error, :missing_source} =
+             SalixAgent.AgentActor.commit_workspace_operation(
+               a,
+               "commit-missing-src",
+               %{"ok" => true},
+               events,
+               storage_authorized: true
+             )
+
+    {:ok, agent_record} = SalixAgent.Control.get_record(a)
+    {:ok, actor_pid} = SalixAgent.AgentActor.ensure_started(agent_record)
+
+    assert {:error, :missing_source} =
+             SalixAgent.AgentRoleActor.prepare_workspace_operation(
+               actor_pid,
+               "prepare-missing-src",
+               %{"ok" => true},
+               events,
+               []
+             )
+
+    # Live site must remain untouched.
+    assert {:ok, "<html><body>live</body></html>"} =
+             AgentWorkspace.read(a, "/.salix/websites/target/index.html")
+  end
+
   test "inline same-name update snapshots the complete site and preserves assets", %{agent: a} do
     seed!(a, "/.salix/websites/docs/index.html", "<html><body>old</body></html>")
     seed!(a, "/.salix/websites/docs/app.js", "old asset")

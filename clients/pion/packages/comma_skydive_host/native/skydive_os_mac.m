@@ -6,6 +6,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
 #include <unistd.h>
+#include <libproc.h>
+#include "skydive_mac_exclude.h"
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -254,11 +256,90 @@ static CGWindowID g_panel_id, g_dismiss_panel_id;
 static void stop_stream(void);
 static void clear_frame(BOOL failed);
 
+static uint64_t g_companion_qcc_sig;
+static CGWindowID g_companion_qcc_id, g_below_window_id;
+static int64_t g_companion_scan_ms;
+static unsigned g_companion_mismatch_retries;
+
+static pid_t parent_pid_of(pid_t pid) {
+  struct proc_bsdinfo info;
+  return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info
+      ? (pid_t)info.pbi_ppid : 0;
+}
+
+// Only parent windows depend on the title. Resolve each other process once per snapshot.
+static BOOL companion_window(NSMutableDictionary<NSNumber *, NSNumber *> *owners,
+    pid_t parent, pid_t owner, NSString *title, NSString *bundle, NSString *name) {
+  if (parent <= 1 || owner <= 0 || owner == getpid()) return NO;
+  if (owner == parent)
+    return sd_is_companion_qcc_window(getpid(),parent,owner,0,title.UTF8String,NULL,NULL);
+  NSNumber *cached = owners[@(owner)];
+  if (cached) return cached.boolValue;
+  pid_t ppid = parent_pid_of(owner);
+  if (ppid == parent && !bundle)
+    bundle = [NSRunningApplication runningApplicationWithProcessIdentifier:owner].bundleIdentifier;
+  BOOL match = sd_is_companion_qcc_window(getpid(),parent,owner,ppid,NULL,
+                                          bundle.UTF8String,name.UTF8String);
+  owners[@(owner)] = @(match);
+  return match;
+}
+
+// Scan at most once per 150 ms except while reconciling a stale snapshot.
+// A change in window order alone must not restart the filter.
+static void sync_companion_qcc_windows(void) {
+  int64_t now = mac_mono_ms();
+  os_unfair_lock_lock(&g_sck_lock);
+  BOOL scan = !g_companion_scan_ms || now - g_companion_scan_ms >= 150;
+  CGWindowID panel_id = g_panel_id;
+  if (scan) g_companion_scan_ms = now;
+  os_unfair_lock_unlock(&g_sck_lock);
+  if (!scan) return;
+
+  @autoreleasepool {
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly |
+        kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return;
+    pid_t parent = getppid();
+    NSMutableDictionary *owners = [NSMutableDictionary dictionary];
+    NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+    // WindowServer lists windows front to back. Either panel can be lower.
+    CGWindowID lowest_id = 0;
+    for (NSDictionary *item in (__bridge NSArray *)list) {
+      pid_t owner = [item[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+      NSNumber *number = item[(__bridge NSString *)kCGWindowNumber];
+      if (number.unsignedIntValue == panel_id) {
+        lowest_id = panel_id;
+      } else if (companion_window(owners,parent,owner,item[(__bridge NSString *)kCGWindowName],nil,
+                                  item[(__bridge NSString *)kCGWindowOwnerName])) {
+        lowest_id = number.unsignedIntValue;
+        [ids addObject:number];
+      }
+    }
+    CFRelease(list);
+    CGWindowID companion_id = ids.lastObject.unsignedIntValue;
+    uint64_t sig = companion_sig_from_ids(ids);
+    os_unfair_lock_lock(&g_sck_lock);
+    if (now == g_companion_scan_ms) {
+      g_companion_qcc_id = companion_id;
+      g_below_window_id = lowest_id;
+      if (sig != g_companion_qcc_sig) {
+        g_companion_qcc_sig = sig;
+        g_companion_mismatch_retries = 0;
+        g_overlay_epoch++;
+        clear_frame(NO);
+      }
+    }
+    os_unfair_lock_unlock(&g_sck_lock);
+  }
+}
+
 static void overlay_visibility(BOOL visible) {
   os_unfair_lock_lock(&g_sck_lock);
   if (visible != g_overlay_visible) {
     g_overlay_visible = visible;
     g_panel_id = visible ? (CGWindowID)overlay_panel.windowNumber : 0;
+    g_below_window_id = 0;
+    g_companion_scan_ms = 0;
     g_overlay_epoch++;
     clear_frame(NO);
   }
@@ -307,6 +388,7 @@ static void drop_sck_filter(void) API_AVAILABLE(macos(12.3)) {
 }
 
 static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h, int64_t fence) API_AVAILABLE(macos(12.3)) {
+  sync_companion_qcc_windows();
   int64_t now = mac_mono_ms();
   os_unfair_lock_lock(&g_sck_lock);
   if (g_sck_inflight) {
@@ -320,6 +402,7 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h,
   }
   g_sck_inflight = YES;
   uint64_t epoch = g_overlay_epoch;
+  uint64_t wanted_companion_sig = g_companion_qcc_sig;
   BOOL exclude_host = g_overlay_visible;
   CGWindowID panel_id = g_panel_id;
   CGWindowID dismiss_id = g_dismiss_panel_id;
@@ -453,23 +536,50 @@ static void kick_sck_capture_async(CGDirectDisplayID disp, int32_t w, int32_t h,
         if (app.processID == getpid()) [excluded addObject:app];
       }
     }
-    // A background-only process may not be listed as a running application.
     NSMutableArray<SCWindow *> *windows = [NSMutableArray array];
-    if (exclude_host && !excluded.count) {
-      for (SCWindow *window in content.windows) {
-        if (window.windowID == panel_id || (dismiss_id && window.windowID == dismiss_id) ||
-            window.owningApplication.processID == getpid()) [windows addObject:window];
+    NSMutableArray<SCWindow *> *companions = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *companion_ids = [NSMutableArray array];
+    NSMutableDictionary *owners = [NSMutableDictionary dictionary];
+    pid_t parent = getppid();
+    for (SCWindow *window in content.windows) {
+      SCRunningApplication *app = window.owningApplication;
+      if (exclude_host && (window.windowID == panel_id || (dismiss_id && window.windowID == dismiss_id) ||
+                           app.processID == getpid())) [windows addObject:window];
+      if (companion_window(owners,parent,app.processID,window.title,app.bundleIdentifier,app.applicationName)) {
+        [companions addObject:window];
+        [companion_ids addObject:@(window.windowID)];
       }
     }
-    // The panel can be absent from the initial shareable-content snapshot.
-    if (!target || (exclude_host && !excluded.count && !windows.count)) {
+    // App exclusion alone would also hide the parent's main window. Wait for
+    // our own panel to appear before switching to individual windows.
+    BOOL by_app = !companions.count && excluded.count;
+    if (!target || (exclude_host && !by_app && !windows.count)) {
       os_unfair_lock_lock(&g_sck_lock);
       if (epoch == g_overlay_epoch) clear_frame(YES);
       g_sck_inflight = NO;
       os_unfair_lock_unlock(&g_sck_lock);
       return;
     }
-    SCContentFilter *nf = excluded.count
+    uint64_t sck_sig = companion_sig_from_ids(companion_ids);
+    os_unfair_lock_lock(&g_sck_lock);
+    if (epoch != g_overlay_epoch ||
+        companion_needs_retry(wanted_companion_sig,sck_sig,&g_companion_mismatch_retries)) {
+      if (epoch == g_overlay_epoch) {
+        g_companion_scan_ms = 0;
+        clear_frame(YES);
+      }
+      g_sck_inflight = NO;
+      os_unfair_lock_unlock(&g_sck_lock);
+      return;
+    }
+    if (sck_sig != wanted_companion_sig) {
+      g_companion_qcc_sig = sck_sig;
+      // Even a refresh within this epoch must update a running stream.
+      if (stream && stream_epoch == epoch) stream_epoch = epoch - 1;
+    }
+    os_unfair_lock_unlock(&g_sck_lock);
+    [windows addObjectsFromArray:companions];
+    SCContentFilter *nf = by_app
         ? [[SCContentFilter alloc] initWithDisplay:target excludingApplications:excluded exceptingWindows:@[]]
         : [[SCContentFilter alloc] initWithDisplay:target excludingWindows:windows];
     SCStreamConfiguration *nc = [[SCStreamConfiguration alloc] init];
@@ -513,6 +623,7 @@ int32_t sd_os_capture_bgra(uint8_t *buf, int32_t w, int32_t h) {
 static int32_t capture_after(uint8_t *buf, int32_t w, int32_t h,
                              int64_t *wall, int64_t *mono, int64_t *seq, int64_t fence, sd_grid *grid) {
   if (!buf || w <= 0 || h <= 0) return -1;
+  sync_companion_qcc_windows();
   CGDirectDisplayID disp = active_display();
   CGRect bounds = CGDisplayBounds(disp);
   CGImageRef img = NULL;
@@ -539,7 +650,7 @@ static int32_t capture_after(uint8_t *buf, int32_t w, int32_t h,
         }
         // Never retry the same timestamp on a partially configured session.
         close_hw_enc();
-        retry_hw = sd_mono_us() + 5000000;
+        sd_hw_failure(&request_idr,&retry_hw,&hw_failures,sd_mono_us(),0);
       }
       VTCreateCGImageFromCVPixelBuffer(surface, NULL, &img);
       CVPixelBufferRelease(surface);
@@ -559,14 +670,14 @@ static int32_t capture_after(uint8_t *buf, int32_t w, int32_t h,
     os_unfair_lock_unlock(&g_sck_lock);
   }
   os_unfair_lock_lock(&g_sck_lock);
-  CGWindowID panel_id = g_panel_id;
+  CGWindowID below_id = g_below_window_id ? g_below_window_id : (g_panel_id ? g_panel_id : g_companion_qcc_id);
   os_unfair_lock_unlock(&g_sck_lock);
-  if (!img && panel_id) {
+  if (!img && below_id) {
     // Never use an unfiltered display fallback with a panel on screen.
     typedef CGImageRef (*below_fn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
     below_fn below = (below_fn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
     if (below) img = below(bounds, kCGWindowListOptionOnScreenBelowWindow,
-                           panel_id, kCGWindowImageDefault);
+                           below_id, kCGWindowImageDefault);
   } else if (!img) {
     typedef CGImageRef (*cg_display_create_image_fn)(CGDirectDisplayID);
     static cg_display_create_image_fn fn_create_image = NULL;

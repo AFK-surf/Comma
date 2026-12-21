@@ -25,7 +25,7 @@ export const toastRowGap = "gap-md";
 
 /** 20px (--spacing-2xl) matches the 13px/20px text line box, so the status
     glyph aligns to the copy instead of overhanging it. */
-export const toastStatusIcon = "size-2xl shrink-0";
+export const toastStatusIcon = "size-xl shrink-0";
 
 export const toastCloseButton =
   "relative inline-flex size-3xl shrink-0 items-center justify-center rounded-sm text-toast-icon-primary " +
@@ -33,7 +33,7 @@ export const toastCloseButton =
 
 /** Indent keeps content below the title flush with it: status icon + row gap. */
 export const toastContentRow =
-  "flex w-toast-actions-row max-w-full pl-[calc(var(--spacing-2xl)+var(--spacing-md))]";
+  "flex w-toast-actions-row max-w-full pl-[calc(var(--spacing-xl)+var(--spacing-md))]";
 
 export const toastActionsRow = `${toastContentRow} items-center gap-md`;
 

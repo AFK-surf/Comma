@@ -99,7 +99,7 @@ export function DocImportDialog({
       <div className="flex flex-col gap-lg" data-testid="doc-import-dialog">
         {link ? (
           <div className="comma-doc-import-link" data-testid="doc-import-link">
-            <DocProviderMark className="size-5 shrink-0" provider={link.provider} />
+            <DocProviderMark className="size-4 shrink-0" provider={link.provider} />
             <span className="min-w-0 break-all text-sm text-primary">{link.url}</span>
           </div>
         ) : (
@@ -111,7 +111,7 @@ export function DocImportDialog({
             label={m.doc_import_link_label()}
             leadingIcon={
               chosen ? (
-                <DocProviderMark className="size-5" provider={chosen.provider} />
+                <DocProviderMark className="size-4" provider={chosen.provider} />
               ) : undefined
             }
             onChange={(event) => {
@@ -142,7 +142,7 @@ export function DocImportDialog({
                   onClose();
                   void navigate({ to: "/plugins" });
                 }}
-                size="sm"
+                size="medium"
               >
                 {m.doc_import_error_connect()}
               </Button>

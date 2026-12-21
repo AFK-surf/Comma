@@ -174,7 +174,7 @@ export function PublicTaskShareApp({ client }: { client: PublicShareClient }) {
               {messages.share_view_not_found_body()}
             </p>
           ) : (
-            <Button hierarchy="secondary-gray" onPress={() => load()} size="sm">
+            <Button hierarchy="secondary-gray" onPress={() => load()} size="medium">
               {messages.share_view_retry()}
             </Button>
           )}
@@ -213,7 +213,7 @@ function SharedDocument({
         <Button
           hierarchy="secondary-gray"
           onPress={() => saveBlob(blob, summary.file_name)}
-          size="xs"
+          size="small"
         >
           {messages.share_view_download()}
         </Button>
@@ -353,7 +353,7 @@ function SharedTask({
                       hierarchy="secondary-gray"
                       isDisabled={loadingMore}
                       onPress={onLoadMore}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.share_view_load_more()}
                     </Button>

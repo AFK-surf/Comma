@@ -55,9 +55,9 @@ function DriveSyncHistoryRow({ entry }: { entry: DriveSyncHistoryEntry }) {
       <td className="py-sm pr-md pl-lg">
         <span className="flex min-w-0 items-center gap-md">
           {entry.kind === "folder" ? (
-            <Folder1Icon aria-hidden className="size-5 shrink-0 text-quaternary" />
+            <Folder1Icon aria-hidden className="size-4 shrink-0 text-quaternary" />
           ) : (
-            <FileIcon aria-hidden className="size-5 shrink-0 text-quaternary" />
+            <FileIcon aria-hidden className="size-4 shrink-0 text-quaternary" />
           )}
           <span className="flex min-w-0 flex-1 flex-col">
             <DriveFileName className="text-sm text-primary" name={entry.name} />

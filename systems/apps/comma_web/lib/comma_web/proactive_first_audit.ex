@@ -55,6 +55,8 @@ defmodule CommaWeb.ProactiveFirstAudit do
   alias SalixIM.{
     ConversationPGStore,
     ConversationServer,
+    Conversations,
+    MailInteraction,
     RouterConversationInput
   }
 
@@ -106,11 +108,39 @@ defmodule CommaWeb.ProactiveFirstAudit do
   def backoff(_job), do: 60
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"profile_id" => profile_id, "source_id" => source_id} = args}) do
+  def perform(
+        %Oban.Job{args: %{"profile_id" => profile_id, "source_id" => source_id} = args} = job
+      ) do
     Logger.metadata(profile_id: profile_id, source_id: source_id)
     bypass_billing? = args["bypass_billing_cooldown"] == true
 
-    case run(profile_id, source_id, bypass_billing_cooldown: bypass_billing?) do
+    case run(profile_id, source_id,
+           bypass_billing_cooldown: bypass_billing?,
+           include_defer_ctx: true
+         ) do
+      {:ok, {:deferred, until_ms, defer_ctx}} when is_integer(until_ms) ->
+        now_ms = SystemsClock.system_time(:millisecond)
+        Logger.info("proactive_first_audit outcome={:deferred, #{until_ms}}")
+
+        ProactiveCheck.QuietHours.snooze_job(job, until_ms, now_ms, fn ->
+          case Conversations.get_group_conversation_record(
+                 defer_ctx.group_id,
+                 defer_ctx.home_id
+               ) do
+            {:ok, fresh_conv} ->
+              case MailInteraction.quiet_window(fresh_conv, defer_ctx.owner_id, now_ms) do
+                %{"until_ms" => latest_until_ms} when is_integer(latest_until_ms) ->
+                  latest_until_ms
+
+                _ ->
+                  nil
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+        end)
+
       {:ok, outcome} ->
         Logger.info("proactive_first_audit outcome=#{inspect(outcome)}")
         :ok
@@ -170,39 +200,58 @@ defmodule CommaWeb.ProactiveFirstAudit do
              opts
            ) do
         :proceed ->
-          if not bypass_billing? and ProactiveCheck.billing_cooldown_active?(profile.id, now) do
-            {:cancel, :billing_cooldown}
-          else
-            since_dt = DateTime.add(now, -@lookback_days * 86_400, :second)
+          now_ms = DateTime.to_unix(now, :millisecond)
 
-            candidates =
-              profile.id
-              |> MemberSourceItems.recent_source_items(source_id, since_dt, @fetch_limit)
-              |> build_candidates()
-              |> Enum.take(@max_candidates)
+          case Conversations.get_group_conversation_record(group, home) do
+            {:ok, conv} ->
+              case MailInteraction.quiet_window(conv, profile.user_id, now_ms) do
+                %{"until_ms" => until_ms} when is_integer(until_ms) ->
+                  wrap_audit_defer(
+                    until_ms,
+                    %{group_id: group, home_id: home, owner_id: profile.user_id},
+                    opts
+                  )
 
-            if candidates == [] do
-              {:ok, :empty}
-            else
-              locale = Accounts.locale(profile.user_id)
+                _ ->
+                  if not bypass_billing? and
+                       ProactiveCheck.billing_cooldown_active?(profile.id, now) do
+                    {:cancel, :billing_cooldown}
+                  else
+                    since_dt = DateTime.add(now, -@lookback_days * 86_400, :second)
 
-              select_and_deliver(
-                user,
-                fresh_ws,
-                ctx,
-                home,
-                pg_scope,
-                profile,
-                state,
-                candidates,
-                client_request_id,
-                ctx_request_id,
-                req_identity,
-                locale,
-                now,
-                opts
-              )
-            end
+                    candidates =
+                      profile.id
+                      |> MemberSourceItems.recent_source_items(source_id, since_dt, @fetch_limit)
+                      |> build_candidates()
+                      |> Enum.take(@max_candidates)
+
+                    if candidates == [] do
+                      {:ok, :empty}
+                    else
+                      locale = Accounts.locale(profile.user_id)
+
+                      select_and_deliver(
+                        user,
+                        fresh_ws,
+                        ctx,
+                        home,
+                        pg_scope,
+                        profile,
+                        state,
+                        candidates,
+                        client_request_id,
+                        ctx_request_id,
+                        req_identity,
+                        locale,
+                        now,
+                        opts
+                      )
+                    end
+                  end
+              end
+
+            {:error, reason} ->
+              classify_precondition_error({:error, reason})
           end
 
         other ->
@@ -287,7 +336,13 @@ defmodule CommaWeb.ProactiveFirstAudit do
               end
 
             if Enum.all?(used_sources, &is_binary/1) do
-              case still_deliverable?(user, group, profile, used_sources, opts) do
+              case still_deliverable?(
+                     user,
+                     group,
+                     profile,
+                     used_sources,
+                     Keyword.put(opts, :check_quiet_window?, false)
+                   ) do
                 :ok ->
                   case ensure_router_context(
                          pg_scope,
@@ -493,9 +548,21 @@ defmodule CommaWeb.ProactiveFirstAudit do
           {:error, reason}
       end
     else
-      :empty -> {:ok, :empty}
-      :skip -> {:ok, :skipped}
-      {:error, reason} -> {:error, reason}
+      :empty ->
+        {:ok, :empty}
+
+      :skip ->
+        {:ok, :skipped}
+
+      {:quiet_window, until_ms} ->
+        wrap_audit_defer(
+          until_ms,
+          %{group_id: ctx.group_id, home_id: home, owner_id: profile.user_id},
+          opts
+        )
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -610,21 +677,54 @@ defmodule CommaWeb.ProactiveFirstAudit do
 
   defp still_deliverable?(user, group_id, profile, source_ids, opts) when is_list(source_ids) do
     automatic_fn = Keyword.get(opts, :automatic_fn, &Proactive.automatic?/2)
+    check_qw? = Keyword.get(opts, :check_quiet_window?, true) == true
 
     with {:ok, true} <- automatic_fn.(group_id, profile.user_id),
          %RecommendationProfile{} = latest <- Repo.get(RecommendationProfile, profile.id),
          enabled_set = MapSet.new(MemberSourceItems.enabled_source_ids(latest)),
          true <- Enum.all?(source_ids, &MapSet.member?(enabled_set, &1)),
-         {:ok, latest_ws, _ctx, _home} <- HomeMail.context(user, %{}, group_id),
+         {:ok, latest_ws, _ctx, latest_home} <- HomeMail.context(user, %{}, group_id),
          true <- latest_ws["owner_user_id"] == profile.user_id,
          true <- ProactiveNotebook.private?(latest_ws, profile.user_id) do
-      :ok
+      if check_qw? do
+        now_ms =
+          opts
+          |> Keyword.get_lazy(:now, &SystemsClock.utc_now/0)
+          |> DateTime.to_unix(:millisecond)
+
+        case Conversations.get_group_conversation_record(group_id, latest_home) do
+          {:ok, latest_conv} ->
+            case MailInteraction.quiet_window(latest_conv, profile.user_id, now_ms) do
+              %{"until_ms" => until_ms} when is_integer(until_ms) ->
+                {:quiet_window, until_ms}
+
+              _ ->
+                :ok
+            end
+
+          {:error, reason} ->
+            case classify_precondition_error({:error, reason}) do
+              {:ok, :skipped} -> :skip
+              {:error, err} -> {:error, err}
+            end
+        end
+      else
+        :ok
+      end
     else
       other ->
         case classify_precondition_error(other) do
           {:ok, :skipped} -> :skip
           {:error, reason} -> {:error, reason}
         end
+    end
+  end
+
+  defp wrap_audit_defer(until_ms, defer_ctx, opts) do
+    if Keyword.get(opts, :include_defer_ctx, false) == true do
+      {:ok, {:deferred, until_ms, defer_ctx}}
+    else
+      {:ok, {:deferred, until_ms}}
     end
   end
 

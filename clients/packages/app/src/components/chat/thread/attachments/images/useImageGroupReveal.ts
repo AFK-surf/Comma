@@ -33,6 +33,7 @@ export function useImageGroupReveal({
   ).length;
   const imageGroupSettled =
     pendingPreviewKeys.length === 0 && unpreviewableImageCount === 0;
+  const hasReadyImages = groupedImages.length > 0;
   const revealed = imageGroupSettled || revealedImageCount !== undefined;
   const totalImageCount = attachments.filter(
     (_attachment, position) => showImages && imagePositions.has(position)
@@ -58,5 +59,10 @@ export function useImageGroupReveal({
           : [];
       })
     : [];
-  return { imageGroupSettled, placeholderImageCount, unavailableImageAttachments };
+  return {
+    hasReadyImages,
+    imageGroupSettled,
+    placeholderImageCount,
+    unavailableImageAttachments,
+  };
 }

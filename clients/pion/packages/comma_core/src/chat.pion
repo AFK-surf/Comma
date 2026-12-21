@@ -87,6 +87,11 @@ fn new_chat(group : String, conv : String) -> ChatState {
     seen_folded: [],
     muted_roots: [],
     notice_watermark: None,
+    question_deciders: Map::new(),
+    qd_order: [],
+    unverified_question_ids: Map::new(),
+    q_cur: 0,
+    qp_cur: 0,
   }
 }
 
@@ -121,6 +126,227 @@ fn reconcile_sends_against(c : ChatState, msgs : Array[comma_protocol::SalixMess
   c.sends = keep
 }
 
+// --- `scope=main`'s folded question deciders (conversationChannel.ts `recQd`, `qIds`) --------------------------------
+
+pub let MAX_QUESTION_DECIDERS : Int = 512
+pub let MAX_OPEN_QUESTION_IDS : Int = 200
+// (of the 200, at most this many answers on their way when questions shown wait too)
+pub let MAX_PENDING_QUESTION_IDS : Int = 160
+
+// Whether a send under request id `crid` is still on its way (or held) in `c`.
+fn has_send(c : ChatState, crid : String) -> Bool {
+  for s in c.sends {
+    if s.client_request_id == crid {
+      return true
+    }
+  }
+  false
+}
+
+// Whether `ms` hold question card `id`.
+fn holds_question(ms : Array[comma_protocol::SalixMessage], id : String) -> Bool {
+  for m in ms {
+    if m.message_id == id && question_of(m) is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+// (one decider the same as another, as the message it is: `sameMessage`)
+fn same_decider(a : comma_protocol::SalixMessage, b : comma_protocol::SalixMessage) -> Bool {
+  physical_equal(a, b) || (a.message_id == b.message_id && a.seq == b.seq && comma_protocol::encode(a.raw) == comma_protocol::encode(b.raw))
+}
+
+// The person's messages in `msgs` kept as the deciders of the questions they decide (`recQd`), each question's best
+// (`prefer_decider`). One that neither answers a card (`accept_unseen` off) nor replies to a question the transcript
+// holds is not kept. `verified`: what an authoritative read said (`question_answers`): a question it decides is
+// confirmed once its decider is the one that read said; one taken from elsewhere is unconfirmed until then. Past 512
+// the oldest go first, never one of a question the transcript holds.
+fn rec_qd(c : ChatState, msgs : Array[comma_protocol::SalixMessage], accept_unseen~ : Bool, verified~ : Bool) -> Unit {
+  for m in msgs {
+    if !m.is_user() {
+      continue
+    }
+    let tid = match decider_target_id(m) {
+      Some(t) if t != "" => t
+      _ => continue
+    }
+    if !accept_unseen && !has_answer(m) && !holds_question(c.messages, tid) {
+      continue
+    }
+    let prev = c.question_deciders.get(tid)
+    let win = prefer_decider(prev, m)
+    match prev {
+      Some(p) if same_decider(p, win) => {
+        if verified && win.message_id == m.message_id {
+          c.unverified_question_ids.remove(tid)
+        }
+        continue
+      }
+      _ => ()
+    }
+    c.question_deciders.set(tid, win)
+    lru_touch(c.qd_order, tid)
+    if verified && win.message_id == m.message_id {
+      c.unverified_question_ids.remove(tid)
+    } else if !verified {
+      c.unverified_question_ids.set(tid, true)
+    }
+  }
+  if c.question_deciders.length() > MAX_QUESTION_DECIDERS {
+    let keep : Map[String, Bool] = Map::new()
+    for m in c.messages {
+      if question_of(m) is Some(_) {
+        keep.set(m.message_id, true)
+      }
+    }
+    let drop : Array[String] = []
+    let mut left = c.question_deciders.length()
+    for k in c.qd_order {
+      if left <= MAX_QUESTION_DECIDERS {
+        break
+      }
+      if !keep.contains(k) {
+        drop.push(k)
+        left = left - 1
+      }
+    }
+    for k in drop {
+      c.question_deciders.remove(k)
+      c.unverified_question_ids.remove(k)
+      lru_remove(c.qd_order, k)
+    }
+  }
+}
+
+// Whether what a read of `scope=main` says is degraded (`degraded`): the server answered with all replies inline
+// (`applied_scope: all`) or its threads not yet indexed, as the read says or, saying neither, as the chat last heard.
+// A degraded read bridges no gap between folded replies and its replies decide nothing that is not the person's own.
+fn qd_degraded(c : ChatState, applied_scope : Option[comma_protocol::ThreadScope], threads_indexed : Option[Bool]) -> Bool {
+  should_fold_thread_replies(c) &&
+  (
+    applied_scope == Some(comma_protocol::ThreadScope::All) ||
+    threads_indexed == Some(false) ||
+    (applied_scope is None && (c.applied_scope == Some(comma_protocol::ThreadScope::All) || c.threads_indexed == Some(false)))
+  )
+}
+
+// (a page's own say, `applyPage`: `applied_scope: all` or its threads not yet indexed)
+fn page_degraded(c : ChatState, page : comma_protocol::MessagePage) -> Bool {
+  should_fold_thread_replies(c) && (page.applied_scope == Some(comma_protocol::ThreadScope::All) || page.threads_indexed == Some(false))
+}
+
+// (`n` of `arr` from `cur` on, round; and where the next starts: `rotSlice`)
+fn rot_slice(arr : Array[String], n : Int, cur : Int) -> (Array[String], Int) {
+  if n <= 0 || arr.length() == 0 {
+    return ([], 0)
+  }
+  if arr.length() <= n {
+    return (arr, 0)
+  }
+  let s = cur % arr.length()
+  let out : Array[String] = []
+  for i in 0..<n {
+    out.push(arr[(s + i) % arr.length()])
+  }
+  (out, (s + n) % arr.length())
+}
+
+// The questions a `scope=main` read asks the deciders of (`qIds`, `open_question_ids`): those the person's answers on
+// their way are for first (at most 160 when questions shown wait too, else 200), then the questions shown not yet
+// answered or skipped, or whose answer no authoritative read confirmed (waiting ones before replied or replaced
+// ones), to 200 in all; each list goes round from where the last read left it.
+fn Core::open_question_ids(self : Core, c : ChatState) -> Array[String] {
+  let pending : Array[String] = []
+  let active : Array[String] = []
+  let soft : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  let prefix = "question-answer:"
+  for s in c.sends {
+    if s.client_request_id.starts_with(prefix) {
+      let id = s.client_request_id.slice(prefix.length(), s.client_request_id.length()).to_string()
+      if id != "" && !seen.contains(id) {
+        seen.set(id, true)
+        pending.push(id)
+      }
+    }
+  }
+  for q in self.chat_cards(c.conversation_id).questions {
+    let id = q.card.message_id
+    if id == "" || seen.contains(id) {
+      continue
+    }
+    let (final_, closed) = match q.state {
+      CardState::Answered(_) => (true, true)
+      CardState::Replied | CardState::Replaced => (false, true)
+      _ => (false, false)
+    }
+    if final_ && !c.unverified_question_ids.contains(id) {
+      continue
+    }
+    seen.set(id, true)
+    if closed {
+      soft.push(id)
+    } else {
+      active.push(id)
+    }
+  }
+  let rest = active.copy()
+  for id in soft {
+    rest.push(id)
+  }
+  let (p_slice, next_p) = rot_slice(pending, if rest.length() > 0 && pending.length() >= MAX_OPEN_QUESTION_IDS { MAX_PENDING_QUESTION_IDS } else { MAX_OPEN_QUESTION_IDS }, c.qp_cur)
+  c.qp_cur = next_p
+  let (r_slice, next_r) = rot_slice(rest, MAX_OPEN_QUESTION_IDS - p_slice.length(), c.q_cur)
+  c.q_cur = next_r
+  let out = p_slice.copy()
+  for id in r_slice {
+    out.push(id)
+  }
+  out
+}
+
+// Card answers on their way that landed as folded replies in `msgs` (gone from `before` now): told to the thread they
+// are in and kept as their questions' unconfirmed deciders (conversationChannel.ts `applyConversation`).
+fn Core::note_landed_answers(self : Core, c : ChatState, before : Array[PendingSend], msgs : Array[comma_protocol::SalixMessage]) -> Unit {
+  if before.length() == c.sends.length() {
+    return
+  }
+  let kept : Map[String, Bool] = Map::new()
+  for s in c.sends {
+    kept.set(s.client_request_id, true)
+  }
+  let told : Map[String, Bool] = Map::new()
+  for s in before {
+    if !s.client_request_id.starts_with("question-answer:") || kept.contains(s.client_request_id) {
+      continue
+    }
+    for m in msgs {
+      if m.client_request_id == Some(s.client_request_id) && is_folded_thread_reply(m) {
+        if !told.contains(m.message_id) {
+          told.set(m.message_id, true)
+          self.rt_observe_message(c, m, None)
+          if should_fold_thread_replies(c) {
+            rec_qd(c, [m], accept_unseen=true, verified=false)
+          }
+        }
+        break
+      }
+    }
+  }
+}
+
+// What a page says of `scope=main`'s folded deciders (`applyPage`): its `question_answers`, when the page is not
+// degraded, are what the server says decides its questions, and settle the answers on their way they are.
+fn page_question_answers(c : ChatState, page : comma_protocol::MessagePage) -> Unit {
+  if page.question_answers.length() == 0 || !should_fold_thread_replies(c) || page_degraded(c, page) {
+    return
+  }
+  rec_qd(c, page.question_answers, accept_unseen=true, verified=true)
+  reconcile_sends_against(c, page.question_answers)
+}
+
 fn Core::chat(self : Core, group : String, conv : String) -> ChatState {
   match self.chats.get(conv) {
     Some(c) => c
@@ -133,6 +359,18 @@ fn Core::chat(self : Core, group : String, conv : String) -> ChatState {
   }
 }
 
+// The scope Home's Router chat is read in as this device's settings say (`AppModel::rt_scope`): threads on (never for a
+// guest), replies folded (`main`) unless shown in the chat (`all`); None with threads off.
+fn Core::desired_home_thread_scope(self : Core) -> Option[comma_protocol::ThreadScope] {
+  if self.extra.prefs.get("routerThreadsEnabled") != Some("true") || self.is_guest() {
+    None
+  } else if self.extra.prefs.get("showThreadRepliesInMain") == Some("true") {
+    Some(comma_protocol::ThreadScope::All)
+  } else {
+    Some(comma_protocol::ThreadScope::Main)
+  }
+}
+
 fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
   match self.kept_json("chat:" + c.conversation_id) {
     Some(json::Json::Array(rows)) => {
@@ -142,6 +380,44 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
           Ok(m) => ms.push(m)
           Err(_) => ()
         }
+      }
+      // (a `scope=main` chat kept with questions but before its deciders were kept: what it shows of them may be
+      // stale, so none of it is shown and it is read again from the server; its draft and sends stay: persist.ts
+      // `isMissingMainDeciders`)
+      // (read in the scope this device wants now (its Router threads settings), and only what was kept in that scope
+      // shown: persist.ts `scopeMatches`; else it is read again from the server)
+      // (only Home's Router chat is read in a scope: the one Home is, or one kept folded)
+      let kept_scope = self.kept_json("chat_scope:" + c.conversation_id)
+      let is_home = self.home_conversation() == Some(c.conversation_id)
+      let kept_folded = match kept_scope {
+        Some(json::Json::Str(sc)) => sc == "main"
+        _ => false
+      }
+      let scoped = c.kind != "agent_task" && (is_home || kept_folded)
+      let want_scope = match c.message_scope {
+        Some(sc) => Some(sc)
+        None => if scoped { self.desired_home_thread_scope() } else { None }
+      }
+      if c.message_scope is None && want_scope is Some(_) {
+        c.message_scope = want_scope
+      }
+      let kept_main = match kept_scope {
+        Some(json::Json::Str(sc)) => sc == "main"
+        _ => false
+      }
+      let scope_matches = !scoped || kept_main == (want_scope == Some(comma_protocol::ThreadScope::Main))
+      let kept_qd = self.kept_json("chat_qd:" + c.conversation_id)
+      let mut asks = false
+      for m in ms {
+        if question_of(m) is Some(_) {
+          asks = true
+          break
+        }
+      }
+      // (Home kept by a core that said no scope: whether it was folded cannot be known, so none of it is trusted)
+      let legacy_home = is_home && kept_scope is None
+      if !scope_matches || legacy_home || (kept_main && kept_qd is None && asks) {
+        ms.clear()
       }
       c.messages = filter_visible_thread_messages(c, ms)
       record_root_summaries(c, ms)
@@ -166,7 +442,31 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
               _ => ()
             }
           }
-          c.coverage = ranges
+          c.coverage = if ms.length() == 0 { [] } else { ranges }
+        }
+        _ => ()
+      }
+      match kept_qd {
+        Some(json::Json::Array(qrows)) if ms.length() > 0 => {
+          let ds : Array[comma_protocol::SalixMessage] = []
+          for r in qrows {
+            match comma_protocol::decode_message(r, "$") {
+              Ok(m) => ds.push(m)
+              Err(_) => ()
+            }
+          }
+          rec_qd(c, ds, accept_unseen=true, verified=true)
+          match self.kept_json("chat_uqd:" + c.conversation_id) {
+            Some(json::Json::Array(us)) => {
+              for u in us {
+                match u {
+                  json::Json::Str(id) => if c.question_deciders.contains(id) { c.unverified_question_ids.set(id, true) }
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
         }
         _ => ()
       }
@@ -190,6 +490,10 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
       let _ = self.decode_kept_sends_into(c, rows, false)
     }
     _ => ()
+  }
+  // (a send kept that landed as a folded reply deciding a question is taken: `seed`'s `reconcilePending`)
+  if c.question_deciders.length() > 0 {
+    reconcile_sends_against(c, deciders_of(c))
   }
 }
 
@@ -496,6 +800,91 @@ fn Core::keep_chat(self : Core, c : ChatState) -> Unit {
     }
   }
   self.put_kept("chat_ranges:" + c.conversation_id, json::Json::Array(kept_ranges))
+  // (the scope it was read in, and `scope=main`'s deciders of the questions kept, those confirmed told apart: a
+  // `main` chat writes its deciders even when none, so one kept before deciders were is known by their absence:
+  // persist.ts `qdFields`, `pruneDeciders`, `pruneUnverified`)
+  // (every chat but a Task says the scope it was kept in, `all` when unfolded: a chat kept by an older core says none)
+  if c.kind != "agent_task" {
+    let sc = if c.message_scope == Some(comma_protocol::ThreadScope::Main) { "main" } else { "all" }
+    self.put_kept("chat_scope:" + c.conversation_id, comma_protocol::jstr(sc))
+  } else {
+    self.kept_drop("chat_scope:" + c.conversation_id)
+  }
+  let kept_ids : Map[String, Bool] = Map::new()
+  let mut j = start
+  while j < c.messages.length() {
+    kept_ids.set(c.messages[j].message_id, true)
+    j = j + 1
+  }
+  let deciders = prune_deciders(deciders_of(c), kept_ids)
+  let unverified = prune_unverified(c.unverified_question_ids, deciders)
+  if deciders.length() > 0 || c.message_scope == Some(comma_protocol::ThreadScope::Main) {
+    let qd_rows : Array[json::Json] = []
+    for d in deciders {
+      qd_rows.push(d.raw)
+    }
+    self.put_kept("chat_qd:" + c.conversation_id, json::Json::Array(qd_rows))
+  } else {
+    self.kept_drop("chat_qd:" + c.conversation_id)
+  }
+  if unverified.length() > 0 {
+    let u_rows : Array[json::Json] = []
+    for id in unverified {
+      u_rows.push(comma_protocol::jstr(id))
+    }
+    self.put_kept("chat_uqd:" + c.conversation_id, json::Json::Array(u_rows))
+  } else {
+    self.kept_drop("chat_uqd:" + c.conversation_id)
+  }
+}
+
+// (every decider recorded, in no order that matters)
+fn deciders_of(c : ChatState) -> Array[comma_protocol::SalixMessage] {
+  let out : Array[comma_protocol::SalixMessage] = []
+  for k in c.question_deciders.keys() {
+    match c.question_deciders.get(k) {
+      Some(m) => out.push(m)
+      None => ()
+    }
+  }
+  out
+}
+
+// (the deciders of questions among those kept, one a question, the best: `pruneDeciders`)
+fn prune_deciders(deciders : Array[comma_protocol::SalixMessage], kept_ids : Map[String, Bool]) -> Array[comma_protocol::SalixMessage] {
+  let by_target : Map[String, comma_protocol::SalixMessage] = Map::new()
+  for m in deciders {
+    if !m.is_user() {
+      continue
+    }
+    match decider_target_id(m) {
+      Some(t) if kept_ids.contains(t) => by_target.set(t, prefer_decider(by_target.get(t), m))
+      _ => ()
+    }
+  }
+  let out : Array[comma_protocol::SalixMessage] = []
+  for k in by_target.keys() {
+    match by_target.get(k) {
+      Some(m) => out.push(m)
+      None => ()
+    }
+  }
+  out
+}
+
+// (the unconfirmed among the questions whose deciders are kept: `pruneUnverified`)
+fn prune_unverified(ids : Map[String, Bool], deciders : Array[comma_protocol::SalixMessage]) -> Array[String] {
+  let out : Array[String] = []
+  if ids.length() == 0 {
+    return out
+  }
+  for d in deciders {
+    match decider_target_id(d) {
+      Some(t) if ids.contains(t) => out.push(t)
+      _ => ()
+    }
+  }
+  out
 }
 
 fn Core::open_chat(self : Core, group : String, conv : String) -> Unit {
@@ -748,6 +1137,7 @@ fn Core::on_older_page(self : Core, gen : Int, conv : String, round : Int, req :
         record_root_summaries(c, visible)
         merge_messages(c, visible)
         reconcile_sends_against(c, page.messages)
+        page_question_answers(c, page)
         page_coverage(c, page, before=Some(before))
         self.update_has_older(c)
         self.keep_chat(c)
@@ -1065,7 +1455,19 @@ fn settle_awaited_reply(c : ChatState) -> Unit {
 // 500), not one the conversation gained. An empty read that is not one resumed after a seq, where messages are held,
 // is no transcript: it changes nothing. A page before what is held, or one filling a gap, is no canonical read
 // (`applyPage`).
-fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_protocol::SalixMessage], resumed~ : Bool = false) -> Unit {
+//
+// `scope=main` (`applied_scope`, `threads_indexed`: what the read says of itself; `question_answers`: the folded replies
+// it says decide its questions): a read not degraded (`qd_degraded`) keeps its `question_answers` as the questions'
+// confirmed deciders, and bridges the gap its folded replies leave only when it says it is `main`.
+fn Core::merge_canonical(
+  self : Core,
+  c : ChatState,
+  incoming : Array[comma_protocol::SalixMessage],
+  resumed~ : Bool = false,
+  applied_scope~ : Option[comma_protocol::ThreadScope] = None,
+  threads_indexed~ : Option[Bool] = None,
+  question_answers~ : Array[comma_protocol::SalixMessage] = [],
+) -> Unit {
   // (an empty whole read where messages are held is no transcript: nothing of it is taken, and the sync is said to
   // be in doubt until a read that is one: `suspiciousEmpty`, `syncWarning: "suspect-empty"`)
   if !resumed && incoming.length() == 0 && c.messages.length() > 0 {
@@ -1111,12 +1513,26 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
     }
   }
   let fold_replies = should_fold_thread_replies(c)
+  let degraded = qd_degraded(c, applied_scope, threads_indexed)
+  let answers = if fold_replies { question_answers } else { [] }
   note_read_mutes(c, incoming)
   let visible = filter_visible_thread_messages(c, incoming)
   record_root_summaries(c, visible)
+  let sends_before = c.sends.copy()
   merge_messages(c, visible)
-  if fold_replies && visible.length() < incoming.length() {
-    reconcile_sends_against(c, incoming)
+  if !degraded && answers.length() > 0 {
+    rec_qd(c, answers, accept_unseen=true, verified=true)
+  }
+  if fold_replies && (visible.length() < incoming.length() || answers.length() > 0) {
+    let landed = incoming.copy()
+    for m in answers {
+      landed.push(m)
+    }
+    reconcile_sends_against(c, landed)
+    self.note_landed_answers(c, sends_before, landed)
+  } else if sends_before.length() > c.sends.length() {
+    // (a card's answer taken as a thread's reply where the chat shows replies: told to its thread too)
+    self.note_landed_answers(c, sends_before, incoming)
   }
   c.canonical = true
   settle_awaited_reply(c)
@@ -1139,7 +1555,7 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
       Some(h) if h >= max_seq => ()
       _ => c.highest_observed_seq = Some(max_seq)
     }
-    if fold_replies {
+    if fold_replies && !degraded && applied_scope == Some(comma_protocol::ThreadScope::Main) {
       match cov_tail_end(c.coverage) {
         Some(prev_tail) if resumed && max_seq > prev_tail => {
           let lo = if prev_tail < min_seq { prev_tail } else { min_seq }
@@ -1448,8 +1864,9 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
       // joins the ranges, within the server's bounds)
       if older {
         merge_messages(c, page.messages)
+        page_question_answers(c, page)
       } else {
-        self.merge_canonical(c, page.messages)
+        self.merge_canonical(c, page.messages, applied_scope=page.applied_scope, threads_indexed=page.threads_indexed, question_answers=page.question_answers)
         self.note_awaiting(c)
       }
       page_coverage(c, page)
@@ -1573,6 +1990,12 @@ fn Core::send(self : Core, conv : String) -> Unit {
   if text == "" {
     return
   }
+  let _ = self.send_text(c, conv, text, true)
+}
+
+// (words `text` sent into `c` (conversation `conv`): from its composer (`composer`: the reply target goes with them and
+// the composer is emptied), or apart from it, neither touched. Its `client_request_id`)
+fn Core::send_text(self : Core, c : ChatState, conv : String, text : String, composer : Bool) -> String {
   let crid = self.send_id()
   self.note_send_made()
   c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
@@ -1582,19 +2005,21 @@ fn Core::send(self : Core, conv : String) -> Unit {
     Some(ps) if ps.state != "active" => c.participant_status = None
     _ => ()
   }
-  // (the reply target goes with this send, and with its retries, once)
-  match c.reply_to {
-    Some(r) => {
-      c.reply_for.set(crid, r)
-      c.reply_to = None
+  if composer {
+    // (the reply target goes with this send, and with its retries, once)
+    match c.reply_to {
+      Some(r) => {
+        c.reply_for.set(crid, r)
+        c.reply_to = None
+      }
+      None => ()
     }
-    None => ()
+    self.set_composer(conv, "")
   }
-  self.set_composer(conv, "")
   // (a station chat's message goes into its outbox and on to its station at once, none waiting for another: `#add`)
   if comma_protocol::is_station_hosted_task_id(conv) {
     self.station_chat_add(c, crid, text)
-    return
+    return crid
   }
   if self.conv_busy(conv, crid~) {
     self.enqueue_ordered_send(conv, crid, text)
@@ -1602,6 +2027,203 @@ fn Core::send(self : Core, conv : String) -> Unit {
     self.post_send(c, crid, text)
   }
   self.keep_sends(c)
+  crid
+}
+
+///|
+/// A send made apart from any composer (CoreCmd::SendDirect), by the caller's key: where it went (`conv`, resolved), its
+/// words and the `client_request_id` it went under ("" none went). How it stands is read from where the send lives (its
+/// conversation's `sends`, else its message read back), the one place that says it; `ended` holds only what nothing
+/// else says: why it never went (`refused`, `busy`), or that it ended without its row (`discarded`, `signed_out`).
+pub struct DirectSend {
+  key : String
+  conv : String
+  text : String
+  crid : String
+  mut ended : String
+}
+
+///|
+/// How many direct sends may go at once: one more is refused `busy` as it is asked.
+pub let DIRECT_SENDS_GOING_MAX : Int = 64
+
+///|
+/// How many ended direct sends are kept to be asked about (the oldest ended let go first; one going, or one whose
+/// failed row its conversation still shows, never is).
+pub let DIRECT_SENDS_ENDED_KEPT : Int = 16
+
+// (the direct send under `key`)
+fn Core::direct_of(self : Core, key : String) -> Option[DirectSend] {
+  let mut found : Option[DirectSend] = None
+  for d in self.direct_sends {
+    if d.key == key {
+      found = Some(d)
+    }
+  }
+  found
+}
+
+// (the row of send `crid` in conversation `conv`, as it stands there)
+fn Core::direct_row(self : Core, conv : String, crid : String) -> Option[SendStatus] {
+  match self.chats.get(conv) {
+    Some(c) => {
+      for s in c.sends {
+        if s.client_request_id == crid {
+          return Some(s.status)
+        }
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+/// How the send made under `key` (CoreCmd::SendDirect) stands: -1 no such send, 0 going, 1 taken by the server, 2
+/// failed, with why. Read from its row (Sending, Accepted, Failed(why)); its row gone, from its message read back
+/// (taken), else from why it ended without one.
+pub fn Core::direct_send_status(self : Core, key : String) -> (Int, String) {
+  match self.direct_of(key) {
+    Some(d) => self.direct_state(d)
+    None => (-1, "")
+  }
+}
+
+fn Core::direct_state(self : Core, d : DirectSend) -> (Int, String) {
+  if d.ended != "" {
+    return (2, d.ended)
+  }
+  // (a station chat's: its outbox says it, failed with the station's words, taken once the station numbered it, and
+  // let go only as its entry is read back (a discard said apart): gone from it, it landed)
+  if comma_protocol::is_station_hosted_task_id(d.conv) {
+    for x in self.station_outbox(d.conv) {
+      if x.id == d.crid {
+        return if x.failed { (2, x.error) } else if x.seq > 0L { (1, "") } else { (0, "") }
+      }
+    }
+    return (1, "")
+  }
+  match self.direct_row(d.conv, d.crid) {
+    Some(SendStatus::Sending) => return (0, "")
+    Some(SendStatus::Accepted(_)) => return (1, "")
+    Some(SendStatus::Failed(why)) => return (2, why)
+    None => ()
+  }
+  match self.chats.get(d.conv) {
+    Some(c) => {
+      for m in c.messages {
+        if m.client_request_id == Some(d.crid) {
+          return (1, "")
+        }
+      }
+      (2, "lost")
+    }
+    None => (2, "lost")
+  }
+}
+
+// (`d` kept, and of those ended only the newest DIRECT_SENDS_ENDED_KEPT: one going, or one whose failed row its
+// conversation still shows (a send of it again finds it), is never let go; one under the same key before it is)
+fn Core::keep_direct(self : Core, d : DirectSend) -> Unit {
+  let all : Array[DirectSend] = []
+  for x in self.direct_sends {
+    if x.key != d.key {
+      all.push(x)
+    }
+  }
+  all.push(d)
+  let held = fn(x : DirectSend) -> Bool {
+    self.direct_state(x).0 == 0 || (x.ended == "" && self.direct_row(x.conv, x.crid) is Some(SendStatus::Failed(_)))
+  }
+  let mut ended = 0
+  for x in all {
+    if !held(x) {
+      ended += 1
+    }
+  }
+  let kept : Array[DirectSend] = []
+  for x in all {
+    if !held(x) && ended > DIRECT_SENDS_ENDED_KEPT {
+      ended -= 1
+      continue
+    }
+    kept.push(x)
+  }
+  self.direct_sends = kept
+  self.ver_chats = self.ver_chats + 1
+}
+
+// (the direct send `old` under `key` from now on)
+fn Core::rekey_direct(self : Core, old : DirectSend, key : String) -> Unit {
+  let rest : Array[DirectSend] = []
+  for x in self.direct_sends {
+    if x.key != old.key {
+      rest.push(x)
+    }
+  }
+  self.direct_sends = rest
+  self.keep_direct(DirectSend::{ ..old, key, ended: "" })
+}
+
+// (words sent on their own into `conv` ("home" Home's Router chat, once resolved), its composer, reply target and staged
+// files untouched, kept under `key`. Refused at once where nothing can go: signed out, no such conversation open (Home's
+// not resolved), no words; `busy` while DIRECT_SENDS_GOING_MAX go. `replaces`: the key of a send whose row failed:
+// the same words go again as that send (its row, its `client_request_id`: `retry_send`), taken over by `key` once the
+// row goes again; other words go anew once that failed row is discarded, none left behind to be sent again by mistake.
+// Nothing is changed for a send that cannot go)
+fn Core::send_direct(self : Core, conv : String, text : String, key : String, replaces : String) -> Unit {
+  let words = text.trim()
+  let refuse = fn(why : String) { self.keep_direct(DirectSend::{ key, conv, text: words, crid: "", ended: why }) }
+  if self.account_key == "" {
+    return refuse("signed_out")
+  }
+  let target = match (if conv == "home" { self.home_conversation() } else { Some(conv) }) {
+    Some(t) if words != "" && self.chats.get(t) is Some(_) => t
+    _ => return refuse("refused")
+  }
+  let mut going = 0
+  for x in self.direct_sends {
+    if self.direct_state(x).0 == 0 {
+      going += 1
+    }
+  }
+  if going >= DIRECT_SENDS_GOING_MAX {
+    return refuse("busy")
+  }
+  let old = if replaces == "" { None } else { self.direct_of(replaces) }
+  match old {
+    Some(o) if o.crid != "" && o.ended == "" && self.direct_row(o.conv, o.crid) is Some(SendStatus::Failed(_)) => {
+      if o.text == words && o.conv == target {
+        self.retry_send(o.conv, o.crid)
+        // (taken over only once its row goes again)
+        match self.direct_row(o.conv, o.crid) {
+          Some(SendStatus::Failed(_)) | None => refuse("refused")
+          Some(_) => self.rekey_direct(o, key)
+        }
+        return
+      }
+      self.discard_send(o.conv, o.crid)
+    }
+    // (a send still going or taken is not one to send again: nothing changes)
+    Some(o) if o.crid != "" && o.ended == "" && self.direct_row(o.conv, o.crid) is Some(_) => return refuse("refused")
+    _ => ()
+  }
+  match self.chats.get(target) {
+    Some(c) => {
+      let crid = self.send_text(c, target, words, false)
+      self.keep_direct(DirectSend::{ key, conv: target, text: words, crid, ended: "" })
+    }
+    None => refuse("refused")
+  }
+}
+
+// (the account closed: each direct send still going ended, signed out; what was read of its conversation is gone)
+fn Core::direct_signed_out(self : Core) -> Unit {
+  for d in self.direct_sends {
+    if d.ended == "" && self.direct_state(d).0 == 0 {
+      d.ended = "signed_out"
+    }
+  }
 }
 
 fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> Unit {
@@ -1804,7 +2426,7 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
       // (`beginLocalReplyWait` only at a send))
       match conversation.messages {
         Some(ms) => {
-          self.merge_canonical(c, ms)
+          self.merge_canonical(c, ms, question_answers=conversation.question_answers)
           self.note_awaiting(c)
           self.keep_chat(c)
         }
@@ -1834,9 +2456,13 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
 // does not show as words).
 fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_protocol::ApiError, refusal : String) -> Unit {
   self.clear_inflight_send(conv, crid)
-  // (a card's answer the server no longer waits for (409): the Task read again, the send kept failed)
+  // (a card's answer the server no longer waits for (409): the send kept failed, and what became of the card read
+  // again: a Task's detail, a chat's stream opened again from where it is, asking about its open questions with it)
   if e.status == Some(409) && self.live.card_answers.contains(crid) {
-    self.task_changed_here(conv, false)
+    match self.chats.get(conv) {
+      Some(c) if self.read_mode(c) != "task" => if chat_held(c) { self.read_wake_chat(c, ReadWake::WakeKick) }
+      _ => self.task_changed_here(conv, false)
+    }
   }
   let why = if refusal != "" { refusal } else { e.code }
   match self.chats.get(conv) {
@@ -1877,6 +2503,12 @@ fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
         }
       }
       if gone {
+        // (a direct send's failed row discarded: it ended so)
+        for d in self.direct_sends {
+          if d.crid == crid && d.ended == "" {
+            d.ended = "discarded"
+          }
+        }
         if comma_protocol::is_station_hosted_task_id(target) {
           self.station_chat_discard(c, crid)
           return
@@ -1932,6 +2564,21 @@ fn page_coverage(
     None => ()
   }
   let fold = should_fold_thread_replies(c)
+  // (a degraded page proves read only the seqs it holds: no gap between folded replies is bridged)
+  if page_degraded(c, page) {
+    let seqs : Array[Int64] = []
+    for m in page.messages {
+      match m.seq {
+        Some(s) => seqs.push(s)
+        None => ()
+      }
+    }
+    if seqs.length() > 0 {
+      ranges = cov_add_runs(ranges, seqs)
+    }
+    c.coverage = ranges
+    return
+  }
   match page.covered {
     Some(r) =>
       if fold {
@@ -1979,7 +2626,9 @@ fn Core::fill_gaps(self : Core, c : ChatState) -> Unit {
 fn Core::gap_page(self : Core, c : ChatState, after : Int64, pages : Int) -> Bool {
   let sc = match c.message_scope { Some(s) => Some(s.as_str()); None => None }
   let next_range_start = if c.coverage.length() >= 2 { Some(c.coverage[c.coverage.length() - 1].0) } else { None }
-  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, GAP_PAGE, None, Some(after), thread_scope=sc))
+  // (`scope=main` asks the deciders of the questions still open with it: `fillGaps`'s `openQuestionIds`)
+  let open_ids = if c.message_scope == Some(comma_protocol::ThreadScope::Main) && c.kind != "agent_task" { self.open_question_ids(c) } else { [] }
+  let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, GAP_PAGE, None, Some(after), thread_scope=sc, open_question_ids=open_ids))
   match self.api_request("GET", path, None, Pending::GapPage(self.lease_gen(), c.conversation_id, c.detail_round, pages, after, next_range_start)) {
     Some(id) => {
       c.gap_req = id
@@ -2007,6 +2656,7 @@ fn Core::on_gap_page(self : Core, gen : Int, conv : String, round : Int, req : I
         record_root_summaries(c, visible)
         merge_messages(c, visible)
         reconcile_sends_against(c, page.messages)
+        page_question_answers(c, page)
         page_coverage(c, page, after=Some(after), next_range_start=next_range_start)
         self.keep_chat(c)
         self.ver_chats = self.ver_chats + 1
@@ -2297,7 +2947,7 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
   self.note_awaiting(c)
   match ev.messages {
     Some(ms) => {
-      self.merge_canonical(c, ms, resumed=ev.after_seq.is_some())
+      self.merge_canonical(c, ms, resumed=ev.after_seq.is_some(), applied_scope=ev.applied_scope, threads_indexed=ev.threads_indexed, question_answers=ev.question_answers)
       self.note_awaiting(c)
       self.keep_chat(c)
       self.keep_sends(c)
@@ -2342,6 +2992,7 @@ fn Core::set_chat_scope(self : Core, conv : String, next_scope : Option[comma_pr
   }
   c.messages = []; c.coverage = []; c.history_head = None; c.suppress_next_invalidation = false
   c.highest_observed_seq = None; c.applied_scope = next_scope
+  c.question_deciders.clear(); c.qd_order.clear(); c.unverified_question_ids.clear(); c.q_cur = 0; c.qp_cur = 0
   c.activity_data_rev = c.activity_data_rev + 1; self.ver_chats = self.ver_chats + 1
   if c.open { self.read_wake_chat(c, ReadWake::WakeKick) }
 }
@@ -2383,6 +3034,7 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
   let m = match ev.message { Some(m) => m; None => return }
   if !c.canonical { return }
   let fold_replies = should_fold_thread_replies(c); let prev_tail = cov_tail_end(c.coverage); let is_reply = is_folded_thread_reply(m)
+  let live_degraded = c.threads_indexed == Some(false) || c.applied_scope == Some(comma_protocol::ThreadScope::All)
   // (a message the transcript gained, newer than the newest it saw, notified as a read's are (conversationChannel.ts
   // `onCanonicalMessagesAppended` on `event: message`), a folded reply once)
   let mut was_known = c.seen_folded.contains(m.message_id)
@@ -2392,12 +3044,29 @@ fn Core::apply_live_message_event(self : Core, c : ChatState, ev : comma_protoco
   match m.seq {
     Some(s) => {
       match c.highest_observed_seq { Some(h) if h >= s => (); _ => c.highest_observed_seq = Some(s) }
-      c.coverage = match prev_tail { Some(pt) if fold_replies && s > pt => cov_add(c.coverage, pt, s); _ => cov_add_runs(c.coverage, [s]) }
+      c.coverage = match prev_tail { Some(pt) if fold_replies && !live_degraded && s > pt => cov_add(c.coverage, pt, s); _ => cov_add_runs(c.coverage, [s]) }
     }
     None => ()
   }
   if is_reply && fold_replies {
+    // (the person's folded reply decides its question, unconfirmed until an authoritative read; a degraded stream's
+    // only where it is this device's own answer)
+    if m.is_user() {
+      let own_qa = match m.client_request_id {
+        Some(k) if k.starts_with("question-answer:") => has_send(c, k)
+        _ => false
+      }
+      if !live_degraded || own_qa {
+        rec_qd(c, [m], accept_unseen=own_qa, verified=false)
+      }
+    }
+    let sends_before = c.sends.length()
     reconcile_sends_against(c, [m])
+    // (what it decided and the sends it settled kept at once: a restart before the next read keeps them)
+    if m.is_user() {
+      self.keep_chat(c)
+      if c.sends.length() != sends_before { self.keep_sends(c) }
+    }
   } else {
     merge_messages(c, [m])
   }

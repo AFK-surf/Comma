@@ -929,6 +929,181 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
       assert API.requests(:reply) == []
     end
 
+    test "a card destination mismatched with task_reply_source is refused before any Lark API call, while matching retry succeeds",
+         ctx do
+      {sourced_task, _worker_id} =
+        create_slack_task!(ctx.tenant, ctx.group_id, ctx.router_id, "Scoped Lark task",
+          source_refs: %{
+            "task_reply_source" => %{
+              "provider" => "lark",
+              "connect_id" => ctx.connect_id,
+              "chat_id" => "oc_origin",
+              "message_id" => "om_origin",
+              "root_message_id" => "om_root"
+            }
+          }
+        )
+
+      {feishu_task, _worker_id} =
+        create_slack_task!(ctx.tenant, ctx.group_id, ctx.router_id, "Feishu-sourced task",
+          source_refs: %{
+            "task_reply_source" => %{
+              "provider" => "feishu",
+              "connect_id" => ctx.connect_id,
+              "chat_id" => "oc_origin",
+              "message_id" => "om_origin"
+            }
+          }
+        )
+
+      err = {:error, "Task card destination must match the Task's original reply source"}
+
+      # No API.messages registered: if validate_card_address ran first, it would return a Lark API error.
+      assert err ==
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "chat_id" => "oc_other",
+                 "message_id" => "om_origin"
+               })
+
+      assert err ==
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "chat_id" => "oc_origin",
+                 "message_id" => "om_other"
+               })
+
+      assert err ==
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                 "conversation_id" => feishu_task,
+                 "chat_id" => "oc_origin",
+                 "message_id" => "om_origin"
+               })
+
+      assert API.requests(:reply) == []
+
+      API.messages(%{"om_root" => "oc_origin"})
+
+      assert {:ok, %{"delivery_status" => "queued", "task_id" => first_task_id}} =
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "chat_id" => "oc_origin",
+                 "message_id" => "om_root"
+               })
+
+      # In-place idempotent retry with either root_message_id or origin message_id
+      # resolves to the same canonical card identity, single participant, and single reply.
+      assert {:ok, %{"delivery_status" => _, "task_id" => retry_task_id}} =
+               call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "chat_id" => "oc_origin",
+                 "message_id" => "om_origin"
+               })
+
+      assert retry_task_id == first_task_id
+
+      assert {:ok, %{"participants" => participants}} =
+               Conversations.list_group_conversation_participants(
+                 ctx.group_id,
+                 sourced_task
+               )
+
+      assert length(Enum.filter(participants, &(&1["provider"] == "lark"))) == 1
+      assert eventually(fn -> length(API.requests(:reply)) == 1 end)
+    end
+
+    test "a pre-upgrade Lark card on child message_id is reused on retry with either message_id or root_message_id",
+         ctx do
+      {sourced_task, _worker_id} =
+        create_slack_task!(ctx.tenant, ctx.group_id, ctx.router_id, "Legacy child-message card",
+          source_refs: %{
+            "task_reply_source" => %{
+              "provider" => "lark",
+              "connect_id" => ctx.connect_id,
+              "chat_id" => "oc_origin",
+              "message_id" => "om_origin",
+              "root_message_id" => "om_root"
+            }
+          }
+        )
+
+      API.messages(%{"om_origin" => "oc_origin", "om_root" => "oc_origin"})
+
+      {:ok, conversation} =
+        Conversations.get_group_conversation_record(ctx.group_id, sourced_task)
+
+      target = %{
+        "provider" => "lark",
+        "projection" => "lark_task_card",
+        "connect_id" => ctx.connect_id,
+        "chat_id" => "oc_origin",
+        "reply_message_id" => "om_origin"
+      }
+
+      legacy_task_id =
+        "comma_" <>
+          SalixStore.Crypto.hex(
+            sourced_task <> SalixIM.ProviderConversationInput.target_key(target)
+          )
+
+      {:ok, projection} = SalixIM.TaskCardProjection.initial_payload(conversation)
+
+      legacy_attrs =
+        SalixIM.ProviderConversationInput.provider_participant(target, %{
+          "role_label" => "task_card",
+          "delivery_cursor_seq" => SalixIM.TaskCardProjection.tail_seq(conversation),
+          "notification_filter" => %{"messages" => "all", "statuses" => "all"},
+          "payload" =>
+            Map.merge(projection, %{
+              "task_id" => legacy_task_id,
+              "chat_type" => "group",
+              "card_message_id" => ""
+            })
+        })
+
+      assert {:ok, legacy_participant} =
+               SalixIM.ConversationServer.ensure_group_conversation_provider_participant(
+                 ctx.group_id,
+                 sourced_task,
+                 legacy_attrs
+               )
+
+      assert {:ok, _queued} =
+               SalixIM.ConversationServer.send_provider_participant_message(
+                 ctx.group_id,
+                 sourced_task,
+                 legacy_participant["participant_id"],
+                 %{
+                   "idempotency_key" => "lark-task-card:" <> legacy_task_id,
+                   "content" => legacy_task_id
+                 }
+               )
+
+      assert eventually(fn -> length(API.requests(:reply)) == 1 end)
+
+      for retry_msg_id <- ["om_origin", "om_root"] do
+        assert {:ok, %{"task_id" => retry_task_id}} =
+                 call(ctx.router_id, "lark", "lark.post_task_card", ctx.connect_id, %{
+                   "conversation_id" => sourced_task,
+                   "chat_id" => "oc_origin",
+                   "message_id" => retry_msg_id
+                 })
+
+        assert retry_task_id == legacy_task_id
+      end
+
+      assert {:ok, %{"participants" => participants}} =
+               Conversations.list_group_conversation_participants(ctx.group_id, sourced_task)
+
+      assert [lark_participant] = Enum.filter(participants, &(&1["provider"] == "lark"))
+      assert lark_participant["payload"]["reply_message_id"] == "om_origin"
+
+      assert lark_participant["target_key"] ==
+               SalixIM.ProviderConversationInput.target_key(target)
+
+      assert length(API.requests(:reply)) == 1
+    end
+
     test "a Task a person asked for in Lark gets its card without the Router asking", ctx do
       previous = %{
         task: SystemsRuntime.get_env(:salix_im, :task_create_mod),

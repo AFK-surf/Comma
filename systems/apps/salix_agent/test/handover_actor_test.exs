@@ -641,6 +641,7 @@ defmodule SalixAgent.HandoverActorTest do
       legacy_agent = SalixAgent.TestSupport.new_agent_id()
       SalixAgent.TestSupport.create_control_agent!(legacy_agent)
       {:ok, _} = SalixAgent.Placement.ensure_started(legacy_agent, process_on_init: false)
+      assert {:parked, _} = SalixAgent.Server.info(legacy_agent)
 
       on_exit(fn ->
         :ok = SalixAgent.TestSupport.await_session_quiet(legacy_agent, @session)

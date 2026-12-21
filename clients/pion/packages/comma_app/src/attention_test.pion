@@ -1,0 +1,4 @@
+
+test "attention: a new card kind still offers review" {
+  debug_assert(attention_kind_label("future_state_xyz") == msg("chat_dock_action_review"), "unknown kind")
+}

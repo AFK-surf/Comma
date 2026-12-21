@@ -103,7 +103,7 @@ fn owner_bar(p : view::View, layer : comma_ui::Layer, m : comma_app_state::AppMo
     }
     comma_ui::menu_node(layer, trigger, opened, items, label~, width=comma_ui::tw(56.0), along=view::Along::End, rows_most=comma_ui::tw(44.0), ground_first=true, live=true, foot_visible=fn() { browse_read().more }, foot=fn(row : view::View) -> Unit {
       let _ = comma_ui::button_node(row, fn() { let b = browse_read(); msg(if b.loading { "common_loading_more" } else if b.failed { "common_retry" } else { "common_load_more" }) },
-        fn() { browse_send(comma_app_state::RepoBrowse::MoreOwners) }, disabled=fn() { browse_read().loading }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
+        fn() { browse_send(comma_app_state::RepoBrowse::MoreOwners) }, disabled=fn() { browse_read().loading }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Small)
     })
   })
   let _ = p.box(fn(line : view::View) -> Unit {

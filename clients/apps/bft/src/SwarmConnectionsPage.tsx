@@ -516,7 +516,7 @@ function FeishuSection({
             {t.routeStatuses[route.status]}
           </Status>
           {manage ? (
-            <Button hierarchy="primary" onPress={() => setScanning(true)} size="xs">
+            <Button hierarchy="primary" onPress={() => setScanning(true)} size="small">
               {t.scanFeishu}
             </Button>
           ) : null}
@@ -631,7 +631,7 @@ function FeishuSection({
                 (value) => setRan({ from: feishu, checks: value })
               )
             }
-            size="xs"
+            size="small"
           >
             {checks.busy ? t.running : t.runChecks}
           </Button>
@@ -754,7 +754,7 @@ function FeishuConnectForm({ feishu, writes }: { feishu: Feishu; writes: Writes 
               }
             );
           }}
-          size="sm"
+          size="medium"
         >
           {write.busy ? messages.common.working : t.connect}
         </Button>
@@ -806,11 +806,11 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
             <Button
               hierarchy="secondary-gray"
               onPress={() => setAdding(true)}
-              size="xs"
+              size="small"
             >
               {t.addLarkByHand}
             </Button>
-            <Button hierarchy="primary" onPress={() => setScanning(true)} size="xs">
+            <Button hierarchy="primary" onPress={() => setScanning(true)} size="small">
               {t.scanLark}
             </Button>
           </span>
@@ -894,7 +894,7 @@ function LarkSection({ lark, writes }: { lark: Lark; writes: Writes }) {
                       hierarchy="tertiary-gray"
                       isDisabled={checking !== undefined}
                       onPress={() => runChecks(connect.connect_id, app)}
-                      size="xs"
+                      size="small"
                     >
                       {checking === connect.connect_id ? t.running : t.runChecks}
                     </Button>
@@ -1009,7 +1009,7 @@ function MissingScopes({
         {scanned ? t.missingScopesScanned(scopes) : t.missingScopesByHand(scopes)}
       </span>
       {manage && scanned ? (
-        <Button hierarchy="secondary-gray" onPress={onUpdate} size="xs">
+        <Button hierarchy="secondary-gray" onPress={onUpdate} size="small">
           {t.scanToUpdate}
         </Button>
       ) : null}
@@ -1365,7 +1365,7 @@ function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
     <FormSection
       action={
         manage ? (
-          <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
+          <Button hierarchy="primary" onPress={() => setAdding(true)} size="small">
             {t.addSlack}
           </Button>
         ) : undefined
@@ -1445,7 +1445,7 @@ function SlackSection({ slack, writes }: { slack: Slack; writes: Writes }) {
                       hierarchy="tertiary-gray"
                       isDisabled={checking !== undefined}
                       onPress={() => runChecks(connect.connect_id)}
-                      size="xs"
+                      size="small"
                     >
                       {checking === connect.connect_id ? t.running : t.runChecks}
                     </Button>
@@ -1625,7 +1625,7 @@ function ConnectMembers({
                 hierarchy="secondary-gray"
                 isDisabled={busy}
                 onPress={() => setAdding(true)}
-                size="xs"
+                size="small"
               >
                 {t.addMemberGrant}
               </Button>
@@ -1792,7 +1792,7 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
     <FormSection
       action={
         manage ? (
-          <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
+          <Button hierarchy="primary" onPress={() => setAdding(true)} size="small">
             {t.addQq}
           </Button>
         ) : (
@@ -1873,7 +1873,7 @@ function QqSection({ qq, writes }: { qq: Qq; writes: Writes }) {
                   <Button
                     hierarchy="tertiary-gray"
                     onPress={() => setMenuOf(connect)}
-                    size="xs"
+                    size="small"
                   >
                     {t.qqMenuEdit}
                   </Button>
@@ -2039,7 +2039,7 @@ function QqMenuDialog({
             onPress={() =>
               setItems((current) => current.filter((_, at) => at !== index))
             }
-            size="xs"
+            size="small"
           >
             {t.qqMenuRemove}
           </Button>
@@ -2048,7 +2048,7 @@ function QqMenuDialog({
       <Button
         hierarchy="secondary-gray"
         onPress={() => setItems((current) => [...current, emptyQqMenuItem])}
-        size="xs"
+        size="small"
       >
         {t.qqMenuAdd}
       </Button>
@@ -2119,7 +2119,7 @@ function WecomSection({ wecom, writes }: { wecom: Wecom; writes: Writes }) {
     <FormSection
       action={
         manage ? (
-          <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
+          <Button hierarchy="primary" onPress={() => setAdding(true)} size="small">
             {t.addWecom}
           </Button>
         ) : (
@@ -2259,7 +2259,7 @@ function TelegramSection({ telegram, writes }: { telegram: Telegram; writes: Wri
     <FormSection
       action={
         manage ? (
-          <Button hierarchy="primary" onPress={() => setAdding(true)} size="xs">
+          <Button hierarchy="primary" onPress={() => setAdding(true)} size="small">
             {t.addTelegram}
           </Button>
         ) : (
@@ -2843,7 +2843,7 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
             onPress={() =>
               write.run(() => api.createSignalClaim(org, project), setClaim)
             }
-            size="xs"
+            size="small"
           >
             {write.busy ? messages.common.working : t.newCode}
           </Button>
@@ -2890,7 +2890,7 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
               <Button
                 hierarchy="secondary-gray"
                 onPress={() => setClaim(undefined)}
-                size="xs"
+                size="small"
               >
                 {t.done}
               </Button>
@@ -2927,7 +2927,7 @@ function SignalSection({ signal, writes }: { signal: Data["signal"]; writes: Wri
                                 .then(({ notice }) => writes.notify(notice)),
                           })
                         }
-                        size="xs"
+                        size="small"
                       >
                         {t.disconnect}
                       </Button>
@@ -2995,14 +2995,14 @@ function TailnetSection({
         manage && tailnet.status === "ok" ? (
           <span className="bft-inline-actions">
             {waiting ? (
-              <Button hierarchy="secondary-gray" onPress={onRetry} size="xs">
+              <Button hierarchy="secondary-gray" onPress={onRetry} size="small">
                 {t.tailnetCheckAgain}
               </Button>
             ) : null}
             <Button
               hierarchy={tailnet.enabled ? "secondary-gray" : "primary"}
               onPress={() => setEditing(true)}
-              size="xs"
+              size="small"
             >
               {tailnet.enabled ? t.tailnetSettings : t.tailnetConnect}
             </Button>
@@ -3022,7 +3022,7 @@ function TailnetSection({
                         ),
                   })
                 }
-                size="xs"
+                size="small"
               >
                 {t.disconnect}
               </Button>
@@ -3326,7 +3326,7 @@ function AccountsSection({
                           }),
                       })
                     }
-                    size="xs"
+                    size="small"
                   >
                     {t.connect}
                   </Button>
@@ -3383,7 +3383,7 @@ function AccountsSection({
                       }),
                   })
                 }
-                size="xs"
+                size="small"
               >
                 {t.addSecret}
               </Button>
@@ -3457,7 +3457,7 @@ function ComposioSection({
                           .then(({ notice }) => writes.notify(notice)),
                     })
                   }
-                  size="xs"
+                  size="small"
                 >
                   {t.disconnect}
                 </Button>
@@ -3476,7 +3476,7 @@ function ComposioSection({
                       run: () => api.connectComposio(org, project, toolkit),
                     })
                   }
-                  size="xs"
+                  size="small"
                 >
                   {t.connect}
                 </Button>

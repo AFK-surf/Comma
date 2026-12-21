@@ -1,0 +1,172 @@
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// Compare the rendered trajectory with a delayed measurement, including the first reduced frame.
+fn s5_path(path : Array[Double], start : Double, end : Double, reduced : Bool, label : String) -> Unit {
+  debug_assert((start - end).abs() > 4.0, "\{label} needs distinct slots \{start} -> \{end}")
+  if reduced {
+    for i, pos in path {
+      debug_assert((pos - end).abs() <= 0.51, "\{label} reduced frame \{i} at \{pos} instead of \{end}")
+    }
+  } else {
+    rtg_assert_way(path, start, end, label, most=0.45)
+  }
+}
+
+test "S5 Sidebar closes the middle tab without dropping or crossing its neighbours" {
+  for reduced in [false, true] {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    for k in ["a.pdf", "b.pdf", "c.pdf"] { rs_file(m, k) }
+    let t = page(m)
+    t.set_reduce_motion(reduced)
+    t.run_for(600.0)
+    let x = s5_word(t, "c.pdf").0
+    let (bx, by) = rs_mid(rs_tab(t, "b.pdf"))
+    t.button_down(bx, by, 3)
+    t.button_up(bx, by, 3)
+    let path : Array[Double] = []
+    for i in 0..<30 {
+      t.frame(ms=16.0)
+      let a = s5_word(t, "a.pdf")
+      let c = s5_word(t, "c.pdf")
+      debug_assert(a.0 + a.2 <= c.0, "tab collision frame \{i}")
+      path.push(c.0)
+    }
+    t.run_for(300.0)
+    debug_assert(m.more.preview_tabs.get().tabs == ["a.pdf", "c.pdf"], "only middle closed")
+    s5_path(path, x, s5_word(t, "c.pdf").0, reduced, "tab")
+    t.dispose()
+  }
+}
+
+test "S5 Board tracks the neighbour while dropping the first card into the second slot" {
+  for reduced in [false, true] {
+    let now = comma_app_state::fixture_now_ms
+    let m = tbg_board([tbg_task("a", "One card", comma_app_state::TaskState::Done, now), tbg_task("b", "Two card", comma_app_state::TaskState::Done, now - 1000L)])
+    let t = page(m)
+    t.set_reduce_motion(reduced)
+    t.run_for(500.0)
+    let (x, y) = rs_mid(tbg_card(t, "One card"))
+    let by = rs_mid(tbg_card(t, "Two card")).1
+    let start = s5_word(t, "Two card").1
+    let end = s5_word(t, "One card").1
+    t.hold_drag(x, y, x, by)
+    t.run_for(100.0)
+    t.release(x, by)
+    let path : Array[Double] = []
+    for i in 0..<32 {
+      t.frame(ms=16.0)
+      let a = s5_word(t, "One card")
+      let b = s5_word(t, "Two card")
+      debug_assert(a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1, "drop collision frame \{i}")
+      path.push(b.1)
+    }
+    debug_assert((s5_word(t, "One card").1 - start).abs() < 1.0, "first card landed")
+    if reduced { s5_path(path, start, end, true, "board") }
+    debug_assert((path[31] - end).abs() <= 0.51, "neighbour in first slot")
+    t.dispose()
+  }
+}
+
+test "S5 Reply thread preserves vertical order across repeated gathers and returns" {
+  let words = ["Alpha asks about staging", "Bravo says staging is ready", "Echo follows up on staging"]
+  for reduced in [false, true] {
+    let m = rtg_model(rtg_short(), rtg_short_links())
+    let (t, _) = rtg_page(m, reduced~)
+    let rest = rtg_y(t, words[1])
+    for id in ["m2", "m1"] {
+      rtg_open(m, id)
+      if reduced {
+        t.frame(ms=16.0)
+        let first = rtg_drawn(t, words[1])
+        t.run_for(500.0)
+        let up = rtg_y(t, words[1])
+        debug_assert((up - rest).abs() > 24.0 && first.length() == 1 && (first[0].0 - up).abs() <= 0.51, "gather without travel")
+        m.act(comma_app_state::AppAction::ClearReplyTarget)
+        t.frame(ms=16.0)
+        let mut back = false
+        for d in rtg_drawn(t, words[1]) {
+          if (d.0 - rest).abs() < 0.51 && d.1 > 0.99 { back = true }
+        }
+        debug_assert(back, "row restored on first frame")
+      } else {
+        for opening in [true, false] {
+          let from = if opening { rest } else { rtg_y(t, words[1]) }
+          if !opening { m.act(comma_app_state::AppAction::ClearReplyTarget) }
+          let paths = rtg_track(t, words, 40, "reply")
+          for i, y in paths[1] {
+            debug_assert(paths[0][i] + 18.0 <= y && y + 18.0 <= paths[2][i], "reply collision at frame \{i}")
+          }
+          t.run_for(200.0)
+          s5_path(paths[1], from, rtg_y(t, words[1]), false, "reply")
+        }
+      }
+      t.run_for(500.0)
+      debug_assert((rtg_y(t, words[1]) - rest).abs() < 0.51, "no drift on return")
+    }
+    rtg_done(t)
+  }
+}
+
+test "S5 Point to Ask holds its bounds through a second turn after collapse" {
+  for reduced in [false, true] {
+    ui::set_reduced_motion(Some(reduced))
+    let state = pa_morph_state()
+    let fits : Array[Double] = []
+    let t = pa_morph_panel(state, fits)
+    t.set_reduce_motion(reduced)
+    t.run_for(100.0)
+    let pill = pa_face(t)
+    for question in ["Which release?", "下一版 🚀"] {
+      state.set(PointAskUiState::{ ..state.untracked(), question, awaiting: true })
+      let path : Array[Double] = []
+      for i in 0..<30 {
+        t.frame(ms=16.0)
+        let f = pa_face(t)
+        debug_assert(f.3 >= pill.3 - 0.5 && f.2 > 0.0 && f.1 == pill.1, "lost card at \{i}")
+        path.push(f.3)
+      }
+      s5_path(path, pill.3, fits[fits.length() - 1], reduced, "pill")
+      state.set(pa_morph_state().untracked())
+      t.frame(ms=16.0)
+      debug_assert((pa_face(t).3 - pill.3).abs() < 0.5, "pill restored")
+    }
+    t.dispose()
+    ui::set_reduced_motion(None)
+  }
+}
+
+test "S5 Onboarding keeps a single visible question from launch through card mount" {
+  set_locale(comma_i18n::Locale::En)
+  for reduced in [false, true] {
+    let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+    mac_onboarding(m)
+    let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.set_reduce_motion(reduced)
+    t.run_for(4000.0)
+    t.click(view::Role::Button, label=msg("onboarding_intro_start"))
+    let q = msg("onboarding_question_apps")
+    let path : Array[Double] = []
+    for i in 0..<720 {
+      t.frame(ms=16.0)
+      let ds = rtg_drawn(t, q)
+      if ds.length() == 0 && path.length() == 0 { continue }
+      debug_assert(ds.length() == 1 && ds[0].1 > 0.0, "bubble missing or doubled at \{i}")
+      path.push(ds[0].0)
+      if t.query(view::Role::Group, label=q) is Some(_) { break }
+    }
+    debug_assert(path.length() > 0 && t.query(view::Role::Group, label=q) is Some(_), "card reached")
+    t.run_for(200.0)
+    let end = s5_word(t, q).1
+    if reduced {
+      debug_assert((path[0] - end).abs() < 1.0, "reduced question starts in place")
+    } else {
+      debug_assert(path[0] - end > 300.0, "flight from launchpad")
+      s5_path(path, path[0], end, false, "question")
+    }
+    t.dispose()
+  }
+}

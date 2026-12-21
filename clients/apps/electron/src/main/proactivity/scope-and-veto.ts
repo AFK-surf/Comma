@@ -59,6 +59,208 @@ export const SUITE_DOC_PATH_PREFIXES: readonly string[] = [
   "/mindnotes/",
 ];
 
+const PARENT_MUTABLE_HOSTS = new Set(["feishu.cn", "larksuite.com", "notion.so"]);
+
+export function isSiteHostname(host: string): boolean {
+  if (host.length < 1 || host.length > 160 || !host.includes(".")) return false;
+  for (const label of host.split(".")) {
+    if (
+      label.length === 0 ||
+      label.length > 63 ||
+      label.startsWith("-") ||
+      label.endsWith("-")
+    )
+      return false;
+    for (let i = 0; i < label.length; i++) {
+      const c = label.charCodeAt(i);
+      const isLower = c >= 0x61 && c <= 0x7a;
+      const isDigit = c >= 0x30 && c <= 0x39;
+      if (!isLower && !isDigit && c !== 0x2d) return false;
+    }
+  }
+  return true;
+}
+
+export function normalizeSiteHost(host: string | null | undefined): string | null {
+  if (!host) return null;
+  const lower = host.trim().toLowerCase();
+  const clean = lower.startsWith("www.") ? lower.slice(4) : lower;
+  return isSiteHostname(clean) ? clean : null;
+}
+
+export function httpsOriginHost(origin: string | null | undefined): string | null {
+  if (!origin) return null;
+  if (
+    Buffer.byteLength(origin, "utf8") > 512 ||
+    origin.includes("\r") ||
+    origin.includes("\n") ||
+    origin.includes("\0")
+  )
+    return null;
+  const raw = origin.trim().toLowerCase();
+  if (!raw.startsWith("https://") || /[@?#\\]/.test(raw)) return null;
+  const authority = raw.slice(8);
+  const slash = authority.indexOf("/");
+  if (slash >= 0 && slash !== authority.length - 1) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "")
+    return null;
+  const host = url.hostname.toLowerCase();
+  return isSiteHostname(host) ? host : null;
+}
+
+export function pageOriginHost(origin: string | null | undefined): string | null {
+  const host = httpsOriginHost(origin);
+  return host ? normalizeSiteHost(host) : null;
+}
+
+export function anchorUrlSiteHost(url: string | null | undefined): string | null {
+  if (!url) return null;
+  if (
+    Buffer.byteLength(url, "utf8") > 2_048 ||
+    url.includes("\r") ||
+    url.includes("\n") ||
+    url.includes("\0") ||
+    url.includes("@") ||
+    url.includes("\\")
+  )
+    return null;
+  const trimmed = url.trim();
+  if (!trimmed.toLowerCase().startsWith("https://")) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "")
+    return null;
+  return normalizeSiteHost(parsed.hostname);
+}
+
+export function windowSiteHost(
+  win:
+    | { pageOrigin?: string | null | undefined; anchorUrl?: string | null | undefined }
+    | null
+    | undefined
+): string | null {
+  if (!win) return null;
+  return pageOriginHost(win.pageOrigin) ?? anchorUrlSiteHost(win.anchorUrl);
+}
+
+export function siteMuteCovers(muted: string, host: string): boolean {
+  const cleanMuted = normalizeSiteHost(muted);
+  const cleanHost = normalizeSiteHost(host);
+  if (!cleanMuted || !cleanHost) return false;
+  return (
+    cleanHost === cleanMuted ||
+    (PARENT_MUTABLE_HOSTS.has(cleanMuted) && cleanHost.endsWith(`.${cleanMuted}`))
+  );
+}
+
+function hexVal(c: number): number {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30;
+  if (c >= 0x41 && c <= 0x46) return c - 0x41 + 10;
+  if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
+  return -1;
+}
+
+export function decodeAndValidateDocPath(rawPath: string): string | null {
+  if (rawPath === "") return "";
+  const n = rawPath.length;
+  let out = "";
+  let i = 0;
+  while (i < n) {
+    const b = rawPath.charCodeAt(i);
+    if (b <= 0x20 || b === 0x7f || b === 0x5c) return null;
+    if (b === 0x25) {
+      if (i + 2 >= n) return null;
+      const hi = hexVal(rawPath.charCodeAt(i + 1));
+      const lo = hexVal(rawPath.charCodeAt(i + 2));
+      if (hi < 0 || lo < 0) return null;
+      const decoded = (hi << 4) | lo;
+      if (decoded === 0x2f || decoded === 0x2e || decoded === 0x00 || decoded === 0x5c)
+        return null;
+      if (
+        decoded >= 0x21 &&
+        decoded <= 0x7e &&
+        decoded !== 0x3f &&
+        decoded !== 0x23 &&
+        decoded !== 0x25
+      ) {
+        const lowerB = decoded >= 0x41 && decoded <= 0x5a ? decoded + 32 : decoded;
+        out += String.fromCharCode(lowerB);
+      } else {
+        out += rawPath.slice(i, i + 3);
+      }
+      i += 3;
+    } else {
+      out += rawPath[i]!;
+      i += 1;
+    }
+  }
+  for (const seg of out.split("/")) {
+    if (seg === "..") return null;
+  }
+  return out;
+}
+
+export function extractHttpsHostAndPath(
+  urlOpt: string | null | undefined
+): [string, string] | null {
+  if (!urlOpt) return null;
+  const raw = urlOpt.trim();
+  if (
+    raw.length > 2_048 ||
+    raw.includes("@") ||
+    raw.includes("\r") ||
+    raw.includes("\n") ||
+    raw.includes("\0")
+  )
+    return null;
+  const lower = raw.toLowerCase();
+  if (!lower.startsWith("https://")) return null;
+  const rest = lower.slice(8);
+  let authEnd = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest.charCodeAt(i);
+    if (c === 0x2f || c === 0x3f || c === 0x23) {
+      authEnd = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, authEnd);
+  if (authority === "" || authority.includes("\\")) return null;
+  const colon = authority.indexOf(":");
+  const host = colon >= 0 ? authority.slice(0, colon) : authority;
+  if (!host || !isSiteHostname(host)) return null;
+  if (colon >= 0) {
+    const port = authority.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(port)) return null;
+  }
+  const afterAuth = rest.slice(authEnd);
+  let rawPath = "";
+  if (afterAuth.startsWith("/")) {
+    let pathEnd = afterAuth.length;
+    for (let i = 0; i < afterAuth.length; i++) {
+      const c = afterAuth.charCodeAt(i);
+      if (c === 0x3f || c === 0x23) {
+        pathEnd = i;
+        break;
+      }
+    }
+    rawPath = afterAuth.slice(0, pathEnd);
+  }
+  const path = decodeAndValidateDocPath(rawPath);
+  if (path === null) return null;
+  return [host, path];
+}
+
 function isSuiteHost(host: string): boolean {
   return (
     host === "feishu.cn" ||
@@ -68,36 +270,22 @@ function isSuiteHost(host: string): boolean {
   );
 }
 
-function isAllowedSuiteDocUrl(anchorUrl: string | null | undefined): boolean {
-  if (!anchorUrl || anchorUrl.includes("@")) return false;
-  let url: URL;
-  try {
-    url = new URL(anchorUrl);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "")
-    return false;
-  const host = url.hostname.toLowerCase();
-  if (!isSuiteHost(host)) return false;
-  const path = url.pathname.toLowerCase();
+function isSuiteDocPath(path: string): boolean {
   return SUITE_DOC_PATH_PREFIXES.some((prefix) => path.startsWith(prefix));
+}
+
+function isAllowedSuiteDocUrl(anchorUrl: string | null | undefined): boolean {
+  const pair = extractHttpsHostAndPath(anchorUrl);
+  if (!pair) return false;
+  const [host, path] = pair;
+  return isSuiteHost(host) && isSuiteDocPath(path);
 }
 
 export function isAllowedBrowserDocOrigin(
   pageOrigin: string | null | undefined,
   anchorUrl?: string | null | undefined
 ): boolean {
-  if (!pageOrigin || pageOrigin.includes("@")) return false;
-  let url: URL;
-  try {
-    url = new URL(pageOrigin);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "")
-    return false;
-  const host = url.hostname.toLowerCase();
+  const host = httpsOriginHost(pageOrigin);
   if (!host) return false;
   if (
     !ALLOWED_BROWSER_DOC_HOSTS.some(
@@ -106,6 +294,7 @@ export function isAllowedBrowserDocOrigin(
   )
     return false;
   if (isSuiteHost(host)) return isAllowedSuiteDocUrl(anchorUrl);
+  if (anchorUrl != null && extractHttpsHostAndPath(anchorUrl) === null) return false;
   return true;
 }
 
@@ -150,6 +339,46 @@ export function allowsFullscreenBundleId(bundleId: string): boolean {
     WEB_AREA_COMPOSER_BUNDLE_IDS.has(bundleId) ||
     FULLSCREEN_WRITING_BUNDLE_IDS.has(bundleId)
   );
+}
+
+const GOOGLE_DOCS_VIEW_ONLY_SEGMENTS = new Set([
+  "present",
+  "htmlpresent",
+  "preview",
+  "pub",
+  "pubhtml",
+  "htmlview",
+  "embed",
+]);
+
+export function allowsFullscreenFocus(
+  bundleId: string,
+  window: SensorFocus["window"]
+): boolean {
+  if (allowsFullscreenBundleId(bundleId)) return true;
+  if (!window || !BROWSER_BUNDLE_IDS.includes(bundleId)) return false;
+  const host = httpsOriginHost(window.pageOrigin);
+  if (!host || !isSiteHostname(host)) return false;
+  const notion = host === "notion.so" || host === "www.notion.so";
+  if (notion && !window.anchorUrl) return true;
+  const pair = extractHttpsHostAndPath(window.anchorUrl);
+  if (!pair) return false;
+  const [anchorHost, path] = pair;
+  if (anchorHost !== host) return false;
+  if (notion) return true;
+  if (isSuiteHost(host)) return !path.startsWith("/minutes/") && isSuiteDocPath(path);
+  if (
+    host !== "docs.google.com" ||
+    !(
+      path.startsWith("/document/") ||
+      path.startsWith("/spreadsheets/") ||
+      path.startsWith("/presentation/")
+    )
+  )
+    return false;
+  return !path
+    .split("/")
+    .some((segment) => GOOGLE_DOCS_VIEW_ONLY_SEGMENTS.has(segment));
 }
 export const NON_DRAFT_SUBROLES = new Set(["AXSearchField", "AXSecureTextField"]);
 const EDITABLE_ROLES = new Set(["AXTextArea", "AXTextField"]);
@@ -219,7 +448,7 @@ export function hardVeto(
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return "user_blocked_app";
   if (element.subrole === "AXSecureTextField" || element.role === "AXSecureTextField")
     return "secure_field";
-  if (focus.window?.fullscreen && !allowsFullscreenBundleId(app.bundleId))
+  if (focus.window?.fullscreen && !allowsFullscreenFocus(app.bundleId, focus.window))
     return "fullscreen";
   const title = (focus.window?.title ?? "").toLowerCase();
   const origin = (focus.window?.pageOrigin ?? "").toLowerCase();
@@ -278,7 +507,8 @@ export function anchorVetoed(
   if (!app) return true;
   if (isBuiltInBlockedBundleId(app.bundleId)) return true;
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return true;
-  if (focus.window?.fullscreen && !allowsFullscreenBundleId(app.bundleId)) return true;
+  if (focus.window?.fullscreen && !allowsFullscreenFocus(app.bundleId, focus.window))
+    return true;
   const title = (focus.window?.title ?? "").toLowerCase();
   const origin = (focus.window?.pageOrigin ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker))) return true;

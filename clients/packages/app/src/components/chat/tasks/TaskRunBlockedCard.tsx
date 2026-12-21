@@ -65,7 +65,7 @@ function TaskRunBlockedChoice({ taskRun }: { taskRun: TaskRunSwitch }) {
           hierarchy="primary"
           isDisabled={!picked || busy}
           onPress={() => switchRun()}
-          size="sm"
+          size="medium"
         >
           {messages.task_run_confirm()}
         </Button>

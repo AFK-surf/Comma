@@ -118,7 +118,7 @@ test "HTML preview: chat sidebar attachment mounts WebSlot::HtmlPreviewSlot inst
   let mounted : Array[(String, Int)] = []
   set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
     match what {
-      WebSlot::HtmlPreviewSlot(id, b) => {
+      WebSlot::HtmlPreviewSlot(id, b, _) => {
         mounted.push((id, b.length()))
         let _ = slot.words(view::Live::Is("sandboxed html webview"), look=view::words_plain)
         true
@@ -180,7 +180,8 @@ test "HTML preview: Drive HTML file (by extension and by MIME-only text/html) mo
   let mounted : Array[String] = []
   set_web_views(Some(fn(slot : view::View, what : WebSlot) -> Bool {
     match what {
-      WebSlot::HtmlPreviewSlot(id, _) => {
+      WebSlot::HtmlPreviewSlot(id, _, corners) => {
+        debug_assert(corners == (0.0, 0.0, 0.0, 0.0), "Drive HTML preview keeps zero native corners")
         mounted.push(id)
         let _ = slot.words(view::Live::Is("drive html webview:" + id), look=view::words_plain)
         true
@@ -366,4 +367,26 @@ test "Collaborative chat member who left the task still resolves name and avatar
   }
   debug_assert(saw_contact_img, "departed member People avatar image rendered")
   t.dispose()
+}
+
+test "HTML preview (P2-6): fill=true with fallback_compact=true applies space_md padding and radius_md corner" {
+  set_web_views(None)
+  comma_ui::set_dark(Some(false))
+  let html = "<!doctype html><html><body><h1>Compact</h1></body></html>".to_bytes()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    html_preview_panel(root, "f-compact-fill", "compact.html", html, fill=true, fallback_compact=true)
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(48.0)
+  let mut found_md_corner = false
+  for d in t.drawn() {
+    if (d.radius - comma_tokens::radius_md).abs() <= 0.5 && (d.x - comma_tokens::space_md).abs() <= 1.5 && d.w > 200.0 {
+      found_md_corner = true
+      break
+    }
+  }
+  debug_assert(found_md_corner, "fill=true fallback_compact=true uses space_md padding and radius_md corner")
+  t.dispose()
+  comma_ui::set_dark(None)
 }

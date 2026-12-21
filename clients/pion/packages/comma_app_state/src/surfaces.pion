@@ -1476,7 +1476,8 @@ pub fn kind_of_name(name : String) -> FileKind {
 /// How a Drive file's preview shows it, by its name's extension (FilePreviewContent.tsx `previewKindByExtension`):
 /// Markdown and code drawn from their text, plain text as it is (`.txt`, `.log`), a table (`.csv`, `.tsv`), a web
 /// page's source (`.html`), a vector picture (`.svg`), a picture, audio or video in the player, a PDF in the host's
-/// document view, an Office document read natively; None has no preview.
+/// document view, an Office document read natively; None has no preview. A file whose extension says no kind previews by
+/// its declared MIME type where it names a picture (`image/*`).
 #derive(Eq)
 pub enum PreviewAs {
   AsMarkdown
@@ -1554,6 +1555,9 @@ pub fn preview_as(name : String, mime~ : String = "") -> PreviewAs {
     PreviewAs::AsHtml
   } else if ext == "svg" {
     PreviewAs::AsSvg
+  } else if ext == "avif" || ext == "bmp" || ext == "ico" || ext == "tif" || ext == "tiff" {
+    // (the other pictures FilePreviewContent.tsx draws: a TIFF decoded by the app, the rest by the host)
+    PreviewAs::AsImage
   } else if ext == "mp3" || ext == "wav" || ext == "ogg" || ext == "aac" || ext == "m4a" || ext == "flac" {
     PreviewAs::AsAudio
   } else if ext == "mp4" || ext == "webm" || ext == "mov" || ext == "m4v" {
@@ -1566,6 +1570,11 @@ pub fn preview_as(name : String, mime~ : String = "") -> PreviewAs {
     PreviewAs::AsCode
   } else if normalized_mime(mime) == "text/html" {
     PreviewAs::AsHtml
+  } else if normalized_mime(mime) == "image/svg+xml" {
+    PreviewAs::AsSvg
+  } else if normalized_mime(mime).starts_with("image/") {
+    // (a picture whose name says no kind, known by its declared type: `image/tiff` and every other `image/*`)
+    PreviewAs::AsImage
   } else {
     PreviewAs::AsNone
   }
@@ -2715,8 +2724,6 @@ pub enum AskKind {
   AskPhone(Bool)
   AskPlugin(String, String)
   AskTaskCreate(String, String, String)
-  // A Feishu or Lark message to send as the owner's own account (personal_im.pion).
-  AskPersonalIm(PersonalImAsk)
 }
 
 ///|
@@ -2844,8 +2851,7 @@ pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
   if self.status == "expired" || (pending && self.seconds_left(now_ms) == Some(0)) {
     return AskEnd::AskExpired
   }
-  // (a personal IM send the server claimed and is sending is still the card's: PersonalImSendRequestCard `active`)
-  if pending || self.status == "executing" {
+  if pending {
     return AskEnd::AskOpen
   }
   if self.status == "completed" {
@@ -2854,7 +2860,6 @@ pub fn AgentAsk::end(self : AgentAsk, now_ms : Int64) -> AskEnd {
       AskKind::AskPhone(_) => "allowed"
       AskKind::AskPlugin(_, _) => "installed"
       AskKind::AskTaskCreate(_, _, _) => "created"
-      AskKind::AskPersonalIm(_) => "sent"
       _ => "connected"
     }
     if self.outcome == granted {
@@ -2930,8 +2935,6 @@ pub enum AskAct {
   AskTaskCreate(AgentAsk, String, String, Bool)
   // The host's clock now (Unix ms), told while a request with a deadline waits: what its countdown starts from.
   AskClock(Int64)
-  // A personal IM send confirmed (whether its target is trusted from now on) or declined.
-  AskImSend(AgentAsk, Bool, Bool)
 }
 
 ///|
@@ -2953,8 +2956,6 @@ pub enum AskFx {
   // What a New task card made (the card, the key it was made under, task | request | together, then each of
   // conversation_id, target_label, model_label said): the request completed with it.
   CompleteTaskCreate(String, String, String, Array[(String, String)])
-  // A personal IM send decided (the card, approved, trust its target, the digest approved: "" when declined).
-  PersonalImSend(String, Bool, Bool, String)
 }
 
 ///|

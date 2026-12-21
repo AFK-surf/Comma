@@ -275,7 +275,8 @@ test "Office: the preview shows it is loading till the reader answers; let go of
     }
     false
   }
-  let first = match read_office("b.xlsx", sample_xlsx()) { OfficeDoc::SheetDoc(s) => s[0].name; _ => "" }
+  // (a workbook of one sheet: its grid, no tabs)
+  let first = match read_office("b.xlsx", sample_xlsx()) { OfficeDoc::SheetDoc(s) => s[0].rows[1][0]; _ => "" }
   t.run_for(200.0)
   debug_assert(asked.length() == 1 && said(msg("file_preview_loading")) && !said(first), "loading")
   (asked[0].1)(asked[0].0.read())

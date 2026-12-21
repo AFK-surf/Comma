@@ -46,6 +46,10 @@ final class CardPanel: NSPanel {
     /// private API unavailability.
     var maskScrollWheel: @MainActor (NSWindow) -> Bool = { BackdropPrivate.maskOutScrollWheel($0) }
 
+    /// Puts `scrollWheel` back into the WindowServer event mask (`masked: false`) or takes it out, and says whether
+    /// that held; tests may override it.
+    var setScrollWheelMask: @MainActor (NSWindow, Bool) -> Bool = { BackdropPrivate.setScrollWheel($0, masked: $1) }
+
     /// True when WindowServer has cleared `scrollWheel` from this panel's event mask (or the panel
     /// is currently click-through), so even the first scroll tick over a control passes directly to
     /// the window below without capture or PostEvent permission.
@@ -55,6 +59,9 @@ final class CardPanel: NSPanel {
         didSet {
             if ignoresMouseEvents {
                 scrollMaskedAtWindowServer = true
+            } else if capturesScroll {
+                // (a scroll the window server would not give back stays masked out: never counted as kept)
+                scrollMaskedAtWindowServer = !setScrollWheelMask(self, false)
             } else {
                 scrollMaskedAtWindowServer = maskScrollWheel(self)
             }
@@ -67,6 +74,8 @@ final class CardPanel: NSPanel {
             scrollMaskedAtWindowServer = true
             return true
         }
+        // The panel keeps this scroll (the window server gave it back): nothing is swallowed that belongs below.
+        if capturesScroll, !scrollMaskedAtWindowServer { return true }
         scrollMaskedAtWindowServer = maskScrollWheel(self)
         return scrollMaskedAtWindowServer
     }
@@ -83,7 +92,39 @@ final class CardPanel: NSPanel {
         return verified
     }
 
-    override var canBecomeKey: Bool { false }
+    /// Only while the person types into the proposal preview's refine field: the panel takes
+    /// the keyboard without activating this app, and gives it back when the field lets go.
+    var acceptsKey = false
+
+    /// Only over the proposal preview's draft: the panel keeps the scroll, to move the draft,
+    /// instead of masking it out for the window below.
+    var capturesScroll = false {
+        didSet {
+            guard !ignoresMouseEvents else { return }
+            if capturesScroll {
+                // Asked again while the window server still has it masked out (an earlier try failed): try again.
+                if !oldValue || scrollMaskedAtWindowServer {
+                    scrollMaskedAtWindowServer = !setScrollWheelMask(self, false)
+                }
+            } else if oldValue {
+                scrollMaskedAtWindowServer = maskScrollWheel(self)
+            }
+        }
+    }
+
+    /// Lets go of a kept scroll (leaving, or before a new arrival's scroll check): the panel no longer keeps it, and
+    /// WindowServer masks it out again, so the next check is not failed by a capture left from before.
+    func releaseScrollCapture() {
+        guard capturesScroll else { return }
+        let ignoring = ignoresMouseEvents
+        capturesScroll = false
+        if ignoring {
+            _ = setScrollWheelMask(self, true)
+            scrollMaskedAtWindowServer = true
+        }
+    }
+
+    override var canBecomeKey: Bool { acceptsKey }
     override var canBecomeMain: Bool { false }
 }
 

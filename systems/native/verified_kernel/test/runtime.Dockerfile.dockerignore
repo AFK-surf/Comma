@@ -1,4 +1,0 @@
-# The image takes only the compiled modules and smoke script.
-*
-!_build/test/lib/salix_verified_kernel/ebin
-!test/runtime_smoke.escript

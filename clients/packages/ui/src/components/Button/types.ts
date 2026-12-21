@@ -10,5 +10,5 @@ export type ButtonHierarchy =
   | "link-gray"
   | "destructive";
 
-/** `xs` is the 32px step: a row action inside a panel, not a page action. */
-export type ButtonSize = "xs" | "sm" | "md" | "lg";
+/** `small` (24px), `medium` (28px), `normal` (32px, default), `large` (36px). */
+export type ButtonSize = "small" | "medium" | "normal" | "large";

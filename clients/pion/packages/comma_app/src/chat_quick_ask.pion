@@ -1,0 +1,323 @@
+// What floats over words picked in a conversation (ConversationView.tsx's SelectionActionBar with its `reply`,
+// SelectionActionBar.tsx, selection-action-bar/styles.ts): a card 360 wide over the picked words (under them where the
+// window's top leaves no room) holding the words picked (two lines at most, a 2px rule at their start), under them a
+// field of its own ("Ask about this…", growing to six lines) and Add to chat with its keys. What is typed in the field
+// goes on Enter as a message of its own with the words picked as its quote, the composer's draft and its staged quotes
+// as they were; Shift+Enter is a new line, and Enter while an input method composes is the input method's. Escape in
+// the field (not while composing) or a press outside the card puts it away. Once the field takes the focus the card
+// holds what was picked (`onEngage`), the page's selection free to go. Add to chat (or Cmd/Ctrl+L) stages the words as
+// the composer's quote, a question already typed going into the composer after its words. The question goes apart from
+// the composer (AppAction::SendDirect): the thread's draft, staged files and reply target untouched; while it goes
+// Enter sends nothing more; taken, the card closes; failed or refused, the question stays with "Couldn't send. Try
+// again." under it, and Enter sends it again.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (the questions sent so far, each its own key)
+let quick_ask_sends : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// SelectionActionBar.tsx `selectionActionBarReply`: `w-[360px]`.
+pub let selection_reply_width : Double = 360.0
+
+///|
+/// The question's field: six 20px lines at most before it scrolls (`max-h-[calc(6_*_20px_+_2_*_spacing-xs)]`).
+pub let selection_reply_max_lines : Int = 6
+
+///|
+/// The words a message asking `question` about `quote` says (ConversationView.tsx `composeMessageWithQuotes(text,
+/// [quote])`): the quote leading, as the composer's staged quotes lead its words.
+pub fn selection_reply_words(question : String, quote : String, thread : String) -> String {
+  comma_app_state::compose_with_quotes(question, [comma_app_state::DraftQuote::{ id: 0, thread, text: quote }])
+}
+
+///|
+/// The composer's words with a question typed beside a quote carried in (`quoteSelection`): after its words, a blank
+/// line between.
+pub fn selection_question_into(draft : String, question : String) -> String {
+  if draft == "" { question } else { draft + "\n\n" + question }
+}
+
+///|
+/// The card over what is picked in `lane`, floating in `frame`'s layer, its messages going to `thread` ("" the route's:
+/// a Task's, else Home's) through `m`; Cmd/Ctrl+L in `frame` stages the words picked as the composer's quote.
+pub fn selection_reply_bar(frame : view::View, lane : view::View, m : comma_app_state::AppModel, thread : String) -> Unit {
+  let target_thread = fn() -> String {
+    if thread != "" {
+      thread
+    } else {
+      match signals::untracked(fn() { m.route.get() }) {
+        comma_app_state::Route::Tasks(_, _, Some(tid)) => tid
+        _ => "home"
+      }
+    }
+  }
+  // (what the card holds once its field took the focus: the page's selection then free to go (`pinnedSelectionQuote`))
+  let pinned : signals::Signal[Option[ui::WordsPicked]] = signals::signal(None)
+  // (what is typed in the field now, for Add to chat to carry along (`onTextChange`))
+  let question : signals::Ref[String] = signals::ref_new("")
+  let live = fn() -> Option[ui::WordsPicked] {
+    match ui::picked_now_in(lane) {
+      Some(p) if p.text.trim(" \t\r\n").to_string() != "" => Some(p)
+      _ => None
+    }
+  }
+  let held = fn() -> Option[ui::WordsPicked] {
+    match pinned.get() {
+      Some(p) => Some(p)
+      None => live()
+    }
+  }
+  // (done with the words picked: the page's selection let go, so no bar invites a second quote of them)
+  let finish = fn() {
+    pinned.set(None)
+    question.v = ""
+    ui::picked_let_go()
+  }
+  let quote_now = fn() -> Bool {
+    match signals::untracked(held) {
+      Some(p) => {
+        let txt = p.text.trim(" \t\r\n").to_string()
+        if txt == "" {
+          return false
+        }
+        let th = target_thread()
+        m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote(th, txt)))
+        // (a question already typed goes with it into the composer, after its words)
+        let q = question.v.trim(" \t\r\n").to_string()
+        if q != "" {
+          m.fill_composer(th, selection_question_into(signals::untracked(fn() { m.draft_for(th) }), q))
+        }
+        finish()
+        true
+      }
+      None => false
+    }
+  }
+  let _ = frame.on_key_first(fn(k : view::Key) -> Bool {
+    if is_quote_selection_key(k) {
+      return quote_now()
+    }
+    false
+  })
+  let told_layer = chat_layer()
+  // (in a holder of the layer's that lives with the conversation: let go with it, never one left in the layer for each
+  // conversation made)
+  let host : view::View = match layer_over(frame, told_layer) {
+    Some(l) => l.holder(frame)
+    None => frame
+  }
+  host.switch_by(held, fn(slot : view::View, picked : Option[ui::WordsPicked]) -> Unit {
+    let p = match picked { Some(x) => x; None => return }
+    let excerpt = p.text.trim(" \t\r\n").to_string()
+    // (a new selection starts the field over)
+    question.v = ""
+    let field = ui::Field::new()
+    // (0 idle, 2 a send failed: its words kept, said why under them)
+    let status : signals::Signal[Int] = signals::signal(0)
+    // (the send of the question under way, by its key ("" none): another Enter meanwhile sends nothing
+    // (SelectionActionBar.tsx `replyStatus === "sending"`))
+    let sending : signals::Signal[String] = signals::signal("")
+    // (the words that went while one goes: the field holds them, nothing typed over them (SelectionActionBar.tsx
+    // `aria-busy`); and the key of the send of the question that failed last, which the next send of it takes over)
+    let going_words : signals::Ref[String] = signals::ref_new("")
+    let failed_key : signals::Ref[String] = signals::ref_new("")
+    let bar = slot.box(fn(b : view::View) -> Unit {
+      let _ = b
+        .over(view::Live::Is(true))
+        .beside(p.ends_in, side=view::Side::Top, along=view::Along::Middle, offset=comma_tokens::space_md, piece=ui::picked_box_piece(p))
+        .width(view::Live::By(fn() {
+          let ww = ui::window_size_now().0
+          let most = ww - 2.0 * comma_tokens::space_md
+          Some(if ww > 0.0 && most < selection_reply_width { most } else { selection_reply_width })
+        }))
+        .gap(view::Live::Is(comma_tokens::space_xs))
+        .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+        .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=msg("chat_selection_menu")))))
+      comma_ui::face(b, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().ai_input_panel_bg_input }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      // (it comes as the tooltip does: from 98% and nothing over tooltip-enter on surface-smooth-out; with motion reduced
+      // by its opacity alone)
+      let enter = comma_ui::Eased::new(0.0)
+      b.reacts(fn() { true }, fn(_ : Bool) { enter.go(b, 1.0, comma_tokens::ms_tooltip_enter, comma_tokens::ease_surface_smooth_out) })
+      let from = comma_tokens::motion_scale_menu_enter
+      let _ = b
+        .alpha(view::Live::By(fn() { enter.shown(b) }))
+        .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { from + (1.0 - from) * enter.shown(b) } }), about=view::Pivot::At(0.5, 1.0))
+      // (`selectionActionBarExcerpt`: two lines at most, a 2px border-primary rule at their start, `px-md`, text-sm
+      // text-secondary)
+      let _ = b.box(fn(ex : view::View) -> Unit {
+        let _ = ex.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label=excerpt))))
+        let _ = ex.box(fn(rule : view::View) -> Unit {
+          let _ = rule.width(view::Live::Is(Some(2.0))).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+        })
+        let _ = ex.box(fn(t : view::View) -> Unit {
+          let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+          let _ = words_node(t, fn() { excerpt }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true, max_lines=2)
+        })
+      })
+      // (`selectionActionBarReplyRow`: the field and the action on one row, `xs` apart, the action on the field's last
+      // line)
+      let _ = b.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+        let _ = row.box(fn(fb : view::View) -> Unit {
+          let _ = fb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+          let t = ui::field(
+            fb,
+            field,
+            placeholder=msg("chat_selection_reply_placeholder"),
+            label=msg("chat_selection_reply_placeholder"),
+            min_lines=1,
+            max_lines=selection_reply_max_lines,
+            enter_sends=true,
+            edited=fn(s : String) {
+              // (while the question goes the field is held: what is typed meanwhile is put back)
+              if sending.get() != "" {
+                if s != going_words.v {
+                  // (put back once the field has taken the edit: set within its own telling it would be undone)
+                  ui::after_frame(fn() {
+                    if signals::untracked(fn() { sending.get() }) != "" && signals::untracked(fn() { field.text() }) != going_words.v {
+                      field.set(going_words.v)
+                    }
+                  })
+                }
+                return
+              }
+              question.v = s
+              if signals::untracked(fn() { status.get() }) == 2 {
+                status.set(0)
+              }
+            },
+            submitted=fn(s : String) {
+              let q = s.trim(" \t\r\n").to_string()
+              if q == "" || sending.get() != "" {
+                return
+              }
+              let th = target_thread()
+              if th == "home" {
+                m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
+              }
+              // (on its own, apart from the composer: the thread's draft, its staged files and the reply it answers
+              // stay as they are (`consumeDraft: false`))
+              quick_ask_sends.v = quick_ask_sends.v + 1
+              let key = "quick-ask-\{quick_ask_sends.v}"
+              status.set(0)
+              going_words.v = s
+              // (a question that failed: the same words go again as its send, other words once its failed row is gone)
+              let replaces = failed_key.v
+              failed_key.v = ""
+              m.act(comma_app_state::AppAction::SendDirect(th, selection_reply_words(q, excerpt, th), key, replaces))
+              sending.set(key)
+            },
+            size_by=fn() { comma_tokens::type_small.size },
+            line=comma_tokens::type_small.line,
+            colors_by=fn() {
+              let c = comma_ui::colors()
+              (c.text_primary, c.text_placeholder, c.fg_brand_primary)
+            },
+          )
+          let _ = t.grow(view::Live::Is(1.0)).cursor(view::Live::Is(Some(view::Cursor::IBeam))).alpha(view::Live::By(fn() { if sending.get() != "" { 0.6 } else { 1.0 } }))
+          // (Escape in the field puts the card away, never while an input method composes)
+          let _ = t.on_key_first(fn(k : view::Key) -> Bool {
+            if k.code == ui::key_escape && k.mods == 0 && field.focused() && !field.composing() {
+              finish()
+              return true
+            }
+            false
+          })
+        })
+        add_to_chat_action(row, m, fn() { let _ = quote_now() })
+      })
+      // (`selectionActionBarReplyError`: `px-md`, text-xs text-error-primary, an alert)
+      b.show(fn() { status.get() == 2 }, fn(e : view::View) -> Unit {
+        let _ = e.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("chat_selection_reply_failed")))))
+        let _ = words_node(e, fn() { msg("chat_selection_reply_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+      }, at_once=true)
+    })
+    let _ = ui::keeps_picked(bar)
+    // (the send taken: the field emptied and the card put away; failed (or refused as it was asked): the question
+    // kept, the field free again, why said under it)
+    // (each answer read for the send under way alone: one for an earlier key never empties the field nor says it failed;
+    // no answer kept for it (let go) is a failure, the field free again, never held for good)
+    bar.reacts(fn() {
+      let k = sending.get()
+      if k == "" { None } else { Some((k, m.direct_send_state(k))) }
+    }, fn(now : Option[(String, Option[(Int, String)])]) {
+      let (k, st) = match now { Some(x) => x; None => return }
+      if k != sending.get() {
+        return
+      }
+      match st {
+        Some((1, _)) => {
+          sending.set("")
+          going_words.v = ""
+          field.set("")
+          finish()
+        }
+        Some((0, _)) => ()
+        _ => {
+          sending.set("")
+          failed_key.v = k
+          // (the question that went, in the field and as what is typed, at once: an edit not yet put back never
+          // stands beside it)
+          if field.text() != going_words.v {
+            field.set(going_words.v)
+          }
+          question.v = going_words.v
+          status.set(2)
+        }
+      }
+    }, at_start=false)
+    // (the field taking the focus holds what was picked; the focus leaving the card for somewhere else (a press
+    // outside it) puts it away)
+    bar.reacts(fn() { field.focused() }, fn(on : Bool) {
+      if on {
+        if signals::untracked(fn() { pinned.get() }).is_none() {
+          pinned.set(Some(p))
+        }
+      } else if !bar.pointed() && signals::untracked(fn() { sending.get() }) == "" && signals::untracked(fn() { pinned.get() }).is_some() {
+        finish()
+      }
+    }, at_start=false)
+  })
+}
+
+// (an action of the bar (`selectionActionBarAction`): `px-md py-xs`, radius-md, bg-quaternary under the pointer, its
+// label text-sm text-primary and its keycaps (`selectionActionBarKey`: 22 square, radius-xs, bg-quaternary, text-xs
+// medium text-secondary; a word's keycap as wide as it is, `px-xs`))
+fn add_to_chat_action(row : view::View, m : comma_app_state::AppModel, press : () -> Unit) -> Unit {
+  let keys = if m.platform == comma_app_state::Platform::MacOS { ["⌘", "L"] } else { ["Ctrl", "L"] }
+  let _ = plain_button(row, fn() { msg("chat_add_to_chat") }, press, fn(btn : view::View) -> Unit {
+    let hand = comma_ui::eased_by(btn, fn() { comma_ui::lit(btn, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = btn
+      .row(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xs))
+      .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, hand.shown(btn)) }))
+    let _ = words_node(btn, fn() { msg("chat_add_to_chat") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+    let _ = btn.box(fn(krow : view::View) -> Unit {
+      let _ = krow.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).shrink(view::Live::Is(0.0))
+      for cap in keys {
+        let wide = cap.length() > 1
+        let _ = krow.box(fn(kbd : view::View) -> Unit {
+          let _ = kbd
+            .height(view::Live::Is(Some(22.0)))
+            .min_width(view::Live::Is(Some(22.0)))
+            .padding(view::Live::Is((if wide { comma_tokens::space_xs } else { 0.0 }, 0.0, if wide { comma_tokens::space_xs } else { 0.0 }, 0.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .lies_along(view::Live::Is(view::Lies::Middle))
+            .radius(view::Live::Is(comma_tokens::radius_xs))
+            .ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+          let _ = words_node(kbd, fn() { cap }, comma_ui::with_line(comma_tokens::type_mini, 18.0), fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+        })
+      }
+    })
+  })
+}

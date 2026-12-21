@@ -264,7 +264,7 @@ export function useTeamSettingsMembersTab(
                   ? () => openSeats?.()
                   : () => setDialog({ kind: "invite" })
               }
-              size="sm"
+              size="medium"
             >
               {fullWithSeats ? m.team_settings_seats_add() : m.team_settings_invite()}
             </Button>
@@ -331,7 +331,7 @@ export function useTeamSettingsMembersTab(
             <Button
               hierarchy="link-color"
               onPress={() => openExternal(consoleUrl)}
-              size="xs"
+              size="small"
             >
               {m.team_settings_open_console()}
             </Button>
@@ -357,7 +357,7 @@ export function useTeamSettingsMembersTab(
               className={settingsCompactButtonClassName}
               hierarchy="secondary-gray"
               onPress={ctx.refresh}
-              size="sm"
+              size="medium"
             >
               {m.team_settings_member_list_retry()}
             </Button>

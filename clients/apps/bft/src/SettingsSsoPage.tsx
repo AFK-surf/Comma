@@ -310,7 +310,7 @@ export function SettingsSsoPage({
             disabled={checking.busy || !data.connection}
             hierarchy="secondary-gray"
             onPress={() => checking.run(() => api.runSsoChecks(org), setChecks)}
-            size="sm"
+            size="medium"
           >
             {checking.busy ? t.running : t.runChecks}
           </Button>

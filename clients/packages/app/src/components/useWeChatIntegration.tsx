@@ -165,7 +165,7 @@ export function useWeChatIntegration(
                 />
                 <Button
                   hierarchy="secondary-gray"
-                  size="sm"
+                  size="medium"
                   disabled={busy || !code}
                   onPress={verify}
                 >
@@ -176,7 +176,7 @@ export function useWeChatIntegration(
             {terminal ? (
               <Button
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 disabled={busy}
                 onPress={start}
               >
@@ -186,7 +186,7 @@ export function useWeChatIntegration(
             {error || attemptStatus === "prepared" ? (
               <Button
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 disabled={busy}
                 onPress={refresh}
               >

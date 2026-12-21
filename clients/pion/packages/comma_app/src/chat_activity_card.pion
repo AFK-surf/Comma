@@ -1,0 +1,382 @@
+// The card over Home's status bubble (ActivityFocusCard.tsx, chat-task-activity.css `.comma-chat-activity-card`):
+// the Tasks behind the bubble, each a row that opens its Task: its Worker (avatar and name, "No Worker yet" once its
+// feed says none, a placeholder bar while not known), its title, and its Worker's latest step (the Task's status till
+// a step is known) with a chevron. More than one Task: "{count} Tasks" over them; past two, "And {count} more" under
+// them. Which Tasks (activityFocus.ts `selectActivityFocusTarget`): the ones the Router answers now (`following`: the
+// participant's `workingConversationIds`, ended ones left out), else, the Router idle, the last two in-progress Tasks
+// this chat announced (`working`). A Task with no title yet is neither named nor counted (`titledTasks`).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Rows the card lists (activityFocus.ts MAX_FOCUS_TASK_FEEDS).
+pub let activity_card_rows : Int = 2
+
+///|
+/// What the card is about (activityFocus.ts `ActivityFocusMode`): the Tasks whose input the Router answers now
+/// (`following`), the running Tasks it waits on (`waiting`), or, the Router idle, the running Tasks whose Worker works
+/// (`working`).
+#derive(Eq)
+pub enum ActivityCardMode {
+  Following
+  Waiting
+  Working
+}
+
+///|
+/// The Tasks the status bubble and its card are about, in order (activityFocus.ts `ActivityFocus`): one whose title
+/// this reader has not read yet stays in it with no title ("" ), neither named, counted nor listed (`titledTasks`).
+#derive(Eq)
+pub struct ActivityCardFocus {
+  mode : ActivityCardMode
+  tasks : Array[comma_app_state::TaskItem]
+}
+
+///|
+/// The Tasks of `f` a reader can see, as the bubble names and counts them and the card lists them (`titledTasks`).
+pub fn activity_card_titled(f : ActivityCardFocus) -> Array[comma_app_state::TaskItem] {
+  let out : Array[comma_app_state::TaskItem] = []
+  for t in f.tasks {
+    if t.title != "" {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
+/// The in-progress Tasks Home's transcript announced, in its order (useChatCreatedTasks.ts:122-144): a Task card, or
+/// an Agent's mention of one; a station's never. Each with the message that first announced it.
+pub fn home_running_tasks(m : comma_app_state::AppModel, messages : Array[comma_app_state::Message]) -> Array[(comma_app_state::TaskItem, Int)] {
+  let by_id : Map[String, comma_app_state::TaskItem] = Map::new()
+  for t in m.tasks.get() {
+    if t.state == comma_app_state::TaskState::InProgress && !t.id.starts_with("station:") {
+      by_id.set(t.id, t)
+    }
+  }
+  let running : Array[(comma_app_state::TaskItem, Int)] = []
+  if by_id.length() == 0 {
+    return running
+  }
+  let seen : Map[String, Bool] = Map::new()
+  for i, said in messages {
+    let agent = said.from != ""
+    for p in said.parts {
+      let id = match p {
+        comma_app_state::Part::TaskCard(id) => id
+        comma_app_state::Part::TaskMention(_, id, _) => if agent { id } else { "" }
+        _ => ""
+      }
+      if id != "" && !seen.contains(id) {
+        seen.set(id, true)
+        match by_id.get(id) {
+          Some(t) => running.push((t, i))
+          None => ()
+        }
+      }
+    }
+  }
+  running
+}
+
+// (a Task that ended: nothing works on it any more (`isEndedTaskStatus`))
+fn activity_card_ended(t : comma_app_state::TaskItem) -> Bool {
+  t.state == comma_app_state::TaskState::Done || t.state == comma_app_state::TaskState::Cancelled
+}
+
+///|
+/// What Home's status bubble is about now (activityFocus.ts `selectActivityFocusTarget` + `resolveActivityFocus`), None
+/// for nothing: the Router at work answering its Tasks' input, those Tasks (`workingConversationIds`, ended ones left
+/// out, one not read yet kept untitled); else, waiting on its Tasks, the running ones Home announced since the person's
+/// last message to it, or every running one it announced; else, the Router idle (not stopped with an error), the last
+/// two running Tasks Home announced, only those whose Worker works now.
+pub fn activity_card_focus(m : comma_app_state::AppModel, messages : Array[comma_app_state::Message]) -> Option[ActivityCardFocus] {
+  let ps = match chat_live_of(m, "home") { Some(l) => l.status; None => None }
+  let running = home_running_tasks(m, messages)
+  match ps {
+    Some(p) if p.state == "error" => return None
+    Some(p) if p.state == "active" && !p.loop_wake => {
+      if p.working.length() > 0 {
+        let following : Array[comma_app_state::TaskItem] = []
+        for id in p.working {
+          match comma_app_state::find_task(m.tasks.get(), id) {
+            Some(t) => if !activity_card_ended(t) { following.push(t) }
+            None => following.push(comma_app_state::TaskItem::{ id, title: "", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: 0L, report: "" })
+          }
+        }
+        if following.length() > 0 {
+          return Some(ActivityCardFocus::{ mode: ActivityCardMode::Following, tasks: following })
+        }
+      }
+      if p.waiting {
+        // (the Tasks the current turn delegated first: announced after the person's last message to the Router)
+        let mut last_ask = -1
+        for i, x in messages {
+          if mine(x) {
+            last_ask = i
+          }
+        }
+        let of_turn : Array[comma_app_state::TaskItem] = []
+        let all : Array[comma_app_state::TaskItem] = []
+        for r in running {
+          all.push(r.0)
+          if last_ask >= 0 && r.1 > last_ask {
+            of_turn.push(r.0)
+          }
+        }
+        return Some(ActivityCardFocus::{ mode: ActivityCardMode::Waiting, tasks: if of_turn.length() > 0 { of_turn } else { all } })
+      }
+      return None
+    }
+    _ => ()
+  }
+  let start = if running.length() > activity_card_rows { running.length() - activity_card_rows } else { 0 }
+  let working : Array[comma_app_state::TaskItem] = []
+  for i in start..<running.length() {
+    if m.worker_active(running[i].0.id) {
+      working.push(running[i].0)
+    }
+  }
+  if working.length() > 0 { Some(ActivityCardFocus::{ mode: ActivityCardMode::Working, tasks: working }) } else { None }
+}
+
+///|
+/// What the bubble says of focus `f` in the reader's language (ActivityLine.tsx `focusLabel`), `seconds` the Router has
+/// waited (said past five, `withWaited`, while it waits): None where it names no Task (none titled, not waiting), the
+/// line it would say otherwise kept. A Worker stopped with an error is said while the Router waits on it.
+pub fn activity_card_words(m : comma_app_state::AppModel, f : ActivityCardFocus, seconds : Int64) -> Option[String] {
+  let titled = activity_card_titled(f)
+  let count = titled.length()
+  let title = if count > 0 { cut_words(titled[0].title, 36) } else { "" }
+  match f.mode {
+    ActivityCardMode::Following =>
+      if count == 0 {
+        None
+      } else if count > 1 {
+        Some(msg("chat_activity_following_tasks", args=[("count", count.to_string())]))
+      } else {
+        Some(msg("chat_activity_following_task", args=[("title", title)]))
+      }
+    ActivityCardMode::Waiting => {
+      if count == 0 {
+        return Some(with_elapsed(msg("chat_tool_wait"), seconds, true))
+      }
+      let mut failed = false
+      for t in titled {
+        if activity_card_worker_failed(m, t.id) {
+          failed = true
+        }
+      }
+      let w = if failed {
+        if count > 1 { msg("chat_activity_waiting_tasks_failed") } else { msg("chat_activity_waiting_task_failed", args=[("title", title)]) }
+      } else if count > 1 {
+        msg("chat_activity_waiting_tasks", args=[("count", count.to_string())])
+      } else {
+        msg("chat_activity_waiting_task", args=[("title", title)])
+      }
+      Some(with_elapsed(w, seconds, true))
+    }
+    ActivityCardMode::Working =>
+      if count == 0 {
+        None
+      } else if count > 1 {
+        Some(msg("chat_activity_worker_tasks", args=[("count", count.to_string())]))
+      } else {
+        Some(msg("chat_activity_worker_task", args=[("title", title)]))
+      }
+  }
+}
+
+///|
+/// Whether Task `id`'s Worker stopped with an error (its participant `error`: the Router still waits, nobody works).
+pub fn activity_card_worker_failed(m : comma_app_state::AppModel, id : String) -> Bool {
+  for p in m.more.task_participants.get() {
+    if p.conversation == id && p.actor_role == "worker" && p.state == "error" {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Who works Task `id` as its participants' feed says (TaskParticipantRow): Some(Some(name)) its Worker, Some(None) the
+/// feed told with no Worker in it ("No Worker yet"), None nothing told of it yet.
+pub fn activity_card_worker(m : comma_app_state::AppModel, id : String) -> Option[Option[String]] {
+  let mut told = false
+  for p in m.more.task_participants.get() {
+    if p.conversation == id {
+      told = true
+      if p.actor_role == "worker" {
+        return Some(Some(p.name))
+      }
+    }
+  }
+  if told { Some(None) } else { None }
+}
+
+// (the Worker's latest step on Task `id`, "" none yet)
+fn activity_card_step(m : comma_app_state::AppModel, id : String) -> String {
+  let mut step = ""
+  for s in m.more.task_steps.get() {
+    if s.0 == id {
+      step = s.1
+    }
+  }
+  step
+}
+
+///|
+/// The card's name for assistive technology (`activityFocusCardLabel`): its one Task's title, or how many.
+pub fn activity_card_label(focus : ActivityCardFocus) -> String {
+  let titled = activity_card_titled(focus)
+  if titled.length() == 1 {
+    titled[0].title
+  } else {
+    msg("chat_activity_card_tasks", args=[("count", titled.length().to_string())])
+  }
+}
+
+///|
+/// The card over `anchor` in `layer` (HoverPanel: `top start`, open 250ms after the pointer comes, closed 150ms after
+/// it left both; 340 wide, kept inside the window), about what `focus` says as it changes; a row opens its Task.
+pub fn activity_focus_card(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, focus : () -> ActivityCardFocus) -> Unit {
+  let open : signals::Signal[Bool] = signals::signal(false)
+  comma_ui::hover_card_node(layer, anchor, fn(card : view::View) -> Unit {
+    // (a row pressed: the card gone at once, before what it opens moves the page under it)
+    let gone : signals::Signal[Bool] = signals::signal(false)
+    let e = comma_ui::opening(card, fn() { open.get() }, comma_tokens::ms_hover_card_enter, comma_tokens::ms_hover_card_exit)
+    let _ = card.alpha(view::Live::By(fn() {
+      if gone.get() {
+        return 0.0
+      }
+      let v = if ui::reduced_motion() { if open.get() { 1.0 } else { 0.0 } } else { e.shown(card) }
+      if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+    }))
+    let press = fn(id : String) {
+      gone.set(true)
+      open.set(false)
+      open_task_in(Some(m), id)
+    }
+    // (`.comma-chat-activity-card-body`: `padding: xs`, the hover card's own `p-sm` given up for it)
+    let _ = card.padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+    // (Tasks come or go: the card eases to its new height over spatial-move on surface-smooth-out)
+    card.reacts(fn() { collections_ids(activity_card_titled(focus())) }, fn(_ids : String) {
+      comma_ui::cause(fn() {
+        let _ = card.resizes(spec=(comma_tokens::ms_spatial_move, comma_ui::curve(comma_tokens::ease_surface_smooth_out)), foot=true)
+      })
+    }, at_start=false)
+    card.switch_by(focus, fn(body : view::View, f : ActivityCardFocus) -> Unit {
+      activity_card_body(body, m, f, press~)
+    })
+  }, label=signals::untracked(fn() { activity_card_label(focus()) }), side=view::Side::Top, delay=250.0, close_delay=150.0, width=340.0, open~)
+}
+
+fn collections_ids(ts : Array[comma_app_state::TaskItem]) -> String {
+  let b = StringBuilder::new()
+  for t in ts {
+    b.write_string(t.id)
+    b.write_string("\n")
+  }
+  b.to_string()
+}
+
+///|
+/// The card's content for `f` in `body` (ActivityFocusCard's body), its rows opening their Tasks in `m`.
+pub fn activity_card_body(body : view::View, m : comma_app_state::AppModel, f : ActivityCardFocus, press? : (String) -> Unit) -> Unit {
+  let press = match press { Some(p) => p; None => fn(id : String) { open_task_in(Some(m), id) } }
+  let _ = body.min_width(view::Live::Is(Some(0.0)))
+  let tasks = activity_card_titled(f)
+  let count = tasks.length()
+  if count > 1 {
+    // (`.comma-chat-activity-card-heading`: `sm md xs`, text-sm semibold text-primary)
+    let _ = body.box(fn(h : view::View) -> Unit {
+      let _ = h.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_xs)))
+      let _ = words_node(h, fn() { msg("chat_activity_card_tasks", args=[("count", count.to_string())]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+    })
+  }
+  let listed = if count > activity_card_rows { activity_card_rows } else { count }
+  for i in 0..<listed {
+    let t = tasks[i]
+    // (`li:not(:first-child)`: `xs` over a 1px border-secondary rule, `xs` under it, as wide as the card's inside)
+    if i > 0 {
+      let _ = body.box(fn(r : view::View) -> Unit {
+        let _ = r.height(view::Live::Is(Some(comma_tokens::border_width_default))).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs))).fills_across(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    }
+    activity_card_row(body, m, t, press)
+  }
+  if count > listed {
+    // (`.comma-chat-activity-card-more`: `xs md`, 12px text-tertiary)
+    let _ = body.box(fn(h : view::View) -> Unit {
+      let _ = h.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+      let _ = words_node(h, fn() { msg("chat_activity_card_more", args=[("count", (count - listed).to_string())]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+    })
+  }
+}
+
+// (a row (`.comma-chat-activity-card-row`): `sm md`, `xxs` apart, radius-lg, bg-secondary under the pointer; its three
+// one-line parts: who, the title, the step)
+fn activity_card_row(body : view::View, m : comma_app_state::AppModel, t : comma_app_state::TaskItem, press : (String) -> Unit) -> Unit {
+  let _ = plain_button(body, fn() { t.title }, fn() { press(t.id) }, fn(row : view::View) -> Unit {
+    let _ = row
+    .gap(view::Live::Is(comma_tokens::space_xxs))
+    .min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    .radius(view::Live::Is(comma_tokens::radius_lg))
+    .ground(view::Live::By(fn() { if comma_ui::lit(row, fn() { true }) || row.focus_shown() { comma_ui::colors().bg_secondary } else { 0L } }))
+    // (`.comma-chat-activity-card-who`: the 18 avatar, `sm`, the Worker's name text-sm text-tertiary)
+    let _ = row.box(fn(who : view::View) -> Unit {
+      let _ = who.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+      who.switch_by(fn() { activity_card_worker(m, t.id) }, fn(w : view::View, worker : Option[Option[String]]) -> Unit {
+        let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0)))
+        let _ = w.box(fn(a : view::View) -> Unit {
+          let _ = a.width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
+          match worker {
+            Some(Some(_)) => {
+              let _ = comma_ui::product_mark_node(a, side=(18.0 - comma_tokens::border_width_0_5 * 2.0) * 0.85, ink=fn() { comma_tokens::palette_gray_true_500 }, label="")
+            }
+            _ => ()
+          }
+        })
+        match worker {
+          Some(Some(name)) => {
+            let _ = words_node(w, fn() { name }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+          }
+          Some(None) => {
+            let _ = words_node(w, fn() { msg("chat_activity_card_no_worker") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+          }
+          None => activity_card_placeholder(w)
+        }
+      })
+    })
+    // (`.comma-chat-activity-card-title`: text-sm medium text-primary, one line)
+    let _ = words_node(row, fn() { t.title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    // (`.comma-chat-activity-card-step`: `xs - xxs` more under the title, text-sm text-quaternary, the chevron 16 in
+    // text-tertiary at its end)
+    let _ = row.box(fn(s : view::View) -> Unit {
+      let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((0.0, comma_tokens::space_xs - comma_tokens::space_xxs, 0.0, 0.0)))
+      let _ = s.box(fn(line : view::View) -> Unit {
+        let _ = line.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = words_node(line, fn() {
+          let step = activity_card_step(m, t.id)
+          if step != "" { step } else { status_of(t.state).label(locale()) }
+        }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+      })
+      let _ = comma_ui::icon_node(s, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+    })
+  }, hover_ground=false)
+}
+
+// (`.comma-chat-activity-card-placeholder`: a 72×10 bar, full radius, bg-tertiary: a part not known yet, never words
+// standing in for it)
+fn activity_card_placeholder(parent : view::View) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.width(view::Live::Is(Some(72.0))).height(view::Live::Is(Some(10.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+  })
+}

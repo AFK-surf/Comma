@@ -91,7 +91,7 @@ export function PluginPersonalSources({
             className="h-7 px-lg py-xs"
             hierarchy="tertiary-gray"
             onPress={retry}
-            size="sm"
+            size="medium"
           >
             {messages.common_retry()}
           </Button>
@@ -178,7 +178,7 @@ function McpGrantReconnect({
       iconLeading={reconnecting ? <LoaderIcon className="animate-spin" /> : undefined}
       isDisabled={disabled || reconnecting}
       onPress={onPress}
-      size="sm"
+      size="medium"
     >
       {messages.plugins_reconnect()}
     </Button>
@@ -274,7 +274,7 @@ function PersonalSourceRow({
             onPress={() =>
               void prepare(source, candidate.id, connectedAccounts ? "add" : undefined)
             }
-            size="sm"
+            size="medium"
           >
             {candidateLabel(candidate.id)}
           </Button>
@@ -292,7 +292,7 @@ function PersonalSourceRow({
               cancel();
               onReauthorize(source.connectionId, undefined, { mode: "add" });
             }}
-            size="sm"
+            size="medium"
           >
             {messages.plugins_add_account()}
           </Button>
@@ -319,7 +319,7 @@ function PersonalSourceRow({
               cancel();
               onReauthorize(source.connectionId, source.bindingId);
             }}
-            size="sm"
+            size="medium"
           >
             {needsAuthorization
               ? messages.plugins_connect()
@@ -368,7 +368,7 @@ function PersonalSourceRow({
                       hierarchy="secondary-gray"
                       isDisabled={pending !== undefined || reauthorizing}
                       onPress={repairAccount}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.plugins_reconnect()}
                     </Button>
@@ -387,7 +387,7 @@ function PersonalSourceRow({
                       }
                       iconOnly
                       isDisabled={pending !== undefined || reauthorizing}
-                      size="xs"
+                      size="small"
                     />
                     <MenuPopover placement="bottom end">
                       <Menu>
@@ -499,7 +499,7 @@ function ConfirmationPanel({
                 }
                 isDisabled={disabled}
                 onPress={onConfirm}
-                size="sm"
+                size="medium"
               >
                 {messages.plugins_personal_source_confirm()}
               </Button>
@@ -508,7 +508,7 @@ function ConfirmationPanel({
                 hierarchy="tertiary-gray"
                 isDisabled={disabled}
                 onPress={onCancel}
-                size="sm"
+                size="medium"
               >
                 {messages.plugins_personal_source_cancel()}
               </Button>

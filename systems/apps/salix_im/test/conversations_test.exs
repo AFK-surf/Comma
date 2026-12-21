@@ -4381,6 +4381,140 @@ defmodule SalixIM.ConversationsTest do
              eventually_value(fn -> :sys.get_state(watch, :infinity).review end)
   end
 
+  # Production, 2026-12-16: a Worker published its result, the Router sent a
+  # follow-up, and the Worker settled it with end_turn(outcome: "done",
+  # no_reply: true). The watch reminded the Worker to publish a result it had
+  # already published, 60 s later, in 19 of 26 such reminders.
+  test "TaskWorkerWatch asks the Router for the status when the Worker settles its follow-up silently",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, watch, router_session_id} =
+      watched_task_with_worker_result(group_id, router_id, worker_id, "router-follow-up")
+
+    assert %{phase: :waiting, result_seq: result_seq} = :sys.get_state(watch, :infinity).review
+
+    assert {:ok, follow_up} =
+             ConversationServer.append_group_conversation_agent_message(
+               group_id,
+               conversation_id,
+               router_id,
+               %{"content" => "Thanks, looks good.", "client_request_id" => "router-follow-up-1"}
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _follow_up, opts})
+    source = opts[:source_message_id]
+    session_id = watch_worker_session_id(watch, worker_id)
+    assert is_binary(session_id)
+
+    # The Worker's Round reports the accepted silent end_turn for this activation.
+    follow_up_seq = follow_up["seq"]
+
+    assert {:ok, ^follow_up_seq} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [source])
+
+    stopped_at = SystemsClock.system_time(:millisecond) + 5_000
+    version = Integer.to_string(stopped_at)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^version, :stopped, nil, _timer, token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    SystemsRuntime.Proc.send(
+      watch,
+      {:task_worker_stopped_timeout, {worker_id, session_id}, version, token}
+    )
+
+    assert eventually_value(fn ->
+             match?({:acted, ^version, _, _, _, _}, watch_stop(watch, {worker_id, session_id}))
+           end)
+
+    # No reminder to the Worker: the Router decides the status of its result.
+    settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 100)
+    assert %{result_seq: ^result_seq} = :sys.get_state(watch, :infinity).review
+
+    router_stopped = SystemsClock.system_time(:millisecond) + 6_000
+    router_version = Integer.to_string(router_stopped)
+    TaskSessionActivity.set(router_id, router_session_id, "stopped", router_stopped)
+    TaskSessionActivity.notify(router_id, router_session_id)
+
+    assert %{phase: {:scheduled, ^router_version, _timer, review_token}} =
+             eventually_value(fn -> :sys.get_state(watch, :infinity).review end)
+
+    SystemsRuntime.Proc.send(
+      watch,
+      {:task_status_pending_timeout, {router_id, router_session_id}, router_version, review_token}
+    )
+
+    settle_receive({:captured_agent_delivery, ^router_id, notice, _opts})
+    assert notice.content =~ "Decide its status now"
+    assert watch_message_types(group_id, conversation_id) == ["task_status_pending"]
+
+    # Only the Worker the follow-up was given to may settle it: the same
+    # Message under another participant's source records nothing.
+    router_pid = task_worker_participant_id(group_id, conversation_id, router_id)
+
+    {:ok, foreign_source} =
+      SalixIM.ConversationSourceIdentity.encode(
+        conversation_id,
+        follow_up["message_id"],
+        router_pid
+      )
+
+    assert {:error, :not_quiet} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [foreign_source])
+  end
+
+  test "TaskWorkerWatch still reminds a Worker that settles a mail follow-up silently",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    {conversation_id, watch, _router_session_id} =
+      watched_task_with_worker_result(group_id, router_id, worker_id, "mail-follow-up")
+
+    assert {:ok, _} =
+             ConversationServer.link_task_mail(group_id, conversation_id, router_id, %{
+               "connection_id" => "conn-mail-follow-up",
+               "thread_id" => "thread-mail-follow-up",
+               "message_id" => "msg-mail-follow-up",
+               "url" => "https://mail.example.test/thread-mail-follow-up"
+             })
+
+    # Salix writes this prompt under the Router's name: it asks for a new result.
+    assert {:ok, %{"seq" => _}} =
+             ConversationServer.deliver_task_mail_followup(
+               group_id,
+               conversation_id,
+               router_id,
+               %{
+                 "account_id" => "conn-mail-follow-up",
+                 "thread_id" => "thread-mail-follow-up",
+                 "source_url" => "https://mail.example.test/thread-mail-follow-up"
+               },
+               "mail-follow-up-1"
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _follow_up, opts})
+    source = opts[:source_message_id]
+    session_id = watch_worker_session_id(watch, worker_id)
+
+    assert {:error, :not_quiet} =
+             quiet_loop_run(group_id, conversation_id, worker_id, session_id, [source])
+
+    stopped_at = SystemsClock.system_time(:millisecond) + 5_000
+    version = Integer.to_string(stopped_at)
+    TaskSessionActivity.set(worker_id, session_id, "stopped", stopped_at)
+    TaskSessionActivity.notify(worker_id, session_id)
+
+    assert {:scheduled, ^version, :stopped, nil, _timer, token} =
+             eventually_value(fn -> watch_stop(watch, {worker_id, session_id}) end)
+
+    SystemsRuntime.Proc.send(
+      watch,
+      {:task_worker_stopped_timeout, {worker_id, session_id}, version, token}
+    )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _nudge, _opts})
+    assert watch_message_types(group_id, conversation_id) == ["task_worker_nudge"]
+  end
+
   test "TaskWorkerWatch does not remind a running Loop's Worker after a Router note in the Task",
        %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
     SalixIM.TestSupport.TaskLoops.install(

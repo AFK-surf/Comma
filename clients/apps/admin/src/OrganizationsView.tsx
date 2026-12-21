@@ -94,7 +94,7 @@ export function OrganizationsView({ model }: { model: OrganizationsModel }) {
               <Button
                 hierarchy="link-gray"
                 onPress={() => run(model.clearFilter)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_clear()}
               </Button>
@@ -103,7 +103,7 @@ export function OrganizationsView({ model }: { model: OrganizationsModel }) {
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -217,7 +217,7 @@ function OrganizationsContent({
               hierarchy="secondary-gray"
               isDisabled={state.loadingMore}
               onPress={onLoadMore}
-              size="sm"
+              size="medium"
             >
               {state.loadingMore
                 ? messages.admin_loading()
@@ -319,7 +319,7 @@ function OrganizationPage({ model }: { model: OrganizationDetailModel }) {
           hierarchy="link-gray"
           iconLeading={<ArrowLeftIcon />}
           onPress={() => run(model.back)}
-          size="sm"
+          size="medium"
         >
           {messages.admin_section_organizations()}
         </Button>
@@ -413,7 +413,7 @@ function OrganizationHeader({
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.openCmft)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_org_open_cmft()}
           </Button>
@@ -432,7 +432,7 @@ function OrganizationHeader({
         <Button
           isDisabled={!eligibility.allowed}
           onPress={() => run(model.openGrant)}
-          size="sm"
+          size="medium"
         >
           {messages.admin_org_grant_action()}
         </Button>
@@ -685,7 +685,7 @@ function GrantBatchesSection({
               <Button
                 hierarchy="secondary-gray"
                 onPress={() => run(model.reviewVoid(batch.command_id))}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_org_void_action({ count: batch.voidable_months_count })}
               </Button>

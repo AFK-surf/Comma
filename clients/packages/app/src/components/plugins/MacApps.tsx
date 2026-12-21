@@ -353,7 +353,7 @@ function AccessNotice({
         className="h-7 px-md"
         hierarchy="tertiary-gray"
         onPress={() => macApps.openSettings(requirement.requirement)}
-        size="sm"
+        size="medium"
       >
         {messages.plugins_mac_open_settings()}
       </Button>

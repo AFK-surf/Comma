@@ -541,7 +541,7 @@ test "more wire: HTML chat attachment reads 10,000,001B via ranged spans up to 1
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadMedia("att:m_html:2"))))
   settle()
   match host.find("GET", "/v1/comma/groups/g_1/conversations/r_1/messages/m_html/attachments/2") {
-    Some(r) => host.answer_id(r.id, 206, [("content-type", "image/png"), ("content-range", "bytes 0-10000000/10000001")], Bytes::new(16))
+    Some(r) => host.answer_id(r.id, 206, [("content-type", "image/png"), ("content-range", "bytes 0-15/10000001")], Bytes::new(16))
     None => debug_assert(false, "non-HTML attachment requested")
   }
   settle()

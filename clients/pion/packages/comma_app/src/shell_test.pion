@@ -1,0 +1,44 @@
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+test "S4 rail neighbour moves one slot and returns on cancel" {
+  let drag : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
+  let read = signals::ref_new(fn() { 0.0 })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(row : view::View) { read.v = rail_shift(row, 1, drag) })
+  }, w=100.0, h=400.0)
+  t.run_for(300.0)
+  comma_ui::cause(fn() { drag.set(Some((0, 2))) })
+  t.run_for(60.0)
+  let y = (read.v)()
+  debug_assert(y < 0.0 && y > -rail_pitch, "intermediate Y \{y}")
+  t.run_for(500.0)
+  debug_assert((read.v)() == -rail_pitch, "filled")
+  comma_ui::cause(fn() { drag.set(None) })
+  t.run_for(60.0)
+  debug_assert((read.v)() > -rail_pitch && (read.v)() < 0.0, "returning")
+  t.run_for(500.0)
+  debug_assert((read.v)() == 0.0, "returned")
+  t.dispose()
+}
+
+test "S4 reduced motion uses the exact rail displacement even late in the timeline" {
+  let drag : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
+  let read = signals::ref_new(fn() { 0.0 })
+  ui::set_reduced_motion(Some(true))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(row : view::View) { read.v = rail_shift(row, 1, drag) })
+  }, w=100.0, h=400.0)
+  t.run_for(800.0)
+  drag.set(Some((0, 2)))
+  t.run_for(16.0)
+  let y = (read.v)()
+  drag.set(None)
+  t.run_for(16.0)
+  let reset = (read.v)()
+  ui::set_reduced_motion(None)
+  t.dispose()
+  debug_assert(y == -rail_pitch && reset == 0.0, "move and cancel: \{y}, \{reset}")
+}

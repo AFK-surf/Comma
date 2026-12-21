@@ -1,6 +1,6 @@
 defmodule SalixAgent.SessionKernelReplyQueryTest do
   @moduledoc """
-  Coverage for the reply-shaped Session queries in the Lean kernel.
+  Coverage for the reply-shaped Session queries in the verified kernel.
 
   The visible reply scope derives on the clean trusted path and survives
   compaction, and `provider_states` answers what `ContextProviders` reads

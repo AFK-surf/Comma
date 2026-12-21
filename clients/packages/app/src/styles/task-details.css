@@ -129,12 +129,12 @@
   width: var(--container-xxs);
   height: 100%;
   flex-direction: column;
-  /* Sections stand a row's pitch apart (Linear's issue sidebar): the rows
-     inside keep their 8px gap, so the eye groups by the larger space. */
-  gap: var(--spacing-4xl);
+  /* Sections stand 20px apart (Linear's issue sidebar): the rows
+     inside keep their 4px gap, so the eye groups by the larger space. */
+  gap: var(--spacing-2xl);
   /* Top inset matches the thread's, so "Properties" sits on the first row's
      baseline; no left inset — the column gap already separates the two. */
-  padding: var(--spacing-3xl) var(--spacing-lg) var(--spacing-xl) 0;
+  padding: var(--spacing-2xl) var(--spacing-lg) var(--spacing-xl) 0;
   overflow-y: auto;
   opacity: 1;
   /* Opening reveals the content on the panel clock: a short slide in from the
@@ -503,7 +503,7 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
   position: absolute;
   top: 0;
   right: 0;
-  left: calc(var(--spacing-3xl) + 18px + var(--spacing-lg));
+  left: calc(var(--spacing-3xl) + 16px + var(--spacing-lg));
   border-top: var(--border-width-0-5) solid var(--color-border-secondary);
   content: "";
 }
@@ -525,10 +525,10 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 
 .comma-embedded-task-row-icon {
   display: inline-flex;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
 .comma-embedded-task-row-icon svg {
@@ -735,7 +735,7 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 .comma-task-panel-section {
   display: flex;
   flex-direction: column;
-  gap: var(--spacing-md);
+  gap: var(--spacing-xs);
 }
 
 .comma-task-loop-hover-card {
@@ -781,7 +781,7 @@ body.comma-window-is-resizing .comma-chat-body .comma-task-panel-inner {
 .comma-task-panel-pill {
   display: inline-flex;
   align-items: center;
-  gap: var(--spacing-xs);
+  gap: var(--spacing-sm);
   margin-inline-start: calc(-1 * (var(--spacing-xs) + var(--spacing-xxs)));
   padding: var(--spacing-xxs) var(--spacing-md) var(--spacing-xxs) var(--spacing-xs);
   border-radius: var(--radius-full);
@@ -910,10 +910,10 @@ button.comma-task-panel-pill:focus-visible {
 /* The glyph's box is taller than the heading's line; it overhangs the line
    instead of growing it. */
 .comma-task-panel-files-toggle svg {
-  inline-size: var(--spacing-2xl);
-  block-size: var(--spacing-2xl);
+  inline-size: 14px;
+  block-size: 14px;
   flex: none;
-  margin-block: calc((var(--text-xs--line-height) - var(--spacing-2xl)) / 2);
+  margin-block: calc((var(--text-xs--line-height) - 14px) / 2);
   transition: rotate var(--motion-duration-disclosure-turn)
     var(--motion-easing-smooth-out);
 }
@@ -946,7 +946,7 @@ button.comma-task-panel-pill:focus-visible {
   flex: none;
   align-items: center;
   justify-content: center;
-  inline-size: var(--spacing-2xl);
+  inline-size: var(--spacing-xl);
 }
 
 .comma-task-panel-snapshot-text {

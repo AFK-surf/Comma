@@ -108,6 +108,84 @@ export async function writeFileAtomically(
   }
 }
 
+function isUrlBoundaryBefore(c: number): boolean {
+  return !(
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a)
+  );
+}
+
+function isUrlStopChar(c: number): boolean {
+  return (
+    c <= 0x20 ||
+    c >= 0x80 ||
+    c === 0x3c ||
+    c === 0x3e ||
+    c === 0x22 ||
+    c === 0x27 ||
+    c === 0x60 ||
+    c === 0x5b ||
+    c === 0x5d ||
+    c === 0x7b ||
+    c === 0x7d ||
+    c === 0x7c ||
+    c === 0x5c
+  );
+}
+
+function isTrailingUrlPunct(c: number): boolean {
+  return (
+    c === 0x2e ||
+    c === 0x2c ||
+    c === 0x3b ||
+    c === 0x3a ||
+    c === 0x21 ||
+    c === 0x3f ||
+    c === 0x2a ||
+    c === 0x5f ||
+    c === 0x7e ||
+    c === 0x27
+  );
+}
+
+export function extractMarkdownUrls(md: string): string[] {
+  const out: string[] = [];
+  const n = md.length;
+  let i = 0;
+  while (i < n) {
+    const isHttps = md.startsWith("https://", i);
+    const isHttp = !isHttps && md.startsWith("http://", i);
+    if ((isHttps || isHttp) && (i === 0 || isUrlBoundaryBefore(md.charCodeAt(i - 1)))) {
+      let j = i + (isHttps ? 8 : 7);
+      let parenDepth = 0;
+      while (j < n) {
+        const c = md.charCodeAt(j);
+        if (isUrlStopChar(c)) break;
+        if (c === 0x28) {
+          parenDepth += 1;
+        } else if (c === 0x29) {
+          if (parenDepth === 0) break;
+          parenDepth -= 1;
+        }
+        j += 1;
+      }
+      let end = j;
+      while (end > i && isTrailingUrlPunct(md.charCodeAt(end - 1))) {
+        end -= 1;
+      }
+      if (end > i + (isHttps ? 8 : 7)) {
+        const candidate = md.slice(i, end);
+        if (!out.includes(candidate)) out.push(candidate);
+      }
+      i = j;
+    } else {
+      i += 1;
+    }
+  }
+  return out;
+}
+
 export function isOpenableSourceUrl(raw: string): boolean {
   try {
     const url = new URL(raw);
@@ -144,6 +222,7 @@ interface OpenPreview {
 interface LoadingPreview extends DraftIdentity {
   controller: AbortController;
   closed: boolean;
+  discardedRev?: number | undefined;
 }
 
 interface PendingDiscard extends RequiredDraft {
@@ -302,6 +381,7 @@ export class EphemeralPreviewManager {
   }> {
     if (!this.#deps.isCurrentWorkspace(workspaceId))
       return { ok: false, errorCode: "stale_workspace" };
+    this.#removePendingDiscardFor(workspaceId, draftId);
     const epoch = this.#deps.fence.epoch;
     this.#deps.openWindow?.();
     if (this.#open && this.#open.shown.draftId !== draftId) this.#clearOpen();
@@ -355,6 +435,15 @@ export class EphemeralPreviewManager {
       this.#clearOpen(result.errorCode, result.retryable, loading);
       return { ok: false, errorCode: result.errorCode, retryable: result.retryable };
     }
+    if (loading.discardedRev === result.value.draftRev) {
+      this.#clearOpen("draft_discarded", false, {
+        workspaceId,
+        draftId,
+        draftRev: result.value.draftRev,
+      });
+      return { ok: false, errorCode: "draft_discarded", retryable: false };
+    }
+    this.#removePendingDiscardFor(workspaceId, draftId);
     void this.flushPendingDiscards();
     cancelLease(this.#open);
     const open: OpenPreview = {
@@ -483,6 +572,48 @@ export class EphemeralPreviewManager {
     return this.#discard(workspaceId, draftId, draftRev);
   }
 
+  #removePendingDiscardFor(workspaceId: string, draftId: string) {
+    const existing = this.#pendingDiscards.get(draftId);
+    if (existing && existing.workspaceId === workspaceId)
+      this.#pendingDiscards.delete(draftId);
+  }
+
+  #isActiveDraft(workspaceId: string, draftId: string): boolean {
+    if (
+      this.#open &&
+      this.#open.workspaceId === workspaceId &&
+      this.#open.shown.draftId === draftId
+    )
+      return true;
+    if (
+      this.#loading &&
+      this.#loading.workspaceId === workspaceId &&
+      this.#loading.draftId === draftId &&
+      !this.#loading.closed
+    )
+      return true;
+    return false;
+  }
+
+  #invalidateOpenIfDiscarded(workspaceId: string, draftId: string, draftRev: number) {
+    if (
+      this.#loading &&
+      this.#loading.workspaceId === workspaceId &&
+      this.#loading.draftId === draftId &&
+      !this.#loading.closed
+    ) {
+      this.#loading.discardedRev = draftRev;
+    }
+    if (
+      this.#open &&
+      this.#open.workspaceId === workspaceId &&
+      this.#open.shown.draftId === draftId &&
+      this.#open.shown.draftRev === draftRev
+    ) {
+      this.#end("draft_discarded", false, { workspaceId, draftId, draftRev });
+    }
+  }
+
   async #discard(workspaceId: string, draftId: string, draftRev: number) {
     const epoch = this.#deps.fence.epoch;
     const result = await this.#deps.api.discard(
@@ -495,14 +626,16 @@ export class EphemeralPreviewManager {
     if (!result.ok) {
       // Offline or too slow: sent again later in this epoch (the text is gone already and stays gone).
       if (
-        result.retryable ||
-        result.errorCode === "network" ||
-        result.errorCode === "aborted"
+        (result.retryable ||
+          result.errorCode === "network" ||
+          result.errorCode === "aborted") &&
+        !this.#isActiveDraft(workspaceId, draftId)
       )
         this.#keepDiscard({ workspaceId, draftId, draftRev, epoch });
       return { ok: false };
     }
     this.#pendingDiscards.delete(draftId);
+    this.#invalidateOpenIfDiscarded(workspaceId, draftId, draftRev);
     // The undo lasts until the server burns the draft (`burnAtMs`), never longer than its window: an answer that
     // came late leaves less of it, and one that came after it leaves none.
     const now = this.#deps.clock.now();
@@ -554,11 +687,26 @@ export class EphemeralPreviewManager {
           discard.draftRev,
           this.#signal()
         );
-        if (this.#pendingDiscards.get(discard.draftId) !== discard) continue;
-        if (result.ok || !(result.retryable || result.errorCode === "network"))
-          this.#pendingDiscards.delete(discard.draftId);
-        // Still offline: the rest wait for the next chance.
-        else if (!result.ok) break;
+        if (!this.#deps.fence.isCurrent(discard.epoch)) {
+          if (this.#pendingDiscards.get(discard.draftId) === discard)
+            this.#pendingDiscards.delete(discard.draftId);
+          continue;
+        }
+        if (result.ok) {
+          if (this.#pendingDiscards.get(discard.draftId) === discard)
+            this.#pendingDiscards.delete(discard.draftId);
+          this.#invalidateOpenIfDiscarded(
+            discard.workspaceId,
+            discard.draftId,
+            discard.draftRev
+          );
+        } else {
+          if (this.#pendingDiscards.get(discard.draftId) !== discard) continue;
+          if (!(result.retryable || result.errorCode === "network"))
+            this.#pendingDiscards.delete(discard.draftId);
+          // Still offline: the rest wait for the next chance.
+          else break;
+        }
       }
     } finally {
       this.#flushing = false;
@@ -582,6 +730,7 @@ export class EphemeralPreviewManager {
   }): Promise<{ ok: boolean; errorCode?: string }> {
     if (!this.#deps.isCurrentWorkspace(workspaceId))
       return { ok: false, errorCode: "stale_workspace" };
+    this.#removePendingDiscardFor(workspaceId, draftId);
     const epoch = this.#deps.fence.epoch;
     const result = await this.#deps.api.undoDiscard(
       workspaceId,
@@ -708,7 +857,7 @@ export class EphemeralPreviewManager {
     if (!open || !isOpenableSourceUrl(url)) return { ok: false };
     const own =
       open.shown.contributingSources.some((source) => source.url === url) ||
-      open.shown.bodyMarkdown.includes(url);
+      extractMarkdownUrls(open.shown.bodyMarkdown).includes(url);
     if (!own) return { ok: false };
     try {
       await this.#deps.openExternal(new URL(url).href);

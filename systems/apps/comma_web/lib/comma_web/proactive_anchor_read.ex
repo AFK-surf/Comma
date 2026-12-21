@@ -99,7 +99,11 @@ defmodule CommaWeb.ProactiveAnchorRead do
       "anchor_key" => root.anchor_key,
       "anchor_type" => root.anchor_type,
       "source_subjects" => source_subjects(scope, root, edges),
-      "title" => body["title"],
+      "title" =>
+        if(is_binary(body["title"]),
+          do: Comma.ProactiveText.clip_utf8_bytes(body["title"], 160),
+          else: body["title"]
+        ),
       "url" => body["url"],
       "state" => body["state"],
       "assignees" => List.wrap(body["assignees"]),

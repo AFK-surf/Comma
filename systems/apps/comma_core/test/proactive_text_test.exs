@@ -63,4 +63,15 @@ defmodule Comma.ProactiveTextTest do
     assert ProactiveText.strip_trailing_url_punct("https://example.com/a).") ==
              "https://example.com/a"
   end
+
+  test "R2-E15: clip_utf8_bytes truncates 60 Chinese characters (180 bytes) at valid UTF-8 boundary <= 160 bytes" do
+    cjk60 = String.duplicate("中", 60)
+    assert byte_size(cjk60) == 180
+
+    clipped = ProactiveText.clip_utf8_bytes(cjk60, 160)
+    assert byte_size(clipped) <= 160
+    assert byte_size(clipped) == 159
+    assert String.valid?(clipped)
+    assert String.length(clipped) == 53
+  end
 end

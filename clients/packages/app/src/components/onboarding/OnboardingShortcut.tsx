@@ -310,7 +310,7 @@ export function OnboardingShortcut({
           hierarchy="tertiary-gray"
           isDisabled={done}
           onPress={onSkip}
-          size="md"
+          size="normal"
         >
           {messages.onboarding_shortcut_skip()}
         </Button>

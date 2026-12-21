@@ -100,7 +100,7 @@ export const SelectRowContent = ({
         {label}
       </span>
       <span
-        className="flex size-5 shrink-0 items-center justify-center"
+        className="flex size-4 shrink-0 items-center justify-center"
         data-slot="dropdown-row-indicator"
       >
         {indicator}
@@ -774,7 +774,7 @@ export const SelectionAlignedRevealIndicator = ({
       data-slot="dropdown-scroll-down-hit"
       onMouseEnter={onReveal}
     >
-      <ChevronDownSmallIcon className="size-5 text-quaternary" />
+      <ChevronDownSmallIcon className="size-4 text-quaternary" />
     </span>
   </div>
 );

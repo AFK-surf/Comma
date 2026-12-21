@@ -163,7 +163,7 @@ function ReplyCard({
               disabled={busy}
               hierarchy="secondary-gray"
               onPress={() => void perform("confirm")}
-              size="sm"
+              size="medium"
             >
               {m.cft_review_confirm()}
             </Button>
@@ -171,7 +171,7 @@ function ReplyCard({
             <Button
               disabled={busy || (canEdit && (tooLong || !draft.trim()))}
               onPress={() => void perform("publish")}
-              size="sm"
+              size="medium"
             >
               {pending ? m.cft_review_publish() : m.cft_review_retry()}
             </Button>
@@ -181,7 +181,7 @@ function ReplyCard({
               disabled={busy}
               hierarchy="secondary-gray"
               onPress={() => void perform("suppress")}
-              size="sm"
+              size="medium"
             >
               {m.cft_review_keep()}
             </Button>

@@ -820,16 +820,69 @@ fn duv_region(parent : view::View, gap : Double, body : (view::View) -> Unit) ->
 
 ///|
 /// Figures in `parent` (`tabular-nums`): words whose digits line up and never jump as they change. The node.
-fn duv_figure_node(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, mono~ : Bool = false) -> view::View {
+fn duv_figure_node(parent : view::View, words : () -> String, role : comma_tokens::TypeRole, ink : () -> Int64, weight~ : Int = comma_tokens::weight_regular, mono~ : Bool = false, wrap~ : Bool = false, max_lines~ : Int = 0, centered~ : Bool = false) -> view::View {
   parent.box(fn(w : view::View) -> Unit {
-    let look = view::WordsLook::{ ..comma_ui::words_in(role, weight=weight), tabular: Some(true) }
+    if wrap || max_lines > 0 {
+      let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+    let look = view::WordsLook::{ ..comma_ui::words_in(role, weight=weight, wrap=wrap, max_lines=max_lines), tabular: Some(true) }
     if mono {
       // (`font-mono`: a code, an id, a hash)
       let _ = w.words_runs(view::Live::By(fn() { [text::span(words(), mono=true, color=ink())] }), look~)
     } else {
       let _ = w.words(view::Live::By(words), look~).ink(view::Live::By(ink))
     }
+    if centered {
+      let _ = w.words_centered(view::Live::Is(true))
+    }
   })
+}
+
+fn duv_utf8_at(s : String, i : Int) -> (Int, Int) {
+  let n = s.length()
+  let b0 = s.code_unit_at(i).to_int()
+  if b0 < 0x80 {
+    (b0, 1)
+  } else if b0 < 0xE0 && i + 1 < n {
+    let b1 = s.code_unit_at(i + 1).to_int()
+    (((b0 & 0x1F) << 6) | (b1 & 0x3F), 2)
+  } else if b0 < 0xF0 && i + 2 < n {
+    let b1 = s.code_unit_at(i + 1).to_int()
+    let b2 = s.code_unit_at(i + 2).to_int()
+    (((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), 3)
+  } else if i + 3 < n {
+    let b1 = s.code_unit_at(i + 1).to_int()
+    let b2 = s.code_unit_at(i + 2).to_int()
+    let b3 = s.code_unit_at(i + 3).to_int()
+    (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), 4)
+  } else {
+    (b0, 1)
+  }
+}
+
+fn duv_can_wrap_label(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let (cp, step) = duv_utf8_at(s, i)
+    if cp == 32 || cp == 9 || cp == 10 || cp == 45 || cp == 47 || cp == 0x00B7 || (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0xAC00 && cp <= 0xD7AF) {
+      return true
+    }
+    i += step
+  }
+  false
+}
+
+fn duv_display_width(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut w = 0
+  while i < n {
+    let (cp, step) = duv_utf8_at(s, i)
+    w += if cp >= 0x1100 { 2 } else { 1 }
+    i += step
+  }
+  w
 }
 
 // (a bar's or span's fill: the ink, bold and plain, or the accent / tone the author names)
@@ -1173,17 +1226,23 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
   let title = node.get_str("title")
   let unit = node.get_str("unit").unwrap_or("")
   let is_line = node.get_str("chart") == Some("line")
-  // (`h-36` of plot; a `text-micro` figure's room over the highest point; the labels' band under it)
+  // (`h-36` of plot; a `text-micro` figure's room over the highest point)
   let plot_h = comma_ui::tw(36.0)
   let head_room = comma_tokens::type_mini.line + comma_tokens::space_xs
-  let band = comma_tokens::space_sm + comma_tokens::type_micro.line
   let mut widest = 1
   for t in ticks {
     let k = duv_format_double(t).length()
     if k > widest { widest = k }
   }
-  // (the values' gutter: as wide as the widest of them at `text-micro` (0.62 em a digit), a `gap-sm` after)
-  let gutter = (widest.to_double() * comma_tokens::type_micro.size * 0.62).ceil() + comma_tokens::space_sm
+  // (the values' gutter: generous tabular-digit width at `text-micro`, plus breathing room and `gap-sm`)
+  let raw_gutter = (widest.to_double() * comma_tokens::type_micro.size * 0.78).ceil() + comma_tokens::space_xs + comma_tokens::space_sm
+  let mut max_lab_disp = 0
+  let mut any_wrappable = false
+  for l in labels {
+    let dw = duv_display_width(l)
+    if dw > max_lab_disp { max_lab_disp = dw }
+    if duv_can_wrap_label(l) { any_wrappable = true }
+  }
   let at_y = fn(v : Double) -> Double { plot_h - (v - base) / (top - base) * (plot_h - head_room) }
   let _ = duv_region(parent, comma_tokens::space_lg, fn(fig : view::View) -> Unit {
     if title is Some(_) || unit != "" {
@@ -1199,14 +1258,18 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
       let _ = holder.min_width(view::Live::Is(Some(0.0)))
       let _ = holder.by_room(fn(r : view::View, room : view::Room) {
         let w = room.width()
+        let gutter = if raw_gutter > w * 0.35 { w * 0.35 } else { raw_gutter }
         if w <= gutter + comma_tokens::space_xl {
           return
         }
-        let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h + band)))
         let x0 = gutter
         // (a line keeps its last point's ring inside; bars fill to the edge)
         let x1 = if is_line { w - comma_tokens::space_md } else { w }
         let slot = (x1 - x0) / n.to_double()
+        let bar_grid = !is_line && n <= 8 && slot >= comma_ui::tw(9.0)
+        let bar_two_line = bar_grid && any_wrappable && max_lab_disp.to_double() * comma_tokens::type_micro.size * 0.56 > slot - comma_tokens::space_xs
+        let band_h = comma_tokens::space_sm + comma_tokens::type_micro.line * (if bar_two_line { 2.0 } else { 1.0 })
+        let _ = r.width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h + band_h)))
         let at_x = fn(i : Int) -> Double {
           if is_line {
             if n == 1 { (x0 + x1) / 2.0 } else { x0 + i.to_double() / (n - 1).to_double() * (x1 - x0) }
@@ -1283,34 +1346,54 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
           let _ = pv.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(w))).height(view::Live::Is(Some(plot_h)))
           let _ = ui_svg::svg_node(pv, view::Live::By(doc), width=w, height=plot_h, fit=ui_svg::SvgFit::Fill)
         })
-        // (words laid over the plot where its geometry puts them: a box `w-16` about its anchor)
+        // (words laid over the plot where its geometry puts them, bounded so labels never collide)
         let lab_w = comma_ui::tw(16.0)
-        let place = fn(left : Double, top_ : Double, width : Double, along : view::Along, words : String, ink : () -> Int64, role : comma_tokens::TypeRole, weight : Int) {
+        let place = fn(left : Double, top_ : Double, width : Double, along : view::Along, words : String, ink : () -> Int64, role : comma_tokens::TypeRole, weight : Int, wrap : Bool, max_lines : Int, centered : Bool) {
           r.box(fn(lv : view::View) -> Unit {
             let _ = lv.over(view::Live::Is(true), edges=(Some(left), Some(top_), None, None)).points(view::Live::Is(false)).width(view::Live::Is(Some(width))).lines_up(view::Live::Is(Some(along)))
-            let _ = duv_figure_node(lv, fn() { words }, role, ink, weight~)
+            let _ = duv_figure_node(lv, fn() { words }, role, ink, weight~, wrap~, max_lines~, centered~)
           })
         }
         let quiet = fn() { comma_ui::colors().text_quaternary }
         // (a label's box centred on its point, kept inside the plot: flush right at the right edge)
-        let clamp_lab = fn(cx : Double) -> (Double, view::Along) {
-          let left = cx - lab_w / 2.0
-          if left + lab_w > w { (w - lab_w, view::Along::End) } else if left < 0.0 { (0.0, view::Along::Middle) } else { (left, view::Along::Middle) }
+        let clamp_lab = fn(cx : Double, bw : Double) -> (Double, view::Along) {
+          let left = cx - bw / 2.0
+          if left + bw > w { (w - bw, view::Along::End) } else if left < x0 { (x0, view::Along::Start) } else { (left, view::Along::Middle) }
         }
         for t in ticks {
           let y = at_y(t) - comma_tokens::type_micro.line / 2.0
-          place(0.0, y, gutter - comma_tokens::space_sm, view::Along::End, duv_format_double(t), quiet, comma_tokens::type_micro, comma_tokens::weight_regular)
+          place(0.0, y, gutter - comma_tokens::space_sm, view::Along::End, duv_format_double(t), quiet, comma_tokens::type_micro, comma_tokens::weight_regular, false, 1, false)
         }
-        // (the labels under the plot: as many as fit `w-12` apart, counted back from the last)
-        let fit = ((x1 - x0) / comma_ui::tw(12.0)).floor().to_int()
-        let stride = if fit <= 0 { n } else { (n + fit - 1) / fit }
-        for i in 0..<n {
-          let shown = if is_line { (n - 1 - i) % (if stride < 1 { 1 } else { stride }) == 0 } else { n <= fit || i % (if stride < 1 { 1 } else { stride }) == 0 || i == peak }
-          if shown {
-            let cx = at_x(i)
-            let hot = (is_line && i == last) || (!is_line && single && i == peak)
-            let (left, along) = clamp_lab(cx)
-            place(left, plot_h + comma_tokens::space_sm, lab_w, along, labels[i], fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, comma_tokens::type_micro, if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular })
+        if bar_grid {
+          let cell_w = slot - comma_tokens::space_xs
+          let cell_w_safe = if cell_w > 1.0 { cell_w } else { 1.0 }
+          for i in 0..<n {
+            let hot = single && i == peak
+            let left = x0 + slot * i.to_double() + comma_tokens::space_xxs
+            let wrap_lab = bar_two_line && duv_can_wrap_label(labels[i])
+            place(left, plot_h + comma_tokens::space_sm, cell_w_safe, view::Along::Middle, labels[i], fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, comma_tokens::type_micro, if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, wrap_lab, if wrap_lab { 2 } else { 1 }, true)
+          }
+        } else {
+          // (line charts or dense bar charts: stride by display width so adjacent and edge labels stay readable)
+          let max_slots = if max_lab_disp > 12 { 3 } else if max_lab_disp > 7 { 4 } else { 5 }
+          let min_gap = duv_clamp((max_lab_disp.to_double() * comma_tokens::type_micro.size * 0.65).ceil() + comma_tokens::space_md, comma_ui::tw(12.0), comma_ui::tw(28.0))
+          let fit_room = ((x1 - x0) / min_gap).floor().to_int()
+          let fit_cap = if fit_room < max_slots { fit_room } else { max_slots }
+          let fit = if fit_cap < 2 && n >= 2 { 2 } else if fit_cap < 1 { 1 } else { fit_cap }
+          let stride_raw = (n + fit - 1) / fit
+          let stride = if stride_raw < 1 { 1 } else { stride_raw }
+          let step_px = if is_line { if n <= 1 { x1 - x0 } else { stride.to_double() / (n - 1).to_double() * (x1 - x0) } } else { slot * stride.to_double() }
+          let box_w = if step_px * 0.72 - comma_tokens::space_xs > comma_ui::tw(4.0) { step_px * 0.72 - comma_tokens::space_xs } else { comma_ui::tw(4.0) }
+          for i in 0..<n {
+            let shown = if is_line { (n - 1 - i) % stride == 0 } else { i % stride == 0 }
+            if shown {
+              let cx = at_x(i)
+              let hot = (is_line && i == last) || (!is_line && single && i == peak)
+              let (left, along) = clamp_lab(cx, box_w)
+              let bw = if along == view::Along::Middle || n <= 1 { box_w } else { let edge_w = step_px * 0.64 - comma_tokens::space_xs; if edge_w > comma_ui::tw(4.0) { edge_w } else { comma_ui::tw(4.0) } }
+              let adj_left = if along == view::Along::End { w - bw } else { left }
+              place(adj_left, plot_h + comma_tokens::space_sm, bw, along, labels[i], fn() { if hot { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, comma_tokens::type_micro, if hot { comma_tokens::weight_medium } else { comma_tokens::weight_regular }, false, 1, false)
+            }
           }
         }
         // (the figure over the point that matters: a line's last, the bars' peak)
@@ -1319,14 +1402,14 @@ fn duv_chart_node(parent : view::View, node : json::Json, state : signals::Signa
           let v = first_vals[mark]
           let cx = at_x(mark)
           let y = at_y(v) - comma_tokens::type_mini.line - (if is_line { comma_tokens::space_sm } else { comma_tokens::space_xxs })
-          let (left, along) = clamp_lab(cx)
-          place(left, y, lab_w, along, duv_format_double(v), fn() { comma_ui::colors().text_primary }, comma_tokens::type_mini, comma_tokens::weight_semibold)
+          let (left, along) = clamp_lab(cx, lab_w)
+          place(left, y, lab_w, along, duv_format_double(v), fn() { comma_ui::colors().text_primary }, comma_tokens::type_mini, comma_tokens::weight_semibold, false, 1, false)
         }
       })
     })
     if series_arr.length() > 1 {
       fig.box(fn(leg : view::View) -> Unit {
-        let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_xs)))
         for s_idx in 0..<series_arr.length() {
           let sname = series_arr[s_idx].0
           let si = s_idx

@@ -17,6 +17,8 @@ fn test_focus(
   win_frame~ : Option[SensorRect] = Some(test_rect(0.0, 0.0, 1200.0, 800.0)),
   elem_frame~ : Option[SensorRect] = Some(test_rect(20.0, 600.0, 400.0, 60.0)),
   fullscreen~ : Bool = false,
+  page_origin~ : Option[String] = None,
+  selected_text~ : Option[String] = None,
   marked~ : Option[Int] = Some(0),
   anchor_url~ : Option[String] = None,
   veto~ : Option[SensorVeto] = None,
@@ -32,7 +34,7 @@ fn test_focus(
       title,
       frame: win_frame,
       document_path: None,
-      page_origin: None,
+      page_origin,
       fullscreen,
       anchor_url,
     }),
@@ -44,7 +46,7 @@ fn test_focus(
       frame: elem_frame,
       marked_text_length: marked,
       text_bounds: None,
-      selected_text: None,
+      selected_text,
       selection_bounds: None,
     }),
     cjk_input_source: false,
@@ -150,7 +152,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
         source_kind: "slack",
         state: None,
         status_text: None,
-        auto_dismiss_ms: Some(30000),
+        auto_dismiss_ms: Some(30000), site_host: None,
       },
       ProactiveProposalFloatItem::{
         id: "t-1#0",
@@ -169,7 +171,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
         source_kind: "github",
         state: None,
         status_text: None,
-        auto_dismiss_ms: Some(30000),
+        auto_dismiss_ms: Some(30000), site_host: None,
       },
     ],
     undo_banner: Some(ProactiveProposalUndoBanner::{
@@ -183,7 +185,7 @@ test "proactivity FileCardHost wire contract: golden showProposals parity and ge
     anchor_rect: test_rect(1800.0, 40.0, 1200.0, 800.0),
     selection_bounds: None,
     target_window_number: 1,
-    appearance: "system",
+    appearance: "system", locale: "",
   })
   let encoded_en = encode_main_to_file_card_host(cmd_en)
   debug_assert(encoded_en.contains("\"subtitle\":\"PRD draft from Slack thread\""), "en R subtitle matches golden")
@@ -727,7 +729,7 @@ test "proactivity service: Lane R claim backoff, 409 open existing task, discard
     title: "Fix AX lifecycle",
     source_kind: Some(AnchorType::Github),
     expires_at_ms: 120_000L,
-    require_at_anchor: false,
+    require_at_anchor: false, site_host: None,
   }
   let show_fx = svc.on_trigger_answer(
     gh_anchor,
@@ -744,7 +746,7 @@ test "proactivity service: Lane R claim backoff, 409 open existing task, discard
       mail_key: Some("t-1"),
       draft_id: None,
       draft_rev: None,
-      row_generation: None,
+      row_generation: None, instruction: None, site_host: None,
     }),
     51_300L,
   )
@@ -773,7 +775,7 @@ test "proactivity service: Lane R claim backoff, 409 open existing task, discard
       mail_key: None,
       draft_id: Some("draft-9"),
       draft_rev: Some(1),
-      row_generation: Some(3),
+      row_generation: Some(3), instruction: None, site_host: None,
     }),
     53_000L,
   )
@@ -1254,7 +1256,7 @@ test "proactivity P2-10: another account in the same workspace bumps auth_epoch 
     title: "Lin's card",
     source_kind: Some(AnchorType::Github),
     expires_at_ms: 120_000L,
-    require_at_anchor: false,
+    require_at_anchor: false, site_host: None,
   }
   let answer = TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneT), root_key: Some("rk-lin"), proposal: Some(prop) }
   let lin_epoch = svc.governance.auth_epoch
@@ -1406,7 +1408,7 @@ test "proactivity failed apply: terminal errors clear primary action label, tran
       title: "Invoice bulk export",
       source_kind: Some(AnchorType::Github),
       expires_at_ms: 120_000L,
-      require_at_anchor: false,
+      require_at_anchor: false, site_host: None,
     }
     let _ = svc.on_trigger_answer(
       anchor,
@@ -1443,7 +1445,7 @@ test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer au
   debug_assert(post_raw.starts_with("POST /v1/comma/proactive/file-decide HTTP/1.1\r\n"), "POST request line")
   debug_assert(post_raw.contains("authorization: Bearer test-token\r\n"), "POST authorization header")
   debug_assert(post_raw.contains("connection: keep-alive\r\n"), "POST keep-alive header")
-  debug_assert(post_raw.contains("\r\nx-comma-client-capabilities: proactive-image\r\n"), "POST capabilities header exact")
+  debug_assert(post_raw.contains("\r\nx-comma-client-capabilities: proactive-image,proactive-demo\r\n"), "POST capabilities header exact")
   debug_assert(post_raw.ends_with("\r\n\r\n{\"input_text\":\"send file\"}"), "POST JSON body")
 
   let get_cmd = ProactivityApiCmd::ListDrafts("ws-1")
@@ -1454,7 +1456,7 @@ test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer au
   debug_assert(get_raw.starts_with("GET /v1/comma/proactive/drafts?workspace_id=ws-1 HTTP/1.1\r\n"), "GET request line")
   debug_assert(get_raw.contains("authorization: Bearer test-token\r\n"), "GET authorization header")
   debug_assert(get_raw.contains("connection: keep-alive\r\n"), "GET keep-alive header")
-  debug_assert(get_raw.contains("\r\nx-comma-client-capabilities: proactive-image\r\n"), "GET capabilities header exact")
+  debug_assert(get_raw.contains("\r\nx-comma-client-capabilities: proactive-image,proactive-demo\r\n"), "GET capabilities header exact")
   debug_assert(get_raw.ends_with("\r\n\r\n"), "GET has empty body")
 }
 
@@ -2636,7 +2638,7 @@ test "proactivity artifact_kind: wire parsing, encoding, and localized subtitles
         source_kind: "slack",
         state: None,
         status_text: None,
-        auto_dismiss_ms: Some(30000),
+        auto_dismiss_ms: Some(30000), site_host: None,
       },
       ProactiveProposalFloatItem::{
         id: "r-none#1",
@@ -2655,14 +2657,14 @@ test "proactivity artifact_kind: wire parsing, encoding, and localized subtitles
         source_kind: "slack",
         state: None,
         status_text: None,
-        auto_dismiss_ms: Some(30000),
+        auto_dismiss_ms: Some(30000), site_host: None,
       },
     ],
     undo_banner: None,
     anchor_rect: test_rect(0.0, 0.0, 1200.0, 800.0),
     selection_bounds: None,
     target_window_number: 1,
-    appearance: "system",
+    appearance: "system", locale: "",
   })
   let encoded = encode_main_to_file_card_host(cmd)
   debug_assert(encoded.contains("\"artifactKind\":\"image\""), "emits artifactKind when Some")
@@ -2681,8 +2683,8 @@ test "proactivity Wave 1b: multi-intent classifier, browser doc selection_pause,
   debug_assert(classify_local_writing_intent("不要自动起草这个 PRD 方案") == None, "refusal rejected")
   debug_assert(classify_local_writing_intent("PRD") == None, "short text rejected")
   debug_assert(
-    classify_local_writing_intent("The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly.", selection_mode=true) == Some(LocalWritingIntent::Summary),
-    "selectionMode prose summary fallback"
+    classify_local_writing_intent("The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly.", selection_mode=true) == None,
+    "a single selected sentence belongs to Point-to-Ask"
   )
   debug_assert(
     classify_local_writing_intent("export function computeTotal(items: number[]) {\n  return 0;\n}", selection_mode=true) == None,
@@ -2843,18 +2845,18 @@ test "proactivity Wave 1b: multi-intent classifier, browser doc selection_pause,
   debug_assert(pushed_claim, "SSE draft_ready with rk1 root_key triggers immediate claim with canonical anchor")
 
   // StreamDraft non-2xx preserves server error code (e.g. draft_rev_changed)
-  match interpret_proactivity_api_response(ProactivityApiCmd::StreamDraft(9, "ws-1", "d-1", Some(1)), 409, "{\"error\":\"draft_rev_changed\"}") {
+  match interpret_proactivity_api_response(ProactivityApiCmd::StreamDraft(9, "ws-1", "d-1", Some(1), None), 409, "{\"error\":\"draft_rev_changed\"}") {
     Some(ProactivityApiEv::PreviewDone(9, Err(err))) => debug_assert(err.error_code == "draft_rev_changed", "StreamDraft preserves server error code")
     _ => debug_assert(false, "expected PreviewDone error for StreamDraft 409")
   }
 
   // 4. New API request builders
   debug_assert(events_sse_path("ws-1") == "/v1/comma/proactive/events?workspace_id=ws-1", "events SSE path")
-  let (sm, sp, _) = encode_proactivity_api_request(ProactivityApiCmd::StreamDraft(1, "ws-1", "d-1", Some(2)))
+  let (sm, sp, _) = encode_proactivity_api_request(ProactivityApiCmd::StreamDraft(1, "ws-1", "d-1", Some(2), None))
   debug_assert(sm == "GET" && sp == "/v1/comma/proactive/drafts/d-1/stream?workspace_id=ws-1&expected_draft_rev=2", "streamDraft request")
-  let (stm, stp, stb) = encode_proactivity_api_request(ProactivityApiCmd::SteerDraft(2, "ws-1", "d-1", 2, "shorter", true))
+  let (stm, stp, stb) = encode_proactivity_api_request(ProactivityApiCmd::SteerDraft(2, "ws-1", "d-1", 2, "shorter", true, None))
   debug_assert(stm == "POST" && stp == "/v1/comma/proactive/drafts/d-1/steer" && stb.contains("\"stream\":true"), "steerDraft request")
-  let (mm, mp, mb) = encode_proactivity_api_request(ProactivityApiCmd::MuteScope("ws-1", "notion:abc", ScopeMuteMode::BriefOnly, Some("Q3")))
+  let (mm, mp, mb) = encode_proactivity_api_request(ProactivityApiCmd::MuteScope(-1, "ws-1", "notion:abc", ScopeMuteMode::BriefOnly, Some("Q3"), None))
   debug_assert(mm == "POST" && mp == "/v1/comma/proactive/scopes/mute" && mb.contains("\"mode\":\"brief_only\""), "muteScope request")
 
   // 5. B2 + NB4 + NB7: Real SSE worker transport -> ProactivityHost::drain -> CallClaimProposal,
@@ -3130,4 +3132,2819 @@ test "proactivity Wave 1b: multi-intent classifier, browser doc selection_pause,
     }
   }
   debug_assert(sw_claims == 1, "B2-b + NB #1: switched-session Connect succeeds (not poisoned by Disconnect) and claims once despite 60s idle cooldown")
+}
+
+test "proactivity selection: copying cancels the selection timer but preserves ordinary typing" {
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1000L })
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1000L)
+  let request = "对比一下两款产品的优缺点"
+  let selected = test_focus("md.obsidian", selected_text=Some(request))
+  host.handle_sensor_event(SensorToMain::Focus(selected), 1000L)
+  debug_assert(host.desktop_note.has_pending(), "selection scheduled")
+  host.handle_sensor_event(SensorToMain::Clipboard(1, []), 1100L)
+  debug_assert(host.tick_wave3b(2500L) is None, "a copied selection cannot fire")
+  host.handle_sensor_event(SensorToMain::Focus(selected), 3000L)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", value=None)), 3100L)
+  debug_assert(host.tick_wave3b(4500L) is None, "a vanished selection cannot fire")
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", value=Some(request))), 5000L)
+  host.handle_sensor_event(SensorToMain::Clipboard(2, []), 5100L)
+  debug_assert(host.tick_wave3b(7000L) is Some(f) && !f.payload.selection_mode, "typed request survives copy")
+}
+
+test "proactivity selection: plain text, questions and machine output stay quiet even with keywords" {
+  for text in ["今天比较忙", "我比较喜欢这个配色", "请问这个接口怎么用？", "这里是一段刚刚划过的普通文字内容。", "https://example.com/compare/a?name=summary", "{\"summary\":\"meeting notes\"}", "[\"draft a reply\"]", "$ compare production staging", "Error: comparison failed", "panic: draft a reply", "at compare (index.js:2:4)", "Traceback (most recent call last):\n  summary"] {
+    debug_assert(classify_local_writing_intent(text, selection_mode=true) is None, text)
+    debug_assert(classify_local_writing_intent(text) is None, text)
+  }
+}
+
+test "proactivity selection: structured requests, mail and substantial notes have distinct intents" {
+  for example in [
+    ("对比一下", LocalWritingIntent::Comparison), ("整理成表格", LocalWritingIntent::Comparison),
+    ("梳理一下", LocalWritingIntent::Summary), ("帮我起草", LocalWritingIntent::ReplyDraft),
+    ("comparison table", LocalWritingIntent::Comparison), ("draft a prd now", LocalWritingIntent::Prd),
+    ("turn this into a spec", LocalWritingIntent::Prd),
+  ] {
+    let (request, intent) = example
+    debug_assert(classify_local_writing_intent(request) == Some(intent), request)
+  }
+  let line = "The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly"
+  debug_assert(classify_local_writing_intent(line + "?", selection_mode=true) is None, "one long question")
+  debug_assert(classify_local_writing_intent("Subject: Friday\n" + line, selection_mode=true) == Some(LocalWritingIntent::ReplyDraft), "mail")
+  debug_assert(classify_local_writing_intent(line + ". Is that OK?", selection_mode=true) == Some(LocalWritingIntent::ReplyDraft), "context and question")
+  debug_assert(classify_local_writing_intent(line + ". " + line + ".", selection_mode=true) == Some(LocalWritingIntent::Summary), "two sentences")
+  debug_assert(classify_local_writing_intent(line + "\n" + line, selection_mode=true) == Some(LocalWritingIntent::Summary), "two paragraphs")
+  debug_assert(classify_local_writing_intent(line + " " + line, selection_mode=true) is None, "one unstructured paragraph")
+}
+
+test "proactivity selection: preserve tabular structure through redaction and classify before flattening" {
+  let trig = DesktopNoteTrigger::new()
+  let table = "Region\tMonthly storage\tTotal cost\nNorth America\t100 GB\t100 USD"
+  trig.observe(Some(LocalWritingObservation::{
+    has_strong_url_anchor: false, doc_anchor: None, page_origin: None, anchor_url: None,
+    window_id: Some(7L), bundle_id: "md.obsidian", app_name: "Notes", title: None,
+    element_hash: None, text: table, selection_mode: true,
+  }), 0L)
+  debug_assert(trig.poll_due(1500L, true, false, true) is Some(f) && f.payload.intent_hint == Some(LocalWritingIntent::Comparison), "tab-separated table")
+}
+
+test "proactivity desktop note: only pre-decision skips and transport errors refund the daily budget" {
+  let mut now = 1000L
+  let (worker, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, api_worker=Some(worker), supported=true, now_ms=fn() { now })
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  let mut counted = 0
+  for reason in ["network", "http_502", "http_400", "http_403", "http_404", "http_422", "quiet_hours", "rate_limited", "scope_muted", "proactivity_unavailable", "already_accepted", "already_handled", "abstain", "not_eligible"] {
+    let f = test_focus("md.obsidian", title=Some(reason), value=Some("Draft a PRD for a new app"))
+    host.handle_sensor_event(SensorToMain::Focus(f), now)
+    now += 2000L
+    debug_assert(host.tick_wave3b(now).is_some(), "budget available for " + reason)
+    let cmd = match ctx.recv() { Some(c) => c; None => panic() }
+    let status = match reason {
+      "network" => 0
+      "http_502" => 502
+      "http_400" => 400
+      "http_403" => 403
+      "http_404" => 404
+      "http_422" => 422
+      _ => 200
+    }
+    let answer = interpret_proactivity_api_response(cmd, status, "{\"ok\":false,\"skipped_reason\":\"" + reason + "\"}")
+    if answer is Some(ev) { ctx.emit(ev) }
+    host.drain()
+    if reason == "abstain" || (status >= 400 && status < 500 && status != 403) { counted += 1 }
+    debug_assert(host.desktop_note.daily_count == counted, reason)
+    if reason != "not_eligible" {
+      host.handle_sensor_event(SensorToMain::Focus(f), now)
+      let retry = status == 0 || status == 502 || reason == "quiet_hours" || reason == "rate_limited"
+      debug_assert(host.desktop_note.has_pending() == retry, "hash retention for " + reason)
+      debug_assert(host.tick_wave3b(now + 2000L) is None, "cooldown remains")
+    }
+    now += if reason == "quiet_hours" { 1800000L } else { 301000L }
+  }
+  worker.close()
+}
+
+test "proactivity browser documents: same-title tabs on different sites have independent anchors" {
+  let keys : Array[String] = []
+  for site in ["one.feishu.cn", "two.feishu.cn"] {
+    let trig = DesktopNoteTrigger::new()
+    trig.observe(Some(LocalWritingObservation::{
+      has_strong_url_anchor: false, doc_anchor: None, page_origin: Some(" https://" + site + " "), anchor_url: Some("https://" + site + "/docx/example"),
+      window_id: Some(7L), bundle_id: "com.google.Chrome", app_name: "Chrome", title: Some("Roadmap"),
+      element_hash: None, text: "Draft a PRD for the new app", selection_mode: true,
+    }), 0L)
+    let fired = match trig.poll_due(1500L, true, false, true) { Some(f) => f; None => panic() }
+    debug_assert(fired.payload.page_origin == Some("https://" + site), "trim origin before queuing a trigger")
+    keys.push(fired.anchor_key)
+  }
+  debug_assert(keys[0] != keys[1], "different sites cannot share a cooldown or draft")
+}
+
+test "proactivity fullscreen: allow only document tabs on recognized browsers" {
+  let cfg = VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }
+  for example in [
+    ("notion.so", "/example", true), ("www.notion.so", "/example", true),
+    ("docs.google.com", "/document/d/abc/edit", true), ("docs.google.com", "/spreadsheets/d/abc/edit", true),
+    ("docs.google.com", "/presentation/d/abc/edit?next=/preview", true),
+    ("docs.google.com", "/presentation/d/abc/present", false),
+    ("docs.google.com", "/document/d/e/1/pub", false), ("docs.google.com", "/document/d/1/preview", false),
+    ("docs.google.com", "/spreadsheets/d/1/htmlview", false), ("docs.google.com", "/spreadsheets/d/1/pubhtml", false),
+    ("docs.google.com", "/presentation/d/1/htmlpresent", false),
+    ("docs.google.com", "/presentation/d/abc/pub", false),
+    ("docs.google.com", "/presentation/d/abc/embed?start=true", false),
+    ("acme.feishu.cn", "/minutes/example", false), ("acme.larksuite.com", "/minutes/example", false),
+    ("docs.google.com", "/presentation/d/abc/preview?slide=1", false),
+    ("docs.google.com", "/presentation/d/abc/present/slide", false),
+    ("docs.google.com", "/forms/d/abc/edit", false), ("drive.google.com", "/file/d/abc/view", false),
+    ("www.feishu.cn", "/docx/example", true), ("docs.google.com", "/presentation/d/abc/edit", true),
+    ("acme.larksuite.com", "/wiki/example", true), ("acme.larksuite.com", "/mail/", false),
+    ("acme.feishu.cn", "/docx/example", true), ("acme.feishu.cn", "/messenger/", false),
+    ("youtube.com", "/watch", false), ("www.netflix.com", "/", false), ("bank.example.com", "/", false),
+  ] {
+    let (site, path, allowed) = example
+    let f = test_focus("com.google.Chrome", fullscreen=true, page_origin=Some("https://" + site), anchor_url=Some("https://" + site + path))
+    debug_assert(evaluate_scope(f, active_env(), cfg).is_none() == allowed, site + path)
+    debug_assert(anchor_vetoed(f, active_env(), cfg) != allowed, site + path)
+  }
+  for url in [None, Some("https://other.example.com/document/d/abc/edit")] {
+    let f = test_focus("com.google.Chrome", fullscreen=true, page_origin=Some("https://docs.google.com"), anchor_url=url)
+    debug_assert(anchor_vetoed(f, active_env(), cfg), "a Google document needs a matching URL")
+  }
+}
+
+test "proactivity site scope: only validated HTTPS origins can identify a muted site or leave the device" {
+  debug_assert(page_origin_host(Some(" HTTPS://www.Docs.Example.com:8443/ ")) == Some("docs.example.com"), "normalized host")
+  for bad in ["https://docs.google.com\n", "https://docs.google.com\r\n", "https://docs.google.com\u{0}", "http://example.com", "https://user:password@example.com", "https://x.com/path", "https://x.com?q", "https://x.com/#frag", "https://x.com:bad", "https://localhost", "https://x..com", "https://x-.com", "https://x.com."] {
+    debug_assert(page_origin_host(Some(bad)) is None, bad)
+  }
+  let lw = LocalWritingPayload::{ app_name: "Browser", title: None, text: "Draft a PRD for our app", selection_mode: false, intent_hint: Some(LocalWritingIntent::Prd), page_origin: Some("https://docs.google.com") }
+  let wire = fn(payload : LocalWritingPayload) {
+    anchor_trigger_json("ws", AnchorType::DesktopNote, "note", "dev", 1, 100L, BreakpointKind::IdlePause, trigger_context([], []), Some(payload))
+  }
+  debug_assert(wire(lw).contains("\"page_origin\":\"https://docs.google.com\""), "validated origin reaches server")
+  let padded = LocalWritingPayload::{ ..lw, page_origin: Some(" HTTPS://www.Docs.Example.com/ ") }
+  debug_assert(wire(padded).contains("\"page_origin\":\"HTTPS://www.Docs.Example.com/\""), "trim origin on the wire")
+  debug_assert(!wire(LocalWritingPayload::{ ..lw, page_origin: Some("https://docs.google.com\n") }).contains("page_origin"), "do not trim away a forbidden line break")
+  debug_assert(!wire(LocalWritingPayload::{ ..lw, page_origin: Some("https://docs.google.com/private") }).contains("page_origin"), "never send a document path")
+}
+
+test "proactivity pause and site mute immediately withdraw a live Lane F card and block new decisions" {
+  for pause in [true, false] {
+    let mut now = 1000L
+    let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, home_directory="/Users/lin",
+      stat_probe=fn(_) { Some(HotFileStat::{ inode_key: "1:2", mtime_ms: 5L, size_bytes: 12L }) })
+    host.apply_config(ProactivityConfig::{ ..restart_cfg(), file_cloud_rank_enabled: false })
+    host.handle_sensor_admitted(77)
+    host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+    host.handle_sensor_event(SensorToMain::Clipboard(1, ["/Users/lin/Downloads/report.pdf"]), now)
+    let focus = test_focus("com.google.Chrome", page_origin=Some("https://www.docs.google.com"), value=Some("请看 report.pdf"))
+    host.handle_sensor_event(SensorToMain::Focus(focus), now)
+    now += 500L
+    host.drain()
+    debug_assert(host.visible_card().is_some(), "live card before policy change")
+    let svc = host.service
+    if pause {
+      host.apply_service_effects(svc.pause_until(now + PROPOSAL_PAUSE_MS, now))
+    } else {
+      host.apply_service_effects(svc.add_muted_site_host("docs.google.com"))
+    }
+    debug_assert(host.visible_card().is_none(), "card leaves immediately")
+    debug_assert(!svc.proposals_enabled() && !host.lane_f_policy_allows(), "both lanes quiet")
+    host.handle_sensor_event(SensorToMain::Focus(test_focus("com.google.Chrome", page_origin=Some("https://docs.google.com"), selected_text=Some("Draft a PRD for the new app"))), now)
+    debug_assert(!host.desktop_note.has_pending(), "no timer while muted")
+    if pause {
+      now += PROPOSAL_PAUSE_MS
+      host.drain()
+    } else {
+      host.handle_sensor_event(SensorToMain::Focus(test_focus("com.google.Chrome", page_origin=Some("https://other.example.com"))), now)
+      debug_assert(host.lane_f_policy_allows() && svc.proposals_enabled(), "other sites unaffected")
+      host.handle_sensor_event(SensorToMain::Focus(focus), now)
+      debug_assert(!host.lane_f_policy_allows(), "return to muted tab")
+      let _ = svc.clear_muted_site_host("docs.google.com")
+    }
+    debug_assert(svc.proposals_enabled() && host.lane_f_policy_allows(), "resume")
+    let _ = svc.add_muted_site_host("docs.google.com")
+    let _ = svc.pause_until(now + PROPOSAL_PAUSE_MS, now)
+    host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "another" })
+    debug_assert(!svc.is_paused(now) && !svc.is_site_muted("docs.google.com"), "new account starts clean")
+  }
+}
+
+test "proactivity desktop note: stale, duplicate and unrelated responses cannot undo another reservation" {
+  let mut now = 1000L
+  let mut wall = 86300000L
+  let (worker, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, api_worker=Some(worker), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { wall }))
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  let focus = fn(name : String, text : String) {
+    host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", title=Some(name), value=Some("Draft a PRD for " + text))), now)
+    now += 2000L
+    host.tick_wave3b(now)
+  }
+  let next_cmd = fn() { match ctx.recv() { Some(c) => c; None => panic() } }
+  let fail = fn(cmd : ProactivityApiCmd) {
+    if interpret_proactivity_api_response(cmd, 0, "") is Some(ev) { ctx.emit(ev) }
+    host.drain()
+  }
+  let first = match focus("A", "chat") { Some(f) => f; None => panic() }
+  let cmd = next_cmd()
+  fail(ProactivityApiCmd::ClaimProposal("ws-1", first.anchor.anchor_type, first.anchor_key, "dev-1", host.service.governance.auth_epoch, now))
+  debug_assert(host.desktop_note.daily_count == 1, "a same-anchor claim has no reservation")
+  now += 300000L
+  let second = match focus("A", "mail") { Some(f) => f; None => panic() }
+  let late = next_cmd()
+  fail(cmd)
+  fail(cmd)
+  debug_assert(host.desktop_note.daily_count == 1, "exactly one refund")
+  debug_assert(host.desktop_note.triggered_hash.get(first.anchor_key) == Some(second.content_hash), "newer content stays deduplicated")
+  wall += 100000L
+  debug_assert(focus("B", "calendar") is None, "same window still cooling across midnight")
+  now += 300000L
+  debug_assert(focus("B", "calendar").is_some(), "next day")
+  fail(late)
+  debug_assert(host.desktop_note.daily_count == 1, "previous day cannot refund today's request")
+  debug_assert(host.desktop_note.triggered_hash.get(second.anchor_key) is None, "failed content can retry after midnight")
+  worker.close()
+}
+
+test "proactivity pause: focus or desktop polling resumes at the deadline before the service tick" {
+  let mut now = 1000L
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now })
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.apply_service_effects(host.service.pause_until(now + PROPOSAL_PAUSE_MS, now))
+  now += PROPOSAL_PAUSE_MS
+  let focus = test_focus("md.obsidian", selected_text=Some("Draft a PRD for a new app"))
+  host.handle_sensor_event(SensorToMain::Focus(focus), now)
+  debug_assert(host.service.proposals_enabled() && host.lane_f_policy_allows(), "focus resumes both lanes")
+  now += 1500L
+  debug_assert(host.tick_wave3b(now).is_some(), "first selection can fire before service.tick")
+  host.apply_service_effects(host.service.pause_until(now + PROPOSAL_PAUSE_MS, now))
+  now += PROPOSAL_PAUSE_MS
+  let _ = host.tick_wave3b(now)
+  debug_assert(host.service.proposals_enabled(), "polling alone resumes proposals without focus or service.tick")
+}
+
+test "proactivity consent: sensor restart preserves preferences until account or workspace changes" {
+  for switch_workspace in [false, true] {
+    let svc = ProactivityService::new(true, 0L)
+    let cfg = restart_cfg()
+    let _ = svc.sync_config(cfg)
+    let _ = svc.on_sensor_admitted(100L)
+    let _ = svc.add_muted_site_host("notion.so")
+    let _ = svc.pause_until(PROPOSAL_PAUSE_MS, 200L)
+    let _ = svc.on_sensor_closed(300L)
+    let _ = svc.on_sensor_admitted(6000L)
+    debug_assert(svc.is_paused(6000L) && svc.is_site_muted("notion.so"), "helper restart keeps user choices")
+    let _ = svc.sync_config(ProactivityConfig::{ ..cfg, sensor_enabled: false })
+    debug_assert(svc.is_paused(7000L) && svc.is_site_muted("notion.so"), "settings toggle keeps user choices")
+    let _ = svc.sync_config(if switch_workspace { ProactivityConfig::{ ..cfg, workspace_id: "other" } } else { ProactivityConfig::{ ..cfg, session_id: "other" } })
+    debug_assert(!svc.is_paused(8000L) && !svc.is_site_muted("notion.so"), "preferences do not cross identities")
+  }
+}
+
+test "proactivity selection: a copied highlight survives a paste elsewhere until changed or cleared" {
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1000L })
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1000L)
+  let selected = test_focus("md.obsidian", selected_text=Some("对比一下两款产品的优缺点"))
+  host.handle_sensor_event(SensorToMain::Focus(selected), 1000L)
+  host.handle_sensor_event(SensorToMain::Clipboard(1, []), 1100L)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.tinyspeck.slackmacgap", win_id=Some(23))), 1200L)
+  host.handle_sensor_event(SensorToMain::Focus(selected), 1600L)
+  debug_assert(host.tick_wave3b(3100L) is None, "returning to the copied selection cannot restart the timer")
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", editable=false, value=None)), 3200L)
+  host.handle_sensor_event(SensorToMain::Focus(selected), 3300L)
+  debug_assert(host.desktop_note.has_pending(), "selecting again after deselection starts a new timer")
+  host.handle_sensor_event(SensorToMain::Clipboard(2, []), 3400L)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", selected_text=Some("Draft a PRD for sync"))), 3500L)
+  debug_assert(host.tick_wave3b(5000L) is Some(f) && f.payload.intent_hint == Some(LocalWritingIntent::Prd), "new selection can fire")
+}
+
+test "proactivity writing: require the server's 12-byte minimum even for explicit intent" {
+  debug_assert(classify_local_writing_intent("draft a prd") is None, "11 bytes would fail the request")
+  debug_assert(classify_local_writing_intent("draft a prd!") == Some(LocalWritingIntent::Prd), "12 bytes accepted")
+}
+
+test "proactivity writing: keywords in ordinary observations do not request a comparison" {
+  for text in ["我觉得没什么区别", "与去年相比，营收增长 20%。", "这里的颜色差异很小"] {
+    debug_assert(classify_local_writing_intent(text, selection_mode=true) is None, text)
+  }
+}
+
+test "proactivity writing: English prose can start with code-like words and bracketed labels" {
+  for example in [
+    ("Let me draft a PRD for our mobile sync", LocalWritingIntent::Prd),
+    ("Import pros and cons for Q4", LocalWritingIntent::Comparison),
+    ("Class schedule summary for Q4", LocalWritingIntent::Summary),
+    ("At today's sync (10:30), summarize the blockers", LocalWritingIntent::Summary),
+    ("[WIP] PRD for onboarding [draft]", LocalWritingIntent::Prd),
+  ] {
+    let (text, intent) = example
+    debug_assert(classify_local_writing_intent(text) == Some(intent), text)
+    debug_assert(classify_local_writing_intent(text, selection_mode=true) == Some(intent), text)
+  }
+  for snippet in ["let summary = report", "var compare=items", "const prd = {}", "import compare from 'lib'", "import { summary }", "import \"summary\"", "export default summary", "class Summary extends Report", "class Comparison {", "class Summary:", "at compare (lib.js:14)", "{\"name\":\"summary\"}", "[\"comparison\"]"] {
+    debug_assert(classify_local_writing_intent(snippet) is None, snippet)
+  }
+}
+
+test "proactivity site mute: normalized host and platform parent scopes stay independent" {
+  let svc = ProactivityService::new(true, 0L)
+  for parent in ["feishu.cn", "larksuite.com", "notion.so"] {
+    let _ = svc.add_muted_site_host("www." + parent)
+    debug_assert(svc.is_site_muted("acme." + parent) && !svc.is_site_muted("other" + parent), "only match a complete parent label")
+    let _ = svc.add_muted_site_host("acme." + parent)
+    let _ = svc.clear_muted_site_host(parent)
+    debug_assert(svc.is_site_muted("acme." + parent) && !svc.is_site_muted("test." + parent), "clearing a parent keeps explicit child mutes")
+  }
+  let _ = svc.add_muted_site_host("WWW.Notion.SO")
+  debug_assert(svc.is_site_muted("notion.so") && svc.is_site_muted("WWW.NOTION.SO"), "case and www normalized")
+  let _ = svc.clear_muted_site_host("www.NOTION.so")
+  debug_assert(!svc.is_site_muted("notion.so"), "clear uses the same normalization")
+  let _ = svc.add_muted_site_host("example.com")
+  debug_assert(!svc.is_site_muted("team.example.com"), "ordinary sites only mute exact hosts")
+}
+
+test "proactivity config: pause and site mute cannot hide loss of eligibility" {
+  for pause in [false, true] {
+    let svc = ProactivityService::new(true, 0L)
+    let cfg = restart_cfg()
+    let _ = svc.sync_config(cfg)
+    let _ = svc.on_sensor_admitted(0L)
+    let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), 0L)
+    let _ = svc.on_sensor_event(SensorToMain::Focus(test_focus("com.google.Chrome", page_origin=Some("https://docs.google.com"))), 100L)
+    if pause {
+      let _ = svc.pause_until(PROPOSAL_PAUSE_MS, 100L)
+    } else {
+      let _ = svc.add_muted_site_host("docs.google.com")
+    }
+    let epoch = svc.governance.auth_epoch
+    let _ = svc.sync_config(ProactivityConfig::{ ..cfg, automatic_messages: false })
+    debug_assert(svc.governance.auth_epoch > epoch, "revoked even while quiet")
+  }
+}
+
+test "proactivity preview: manual Settings sample stays visible under pause and site mute" {
+  for pause in [false, true] {
+    let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1000L })
+    host.apply_config(restart_cfg())
+    host.handle_sensor_admitted(77)
+    host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1000L)
+    host.handle_sensor_event(SensorToMain::Focus(test_focus("com.google.Chrome", page_origin=Some("https://docs.google.com"))), 1000L)
+    if pause {
+      host.apply_service_effects(host.service.pause_until(PROPOSAL_PAUSE_MS, 1000L))
+    } else {
+      host.apply_service_effects(host.service.add_muted_site_host("docs.google.com"))
+    }
+    debug_assert(host.preview_file_card("file", None), "manual sample shown")
+    host.drain()
+    debug_assert(host.visible_card() is Some(card) && card.preview, "automatic policy does not withdraw the sample")
+    host.apply_config(restart_cfg())
+    host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1000L)
+    debug_assert(host.visible_card() is Some(card) && card.preview, "a settings refresh or heartbeat keeps the sample")
+    host.handle_sensor_event(SensorToMain::Environment(true, true, false, true, false), 1000L)
+    debug_assert(host.visible_card().is_none(), "screen lock still withdraws previews")
+  }
+}
+
+fn browser_note_host() -> ProactivityHost {
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1000L })
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), file_cloud_rank_enabled: true })
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1000L)
+  host
+}
+
+fn browser_note(text : String, role~ : String = "AXWebArea", selected~ : Option[String] = None,
+  editable~ : Bool = false, win~ : Int = 42, element~ : Option[Int64] = Some(999L),
+  site~ : String = "docs.google.com", path~ : String = "/document/d/abc/edit", title~ : String = "Notes") -> SensorFocus {
+  test_focus("com.google.Chrome", role=Some(role), editable~, value=Some(text), selected_text=selected,
+    title=Some(title), win_id=Some(win), elem_hash=element, page_origin=Some("https://" + site),
+    anchor_url=Some("https://" + site + path), fullscreen=true)
+}
+
+test "proactivity Chromium: reading an unchanged document never arms or spends a desktop note" {
+  for example in [("docs.google.com", "/document/d/abc/edit"), ("www.notion.so", "/notes"), ("acme.feishu.cn", "/docx/example")] {
+    let (site, path) = example
+    let host = browser_note_host()
+    let f = browser_note("会议纪要：对比两个方案的优缺点", site~, path~)
+    for now in [1000L, 2000L, 4000L, 7000L] {
+      host.handle_sensor_event(SensorToMain::Focus(f), now)
+      debug_assert(!host.desktop_note.has_pending() && host.tick_wave3b(now).is_none(), site)
+    }
+    debug_assert(host.desktop_note.daily_count == 0, "no daily charge")
+  }
+}
+
+test "proactivity Chromium: only a change within the same web area starts the idle timer" {
+  let host = browser_note_host()
+  let text = "方案笔记：请帮我整理一份 PRD"
+  host.handle_sensor_event(SensorToMain::Focus(browser_note("方案笔记")), 1000L)
+  host.handle_sensor_event(SensorToMain::Focus(browser_note(text)), 2000L)
+  host.handle_sensor_event(SensorToMain::Focus(browser_note(text)), 3500L)
+  debug_assert(host.tick_wave3b(3999L).is_none(), "wait for the edit to settle")
+  debug_assert(host.tick_wave3b(4000L) is Some(f) && !f.payload.selection_mode && f.payload.text == text, "polling preserves the original deadline")
+}
+
+test "proactivity Chromium: changing document, window, element or selection invalidates the baseline" {
+  let text = "会议纪要：对比两个方案的优缺点"
+  for next in [browser_note(text, path="/document/d/def/edit"), browser_note(text, win=43),
+    browser_note(text, element=Some(1000L)), browser_note(text, element=None),
+    browser_note(text, site="acme.feishu.cn", path="/docx/def", title="Other")] {
+    let host = browser_note_host()
+    host.handle_sensor_event(SensorToMain::Focus(browser_note("方案笔记")), 1000L)
+    host.handle_sensor_event(SensorToMain::Focus(next), 1100L)
+    debug_assert(!host.desktop_note.has_pending(), "document switch is not an edit")
+  }
+  for event in [SensorToMain::FocusMoved(2), SensorToMain::Focus(browser_note(text, selected=Some(text))),
+    SensorToMain::Focus(browser_note(text, role="AXStaticText")), SensorToMain::Environment(true, true, false, true, false)] {
+    let host = browser_note_host()
+    host.handle_sensor_event(SensorToMain::Focus(browser_note("方案笔记")), 1000L)
+    host.handle_sensor_event(SensorToMain::Focus(browser_note(text)), 1200L)
+    host.handle_sensor_event(event, 1300L)
+    host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1400L)
+    host.handle_sensor_event(SensorToMain::Focus(browser_note(text + "和成本")), 1600L)
+    debug_assert(!host.desktop_note.has_pending(), "resuming reading sets a new baseline")
+  }
+}
+
+test "proactivity Chromium: tables require a selection or an editable cell" {
+  let text = "会议纪要：对比两个方案的优缺点"
+  for role in ["AXTable", "AXRow", "AXCell"] {
+    let host = browser_note_host()
+    for sample in [text, text + "和成本"] {
+      host.handle_sensor_event(SensorToMain::Focus(browser_note(sample, role~)), 1000L)
+      debug_assert(!host.desktop_note.has_pending(), role)
+    }
+    host.handle_sensor_event(SensorToMain::Focus(browser_note("table", role~, selected=Some(text))), 2000L)
+    debug_assert(host.tick_wave3b(3500L) is Some(f) && f.payload.selection_mode && f.payload.text == text, role)
+  }
+  let host = browser_note_host()
+  host.handle_sensor_event(SensorToMain::Focus(browser_note(text, role="AXCell", editable=true)), 1000L)
+  debug_assert(host.tick_wave3b(3000L) is Some(f) && !f.payload.selection_mode, "editing a cell")
+}
+
+test "proactivity Lane F: read-only document values never enter the composer or cloud ranker" {
+  for role in ["AXWebArea", "AXTable"] {
+    let host = browser_note_host()
+    let f = browser_note("Please send report.pdf to the team", role~)
+    host.handle_sensor_event(SensorToMain::Focus(f), 1000L)
+    debug_assert(!host.lane_f_eligible && !host.service.last_focus_eligible, "no paste target")
+    // Exercise Lane F independently of the service stripping vetoed content.
+    host.lane_f_on_focus(LaneFFocusSeen::{ raw: f, focus: f, veto: Some(VetoReason::NotEditable),
+      privacy: false, thread_anchor: None, context_changed: true }, 1100L)
+    debug_assert(host.lane_f_last_text == "" && host.cancel_debounce.is_none(), role)
+    debug_assert(host.active_eval_seq.is_none() && host.funnel_count("decided") == 0 && host.file_decide_seq == 0, "no ranking")
+  }
+}
+
+test "proactivity Chromium: read-only text outside a verified document or role stays quiet" {
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1000L })
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1000L)
+  let text = Some("Draft a PRD for offline sync")
+  let origin = Some("https://www.notion.so")
+  for f in [
+    test_focus("com.google.Chrome", role=Some("AXStaticText"), editable=false, value=text, page_origin=origin),
+    test_focus("com.google.Chrome", role=Some("AXWebArea"), editable=false, value=text, page_origin=Some("https://bank.example.com")),
+    test_focus("md.obsidian", role=Some("AXTable"), editable=false, value=text, page_origin=origin),
+    test_focus("com.google.Chrome", role=Some("AXRow"), editable=false, value=text, page_origin=origin, marked=Some(1)),
+    test_focus("com.google.Chrome", role=Some("AXCell"), editable=false, value=text, page_origin=origin, subrole=Some("AXSecureTextField")),
+    test_focus("com.google.Chrome", role=Some("AXWebArea"), editable=false, value=text, page_origin=origin, subrole=Some("AXSearchField")),
+    test_focus("com.google.Chrome", role=Some("AXWebArea"), editable=false, value=text, fullscreen=true,
+      page_origin=Some("https://docs.google.com"), anchor_url=Some("https://docs.google.com/presentation/d/abc/present")),
+  ] {
+    host.handle_sensor_event(SensorToMain::Focus(f), 1000L)
+    debug_assert(!host.desktop_note.has_pending() && !host.lane_f_eligible, "no writing or paste for disallowed focus")
+  }
+}
+
+test "proactivity writing: Python imports and subclasses stay quiet while English instructions remain eligible" {
+  for snippet in ["import os", "import os, sys", "import json as js", "import package.summary as s",
+    "from package.tools import summary", "class Summary(Base):", "import os\nsummary = get_notes()"] {
+    debug_assert(looks_like_code_snippet(snippet) && classify_local_writing_intent(snippet) is None, snippet)
+  }
+  for text in ["Import pros and cons for Q4", "From the meeting import summary notes", "Class schedule summary for Q4"] {
+    debug_assert(classify_local_writing_intent(text).is_some(), text)
+  }
+}
+
+fn check_note_backoff(status : Int, reason : String, delay : Int64) -> Unit {
+  let mut now = 1000L
+  let (worker, ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, api_worker=Some(worker), supported=true, now_ms=fn() { now })
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  let note = fn(id : Int) { test_focus("md.obsidian", win_id=Some(id), title=Some(id.to_string()), value=Some("Draft a PRD for sync")) }
+  host.handle_sensor_event(SensorToMain::Focus(note(1)), now)
+  now += 2000L
+  debug_assert(host.tick_wave3b(now).is_some(), "first request")
+  let cmd = match ctx.recv() { Some(c) => c; None => panic() }
+  if interpret_proactivity_api_response(cmd, status, "{\"ok\":false,\"skipped_reason\":\"" + reason + "\"}") is Some(ev) { ctx.emit(ev) }
+  host.drain()
+  host.handle_sensor_event(SensorToMain::Focus(note(1)), now)
+  debug_assert(host.desktop_note.daily_count == 0 && host.desktop_note.has_pending(), "refund and clear hash")
+  host.handle_sensor_event(SensorToMain::Focus(note(2)), now)
+  debug_assert(host.tick_wave3b(now + 2000L).is_none() && host.tick_wave3b(now + delay - 1L).is_none(), "cross-window backoff")
+  debug_assert(host.desktop_note.daily_count == 0, "no charge during backoff")
+  now += delay
+  debug_assert(host.tick_wave3b(now).is_some() && host.desktop_note.daily_count == 1, "resume the still-current request")
+  worker.close()
+}
+
+test "proactivity desktop note: both rate limit responses defer another window for one minute" {
+  check_note_backoff(200, "rate_limited", 60000L)
+  check_note_backoff(429, "rate_limited", 60000L)
+}
+
+test "proactivity desktop note: quiet hours defer other windows for thirty minutes" {
+  check_note_backoff(200, "quiet_hours", 1800000L)
+}
+
+test "proactivity Chromium: read-only documents keep connector triggers separate from local writing" {
+  for idle in [false, true] {
+    for sample in [("docs.google.com", "/document/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/edit", "AXWebArea"),
+      ("www.notion.so", "/0123456789abcdef0123456789abcdef", "AXTable")] {
+      let (site, path, role) = sample
+      let host = browser_note_host()
+      let f = browser_note("会议纪要：对比两个方案的优缺点", site~, path~, role~)
+      host.handle_sensor_event(SensorToMain::Focus(f), 1000L)
+      debug_assert(host.service.presence.current_anchor is Some(a) && a.document_edge, "real document anchor")
+      debug_assert(!host.desktop_note.has_pending() && host.tick_wave3b(3000L).is_none(), "no local writing")
+      let effects = if idle {
+        host.service.tick(1000L + IDLE_PAUSE_MS)
+      } else {
+        host.service.on_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", win_id=Some(43))), 4000L)
+      }
+      let mut connector = false
+      for effect in effects {
+        if effect is ProactivityEffect::CallAnchorTrigger(_, _, _, _, _) { connector = true }
+      }
+      debug_assert(connector && host.desktop_note.daily_count == 0, "connector remains active for " + site)
+    }
+  }
+}
+
+test "proactivity Chromium: pause, mute and revocation each discard the web area baseline" {
+  for boundary in ["pause", "mute", "revoke"] {
+    let host = browser_note_host()
+    let s = host.service
+    host.handle_sensor_event(SensorToMain::Focus(browser_note("方案笔记")), 1000L)
+    match boundary {
+      "pause" => {
+        host.apply_service_effects(s.pause_until(2000L, 1000L))
+        host.apply_service_effects(s.tick(2000L))
+      }
+      "mute" => {
+        host.apply_service_effects(s.add_muted_site_host("docs.google.com"))
+        let _ = s.clear_muted_site_host("docs.google.com")
+      }
+      _ => {
+        host.apply_service_effects(s.on_sensor_closed(1100L))
+        host.handle_sensor_admitted(78)
+        host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), 2000L)
+      }
+    }
+    host.handle_sensor_event(SensorToMain::Focus(browser_note("会议纪要：对比两个方案的优缺点")), 3000L)
+    debug_assert(!host.desktop_note.has_pending(), boundary)
+    host.handle_sensor_event(SensorToMain::Focus(browser_note("会议纪要：对比两个方案的优缺点和成本")), 4000L)
+    debug_assert(host.desktop_note.has_pending(), "subsequent change after " + boundary)
+  }
+}
+
+test "proactivity fullscreen: Notion accepts a missing anchor but rejects mismatched hosts" {
+  let cfg = VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }
+  for url in [None, Some("https://other.example.com/page"), Some("http://notion.so/page"), Some("https://www.notion.so/page")] {
+    let f = test_focus("com.google.Chrome", fullscreen=true, page_origin=Some("https://notion.so"), anchor_url=url)
+    debug_assert(anchor_vetoed(f, active_env(), cfg) == url.is_some(), "match the Notion host exactly")
+  }
+}
+
+fn note_padding(n : Int) -> String {
+  let mut text = ""
+  for _ in 0..<n { text = text + "x" }
+  text
+}
+
+fn check_webarea_edit(before : String, after : String, fires : Bool) -> Unit {
+  let host = browser_note_host()
+  host.handle_sensor_event(SensorToMain::Focus(browser_note(before)), 1000L)
+  host.handle_sensor_event(SensorToMain::Focus(browser_note(after)), 2000L)
+  debug_assert(host.desktop_note.has_pending() == fires, "unexpected debounce for " + clip_bytes(after, 60))
+  debug_assert(host.tick_wave3b(3999L).is_none() && host.tick_wave3b(4000L).is_some() == fires, "wait two seconds")
+}
+
+test "proactivity Chromium: virtual scroll, deletion and large replacement are not typing" {
+  check_webarea_edit("本周的预算和审批情况", "会议纪要：请对比新方案和旧方案", false)
+  check_webarea_edit("summary notes " + note_padding(49), "summary notes new", false)
+  check_webarea_edit("summary notes abc", "summary notes", false)
+  check_webarea_edit("1234567", "1234567 summary", false)
+}
+
+test "proactivity Chromium: ignore bulk inserts and changes outside the UTF-8 window" {
+  check_webarea_edit("summary notes ", "summary notes " + note_padding(121), false)
+  let prefix = "summary " + note_padding(1991)
+  check_webarea_edit(prefix + "旧", prefix + "新", false)
+}
+
+test "proactivity Chromium: time counters and numeric refreshes stay quiet" {
+  for change in [("2 minutes ago", "3 minutes ago"), ("1 分钟前", "2 分钟前"), ("59 sec ago", "1 min ago"), ("刚刚", "1 小时前")] {
+    let (before, after) = change
+    check_webarea_edit("会议纪要：" + before, "会议纪要：" + after, false)
+  }
+}
+
+test "proactivity Chromium: bounded edits and IME replacements retain surrounding context" {
+  check_webarea_edit("方案笔记：请整理", "方案笔记：请整理一份 PRD 对比方案", true)
+  check_webarea_edit("方案甲的优缺点", "方案乙的优缺点", true)
+  check_webarea_edit("summary " + note_padding(48), "summary 更新", true)
+  check_webarea_edit("summary ", "summary " + note_padding(120), true)
+}
+
+test "proactivity writing: prose around a code example remains eligible" {
+  for text in ["请帮我总结下面重构方案：\nfn f() {\n}\n希望重点对比可维护性",
+    "Please summarize this example\nconst f = () => { return 1 };\nFocus on readability.",
+    "Class notes: summarize the key points", "Class notes: summarize this migration #1"] {
+    debug_assert(classify_local_writing_intent(text).is_some(), text)
+  }
+  for text in ["class Summary: # example", "class Summary(Base): # example", "fn summary() {\n}",
+    "example\nconst summary = 1;\nlet compare = 2;\nreturn summary;"] {
+    debug_assert(classify_local_writing_intent(text).is_none(), text)
+  }
+}
+
+test "proactivity writing: trailing bytes cannot change the code classifier" {
+  let text = "Please summarize " + note_padding(2000)
+  debug_assert(classify_local_writing_intent(text + "};") == Some(LocalWritingIntent::Summary), "ignore suffix beyond the window")
+}
+
+test "proactivity selection: copying after a dropped debounce still suppresses the same highlight" {
+  let host = browser_note_host()
+  let f = test_focus("md.obsidian", selected_text=Some("Draft a PRD for offline sync"))
+  host.handle_sensor_event(SensorToMain::Focus(f), 1000L)
+  debug_assert(host.desktop_note.poll_due(2500L, true, false, false).is_none() && !host.desktop_note.has_pending(), "no device")
+  host.handle_sensor_event(SensorToMain::Clipboard(1, []), 2600L)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.tinyspeck.slackmacgap", win_id=Some(23))), 2700L)
+  host.handle_sensor_event(SensorToMain::Focus(f), 3000L)
+  debug_assert(!host.desktop_note.has_pending() && host.tick_wave3b(4500L).is_none(), "copied selection stays quiet")
+}
+
+test "proactivity desktop note: daily budget survives settings and sensor restart until identity changes" {
+  for workspace in [false, true] {
+    let host = browser_note_host()
+    let cfg = host.service.cfg
+    host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", value=Some("Draft a PRD for sync"))), 1000L)
+    debug_assert(host.desktop_note.poll_due(3000L, true, false, true).is_some(), "reserve a request")
+    let day = host.desktop_note.daily_day
+    host.apply_service_effects(host.service.on_sensor_closed(3100L))
+    host.handle_sensor_admitted(78)
+    debug_assert(host.desktop_note.daily_count == 1 && host.desktop_note.daily_day == day, "restart retains the charge")
+    host.apply_config(ProactivityConfig::{ ..cfg, automatic_messages: false })
+    host.apply_config(cfg)
+    debug_assert(host.desktop_note.daily_count == 1 && host.desktop_note.daily_day == day, "settings retain the charge")
+    host.apply_config(if workspace { ProactivityConfig::{ ..cfg, workspace_id: "other" } } else { ProactivityConfig::{ ..cfg, session_id: "other" } })
+    debug_assert(host.desktop_note.daily_count == 0 && host.desktop_note.daily_day == "", "new identity gets its own budget")
+  }
+}
+
+fn r2_repeat_str(unit : String, count : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<count {
+    sb.write_string(unit)
+  }
+  sb.to_string()
+}
+
+fn r2_preview_json(
+  draft_id : String,
+  title : String,
+  body : String,
+  kind~ : String = "prd",
+  mime~ : Option[String] = None,
+  image_b64~ : Option[String] = None,
+  demo_html~ : Option[String] = None,
+) -> String {
+  let pairs : Array[(String, json::Json)] = [
+    ("draft_id", comma_protocol::jstr(draft_id)),
+    ("draft_rev", json::Json::Int(1L)),
+    ("row_generation", json::Json::Int(1L)),
+    ("mail_key", comma_protocol::jstr("mk-" + draft_id)),
+    ("intent_epoch", comma_protocol::jstr("ie-1")),
+    ("evidence_rev", comma_protocol::jstr("ev-1")),
+    ("title", comma_protocol::jstr(title)),
+    ("body_markdown", comma_protocol::jstr(body)),
+    ("snapshot_at_ms", json::Json::Int(1_700_000_000_000L)),
+    ("valid_until_ms", json::Json::Int(1_700_000_060_000L)),
+    ("expires_at_ms", json::Json::Int(1_700_000_600_000L)),
+    ("stale_unverified", json::Json::Bool(false)),
+    ("discussion_updated", json::Json::Bool(false)),
+    ("contributing_sources", json::Json::Array([])),
+  ]
+  if kind != "prd" {
+    pairs.push(("artifact_kind", comma_protocol::jstr(kind)))
+  }
+  if mime is Some(m) {
+    pairs.push(("artifact_mime", comma_protocol::jstr(m)))
+  }
+  if image_b64 is Some(b) {
+    pairs.push(("image_base64", comma_protocol::jstr(b)))
+  }
+  if demo_html is Some(h) {
+    pairs.push(("demo_html", comma_protocol::jstr(h)))
+  }
+  comma_protocol::encode(comma_protocol::jobj(pairs))
+}
+
+test "proactivity R2-P1: SSE stream handles >64KiB PRD/Demo/Image, >256KiB cap, event:error and Accept header" (w : World) {
+  // 1) Accept header for StreamDraft and SteerDraft(stream=true) vs SteerDraft(stream=false)
+  let origin = match comma_net::parse_origin("https://127.0.0.1") {
+    Ok(o) => o
+    Err(_) => { debug_assert(false, "origin parse"); return }
+  }
+  let req_stream = proactivity_api_request_bytes(origin, ProactivityApiCmd::StreamDraft(1, "ws-1", "d-1", Some(1), None), "tok").unwrap_or("")
+  let req_steer_stream = proactivity_api_request_bytes(origin, ProactivityApiCmd::SteerDraft(2, "ws-1", "d-1", 1, "shorter", true, None), "tok").unwrap_or("")
+  let req_steer_json = proactivity_api_request_bytes(origin, ProactivityApiCmd::SteerDraft(3, "ws-1", "d-1", 1, "shorter", false, None), "tok").unwrap_or("")
+  debug_assert(req_stream.contains("accept: text/event-stream"), "StreamDraft sends text/event-stream Accept")
+  debug_assert(req_steer_stream.contains("accept: text/event-stream"), "SteerDraft(stream=true) sends text/event-stream Accept")
+  debug_assert(req_steer_json.contains("accept: application/json"), "SteerDraft(stream=false) keeps application/json Accept")
+
+  // 2) 40 KiB PRD with matching chunk deltas + done (>80 KiB total SSE body)
+  let prd_body = r2_repeat_str("abcdefghij", 4096) // 40 KiB
+  let sse_prd = "event: chunk\ndata: {\"delta\":\"" + prd_body + "\"}\n\n" +
+    "event: done\ndata: " + r2_preview_json("d-prd", "PRD", prd_body) + "\n\n"
+  let (prd_chunks, prd_preview) = parse_sse_preview_stream(sse_prd)
+  debug_assert(prd_chunks.length() == 1 && prd_preview is Some(_), "40KiB PRD SSE (>80KiB total) must parse")
+
+  // 3) 120 KiB Demo HTML in done frame
+  let demo_html = "<!doctype html><html><body>" + r2_repeat_str("<p>demo</p>", 11000) + "</body></html>"
+  let sse_demo = "event: status\ndata: {\"stage\":\"building\"}\n\nevent: done\ndata: " +
+    r2_preview_json("d-demo", "Demo", "caption", kind="demo", mime=Some("text/html"), demo_html=Some(demo_html)) + "\n\n"
+  let (_, demo_preview) = parse_sse_preview_stream(sse_demo)
+  debug_assert(demo_preview is Some(_), "120KiB Demo SSE done frame must parse")
+
+  // 4) 300 KiB+ valid PNG Image in done frame, also verified through proactivity_api_step (>256 KiB HTTP cap)
+  // Valid PNG header (8 bytes) + padding bytes base64-encoded > 300 KiB
+  let png_bytes = Bytes::new(240_000)
+  png_bytes[0] = b'\x89'; png_bytes[1] = b'P'; png_bytes[2] = b'N'; png_bytes[3] = b'G'
+  png_bytes[4] = b'\x0D'; png_bytes[5] = b'\x0A'; png_bytes[6] = b'\x1A'; png_bytes[7] = b'\x0A'
+  let img_b64 = comma_protocol::base64_encode(png_bytes)
+  let sse_img = "event: done\ndata: " +
+    r2_preview_json("d-img", "Img", "caption", kind="image", mime=Some("image/png"), image_b64=Some(img_b64)) + "\n\n"
+  debug_assert(sse_img.length() > 300_000, "image SSE payload > 300 KiB")
+  let live = Mutex::new(ProactivityLiveGate::{
+    auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", proposals_enabled: true, preferences_enabled: true, sse_enabled: true,
+    roots_gen: 0, roots: [], spotlight_id: 0, cli_gen: 0, cli_vetoed: [], closed: false,
+  })
+  // (asked under this very account and workspace: a draft call is held to what it was asked under)
+  let r2_stamp = Some(LiveStamp::{
+    session_id: proactivity_session_id(true, "u1", "lin@example.com"), auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", roots_gen: None,
+  })
+  let mut step_ok = false
+  proactivity_api_step(
+    w,
+    "https://127.0.0.1",
+    comma_host::Place::{ memory: true, dir: "/tmp/r2-p1", keychain_service: "test" },
+    ProactivityApiCmd::StreamDraft(10, "ws-1", "d-img", Some(1), r2_stamp),
+    fn(ev : ProactivityApiEv) {
+      match ev {
+        ProactivityApiEv::PreviewDone(10, Ok(p)) if p.draft_id == "d-img" => step_ok = true
+        _ => ()
+      }
+    },
+    live,
+    read_identity=Some(fn() { Some(("tok", "u1", "lin@example.com")) }),
+    transport=Some(fn(_o, _req, cb) {
+      let _ = cb(comma_net::ResponseEvent::Head(200, []))
+      let _ = cb(comma_net::ResponseEvent::Body(sse_img.to_bytes()))
+      let _ = cb(comma_net::ResponseEvent::End)
+    }),
+  )
+  debug_assert(step_ok, "proactivity_api_step StreamDraft accepts 300KiB+ image SSE")
+
+  // 5) HTTP 200 event:error vs status+error vs no terminal frame
+  let err1 = interpret_proactivity_api_response(
+    ProactivityApiCmd::StreamDraft(11, "ws-1", "d-1", Some(1), r2_stamp),
+    200,
+    "event: error\ndata: {\"error\":\"draft_expired\",\"retryable\":false}\n\n",
+  )
+  match err1 {
+    Some(ProactivityApiEv::PreviewDone(11, Err(e))) =>
+      debug_assert(e.error_code == "draft_expired" && !e.retryable, "only event:error preserves draft_expired")
+    _ => debug_assert(false, "expected PreviewDone Err for event:error")
+  }
+  let err2 = interpret_proactivity_api_response(
+    ProactivityApiCmd::SteerDraft(12, "ws-1", "d-1", 1, "shorter", true, r2_stamp),
+    200,
+    "event: status\ndata: {\"stage\":\"running\"}\n\nevent: error\ndata: {\"error\":\"daily_budget_exhausted\",\"retryable\":true}\n\n",
+  )
+  match err2 {
+    Some(ProactivityApiEv::PreviewDone(12, Err(e))) =>
+      debug_assert(e.error_code == "daily_budget_exhausted" && e.retryable, "status then error preserves code and retryable")
+    _ => debug_assert(false, "expected PreviewDone Err for status+error")
+  }
+  let err3 = interpret_proactivity_api_response(
+    ProactivityApiCmd::StreamDraft(13, "ws-1", "d-1", Some(1), r2_stamp),
+    200,
+    "event: status\ndata: {\"stage\":\"running\"}\n\n",
+  )
+  match err3 {
+    Some(ProactivityApiEv::PreviewDone(13, Err(e))) =>
+      debug_assert(e.error_code == "bad_answer" && !e.retryable, "no terminal frame returns bad_answer")
+    _ => debug_assert(false, "expected bad_answer when no terminal frame")
+  }
+}
+
+test "proactivity R2-P2 & R2-P10: helper restart refunds undispatched budget, keeps dispatched/backoff/cooldown/hash, and persists owner-scoped mute/pause" {
+  // Part A (P2-4): helper restart refunds UNDISPATCHED note (waiting on fs_worker CollectDocs),
+  // while an already-DISPATCHED note (sent to api_worker) is NOT refunded and preserves its dedup hash.
+  let mut now = 1_700_000_000_000L
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let (fs_w, fs_ctx) : (ui::Worker[ProactivityFsCmd, ProactivityFsEv], ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, api_worker=Some(api_w), fs_worker=Some(fs_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }), home_directory="/Users/test")
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), file_cloud_rank_enabled: true })
+  host.set_doc_roots(["/Users/test/Documents"])
+  host.handle_sensor_admitted(77, ax=true)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  // Admit one direct-path file so call_trigger queues CollectDocs on fs_worker (dispatched=false)
+  let _ = host.hot_pool.admit(HotFileAdmission::new("/Users/test/Documents/spec.md", HotFileSource::DownloadComplete))
+  if host.hot_pool.get("/Users/test/Documents/spec.md") is Some(f) { f.direct_path = true }
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", value=Some("Draft a PRD for sync"))), now)
+  now += 2500L
+  debug_assert(host.tick_wave3b(now).is_some(), "desktop_note fires and enters note_requests (undispatched)")
+  debug_assert(host.desktop_note.daily_count == 1, "daily_count is 1 while waiting on fs_worker")
+  debug_assert(host.doc_waits.length() == 1, "CollectDocs queued in doc_waits before network dispatch")
+  debug_assert(host.note_requests.length() == 1 && !host.note_requests[0].dispatched, "note_request is undispatched while waiting on fs_worker")
+  let _ = fs_ctx
+  // Helper restart BEFORE send_trigger dispatches -> undispatched request MUST be refunded
+  host.apply_service_effects(host.service.on_sensor_closed(now + 100L))
+  host.handle_sensor_admitted(78, ax=true)
+  debug_assert(host.desktop_note.daily_count == 0, "undispatched desktop_note refunded on helper restart")
+
+  // Now test DISPATCHED path (no doc roots -> immediately dispatched to api_worker): helper restart MUST NOT refund!
+  host.set_doc_roots([])
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now + 200L)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", win_id=Some(77), title=Some("Spec 1"), value=Some("Draft a PRD for payments"))), now + 200L)
+  now += 2700L
+  debug_assert(host.tick_wave3b(now).is_some(), "dispatched desktop_note fires")
+  debug_assert(host.desktop_note.daily_count == 1, "daily_count is 1 after network dispatch")
+  debug_assert(host.note_requests.length() == 1 && host.note_requests[0].dispatched, "note_request marked dispatched after api_worker send")
+  let _ = api_ctx.recv()
+  host.apply_service_effects(host.service.on_sensor_closed(now + 100L))
+  host.handle_sensor_admitted(79, ax=true)
+  debug_assert(host.desktop_note.daily_count == 1, "already-dispatched desktop_note MUST NOT be refunded on helper restart")
+
+  // Part B: quiet_hours 30m backoff & completed trigger hash/cooldown survive helper restart
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now + 200L)
+  // Same anchor from Part A is still in 5m cooldown across helper restart
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", win_id=Some(77), title=Some("Spec 1"), value=Some("Draft a PRD for payments"))), now + 200L)
+  debug_assert(host.tick_wave3b(now + 2700L).is_none(), "anchor cooldown survives helper restart")
+  // Different window/title fires and hits quiet_hours -> 30m backoff
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", win_id=Some(88), title=Some("Spec 2"), value=Some("Draft a PRD for billing"))), now + 200L)
+  now += 2700L
+  let fired = host.tick_wave3b(now)
+  debug_assert(fired.is_some(), "fires on another window")
+  let note_id = match api_ctx.recv() {
+    Some(ProactivityApiCmd::DesktopNoteTrigger(_, _, _, _, _, _, _, _, ctx)) => ctx.note_id
+    _ => None
+  }
+  let fired_anchor = match fired {
+    Some(f) => f.anchor
+    None => { debug_assert(false, "fires on another window"); return }
+  }
+  api_ctx.emit(ProactivityApiEv::TriggerResult(
+    fired_anchor,
+    BreakpointKind::IdlePause,
+    host.service.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: Some("quiet_hours"), lane: None, root_key: None, proposal: None },
+    note_id,
+  ))
+  host.drain()
+  let backoff_before = host.desktop_note.backoff_until_ms
+  debug_assert(backoff_before > now, "quiet_hours armed 30m backoff")
+  // Helper restart must NOT wipe backoff_until_ms or cooldowns
+  host.apply_service_effects(host.service.on_sensor_closed(now + 100L))
+  host.handle_sensor_admitted(80, ax=true)
+  debug_assert(host.desktop_note.backoff_until_ms == backoff_before, "helper restart preserves quiet_hours backoff")
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now + 200L)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", win_id=Some(99), value=Some("Draft a PRD for another doc"))), now + 200L)
+  debug_assert(host.tick_wave3b(now + 3000L).is_none(), "quiet_hours backoff still blocks after restart")
+  host.dispose()
+
+  // Part C & D (P1-1): Real main.pion:611 startup sequence + dual-clock (monotonic != wall) + ownerKey isolation
+  let wall0 = 1_797_000_000_000L
+  let mono0 = 60_000L
+  let mut saved_json = ""
+  let mut saved_gov : Option[PersistedGovernance] = None
+  let h1 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { mono0 }, wall_ms=Some(fn() { wall0 }))
+  h1.attach_governance_store("", fn(g : PersistedGovernance) {
+    saved_gov = Some(g)
+    saved_json = encode_persisted_governance(g)
+  })
+  h1.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-a", workspace_id: "ws-1" })
+  h1.apply_service_effects(h1.service.add_muted_site_host("docs.google.com"))
+  h1.apply_service_effects(h1.service.pause_until(mono0 + 1_800_000L, mono0))
+  match saved_gov {
+    Some(g) => {
+      debug_assert(g.day == day_key_from_ms(wall0) && g.day.length() == 10, "persisted day is fresh YYYY-MM-DD even before any card shown")
+      debug_assert(g.paused_until_ms == Some(wall0 + 1_800_000L), "persisted pausedUntilMs is Unix wall clock")
+      debug_assert(g.owner_key != "", "persisted ownerKey is non-empty for complete identity")
+    }
+    None => debug_assert(false, "expected persisted governance")
+  }
+  h1.dispose()
+
+  // Same-owner reboot in real main.pion:611 order:
+  // 1) attach_governance_store on zero-config host
+  // 2) transitional incomplete apply_config(sess-a, "")
+  // 3) complete apply_config(sess-a, ws-1)
+  // Must restore mute & exact remaining pause (1_795_000L on reset monotonic clock) WITHOUT overwriting disk!
+  let mono_after = 5_000L
+  let wall_after = wall0 + 5_000L
+  let mut h2_writes = 0
+  let h2 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { mono_after }, wall_ms=Some(fn() { wall_after }))
+  h2.attach_governance_store(saved_json, fn(g : PersistedGovernance) {
+    h2_writes += 1
+    saved_json = encode_persisted_governance(g)
+  })
+  h2.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-a", workspace_id: "" })
+  debug_assert(h2_writes == 0, "transitional incomplete config does not overwrite disk")
+  h2.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "active", workspace_id: "ws-1" })
+  debug_assert(h2_writes == 0, "placeholder session_id=\"active\" does not overwrite disk")
+  debug_assert(h2.service.pending_persisted_prefs.is_some(), "placeholder session_id=\"active\" does not consume pending_persisted_prefs")
+  h2.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-a", workspace_id: "ws-1" })
+  debug_assert(h2_writes == 0, "same-owner startup restore does not overwrite disk with empty prefs")
+  debug_assert(h2.service.is_site_muted("docs.google.com"), "muted site restored after real startup sequence")
+  debug_assert(h2.service.paused_until_ms == Some(mono_after + 1_795_000L), "remaining pause is exactly 1_795_000L on reset monotonic clock")
+  debug_assert(h2.service.is_paused(mono_after), "paused right after reboot")
+  debug_assert(!h2.service.is_paused(mono_after + 1_795_000L), "pause expires at exact remaining duration")
+  h2.dispose()
+
+  // Different-owner reboot in real main.pion:611 order:
+  // attach_governance_store on zero-config host -> apply_config(sess-b, ws-1) -> clears prefs & overwrites disk with new owner's empty snapshot!
+  let mut h3_writes = 0
+  let mut h3_saved_gov : Option[PersistedGovernance] = None
+  let h3 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { mono_after }, wall_ms=Some(fn() { wall_after }))
+  h3.attach_governance_store(saved_json, fn(g : PersistedGovernance) {
+    h3_writes += 1
+    h3_saved_gov = Some(g)
+  })
+  h3.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-b", workspace_id: "ws-1" })
+  debug_assert(!h3.service.is_site_muted("docs.google.com") && !h3.service.is_paused(mono_after), "different-owner reboot clears mute/pause")
+  debug_assert(h3_writes == 1, "different-owner reboot overwrites disk with clean snapshot")
+  match h3_saved_gov {
+    Some(g) => debug_assert(g.muted_site_hosts.length() == 0 && g.paused_until_ms is None && g.owner_key != "", "overwritten snapshot is clean for new owner")
+    None => debug_assert(false, "expected overwritten snapshot")
+  }
+  h3.dispose()
+
+  // Expired pause with matching ownerKey is ignored on restore while keeping muted site
+  let owner_a = proactivity_owner_key("sess-a", "ws-1")
+  let expired_json = "{\"version\":2,\"day\":\"" + day_key_from_ms(wall_after) + "\",\"shownToday\":0,\"t1Today\":0,\"ownerKey\":\"" + owner_a + "\",\"mutedSiteHosts\":[\"notion.so\"],\"pausedUntilMs\":" + (wall_after - 1000L).to_string() + "}"
+  let h4 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { mono_after }, wall_ms=Some(fn() { wall_after }))
+  h4.attach_governance_store(expired_json, fn(_) { () })
+  h4.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-a", workspace_id: "ws-1" })
+  debug_assert(h4.service.is_site_muted("notion.so") && !h4.service.is_paused(mono_after), "expired pause ignored on restore")
+  h4.dispose()
+}
+
+test "proactivity R2-P3: SSE survives muted site/pause switch, unified short-conn backoff, and follow_up dedup" {
+  let mut now = 10_000L
+  let (sse_w, sse_ctx) : (ui::Worker[ProactivitySseCmd, ProactivitySseEv], ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(None, None, sse_worker=Some(sse_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }))
+  host.apply_config(restart_cfg())
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.sync_sse(now)
+  let first_gen = match sse_ctx.recv() {
+    Some(ProactivitySseCmd::Connect(g, _, _)) => g
+    _ => { debug_assert(false, "expected initial SSE Connect"); 0 }
+  }
+  sse_ctx.emit(ProactivitySseEv::Connected(first_gen, host.service.governance.auth_epoch))
+  host.drain()
+  debug_assert(host.service.sse_connected, "SSE connected")
+
+  // Switch repeatedly between normal site and muted site, and pause 30m: SSE must stay connected (0 extra Connects)
+  host.apply_service_effects(host.service.add_muted_site_host("docs.google.com"))
+  let f_muted = test_focus("com.google.Chrome", page_origin=Some("https://docs.google.com"), anchor_url=Some("https://docs.google.com/document/d/1/edit"))
+  let f_normal = test_focus("com.google.Chrome", page_origin=Some("https://notion.so"), anchor_url=Some("https://notion.so/page1"))
+  for _ in 0..<3 {
+    now += 500L
+    host.handle_sensor_event(SensorToMain::Focus(f_muted), now)
+    host.sync_sse(now)
+    now += 500L
+    host.handle_sensor_event(SensorToMain::Focus(f_normal), now)
+    host.sync_sse(now)
+  }
+  debug_assert(host.service.want_sse() && host.service.sse_connected, "SSE stays connected across muted tab switches")
+  debug_assert(host.sse_conn_gen == first_gen, "no SSE reconnect storm on muted tab switches")
+
+  // Pause 30m keeps SSE alive but suppresses on_sse_draft_ready
+  host.apply_service_effects(host.service.pause_until(now + 1_800_000L, now))
+  host.sync_sse(now)
+  debug_assert(host.service.want_sse() && host.service.sse_connected, "SSE stays connected during 30m pause")
+  let anchor = StrongAnchor::{ anchor_type: AnchorType::Github, key: "gh:org/repo#1", document_edge: false }
+  host.service.remember_root_key(Some("rk-1"), anchor)
+  host.service.set_active_local_writing_anchor(Some(anchor.key))
+  let dr = DraftReadyEvent::{ workspace_id: restart_cfg().workspace_id, root_key: "rk-1", draft_id: "d-1", draft_rev: 1, artifact_kind: Some("prd"), title: "T", expires_at_ms: now + 60_000L }
+  let fx_paused = host.service.on_sse_draft_ready(dr, now_ms=now)
+  debug_assert(fx_paused.length() == 0, "paused suppresses on_sse_draft_ready")
+
+  // After pause expires, follow_up + duplicate draft_ready for same draft_rev emits only 1 CallClaimProposal
+  now += 1_800_001L
+  host.service.follow_up = Some(FollowUpClaim::{
+    anchor, root_key: Some("rk-1"), auth_epoch: host.service.governance.auth_epoch,
+    visit_epoch: host.service.visit_epoch, fallback_armed: false, in_flight: false, done: false, next_at_ms: now + 12_000L,
+  })
+  let fx1 = host.service.on_sse_draft_ready(dr, now_ms=now)
+  let fx2 = host.service.on_sse_draft_ready(dr, now_ms=now + 10L)
+  debug_assert(fx1.length() == 1 && fx2.length() == 0, "duplicate follow_up draft_ready emits only 1 CallClaimProposal")
+
+  // P2-3: Switching to 1Password (privacy_vetoed) keeps SSE connected with 0 reconnect attempts;
+  // only real network/server short-connection Closed increments backoff, and client abort_sse does not.
+  let mut now2 = 20_000L
+  let (sse_w2, sse_ctx2) : (ui::Worker[ProactivitySseCmd, ProactivitySseEv], ui::WorkerCtx[ProactivitySseCmd, ProactivitySseEv]) = ui::Worker::pair()
+  let host2 = ProactivityHost::new(None, None, sse_worker=Some(sse_w2), supported=true, now_ms=fn() { now2 }, wall_ms=Some(fn() { now2 }))
+  host2.apply_config(restart_cfg())
+  host2.handle_sensor_admitted(78)
+  host2.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now2)
+  host2.sync_sse(now2)
+  let g2 = match sse_ctx2.recv() { Some(ProactivitySseCmd::Connect(g, _, _)) => g; _ => 0 }
+  sse_ctx2.emit(ProactivitySseEv::Connected(g2, host2.service.governance.auth_epoch))
+  host2.drain()
+  now2 += 2_000L // < 10s, 0 events
+  // Switching to 1Password sets privacy_vetoed=true, but SSE stays connected and reconnect_attempts stays 0
+  host2.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password")), now2)
+  host2.sync_sse(now2)
+  debug_assert(host2.service.privacy_vetoed, "1Password sets privacy_vetoed")
+  debug_assert(host2.service.want_sse() && host2.service.sse_connected && host2.sse_conn_gen == g2, "SSE stays connected during 1Password focus")
+  debug_assert(host2.service.sse_reconnect_attempts == 0, "1Password focus does not bump reconnect attempts")
+  // Real server/network short-connection Closed (<10s, 0 events) records 1 backoff
+  sse_ctx2.emit(ProactivitySseEv::Closed(g2, host2.service.governance.auth_epoch, 0, "eof"))
+  host2.drain()
+  debug_assert(host2.service.sse_reconnect_attempts == 1 && host2.service.sse_next_connect_ms > now2, "real short-conn Closed records 1 backoff")
+  // Duplicate/stale Closed for old gen must NOT double-count
+  sse_ctx2.emit(ProactivitySseEv::Closed(g2, host2.service.governance.auth_epoch, 0, "eof"))
+  host2.drain()
+  debug_assert(host2.service.sse_reconnect_attempts == 1, "stale Closed does not double-count backoff")
+  // Client-initiated abort_sse() must NOT bump reconnect attempts
+  now2 = host2.service.sse_next_connect_ms + 1_000L
+  host2.sync_sse(now2)
+  let g3 = match sse_ctx2.recv() { Some(ProactivitySseCmd::Connect(g, _, _)) => g; _ => 0 }
+  sse_ctx2.emit(ProactivitySseEv::Connected(g3, host2.service.governance.auth_epoch))
+  host2.drain()
+  now2 += 1_000L
+  host2.abort_sse()
+  debug_assert(host2.service.sse_reconnect_attempts == 1, "client abort_sse does not bump reconnect attempts")
+  host.dispose()
+  debug_assert(sse_ctx.recv() is None, "no extra SSE Connect commands were ever queued")
+  host2.dispose()
+}
+
+test "proactivity R2-P4: open_external_source blocks substring bypass and veto decodes percent-encoded paths" {
+  // Part A: open_external_source exact URL matching
+  let opened : Array[String] = []
+  let fence = PreviewAuthFence::new(epoch=1)
+  let mgr = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
+    clock: PreviewClock::{ now: fn() { 1_000L }, set_timer: fn(_, _) { fn() { () } } },
+    api: PreviewApi::{
+      preview: fn(_ws, did, _rev, _to, k) {
+        k(Ok(ProactiveDraftPreview::{
+          draft_id: did, draft_rev: 1, row_generation: 1, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
+          title: "T", body_markdown: "See [trusted](https://evil.com.trusted.org/a) and [wiki](https://en.wikipedia.org/wiki/Foo_(bar)). 详见https://example.org/doc，以及*https://example.org/bold*。",
+          artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
+          snapshot_at_ms: 1000L, valid_until_ms: 60_000L, expires_at_ms: 600_000L,
+          stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+        }))
+      },
+      preview_lease: fn(_, _, _, _, k) { k(Err(PreviewApiError::{ error_code: "unused", retryable: false })) },
+      discard: fn(_, _, _, _, k) { k(Err(PreviewApiError::{ error_code: "unused", retryable: false })) },
+      undo_discard: fn(_, _, _, _, k) { k(Ok(())) },
+      apply_save_local_ack: fn(_, _, k) { k(Ok(())) },
+    },
+    fence,
+    is_current_workspace: fn(_) { true },
+    publish: fn(_) { () },
+    choose_save_path: fn(_, k) { k(Ok(None)) },
+    open_external: fn(u : String) { opened.push(u); true },
+    open_window: fn() { () },
+    close_window: fn() { () },
+    undo_changed: fn() { () },
+    fs: AtomicFs::{
+      open: fn(_, _, _) { Ok(1) },
+      write: fn(_, _) { Ok(()) },
+      fsync: fn(_) { Ok(()) },
+      close: fn(_) { Ok(()) },
+      rename: fn(_, _) { Ok(()) },
+      unlink: fn(_) { Ok(()) },
+    },
+    temp_suffix: fn() { "tmp" },
+  })
+  mgr.preview_draft("ws-1", "d-1")
+  debug_assert(!mgr.open_external_source("https://evil.com"), "substring prefix URL must be rejected")
+  debug_assert(mgr.open_external_source("https://evil.com.trusted.org/a"), "exact URL in markdown allowed")
+  debug_assert(mgr.open_external_source("https://en.wikipedia.org/wiki/Foo_(bar)"), "URL with balanced parens allowed")
+  debug_assert(mgr.open_external_source("https://example.org/doc"), "URL followed by CJK punctuation allowed")
+  debug_assert(mgr.open_external_source("https://example.org/bold"), "URL wrapped in markdown emphasis allowed")
+  debug_assert(opened.length() == 4, "only 4 exact URLs opened")
+
+  // Part B: proactivity_veto percent-encoding & traversal symmetry with Swift
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/docx%2F../secret")), "/docx%2F.. rejected")
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/docs/%2e%2e/x")), "/docs/%2e%2e/x rejected")
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/docs/abc%00def")), "%00 rejected")
+  // Literal @ anywhere in URL is rejected (#8275 locked security invariant)
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://acme.feishu.cn/docs/abc?user=lin@example.com")), "@ in query rejected per #8275")
+  debug_assert(!is_allowed_browser_doc_origin(Some("https://acme.feishu.cn"), anchor_url=Some("https://user@acme.feishu.cn/docs/abc")), "@ in authority rejected")
+  // Non-suite doc domain also rejects %2e%2e / %2f / .. / @ (both fullscreen and non-fullscreen)
+  debug_assert(
+    !is_allowed_browser_doc_origin(Some("https://docs.google.com"), anchor_url=Some("https://docs.google.com/document/d/x/%2e%2e/edit")),
+    "non-fullscreen pure doc rejects %2e%2e",
+  )
+  debug_assert(
+    !is_allowed_browser_doc_origin(Some("https://docs.google.com"), anchor_url=Some("https://user@docs.google.com/document/d/x/edit")),
+    "non-fullscreen pure doc rejects userinfo @",
+  )
+  debug_assert(
+    !is_allowed_browser_doc_origin(Some("https://docs.google.com"), anchor_url=Some("https://docs.google.com/document/d/x/edit?u=lin@example.com")),
+    "non-fullscreen pure doc rejects literal @ in query per #8275",
+  )
+  let f_gdoc_trav = test_focus(
+    "com.google.Chrome",
+    page_origin=Some("https://docs.google.com"),
+    anchor_url=Some("https://docs.google.com/document/d/x/%2e%2e/edit"),
+    fullscreen=true,
+  )
+  debug_assert(anchor_vetoed(f_gdoc_trav, active_env(), VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }), "non-suite doc rejects %2e%2e")
+  let f_present = test_focus(
+    "com.google.Chrome",
+    page_origin=Some("https://docs.google.com"),
+    anchor_url=Some("https://docs.google.com/document/d/x/pre%73ent"),
+    fullscreen=true,
+  )
+  debug_assert(anchor_vetoed(f_present, active_env(), VetoSettings::{ blocked_app_bundle_ids: [], blocked_window_patterns: [] }), "/document/d/x/pre%73ent must be vetoed in fullscreen")
+}
+
+test "proactivity R2-P5: reopening draft cancels queued offline discard and handles in-flight discard race" {
+  let mut discard_fail = true
+  let discarded_ids : Array[String] = []
+  let in_flight_cb : Array[(Result[DiscardAck, PreviewApiError]) -> Unit] = []
+  let mut hold_discard = false
+  let fence = PreviewAuthFence::new(epoch=1)
+  let make_preview = fn(did : String) -> ProactiveDraftPreview {
+    ProactiveDraftPreview::{
+      draft_id: did, draft_rev: 1, row_generation: 1, mail_key: "mk-" + did, intent_epoch: "ie", evidence_rev: "ev",
+      title: "T", body_markdown: "body", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
+      snapshot_at_ms: 1000L, valid_until_ms: 60_000L, expires_at_ms: 600_000L,
+      stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+    }
+  }
+  let mgr = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
+    clock: PreviewClock::{ now: fn() { 1_000L }, set_timer: fn(_, _) { fn() { () } } },
+    api: PreviewApi::{
+      preview: fn(_ws, did, _rev, _to, k) { k(Ok(make_preview(did))) },
+      preview_lease: fn(_, _, _, _, k) { k(Err(PreviewApiError::{ error_code: "unused", retryable: false })) },
+      discard: fn(_ws, did, _rev, _to, k) {
+        if hold_discard {
+          in_flight_cb.push(k)
+          return
+        }
+        if discard_fail {
+          k(Err(PreviewApiError::{ error_code: "network", retryable: true }))
+        } else {
+          discarded_ids.push(did)
+          k(Ok(DiscardAck::{ row_generation: 1, burn_at_ms: 11_000L, undo_window_ms: 10_000L }))
+        }
+      },
+      undo_discard: fn(_, _, _, _, k) { k(Ok(())) },
+      apply_save_local_ack: fn(_, _, k) { k(Ok(())) },
+    },
+    fence,
+    is_current_workspace: fn(_) { true },
+    publish: fn(_) { () },
+    choose_save_path: fn(_, k) { k(Ok(None)) },
+    open_external: fn(_) { false },
+    open_window: fn() { () },
+    close_window: fn() { () },
+    undo_changed: fn() { () },
+    fs: AtomicFs::{
+      open: fn(_, _, _) { Ok(1) },
+      write: fn(_, _) { Ok(()) },
+      fsync: fn(_) { Ok(()) },
+      close: fn(_) { Ok(()) },
+      rename: fn(_, _) { Ok(()) },
+      unlink: fn(_) { Ok(()) },
+    },
+    temp_suffix: fn() { "tmp" },
+  })
+  // Queue offline discards for A and B
+  mgr.discard_draft("ws-1", "draft-A", 1)
+  mgr.discard_draft("ws-1", "draft-B", 1)
+  debug_assert(mgr.pending_discards().length() == 2, "both A and B queued offline")
+  // Network recovers; reopen A
+  discard_fail = false
+  mgr.preview_draft("ws-1", "draft-A", draft_rev=Some(1))
+  debug_assert(!discarded_ids.contains("draft-A"), "server must NOT receive stale offline discard for reopened draft-A")
+  debug_assert(discarded_ids.contains("draft-B"), "other draft-B offline discard still flushes")
+  debug_assert(mgr.shows_draft("draft-A", draft_rev=Some(1)), "draft-A remains Open")
+
+  // In-flight discard(A) race: discard(A) already in-flight when preview_draft(A) opens A
+  hold_discard = true
+  mgr.discard_draft("ws-1", "draft-A", 1)
+  debug_assert(in_flight_cb.length() == 1, "discard(A) in-flight")
+  mgr.preview_draft("ws-1", "draft-A", draft_rev=Some(1))
+  // Now in-flight discard(A) completes Ok on server
+  (in_flight_cb[0])(Ok(DiscardAck::{ row_generation: 1, burn_at_ms: 11_000L, undo_window_ms: 10_000L }))
+  debug_assert(!mgr.shows_draft("draft-A", draft_rev=Some(1)), "must not remain Open after in-flight discard succeeded on server")
+
+  // P1-3: Offline flush_from in-flight discard(A) (does NOT set self.undo) + concurrent in-flight discard(B)
+  // racing with in-flight preview_draft(A): discard(A) completes Ok before preview_draft(A) returns Ok -> A must NOT open.
+  let flush_discards : Array[(String, (Result[DiscardAck, PreviewApiError]) -> Unit)] = []
+  let held_previews : Array[(String, (Result[ProactiveDraftPreview, PreviewApiError]) -> Unit)] = []
+  let mut fail_initial_discard = true
+  let mgr2 = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
+    clock: PreviewClock::{ now: fn() { 1_000L }, set_timer: fn(_, _) { fn() { () } } },
+    api: PreviewApi::{
+      preview: fn(_ws, did, _rev, _to, k) { held_previews.push((did, k)) },
+      preview_lease: fn(_, _, _, _, k) { k(Err(PreviewApiError::{ error_code: "unused", retryable: false })) },
+      discard: fn(_ws, did, _rev, _to, k) {
+        if fail_initial_discard {
+          k(Err(PreviewApiError::{ error_code: "network", retryable: true }))
+        } else {
+          flush_discards.push((did, k))
+        }
+      },
+      undo_discard: fn(_, _, _, _, k) { k(Ok(())) },
+      apply_save_local_ack: fn(_, _, k) { k(Ok(())) },
+    },
+    fence,
+    is_current_workspace: fn(_) { true },
+    publish: fn(_) { () },
+    choose_save_path: fn(_, k) { k(Ok(None)) },
+    open_external: fn(_) { false },
+    open_window: fn() { () },
+    close_window: fn() { () },
+    undo_changed: fn() { () },
+    fs: AtomicFs::{
+      open: fn(_, _, _) { Ok(1) },
+      write: fn(_, _) { Ok(()) },
+      fsync: fn(_) { Ok(()) },
+      close: fn(_) { Ok(()) },
+      rename: fn(_, _) { Ok(()) },
+      unlink: fn(_) { Ok(()) },
+    },
+    temp_suffix: fn() { "tmp" },
+  })
+  // Queue offline discard(A)
+  mgr2.discard_draft("ws-1", "draft-A", 1)
+  debug_assert(mgr2.pending_discards().length() == 1, "draft-A queued offline")
+  fail_initial_discard = false
+  // Start flush_from -> sends in-flight discard(A) (does NOT set self.undo)
+  mgr2.flush_pending_discards()
+  // Also start concurrent in-flight discard(B)
+  mgr2.discard_draft("ws-1", "draft-B", 1)
+  debug_assert(flush_discards.length() == 2, "both flush discard(A) and discard(B) are in-flight")
+  // Now start loading preview_draft(A)
+  mgr2.preview_draft("ws-1", "draft-A", draft_rev=Some(1))
+  debug_assert(held_previews.length() == 1, "preview_draft(A) is in-flight")
+  // flush_from discard(A) completes Ok first (undo stays None, discard(B) still in-flight)
+  (flush_discards[0].1)(Ok(DiscardAck::{ row_generation: 1, burn_at_ms: 11_000L, undo_window_ms: 10_000L }))
+  debug_assert(mgr2.undo_banner() is None, "flush_from does not set undo banner")
+  // Now preview_draft(A) completes Ok -> must reject opening dead draft!
+  (held_previews[0].1)(Ok(make_preview("draft-A")))
+  debug_assert(!mgr2.shows_draft("draft-A", draft_rev=Some(1)), "must NOT open dead draft-A after flush_from discard(A) completed during load")
+  debug_assert(
+    match mgr2.state() { ProactiveDraftPreviewState::Error(Some("ws-1"), Some("draft-A"), Some(1), "draft_discarded", Some(false)) => true; _ => false },
+    "state is draft_discarded error",
+  )
+}
+
+test "proactivity R2-P6: Chinese/emoji titles truncate safely at UTF-8 scalar boundary and parse_ready_drafts skips bad items" {
+  let title54 = r2_repeat_str("测", 54)   // 162 UTF-8 bytes, 54 chars
+  let title160 = r2_repeat_str("字", 160) // 480 UTF-8 bytes, 160 chars
+  let title161 = r2_repeat_str("超", 161) // 483 UTF-8 bytes, 161 chars
+  let zwj_emoji = r2_repeat_str("👨‍👩‍👧‍👦", 40) // 40 grapheme clusters, 280 Unicode scalars, 1000 bytes (<= 2048)
+  for ok_title in [title54, title160] {
+    let list_json = "{\"drafts\":[{\"draft_id\":\"d1\",\"draft_rev\":1,\"root_key\":\"rk\",\"mail_key\":\"mk\",\"title\":\"" + ok_title + "\",\"expires_at_ms\":1000}]}"
+    match parse_ready_drafts(200, list_json) {
+      Some(xs) => debug_assert(xs.length() == 1 && xs[0].title == ok_title, "parse_ready_drafts preserves " + ok_title.length().to_string() + "B Chinese title")
+      None => debug_assert(false, "parse_ready_drafts accepts Chinese title")
+    }
+    let ev_json = "{\"workspace_id\":\"ws-1\",\"root_key\":\"rk\",\"draft_id\":\"d1\",\"draft_rev\":1,\"title\":\"" + ok_title + "\",\"expires_at_ms\":1000}"
+    match parse_draft_ready_event(ev_json) {
+      Some(e) => debug_assert(e.title == ok_title, "parse_draft_ready_event preserves Chinese title")
+      None => debug_assert(false, "parse_draft_ready_event accepts Chinese title")
+    }
+    let pv_json = r2_preview_json("d1", ok_title, "body")
+    match json::parse(pv_json) {
+      Ok(v) => match read_preview_wire(v) {
+        Some(p) => debug_assert(p.title == ok_title, "read_preview_wire preserves Chinese title")
+        None => debug_assert(false, "read_preview_wire accepts Chinese title")
+      }
+      Err(_) => debug_assert(false, "valid preview json")
+    }
+  }
+  // Over-160-scalar valid titles (161 Chinese chars & ZWJ emoji title <= 2048B) safely truncate at UTF-8 scalar boundary instead of dropping the draft
+  for long_title in [title161, zwj_emoji] {
+    let list_json = "{\"drafts\":[{\"draft_id\":\"d1\",\"draft_rev\":1,\"root_key\":\"rk\",\"mail_key\":\"mk\",\"title\":\"" + long_title + "\",\"expires_at_ms\":1000}]}"
+    match parse_ready_drafts(200, list_json) {
+      Some(xs) => debug_assert(xs.length() == 1 && xs[0].title.length() > 0 && xs[0].title.length() <= 640, "parse_ready_drafts safely truncates over-160-scalar title")
+      None => debug_assert(false, "parse_ready_drafts should truncate, not drop, valid over-160-scalar title")
+    }
+    let ev_json = "{\"workspace_id\":\"ws-1\",\"root_key\":\"rk\",\"draft_id\":\"d1\",\"draft_rev\":1,\"title\":\"" + long_title + "\",\"expires_at_ms\":1000}"
+    debug_assert(parse_draft_ready_event(ev_json) is Some(_), "parse_draft_ready_event safely truncates over-160-scalar title")
+    let pv_json = r2_preview_json("d1", long_title, "body")
+    match json::parse(pv_json) {
+      Ok(v) => debug_assert(read_preview_wire(v) is Some(_), "read_preview_wire safely truncates over-160-scalar title")
+      Err(_) => debug_assert(false, "valid preview json")
+    }
+  }
+  // Control-char or >2048B title is rejected; bad item in ready list is skipped without poisoning valid items
+  let huge_title = r2_repeat_str("a", 2049)
+  let bad_ev = "{\"workspace_id\":\"ws-1\",\"root_key\":\"rk\",\"draft_id\":\"d1\",\"draft_rev\":1,\"title\":\"" + huge_title + "\",\"expires_at_ms\":1000}"
+  debug_assert(parse_draft_ready_event(bad_ev) is None, "parse_draft_ready_event rejects >2048B title")
+  let ctrl_ev = "{\"workspace_id\":\"ws-1\",\"root_key\":\"rk\",\"draft_id\":\"d1\",\"draft_rev\":1,\"title\":\"bad\\u0000title\",\"expires_at_ms\":1000}"
+  debug_assert(parse_draft_ready_event(ctrl_ev) is None, "parse_draft_ready_event rejects control-char title")
+  let mixed_list = "{\"drafts\":[{\"draft_id\":\"bad1\",\"draft_rev\":0,\"root_key\":\"rk\",\"mail_key\":\"mk\",\"title\":\"Bad Rev\",\"expires_at_ms\":1000},{\"draft_id\":\"bad2\",\"draft_rev\":1,\"root_key\":\"rk\",\"mail_key\":\"mk\",\"title\":\"" + huge_title + "\",\"expires_at_ms\":1000},{\"draft_id\":\"good1\",\"draft_rev\":2,\"root_key\":\"rk\",\"mail_key\":\"mk\",\"title\":\"Valid Draft\",\"expires_at_ms\":1000}]}"
+  match parse_ready_drafts(200, mixed_list) {
+    Some(xs) => debug_assert(xs.length() == 1 && xs[0].draft_id == "good1" && xs[0].title == "Valid Draft", "parse_ready_drafts skips bad entries and keeps valid ones")
+    None => debug_assert(false, "parse_ready_drafts must not fail entire list on 1 bad item")
+  }
+}
+
+test "proactivity R2-P7: DiskFull save error survives worker.drain sync_preview_state_to_window" {
+  let now = 1_700_000_000_000L
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let ports = PreviewWindowPorts::{
+    ..preview_window_ports(),
+    open: fn() { 42 },
+    pick_save_path: fn(_name : String) {
+      Some(PreviewSaveAsk::{
+        look: fn() { hostapi::SavePathResult::Picked("/tmp/out.md") },
+        end: fn() { () },
+      })
+    },
+    path_kind: fn(_) { "none" },
+    fs: AtomicFs::{
+      open: fn(_, _, _) { Ok(1) },
+      write: fn(_, _) { Err("ENOSPC") },
+      fsync: fn(_) { Ok(()) },
+      close: fn(_) { Ok(()) },
+      rename: fn(_, _) { Ok(()) },
+      unlink: fn(_) { Ok(()) },
+    },
+  }
+  let host = ProactivityHost::new(None, None, api_worker=Some(api_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }), preview_ports=ports)
+  host.apply_config(restart_cfg())
+  let sample = ProactiveDraftPreview::{
+    draft_id: "d-save", draft_rev: 1, row_generation: 1, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
+    title: "PRD", body_markdown: "content", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
+    snapshot_at_ms: now, valid_until_ms: now + 60_000L, expires_at_ms: now + 600_000L,
+    stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+  }
+  host.open_draft_preview("d-save", Some(1))
+  let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  api_ctx.emit(ProactivityApiEv::PreviewDone(open_id, Ok(sample)))
+  host.drain()
+  // Click Save Local -> poll_save_wait picks /tmp/out.md -> verify_live calls PreviewDraft -> DiskFull!
+  let cb = host.preview_callbacks()
+  (cb.on_save_local)()
+  host.drain() // picks path and sends verify_live PreviewDraft
+  let verify_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  api_ctx.emit(ProactivityApiEv::PreviewDone(verify_id, Ok(sample)))
+  host.drain() // answer triggers DiskFull -> sets action_error -> sync_preview_state_to_window runs!
+  debug_assert(host.preview_window_model.action_error.untracked() != "", "DiskFull action_error must NOT be cleared by sync_preview_state_to_window")
+  // Switching to another draft clears action_error
+  host.open_draft_preview("d-other", Some(1))
+  debug_assert(host.preview_window_model.action_error.untracked() == "", "switching draft clears action_error")
+  host.dispose()
+}
+
+test "proactivity R2-P8: PreviewDiscardDone from explicit discard and system window close shows 10s Undo in floating overlay" {
+  for via_close in [false, true] {
+    let mut now = 1_700_000_000_000L
+    let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let ports = PreviewWindowPorts::{ ..preview_window_ports(), open: fn() { 99 } }
+    let host = ProactivityHost::new(None, None, api_worker=Some(api_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }), preview_ports=ports)
+    host.apply_config(restart_cfg())
+    let sample = ProactiveDraftPreview::{
+      draft_id: "d-disc", draft_rev: 2, row_generation: 3, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
+      title: "PRD", body_markdown: "content", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
+      snapshot_at_ms: now, valid_until_ms: now + 60_000L, expires_at_ms: now + 600_000L,
+      stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+    }
+    host.open_draft_preview("d-disc", Some(2))
+    let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+    api_ctx.emit(ProactivityApiEv::PreviewDone(open_id, Ok(sample)))
+    host.drain()
+    if via_close {
+      host.preview_window_closed(99)
+    } else {
+      let cb = host.preview_callbacks()
+      (cb.on_discard)()
+    }
+    let disc_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDiscard(id, _, _, _)) => id; _ => 0 }
+    // 2 seconds later, server ack arrives with burn_at_ms = original_now + 10s (8s left)
+    let burn_at = now + 10_000L
+    now += 2_000L
+    api_ctx.emit(ProactivityApiEv::PreviewDiscardDone(disc_id, Ok(DiscardAck::{ row_generation: 3, burn_at_ms: burn_at, undo_window_ms: 10_000L })))
+    host.drain()
+    debug_assert(host.service.has_undo_banner(), "floating overlay shows Undo banner after PreviewDiscardDone")
+    match host.service.undo_banner {
+      Some(b) => debug_assert(b.draft_id == "d-disc" && b.expires_at_ms - now == 8_000L, "remaining undo window is 8s")
+      None => debug_assert(false, "expected undo_banner")
+    }
+    // P2-1 bidirectional single-source-of-truth Undo sync:
+    // - when via_close == false: click Undo on preview window -> clears floating overlay Undo too
+    // - when via_close == true: click Undo on floating overlay -> delegates to preview_manager.undo_discard_draft -> clears preview_manager.undo_banner() and preview_window_model.undo_state too
+    if !via_close {
+      let cb = host.preview_callbacks()
+      (cb.on_undo_discard)()
+      let undo_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewUndoDiscard(id, _, "d-disc", 3)) => id; _ => 0 }
+      debug_assert(undo_id > 0, "preview window Undo dispatches PreviewUndoDiscard")
+      api_ctx.emit(ProactivityApiEv::PreviewAckDone(undo_id, Ok(())))
+      host.drain()
+      debug_assert(host.preview_manager.undo_banner() is None, "preview window Undo cleared preview_manager undo")
+      debug_assert(!host.service.has_undo_banner(), "preview window Undo synchronously cleared floating overlay Undo")
+    } else {
+      let undo_fx = host.service.on_file_card_host_event(FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+        action: ProposalActionKind::UndoDiscard,
+        item_id: None,
+        mail_key: None,
+        draft_id: Some("d-disc"),
+        draft_rev: Some(2),
+        row_generation: Some(3),
+        instruction: None,
+        site_host: None,
+      }), now)
+      host.apply_service_effects(undo_fx)
+      let undo_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewUndoDiscard(id, _, "d-disc", 3)) => id; _ => 0 }
+      debug_assert(undo_id > 0, "floating overlay Undo delegates through preview_manager PreviewUndoDiscard")
+      api_ctx.emit(ProactivityApiEv::PreviewAckDone(undo_id, Ok(())))
+      host.drain()
+      debug_assert(host.preview_manager.undo_banner() is None, "floating overlay Undo cleared preview_manager undo_banner")
+      debug_assert(host.preview_window_model.undo_state.untracked() is None, "floating overlay Undo cleared preview window undo_state")
+      debug_assert(!host.service.has_undo_banner(), "floating overlay Undo cleared service undo_banner")
+    }
+    host.dispose()
+  }
+
+  // P1-4 negative (a): account switch while PreviewDiscard is in-flight must NOT show old account's Undo on floating overlay
+  {
+    let mut now = 1_700_000_000_000L
+    let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let ports = PreviewWindowPorts::{ ..preview_window_ports(), open: fn() { 101 } }
+    let host = ProactivityHost::new(None, None, api_worker=Some(api_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }), preview_ports=ports)
+    host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-1" })
+    let sample = ProactiveDraftPreview::{
+      draft_id: "d-old", draft_rev: 1, row_generation: 2, mail_key: "mk", intent_epoch: "ie", evidence_rev: "ev",
+      title: "PRD", body_markdown: "content", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "", image_base64: "", image_bytes: Bytes::new(0).to_imm(), image_content_hash: "", image_verified_dims: None, demo_html: "",
+      snapshot_at_ms: now, valid_until_ms: now + 60_000L, expires_at_ms: now + 600_000L,
+      stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+    }
+    host.open_draft_preview("d-old", Some(1))
+    let open_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+    api_ctx.emit(ProactivityApiEv::PreviewDone(open_id, Ok(sample)))
+    host.drain()
+    let cb = host.preview_callbacks()
+    (cb.on_discard)()
+    let disc_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDiscard(id, _, _, _)) => id; _ => 0 }
+    // Switch account before PreviewDiscardDone arrives
+    host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-2" })
+    now += 1_000L
+    api_ctx.emit(ProactivityApiEv::PreviewDiscardDone(disc_id, Ok(DiscardAck::{ row_generation: 2, burn_at_ms: now + 9_000L, undo_window_ms: 10_000L })))
+    host.drain()
+    debug_assert(!host.service.has_undo_banner(), "late PreviewDiscardDone after account switch must NOT show Undo on floating overlay")
+    host.dispose()
+  }
+
+  // P1-4 negative (b): offline flush_from PreviewDiscardDone must NOT show stale Undo on floating overlay
+  {
+    let mut now = 1_700_000_000_000L
+    let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let host = ProactivityHost::new(None, None, api_worker=Some(api_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }))
+    host.apply_config(restart_cfg())
+    // Trigger an offline discard that fails with retryable network error -> queued in pending_discards
+    host.preview_manager.discard_draft(restart_cfg().workspace_id, "d-offline", 1)
+    let first_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDiscard(id, _, _, _)) => id; _ => 0 }
+    api_ctx.emit(ProactivityApiEv::PreviewDiscardDone(first_id, Err(PreviewApiError::{ error_code: "network", retryable: true })))
+    host.drain()
+    debug_assert(host.preview_manager.pending_discards().length() == 1, "offline discard queued")
+    // Now flush pending discards -> server replies Ok
+    host.preview_manager.flush_pending_discards()
+    let flush_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDiscard(id, _, _, _)) => id; _ => 0 }
+    now += 1_000L
+    api_ctx.emit(ProactivityApiEv::PreviewDiscardDone(flush_id, Ok(DiscardAck::{ row_generation: 5, burn_at_ms: now + 9_000L, undo_window_ms: 10_000L })))
+    host.drain()
+    debug_assert(!host.service.has_undo_banner(), "offline flush_from PreviewDiscardDone must NOT show stale Undo on floating overlay")
+    host.dispose()
+  }
+}
+
+test "proactivity R2-P9: site mute falls back to anchor_url host when page_origin is absent on vetoed focus" {
+  let host = browser_note_host()
+  host.apply_service_effects(host.service.add_muted_site_host("github.com"))
+  host.apply_service_effects(host.service.add_muted_site_host("feishu.cn"))
+  let mut now = 2000L
+  for case in [
+    (SensorVeto::NotAllowlisted, "https://github.com/org/repo/pull/42"),
+    (SensorVeto::NoFocus, "https://acme.feishu.cn/messenger/chat/oc_x"),
+  ] {
+    let (veto, url) = case
+    let f = SensorFocus::{
+      ..test_focus("com.google.Chrome", role=Some("AXTextArea"), page_origin=None, anchor_url=Some(url)),
+      veto: Some(veto),
+    }
+    let fx = host.service.on_sensor_event(SensorToMain::Focus(f), now)
+    host.apply_service_effects(fx)
+    host.lane_f_take_focus(now)
+    now += 3000L
+    let fx_tick = host.service.tick(now)
+    let mut triggered = false
+    for ef in fx {
+      if ef is ProactivityEffect::CallAnchorTrigger(_, _, _, _, _) || ef is ProactivityEffect::CallClaimProposal(_, _, _, _) { triggered = true }
+    }
+    for ef in fx_tick {
+      if ef is ProactivityEffect::CallAnchorTrigger(_, _, _, _, _) || ef is ProactivityEffect::CallClaimProposal(_, _, _, _) { triggered = true }
+    }
+    debug_assert(!triggered, "muted anchor_url without page_origin must emit 0 triggers/claims: " + url)
+    debug_assert(!host.lane_f_eligible, "muted anchor_url without page_origin must set lane_f_eligible=false: " + url)
+    debug_assert(host.visible_card().is_none(), "no file card shown on muted site: " + url)
+  }
+  host.dispose()
+}
+
+test "proactivity R2-P11: local_writing.title is PII-redacted before sending to server" {
+  let host = browser_note_host()
+  let raw_title = "Offer - lin@example.com sk-1234567890abcdef1234567890abcdef"
+  let f = test_focus("md.obsidian", title=Some(raw_title), value=Some("Draft a PRD for onboarding checklist"))
+  host.handle_sensor_event(SensorToMain::Focus(f), 1000L)
+  let fired = host.desktop_note.poll_due(3500L, true, false, true, wall_ms=Some(3500L))
+  debug_assert(fired is Some(_), "note fires")
+  let payload = match fired {
+    Some(x) => x.payload
+    None => { debug_assert(false, "note fires"); return }
+  }
+  let body = anchor_trigger_json(
+    "ws-1", AnchorType::DesktopNote, "note:1", "dev-1", 1, 3500L,
+    BreakpointKind::IdlePause, trigger_context([], []), Some(payload),
+  )
+  debug_assert(!body.contains("lin@example.com"), "local_writing.title must not leak email: " + body)
+  debug_assert(!body.contains("sk-1234567890abcdef1234567890abcdef"), "local_writing.title must not leak secret key: " + body)
+  host.dispose()
+}
+
+test "proactivity host (R1-C3 / P1-B / P2-4 / P2-5 / P2-6): worker pre-validation does 0 UI decodes, equal-length cache invalidation, discard failure leaves no ghost undo, and plain Demo links do not false-positive" {
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1000L })
+  // Strictly equal-length 75B valid 2x2 PNGs (red vs blue)
+  let png_red_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGO8o6HBwMDAxAAGAA7uATD++YiCAAAAAElFTkSuQmCC"
+  let png_blue_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNUiP7PwMDAxAAGABEDAX5AeuufAAAAAElFTkSuQmCC"
+  debug_assert(png_red_b64.length() == png_blue_b64.length(), "strictly equal-length 75B PNG base64 fixtures")
+  let lease = PreviewLeaseView::{ valid_until_ms: 60_000L, renewing: false }
+
+  // 1. P1-B: API worker `read_preview_wire` -> `sync_preview_state_to_window`: 0 UI-thread decodes on initial open AND lease renewal
+  let wire_json = json::parse("{\"draft_id\":\"d-wire-img\",\"draft_rev\":1,\"row_generation\":1,\"mail_key\":\"mk-w\",\"intent_epoch\":\"ie-w\",\"evidence_rev\":\"ev-1\",\"title\":\"Worker PNG\",\"body_markdown\":\"Note\",\"artifact_kind\":\"image\",\"artifact_mime\":\"image/png\",\"image_base64\":\"" + png_red_b64 + "\",\"snapshot_at_ms\":1000,\"valid_until_ms\":60000,\"expires_at_ms\":120000,\"stale_unverified\":false,\"discussion_updated\":false,\"contributing_sources\":[]}").unwrap_or(json::Json::Null)
+  let wire_preview = match read_preview_wire(wire_json) {
+    Some(p) => p
+    None => { debug_assert(false, "valid 2x2 PNG parses through read_preview_wire"); return }
+  }
+  debug_assert(wire_preview.image_verified_dims == Some((2, 2)) && wire_preview.image_bytes.length() == 75, "worker pre-validates real 2x2 PNG bytes and dims")
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-wire-img", 1, wire_preview, lease))
+  debug_assert(host.preview_image_decode_count == 0, "worker-validated preview performs 0 UI-thread decodes on initial open")
+  let lease_renewed = PreviewLeaseView::{ valid_until_ms: 120_000L, renewing: true }
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-wire-img", 1, wire_preview, lease_renewed))
+  debug_assert(host.preview_image_decode_count == 0, "worker-validated preview performs 0 UI-thread decodes on lease renewal")
+  match host.preview_window_model.draft.untracked() {
+    Some(d) => debug_assert(d.image_bytes.length() == 75 && d.image_verified_dims == Some((2, 2)), "pre-validated bytes and dims propagated to window model")
+    None => debug_assert(false, "expected Open image draft")
+  }
+
+  // 1b. P1-B negative: bad-pixel PNG (valid magic header, corrupted IDAT/CRC) -> worker marks invalid -> UI receives empty bytes & 0 UI decodes
+  let bad_crc_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAACQd1PeAAAADElEQVR42mP8z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC"
+  let bad_wire_json = json::parse("{\"draft_id\":\"d-wire-bad\",\"draft_rev\":1,\"row_generation\":1,\"mail_key\":\"mk-b\",\"intent_epoch\":\"ie-b\",\"evidence_rev\":\"ev-1\",\"title\":\"Bad PNG\",\"body_markdown\":\"Note\",\"artifact_kind\":\"image\",\"artifact_mime\":\"image/png\",\"image_base64\":\"" + bad_crc_png_b64 + "\",\"snapshot_at_ms\":1000,\"valid_until_ms\":60000,\"expires_at_ms\":120000,\"stale_unverified\":false,\"discussion_updated\":false,\"contributing_sources\":[]}").unwrap_or(json::Json::Null)
+  let bad_wire_preview = match read_preview_wire(bad_wire_json) {
+    Some(p) => p
+    None => { debug_assert(false, "bad-pixel PNG with valid signature keeps Image kind for fail-closed placeholder"); return }
+  }
+  debug_assert(bad_wire_preview.image_bytes.length() == 0 && bad_wire_preview.image_verified_dims is None, "worker fails closed bad-pixel PNG")
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-wire-bad", 1, bad_wire_preview, lease))
+  debug_assert(host.preview_image_decode_count == 0, "pre-rejected bad-pixel PNG performs 0 UI-thread decodes")
+  match host.preview_window_model.draft.untracked() {
+    Some(d) => debug_assert(d.image_bytes.length() == 0 && d.image_verified_dims is None, "bad-pixel PNG falls into placeholder")
+    None => debug_assert(false, "expected Open placeholder draft")
+  }
+
+  // 2. P2-5: direct-constructed preview (fallback cache path) caches across lease renewal & invalidates on strictly equal-length 75B replacement
+  let valid_preview = ProactiveDraftPreview::{
+    draft_id: "d-img-ok",
+    draft_rev: 1,
+    row_generation: 1,
+    mail_key: "mk-img-ok",
+    intent_epoch: "ie-img-ok",
+    evidence_rev: "ev-1",
+    title: "Architecture diagram",
+    body_markdown: "Diagram note.",
+    artifact_kind: PreviewArtifactKind::Image,
+    artifact_mime: "image/png",
+    image_base64: png_red_b64,
+    image_bytes: Bytes::new(0).to_imm(),
+    image_content_hash: "",
+    image_verified_dims: None,
+    demo_html: "",
+    snapshot_at_ms: 1000L,
+    valid_until_ms: 60_000L,
+    expires_at_ms: 120_000L,
+    stale_unverified: false,
+    discussion_updated: false,
+    contributing_sources: ImmArray::new(),
+  }
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-img-ok", 1, valid_preview, lease))
+  debug_assert(host.preview_image_decode_count == 1, "direct fallback decodes once")
+  let hash_1 = match host.preview_window_model.draft.untracked() { Some(d) => d.image_content_hash; None => "" }
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-img-ok", 1, valid_preview, lease_renewed))
+  debug_assert(host.preview_image_decode_count == 1, "lease renewal hits cache (0 re-decodes)")
+  let alt_preview = ProactiveDraftPreview::{ ..valid_preview, image_base64: png_blue_b64 }
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-img-ok", 1, alt_preview, lease_renewed))
+  debug_assert(host.preview_image_decode_count == 2, "strictly equal-length 75B PNG swap invalidates cache")
+  let hash_2 = match host.preview_window_model.draft.untracked() { Some(d) => d.image_content_hash; None => "" }
+  debug_assert(hash_2 != "" && hash_2 != hash_1, "equal-length swap produces distinct content hash")
+
+  // 3. P2-6: Demo HTML with plain <a href="https://..."> does NOT set demo_has_external_resources=true
+  let demo_link_preview = ProactiveDraftPreview::{
+    ..valid_preview,
+    draft_id: "d-demo-link",
+    artifact_kind: PreviewArtifactKind::Demo,
+    artifact_mime: "text/html",
+    image_base64: "",
+    demo_html: "<!doctype html><html><body><a href=\"https://example.com\">Docs</a></body></html>",
+  }
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-demo-link", 1, demo_link_preview, lease))
+  match host.preview_window_model.draft.untracked() {
+    Some(d) => debug_assert(!d.demo_has_external_resources, "plain <a href> must not force demo_has_external_resources=true")
+    None => debug_assert(false, "expected Open demo draft")
+  }
+
+  // 4. Mismatched MIME/magic fails closed to empty Bytes
+  let bad_preview = ProactiveDraftPreview::{
+    ..valid_preview,
+    draft_id: "d-img-bad",
+    draft_rev: 2,
+    artifact_mime: "image/jpeg",
+    image_base64: png_red_b64,
+  }
+  host.sync_preview_state_to_window(ProactiveDraftPreviewState::Open("ws-1", "d-img-bad", 2, bad_preview, lease))
+  match host.preview_window_model.draft.untracked() {
+    Some(d) => debug_assert(d.image_bytes.length() == 0, "mismatched MIME/magic fails closed to empty image_bytes")
+    None => debug_assert(false, "expected Open draft even on image decode fallback")
+  }
+  host.dispose()
+
+  // 5. P2-4 E2E: Discard from preview window -> server discard fails -> open another draft -> ZERO ghost Undo
+  let mut now = 1_700_000_000_000L
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let ports = PreviewWindowPorts::{ ..preview_window_ports(), open: fn() { 77 } }
+  let h2 = ProactivityHost::new(None, None, api_worker=Some(api_w), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }), preview_ports=ports)
+  h2.apply_config(restart_cfg())
+  let d1 = ProactiveDraftPreview::{
+    ..valid_preview,
+    draft_id: "d-fail-1",
+    artifact_kind: PreviewArtifactKind::Prd,
+    artifact_mime: "",
+    image_base64: "",
+    snapshot_at_ms: now,
+    valid_until_ms: now + 60_000L,
+    expires_at_ms: now + 600_000L,
+  }
+  let d2 = ProactiveDraftPreview::{ ..d1, draft_id: "d-next-2", title: "Second draft" }
+  h2.open_draft_preview("d-fail-1", Some(1))
+  let id1 = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  debug_assert(id1 > 0, "first PreviewDraft request id > 0")
+  api_ctx.emit(ProactivityApiEv::PreviewDone(id1, Ok(d1)))
+  h2.drain()
+  let cb = h2.preview_callbacks()
+  (cb.on_discard)()
+  debug_assert(h2.preview_window_model.undo_state.untracked() is None, "Discard click leaves undo_state=None before ACK")
+  let disc_id = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDiscard(id, _, _, _)) => id; _ => 0 }
+  debug_assert(disc_id > 0, "PreviewDiscard request id > 0")
+  api_ctx.emit(ProactivityApiEv::PreviewDiscardDone(disc_id, Err(PreviewApiError::{ error_code: "network", retryable: true })))
+  h2.drain()
+  debug_assert(h2.preview_window_model.undo_state.untracked() is None && !h2.service.has_undo_banner(), "failed discard produces no ghost undo")
+  h2.open_draft_preview("d-next-2", Some(1))
+  let id2 = match api_ctx.recv() { Some(ProactivityApiCmd::PreviewDraft(id, _, _, _)) => id; _ => 0 }
+  debug_assert(id2 > 0, "second PreviewDraft request id > 0")
+  api_ctx.emit(ProactivityApiEv::PreviewDone(id2, Ok(d2)))
+  h2.drain()
+  debug_assert(h2.preview_window_model.status.untracked() == comma_app::ProactivePreviewStatus::Open, "second draft is Open")
+  match h2.preview_window_model.draft.untracked() {
+    Some(d) => debug_assert(d.draft_id == "d-next-2", "second draft_id is d-next-2")
+    None => debug_assert(false, "expected second draft to be present")
+  }
+  debug_assert(h2.preview_window_model.undo_state.untracked() is None && !h2.service.has_undo_banner(), "reopening another draft after failed discard has zero ghost undo")
+  h2.dispose()
+}
+
+fn w2a_service(browser~ : Bool = true) -> (ProactivityService, StrongAnchor) {
+  let svc = ProactivityService::new(true, 1000L)
+  (svc, w2a_prime(svc, browser~))
+}
+
+// Settings on, the sensor in, and a GitHub pull request in front (in a browser, or Slack).
+fn w2a_prime(svc : ProactivityService, browser~ : Bool = true, url~ : String = "https://github.com/AFK-surf/Cue/pull/7519", at~ : Int64 = 2000L) -> StrongAnchor {
+  let _ = svc.sync_config(ProactivityConfig::{ ..default_proactivity_config(), proactivity_enabled: true, sensor_enabled: true, workspace_id: "ws-1", session_id: "sess-1", device_id: "dev-1", sole_member_personal: true, automatic_messages: true, locale: "zh-CN" })
+  let _ = svc.on_sensor_admitted(1000L)
+  let _ = svc.on_sensor_event(SensorToMain::Environment(false, true, false, true, false), 1100L)
+  let gh_focus = test_focus(if browser { "com.google.Chrome" } else { "com.tinyspeck.slackmacgap" }, role=Some("AXTextArea"), anchor_url=Some(url))
+  let focus = SensorFocus::{
+    ..gh_focus,
+    window: match gh_focus.window { Some(w) => Some(SensorWindow::{ ..w, page_origin: Some("https://GitHub.com:443") }); None => None },
+  }
+  let _ = svc.on_sensor_event(SensorToMain::Focus(focus), at)
+  StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+}
+
+// A page in front other than the pull request: another tab of the same browser.
+fn w2a_focus_elsewhere(svc : ProactivityService, at : Int64) -> Unit {
+  let other = test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some("https://github.com/AFK-surf/Cue/pull/8000"))
+  let _ = svc.on_sensor_event(SensorToMain::Focus(SensorFocus::{
+    ..other,
+    window: match other.window { Some(w) => Some(SensorWindow::{ ..w, page_origin: Some("https://github.com") }); None => None },
+  }), at)
+}
+
+// The mute request an effect list asks for.
+fn w2a_mute_req(fx : Array[ProactivityEffect]) -> Int {
+  for e in fx {
+    match e { ProactivityEffect::CallMuteScope(_, _, _, req) => return req; _ => () }
+  }
+  -1
+}
+
+fn w2a_draft(rev : Int, body : String, stale : Bool, valid~ : Int64 = 1_000_000L, draft~ : String = "draft-1") -> ProactiveDraftPreview {
+  ProactiveDraftPreview::{
+    draft_id: draft,
+    draft_rev: rev,
+    row_generation: 1,
+    mail_key: "r-1",
+    intent_epoch: "ie-1",
+    evidence_rev: "ev-1",
+    title: "Q4 export options",
+    body_markdown: body,
+    artifact_kind: PreviewArtifactKind::Prd,
+    artifact_mime: "text/markdown",
+    image_base64: "",
+    image_bytes: Bytes::new(0).to_imm(),
+    image_content_hash: "",
+    image_verified_dims: None,
+    demo_html: "",
+    snapshot_at_ms: 0L,
+    valid_until_ms: valid,
+    expires_at_ms: 0L,
+    stale_unverified: stale,
+    discussion_updated: false,
+    contributing_sources: [].to_imm(),
+  }
+}
+
+fn w2a_act(action : ProposalActionKind, instruction~ : Option[String] = None, site_host~ : Option[String] = None, item~ : String = "r-1#2", mail~ : String = "r-1") -> FileCardHostMessage {
+  FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+    action,
+    item_id: Some(item),
+    mail_key: Some(mail),
+    draft_id: Some("draft-1"),
+    draft_rev: Some(2),
+    row_generation: None,
+    instruction,
+    site_host,
+  })
+}
+
+fn w2a_sent(fx : Array[ProactivityEffect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      ProactivityEffect::SendFileCardHost(cmd) => out.push(encode_main_to_file_card_host(cmd))
+      _ => ()
+    }
+  }
+  out
+}
+
+// The call an effect list asks for the in-place preview: (generation, request id, auth epoch).
+fn w2a_call(fx : Array[ProactivityEffect]) -> Option[(Int, Int, Int)] {
+  for e in fx {
+    match e {
+      ProactivityEffect::StreamInlinePreview(_, _, _, g, r, a) => return Some((g, r, a))
+      ProactivityEffect::SteerInlinePreview(_, _, _, _, g, r, a) => return Some((g, r, a))
+      _ => ()
+    }
+  }
+  None
+}
+
+fn w2a_answer(svc : ProactivityService, call : Option[(Int, Int, Int)], r : Result[ProactiveDraftPreview, PreviewApiError], now : Int64) -> Array[ProactivityEffect] {
+  match call {
+    Some((g, q, a)) => svc.on_inline_preview("draft-1", g, q, a, r, now)
+    None => { debug_assert(false, "no call asked"); [] }
+  }
+}
+
+fn w2a_prop(artifact_kind~ : Option[String] = Some("prd"), key~ : String = "r-1", draft~ : String = "draft-1", site_host~ : Option[String] = Some("github.com")) -> ProposalWire {
+  ProposalWire::{
+    key, lane: ProposalLane::LaneR, root_key: "rk-1", intent_epoch: "ie-1", draft_id: Some(draft),
+    draft_rev: Some(2), artifact_kind, title: "Q4 export options", source_kind: Some(AnchorType::Github),
+    expires_at_ms: 120_000L, require_at_anchor: false, deliverable_format: Some("comparison"), intent_only: false,
+    site_host,
+  }
+}
+
+fn w2a_offer(svc : ProactivityService, anchor : StrongAnchor, prop : ProposalWire, now : Int64) -> Array[ProactivityEffect] {
+  svc.on_trigger_answer(anchor, BreakpointKind::IdlePause, svc.governance.auth_epoch,
+    TriggerAnswer::{ ok: true, skipped_reason: None, lane: Some(ProposalLane::LaneR), root_key: Some("rk-1"), proposal: Some(prop) }, now)
+}
+
+test "proactivity Wave 2a: in-place preview morph, verified lock, steer, pause clock, site mute, and the overlay wire" {
+  // Wire: the new rows' fields, the selection's name, and the preview's lines; old fields stay as they were.
+  let row = ProactiveProposalFloatItem::{
+    id: "r-1#2", mail_key: "r-1", lane: ProposalLane::LaneR, title: "Q4", subtitle: "", primary_action_label: "预览",
+    dismiss_label: "忽略", draft_id: Some("draft-1"), draft_rev: Some(2), artifact_kind: None, intent_epoch: "ie-1",
+    source_kind: "github", state: None, status_text: None, auto_dismiss_ms: None, deliverable_format: Some("comparison"),
+    intent_only: false, site_host: Some("docs.example.com"),
+  }
+  let line = encode_main_to_file_card_host(MainToFileCardHost::ShowProposals(ProactiveProposalsShow::{
+    items: [row], undo_banner: None, anchor_rect: test_rect(0.0, 0.0, 800.0, 600.0),
+    selection_bounds: Some(test_rect(10.0, 20.0, 30.0, 40.0)), target_window_number: 3, appearance: "light", locale: "zh-CN",
+  }))
+  debug_assert(line.contains("\"deliverableFormat\":\"comparison\"") && line.contains("\"siteHost\":\"docs.example.com\""), "row carries format and site")
+  debug_assert(line.contains("\"selectionRect\":{") && !line.contains("selectionBounds") && line.contains("\"locale\":\"zh-CN\""), "selection is selectionRect, locale given")
+  debug_assert(encode_main_to_file_card_host(MainToFileCardHost::CollapseProposalPreview) == "{\"type\":\"collapseProposalPreview\"}", "collapse line")
+  match parse_file_card_host_line("{\"type\":\"proposalAction\",\"action\":\"steer\",\"itemId\":\"r-1#2\",\"instruction\":\"更精简\"}") {
+    Some(FileCardHostMessage::ProposalAction(a)) => debug_assert(a.action == ProposalActionKind::Steer && a.instruction == Some("更精简"), "steer parsed")
+    _ => debug_assert(false, "steer must parse")
+  }
+  debug_assert(parse_file_card_host_line("{\"type\":\"proposalAction\",\"action\":\"steer\",\"itemId\":\"r-1#2\"}") is None, "steer without words refused")
+  debug_assert(parse_file_card_host_line("{\"type\":\"proposalAction\",\"action\":\"mute_site\",\"itemId\":\"r-1#2\"}") is None, "mute without site refused")
+  debug_assert(parse_file_card_host_line("{\"type\":\"proposalAction\",\"action\":\"pause_30m\",\"extra\":1}") is None, "unknown key refused")
+  for a in ["pop_out", "copy_draft", "insert_back", "create_task", "collapse", "pause_30m"] {
+    debug_assert(parse_file_card_host_line("{\"type\":\"proposalAction\",\"action\":\"" + a + "\",\"itemId\":\"r-1#2\"}") is Some(_), a + " parses")
+  }
+
+  // B7: only a strict https host names a site.
+  debug_assert(page_origin_host(Some("https://Docs.Example.com:8443/")) == Some("docs.example.com"), "origin host")
+  for bad in ["http://docs.example.com", "file:///x", "https://localhost", "https://exa mple.com", "https://a..com", "https://-a.com", "https://a-.com", "https://", "https://a_b.com"] {
+    debug_assert(page_origin_host(Some(bad)) is None, bad + " is no site")
+  }
+
+  // An R row offered on a site; Preview grows it in place and streams its draft.
+  let (svc, anchor) = w2a_service()
+  let _ = svc.tick(47_000L)
+  let shown = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  debug_assert(svc.shown_proposal_items().length() == 1, "R row shown")
+  let item = svc.shown_proposal_items()[0]
+  debug_assert(item.deliverable_format == Some("comparison") && item.site_host == Some("github.com"), "row knows its format and the server's site")
+  debug_assert(w2a_sent(shown)[0].contains("\"siteHost\":\"github.com\""), "site sent with the row")
+
+  let open = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 4_000L)
+  let stream = w2a_call(open)
+  debug_assert(stream is Some(_), "draft streamed")
+  debug_assert(!open.contains(ProactivityEffect::OpenDraftPreview("draft-1", Some(2))), "no separate window")
+  let opened = w2a_sent(open)
+  debug_assert(opened[opened.length() - 1].contains("\"type\":\"showProposalPreview\"") && opened[opened.length() - 1].contains("\"streaming\":true") && opened[opened.length() - 1].contains("\"verified\":false"), "preview opens streaming, unchecked")
+  debug_assert(svc.shown_proposal_items()[0].auto_dismiss_ms is None, "row stays, without time, while open")
+
+  // Locked while streaming: copy, insert and Task are refused.
+  for a in [ProposalActionKind::CopyDraft, ProposalActionKind::InsertBack, ProposalActionKind::CreateTask] {
+    for e in svc.on_file_card_host_event(w2a_act(a), 4_100L) {
+      match e {
+        ProactivityEffect::CopyDraftText(_, _) | ProactivityEffect::CallApplyTask(_, _, _, _, _, _) => debug_assert(false, "locked action ran")
+        _ => ()
+      }
+    }
+  }
+
+  // B1: an answer for another generation, request or account is dropped.
+  match stream {
+    Some((g, q, a)) => {
+      debug_assert(svc.on_inline_preview("draft-1", g + 1, q, a, Ok(w2a_draft(9, "stale", false)), 4_150L).length() == 0, "other generation dropped")
+      debug_assert(svc.on_inline_preview("draft-1", g, q + 1, a, Ok(w2a_draft(9, "stale", false)), 4_150L).length() == 0, "other request dropped")
+      debug_assert(svc.on_inline_preview("draft-1", g, q, a + 1, Ok(w2a_draft(9, "stale", false)), 4_150L).length() == 0, "other account dropped")
+    }
+    None => ()
+  }
+
+  // The draft comes, unchecked: shown redacted, still locked.
+  let u = w2a_sent(w2a_answer(svc, stream, Ok(w2a_draft(2, "| A | B |\n| lin@example.com | 2 |", true)), 4_200L))
+  debug_assert(u.length() == 1 && u[0].contains("updateProposalPreview") && u[0].contains("\"verified\":false") && u[0].contains("[email]") && !u[0].contains("lin@example.com"), "redacted, unchecked")
+  for e in svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 4_300L) {
+    match e { ProactivityEffect::CopyDraftText(_, _) => debug_assert(false, "unchecked copy refused"); _ => () }
+  }
+  // A late copy of the same answer finds no call waiting.
+  debug_assert(w2a_answer(svc, stream, Ok(w2a_draft(3, "dup", false)), 4_250L).length() == 0, "a duplicate answer is dropped")
+  debug_assert(svc.unlocked_preview("r-1#2", 4_650L) is None, "still locked")
+
+  // A refinement brings the checked draft: copy opens, and the row follows its revision (NB2).
+  let steer1 = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("更精简")), 4_300L))
+  debug_assert(svc.unlocked_preview("r-1#2", 4_650L) is None, "locked while refining")
+  let _ = w2a_answer(svc, steer1, Ok(w2a_draft(3, "| A | B |\n| 1 | 2 |", false)), 4_400L)
+  let copied = svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 4_500L)
+  let mut copied_ok = false
+  for e in copied { match e { ProactivityEffect::CopyDraftText("| A | B |\n| 1 | 2 |", Some(_)) => copied_ok = true; _ => () } }
+  debug_assert(copied_ok, "checked draft copied, its opening told once it is")
+  debug_assert(svc.shown_proposal_items()[0].draft_rev == Some(3), "row at the shown rev")
+
+  // Another refinement: an earlier call's late answer cannot unlock or overwrite it (B1, out of order).
+  let steer = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("转表格")), 4_600L)
+  let steer_call = w2a_call(steer)
+  for e in steer { match e { ProactivityEffect::SteerInlinePreview(_, d, rev, w, _, _, _) => debug_assert(d == "draft-1" && rev == 3 && w == "转表格", "steer args"); _ => () } }
+  debug_assert(w2a_answer(svc, steer1, Ok(w2a_draft(3, "old", false)), 4_620L).length() == 0, "an earlier call's late answer is dropped")
+  debug_assert(svc.unlocked_preview("r-1#2", 4_650L) is None, "still locked")
+  for e in svc.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("偏执行清单")), 4_650L) {
+    match e { ProactivityEffect::SteerInlinePreview(_, _, _, _, _, _, _) => debug_assert(false, "one refinement at a time"); _ => () }
+  }
+  let failed = w2a_sent(w2a_answer(svc, steer_call, Err(PreviewApiError::{ error_code: "network", retryable: true }), 4_700L))
+  debug_assert(failed.length() == 1 && failed[0].contains("\"steerBusy\":false") && failed[0].contains("\"verified\":true") && failed[0].contains("| 1 | 2 |"), "a steer failed for a passing reason keeps the checked draft")
+
+  // Make a Task from the checked draft: the preview closes and Apply runs at its rev.
+  let task = svc.on_file_card_host_event(w2a_act(ProposalActionKind::CreateTask), 4_800L)
+  debug_assert(task.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::CollapseProposalPreview)), "preview collapses")
+  debug_assert(task.contains(ProactivityEffect::CallApplyTask("ws-1", "r-1", ProposalLane::LaneR, Some("draft-1"), Some(3), "ie-1")), "Task from the checked rev")
+  debug_assert(svc.inline_preview() is None, "preview closed")
+
+  // B1: reopened after a collapse, the first opening's answers no longer land.
+  let (svc5, anchor5) = w2a_service()
+  let _ = w2a_offer(svc5, anchor5, w2a_prop(), 3_000L)
+  let first = w2a_call(svc5.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = svc5.on_file_card_host_event(w2a_act(ProposalActionKind::Collapse), 3_200L)
+  let second = w2a_call(svc5.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_300L))
+  debug_assert(w2a_answer(svc5, first, Ok(w2a_draft(2, "old", false)), 3_400L).length() == 0, "the first opening's answer is dropped")
+  debug_assert(svc5.unlocked_preview("r-1#2", 3_450L) is None, "nothing unlocked by it")
+  debug_assert(w2a_answer(svc5, second, Ok(w2a_draft(2, "new", false)), 3_500L).length() == 1, "the reopening's answer lands")
+  // B1: the calls go only under what they were asked under.
+  let live = proactivity_live_gate()
+  let stamp = LiveStamp::{ session_id: "sess-1", auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", roots_gen: None }
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.auth_epoch = 1; g.workspace_id = "ws-1"; g.proposals_enabled = true })
+  debug_assert(proactivity_api_admits(live, ProactivityApiCmd::StreamDraft(1, "ws-1", "d", None, Some(stamp))), "stream admitted under its stamp")
+  debug_assert(!proactivity_api_admits(live, ProactivityApiCmd::StreamDraft(1, "ws-1", "d", None, None)), "unstamped stream refused")
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.auth_epoch = 2 })
+  debug_assert(!proactivity_api_admits(live, ProactivityApiCmd::SteerDraft(1, "ws-1", "d", 1, "x", true, Some(stamp))), "steer refused after an account change")
+  debug_assert(!proactivity_api_admits(live, ProactivityApiCmd::MuteScope(-1, "ws-1", "site_host:a.com", ScopeMuteMode::Muted, None, Some(stamp))), "mute refused after an account change")
+
+  // B6: an image or a demo keeps its own window.
+  for kind in ["image", "demo"] {
+    let (svc6, anchor6) = w2a_service()
+    let _ = w2a_offer(svc6, anchor6, w2a_prop(artifact_kind=Some(kind)), 3_000L)
+    let fx = svc6.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L)
+    debug_assert(fx.contains(ProactivityEffect::OpenDraftPreview("draft-1", Some(2))), kind + " opens its window")
+    debug_assert(w2a_call(fx) is None && svc6.inline_preview() is None, kind + " is not morphed")
+  }
+
+  // Mute this site: the server's scope rule, and the rows on that site leave.
+  let (svc2, anchor2) = w2a_service()
+  let _ = svc2.tick(47_000L)
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(), 3_000L)
+  let muted = svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("github.com")), 3_500L)
+  debug_assert(muted.contains(ProactivityEffect::CallMuteScope("ws-1", "site_host:github.com", "github.com", 1)), "site muted")
+  debug_assert(svc2.shown_proposal_items().length() == 0, "its rows leave")
+
+  // B2: a proposal's site is the server's alone: none from the server is none, whatever page is in front.
+  let (svc8, anchor8) = w2a_service()
+  let _ = w2a_offer(svc8, anchor8, w2a_prop(site_host=None), 3_000L)
+  debug_assert(svc8.shown_proposal_items()[0].site_host is None, "the page in front is not the proposal's site")
+
+  // B5: pause 30 minutes: everything offered goes, nothing is triggered, and on the clock only new rows come.
+  let (svc3, anchor3) = w2a_service()
+  let _ = w2a_offer(svc3, anchor3, w2a_prop(), 3_000L)
+  let paused = svc3.on_file_card_host_event(w2a_act(ProposalActionKind::Pause30m), 3_500L)
+  debug_assert(paused.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "overlay hides")
+  debug_assert(paused.contains(ProactivityEffect::PersistPreferences), "the pause is kept")
+  debug_assert(svc3.shown_proposal_items().length() == 0, "offered rows go")
+  // (the event stream stays up while paused, as `want_sse` keeps it: nothing it brings is claimed or shown)
+  debug_assert(svc3.is_paused(3_500L + PROPOSAL_PAUSE_MS - 1L) && !svc3.proposals_enabled(), "paused: no proposals")
+  let idle = svc3.tick(60_000L)
+  for e in idle {
+    match e {
+      ProactivityEffect::CallAnchorTrigger(_, _, _, _, _) | ProactivityEffect::CallClaimProposal(_, _, _, _) => debug_assert(false, "no trigger while paused")
+      _ => ()
+    }
+  }
+  debug_assert(svc3.on_sse_draft_ready(DraftReadyEvent::{ workspace_id: "ws-1", root_key: "rk-1", draft_id: "d-9", draft_rev: 1, artifact_kind: None, title: "x", expires_at_ms: 200_000L }, now_ms=61_000L).length() == 0, "no SSE claim while paused")
+  debug_assert(w2a_sent(w2a_offer(svc3, anchor3, w2a_prop(key="r-2", draft="draft-2"), 62_000L)).length() == 0, "nothing offered while paused")
+  let _ = svc3.tick(3_500L + PROPOSAL_PAUSE_MS)
+  debug_assert(!svc3.is_paused(3_500L + PROPOSAL_PAUSE_MS) && svc3.proposals_enabled(), "pause ended by the clock")
+  debug_assert(svc3.shown_proposal_items().length() == 0, "no old row comes back")
+
+  // Pop out: the draft's own window, at the revision the preview showed; the row leaves.
+  let (svc4, anchor4) = w2a_service()
+  let _ = w2a_offer(svc4, anchor4, w2a_prop(), 3_000L)
+  let call4 = w2a_call(svc4.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(svc4, call4, Ok(w2a_draft(5, "# Plan", false)), 3_200L)
+  let popped = svc4.on_file_card_host_event(w2a_act(ProposalActionKind::PopOut), 3_300L)
+  debug_assert(popped.contains(ProactivityEffect::OpenDraftPreview("draft-1", Some(5))), "pop out at the shown rev")
+  debug_assert(svc4.inline_preview() is None && svc4.shown_proposal_items().length() == 0, "row and preview leave")
+}
+
+fn w2a_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+test "proactivity Wave 2a review: a big streamed draft, revoke clears pause and sites, dropped draft calls are answered, site keys as the server's" {
+  // R1: a 40+ KiB draft with newlines and quotes, as 256-byte chunks and one whole `done`.
+  let body_sb = StringBuilder::new()
+  let mut k = 0
+  while body_sb.to_string().length() < 42_000 {
+    body_sb.write_string("| Row " + k.to_string() + " | \"quoted\" value | 中文 |\n")
+    k = k + 1
+  }
+  let body = body_sb.to_string()
+  let sse = StringBuilder::new()
+  let mut at = 0
+  let mut sent_chunks = 0
+  while at < body.length() {
+    let mut end = if at + 256 > body.length() { body.length() } else { at + 256 }
+    while end < body.length() && (body.code_unit_at(end) & 0xC0) == 0x80 { end = end - 1 }
+    sse.write_string("event: chunk\ndata: " + comma_protocol::encode(comma_protocol::jobj([("delta", comma_protocol::jstr(body.slice(at, end).to_string()))])) + "\n\n")
+    sent_chunks = sent_chunks + 1
+    at = end
+  }
+  let done = comma_protocol::jobj([
+    ("draft_id", comma_protocol::jstr("draft-1")), ("draft_rev", json::Json::Int(3L)), ("row_generation", json::Json::Int(1L)),
+    ("valid_until_ms", json::Json::Int(0L)), ("expires_at_ms", json::Json::Int(0L)), ("stale_unverified", json::Json::Bool(false)),
+    ("discussion_updated", json::Json::Bool(false)), ("contributing_sources", json::Json::Array([])),
+    ("mail_key", comma_protocol::jstr("r-1")), ("intent_epoch", comma_protocol::jstr("ie-1")), ("title", comma_protocol::jstr("Big PRD")),
+    ("body_markdown", comma_protocol::jstr(body)), ("evidence_rev", comma_protocol::jstr("ev-1")), ("snapshot_at_ms", json::Json::Int(0L)),
+  ])
+  sse.write_string("event: done\ndata: " + comma_protocol::encode(done) + "\n\n")
+  let raw = sse.to_string()
+  debug_assert(raw.length() > 2 * SSE_MAX_FRAME_BYTES / 2, "the answer is past the live stream's frame cap")
+  let (chunks, preview) = parse_sse_preview_stream(raw)
+  debug_assert(chunks.length() == sent_chunks, "every chunk read")
+  let joined = StringBuilder::new()
+  for c in chunks { joined.write_string(c) }
+  debug_assert(joined.to_string() == body, "chunks make the draft")
+  match preview {
+    Some(p) => debug_assert(p.body_markdown == body && p.draft_rev == 3, "the whole draft from done")
+    None => debug_assert(false, "a 40 KiB draft must parse")
+  }
+  // The live `/events` parser keeps its 64 KiB cap.
+  let live = SseFrameParser::new()
+  debug_assert(live.try_feed("data: " + body + body + "\n\n") is None, "live stream still capped")
+
+  // R2: another account or workspace ends the old one's pause and forgets its sites.
+  let (svc, anchor) = w2a_service()
+  let _ = svc.tick(47_000L)
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 48_000L)
+  let _ = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Pause30m), 48_100L)
+  debug_assert(svc.is_paused(48_200L), "paused")
+  let _ = svc.sync_config(ProactivityConfig::{ ..svc.cfg, workspace_id: "ws-2" })
+  debug_assert(!svc.is_paused(48_300L) && svc.proposals_enabled(), "the new workspace is not paused")
+
+  // R3: a dropped stream or refinement is answered `aborted`: no call waits, nothing stays busy.
+  let gate = proactivity_live_gate()
+  let stamp = LiveStamp::{ session_id: "sess-1", auth_epoch: 1, privacy_epoch: 0, workspace_id: "ws-1", roots_gen: None }
+  gate.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.auth_epoch = 2; g.workspace_id = "ws-1"; g.proposals_enabled = true })
+  for cmd in [ProactivityApiCmd::StreamDraft(7, "ws-1", "d", None, Some(stamp)), ProactivityApiCmd::SteerDraft(8, "ws-1", "d", 1, "x", true, Some(stamp))] {
+    debug_assert(!proactivity_api_admits(gate, cmd), "refused after an account change")
+    let said : Array[ProactivityApiEv] = []
+    proactivity_api_dropped(cmd, fn(ev) { said.push(ev) })
+    debug_assert(said.length() == 1, "a dropped draft call is answered once")
+    match said[0] {
+      ProactivityApiEv::PreviewDone(_, Err(e)) => debug_assert(e.error_code == "aborted", "answered aborted")
+      _ => debug_assert(false, "answered aborted")
+    }
+  }
+  let calls = PreviewCalls::new(None)
+  let (svc9, anchor9) = w2a_service()
+  let _ = w2a_offer(svc9, anchor9, w2a_prop(), 3_000L)
+  let call = w2a_call(svc9.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  calls.waits.push((7, PreviewWait::Draft(fn(r) { let _ = w2a_answer(svc9, call, r, 3_200L) })))
+  debug_assert(calls.in_flight() == 1, "one call waits")
+  let mut aborted : Option[ProactivityApiEv] = None
+  proactivity_api_dropped(ProactivityApiCmd::StreamDraft(7, "ws-1", "draft-1", None, Some(stamp)), fn(ev) { aborted = Some(ev) })
+  match aborted { Some(ev) => debug_assert(calls.answer(ev), "the answer is the call's"); None => debug_assert(false, "aborted said") }
+  debug_assert(calls.in_flight() == 0, "no call left waiting")
+  match svc9.inline_preview() {
+    Some(p) => debug_assert(!p.streaming && !p.steer_busy && !p.unlocked(3_300L), "not stuck streaming, still locked")
+    None => debug_assert(false, "preview stays open")
+  }
+
+  // R4: site keys as the server makes them.
+  debug_assert(page_origin_host(Some("https://www.notion.so")) == Some("notion.so"), "www. dropped")
+  debug_assert(page_origin_host(Some("https://evil.com@good.com/a")) is None, "userinfo names no site")
+  debug_assert(page_origin_host(Some("https://user:pass@docs.google.com")) is None, "userinfo with a password names no site")
+  let label = "a" + w2a_repeat("b", 58)
+  let h160 = label + "." + label + "." + w2a_repeat("c", 36) + ".com"
+  debug_assert(h160.length() == 160 && page_origin_host(Some("https://" + h160)) == Some(h160), "160 bytes pass")
+  debug_assert(page_origin_host(Some("https://x" + h160)) is None, "161 bytes do not")
+  debug_assert(parse_file_card_host_line("{\"type\":\"proposalAction\",\"action\":\"mute_site\",\"itemId\":\"r\",\"siteHost\":\"" + w2a_repeat("a", 161) + "\"}") is None, "the host's siteHost is held to 160")
+}
+
+test "proactivity Wave 2a: a row's line under its title says what the draft is (proactivity-wire-cases)" {
+  let en = proposal_labels("en")
+  let zh = proposal_labels("zh-CN")
+  let cases : Array[(String, String, String)] = [
+    ("comparison", "Comparison from your note", "根据你的本地笔记整理的对比表"),
+    ("summary", "Summary from your note", "根据你的本地笔记整理的摘要"),
+    ("reply_draft", "Reply draft from your note", "根据你的本地笔记起草的回复草稿"),
+    ("prototype", "Interactive demo from your note", "根据你的本地笔记生成的交互原型"),
+  ]
+  for c in cases {
+    let got_en = en.subtitle("desktop_note", ProposalLane::LaneR, None, artifact_kind=Some("prd"), deliverable_format=Some(c.0))
+    let got_zh = zh.subtitle("desktop_note", ProposalLane::LaneR, None, artifact_kind=Some("prd"), deliverable_format=Some(c.0))
+    debug_assert(got_en == c.1, c.0 + " en: " + got_en)
+    debug_assert(got_zh == c.2, c.0 + " zh: " + got_zh)
+  }
+  // An image keeps its line whatever the format; a PRD or none keeps the PRD's; a demo is a prototype.
+  debug_assert(en.subtitle("desktop_note", ProposalLane::LaneR, None, artifact_kind=Some("image"), deliverable_format=Some("comparison")) == "Image draft from your note", "image")
+  debug_assert(en.subtitle("desktop_note", ProposalLane::LaneR, None, artifact_kind=Some("prd"), deliverable_format=Some("prd")) == "PRD draft from your note", "prd")
+  debug_assert(en.subtitle("desktop_note", ProposalLane::LaneR, None, artifact_kind=None) == "PRD draft from your note", "none")
+  debug_assert(en.subtitle("desktop_note", ProposalLane::LaneR, None, artifact_kind=Some("demo")) == "Interactive demo from your note", "demo")
+  // The service words the row with its format.
+  let (svc, anchor) = w2a_service()
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  debug_assert(svc.shown_proposal_items()[0].subtitle == zh_space_cjk_latin("根据" + proposal_source_label_zh("github") + "整理的对比表"), "the row says comparison")
+}
+
+test "proactivity Wave 2a: a refinement refused before it runs tells the host nothing is running" {
+  let (svc, anchor) = w2a_service()
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  let _ = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L)
+  // The draft is still coming: the steer is refused, and the host hears its composer may go on.
+  let refused = w2a_sent(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("Shorter")), 3_200L))
+  debug_assert(refused.length() == 1 && refused[0].contains("updateProposalPreview") && refused[0].contains("\"steerBusy\":false") && refused[0].contains("\"steerError\":\""), "refused steer answered")
+  debug_assert(!refused[0].contains("\"steerError\":\"\""), "with why")
+}
+
+test "proactivity Wave 2a review 2: a lapsed or moved-on draft locks, a site mute is the server's site and a failed one gives its rows back" {
+  // B1: the server's check holds until its `valid_until_ms` (wall clock), on the service's own clock.
+  let (svc, anchor) = w2a_service()
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  let call = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  match call {
+    // The wall clock reads 1_700_000_000_000 when the service's reads 3_200: the check holds 60 s.
+    Some((g, q, a)) => { let _ = svc.on_inline_preview("draft-1", g, q, a, Ok(w2a_draft(2, "# Plan", false, valid=1_700_000_060_000L)), 3_200L, wall_ms=1_700_000_000_000L) }
+    None => debug_assert(false, "draft streamed")
+  }
+  debug_assert(svc.unlocked_preview("r-1#2", 3_300L) is Some(_), "checked and in time: unlocked")
+  debug_assert(svc.unlocked_preview("r-1#2", 63_200L) is None, "past its 60 s: locked")
+  let lapsed = svc.tick(63_200L)
+  debug_assert(w2a_sent(lapsed).length() == 1 && w2a_sent(lapsed)[0].contains("\"verified\":false"), "the host is told to lock")
+  for a in [ProposalActionKind::CopyDraft, ProposalActionKind::CreateTask] {
+    for e in svc.on_file_card_host_event(w2a_act(a), 63_300L) {
+      match e {
+        ProactivityEffect::CopyDraftText(_, _) | ProactivityEffect::CallApplyTask(_, _, _, _, _, _) => debug_assert(false, "a lapsed draft left the preview")
+        _ => ()
+      }
+    }
+  }
+
+  // B1: no `valid_until_ms` (0) holds nothing; another draft's answer unlocks nothing.
+  let (svc2, anchor2) = w2a_service()
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(), 3_000L)
+  let call2 = w2a_call(svc2.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(svc2, call2, Ok(w2a_draft(2, "# Plan", false, valid=0L)), 3_200L)
+  debug_assert(svc2.unlocked_preview("r-1#2", 3_300L) is None, "no validity: locked")
+  let (svc3, anchor3) = w2a_service()
+  let _ = w2a_offer(svc3, anchor3, w2a_prop(), 3_000L)
+  let call3 = w2a_call(svc3.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let other = w2a_sent(w2a_answer(svc3, call3, Ok(w2a_draft(2, "# Other", false, draft="draft-9")), 3_200L))
+  debug_assert(svc3.unlocked_preview("r-1#2", 3_300L) is None && !other[0].contains("# Other"), "another draft's answer shows nothing and unlocks nothing")
+
+  // B1: a refinement refused because the revision moved on locks the old checked draft.
+  let (svc4, anchor4) = w2a_service()
+  let _ = w2a_offer(svc4, anchor4, w2a_prop(), 3_000L)
+  let call4 = w2a_call(svc4.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(svc4, call4, Ok(w2a_draft(2, "# Plan", false)), 3_200L)
+  debug_assert(svc4.unlocked_preview("r-1#2", 3_300L) is Some(_), "checked")
+  let steer = w2a_call(svc4.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("更精简")), 3_400L))
+  let moved = w2a_sent(w2a_answer(svc4, steer, Err(PreviewApiError::{ error_code: "draft_rev_changed", retryable: false }), 3_500L))
+  debug_assert(moved[0].contains("\"verified\":false") && svc4.unlocked_preview("r-1#2", 3_600L) is None, "rev moved on: locked")
+  for e in svc4.on_file_card_host_event(w2a_act(ProposalActionKind::CreateTask), 3_700L) {
+    match e { ProactivityEffect::CallApplyTask(_, _, _, _, _, _) => debug_assert(false, "no Task from an old rev"); _ => () }
+  }
+
+  // B2: the server's `site_host` is read strictly, and the trigger sends the page's origin for it.
+  match parse_trigger_answer_json(200, "{\"ok\":true,\"lane\":\"R\",\"proposal\":{\"key\":\"k\",\"lane\":\"R\",\"root_key\":\"rk\",\"intent_epoch\":\"ie\",\"title\":\"T\",\"expires_at_ms\":1,\"site_host\":\"acme.feishu.cn\"}}").proposal {
+    Some(p) => debug_assert(p.site_host == Some("acme.feishu.cn"), "server site read")
+    None => debug_assert(false, "proposal parses")
+  }
+  match parse_trigger_answer_json(200, "{\"ok\":true,\"lane\":\"R\",\"proposal\":{\"key\":\"k\",\"lane\":\"R\",\"root_key\":\"rk\",\"intent_epoch\":\"ie\",\"title\":\"T\",\"expires_at_ms\":1,\"site_host\":\"Not A Host\"}}").proposal {
+    Some(p) => debug_assert(p.site_host is None, "a bad site is none")
+    None => debug_assert(false, "proposal parses")
+  }
+  let lw = LocalWritingPayload::{ app_name: "Chrome", title: None, text: "x", selection_mode: true, intent_hint: None, page_origin: Some("https://acme.feishu.cn") }
+  let (_, _, body) = encode_proactivity_api_request(ProactivityApiCmd::DesktopNoteTrigger("ws-1", AnchorType::DesktopNote, "desktop_note:1", BreakpointKind::IdlePause, "dev-1", 1, 0L, lw, trigger_context([], [])))
+  debug_assert(body.contains("\"page_origin\":\"https://acme.feishu.cn\""), "the trigger names the page's origin")
+
+  // B2: a site mute's answer is said; a failed one gives back the rows it took, while their time lasts.
+  let ev = interpret_proactivity_api_response(ProactivityApiCmd::MuteScope(4, "ws-1", "site_host:github.com", ScopeMuteMode::Muted, Some("github.com"), None), 500, "")
+  debug_assert(ev == Some(ProactivityApiEv::MuteScopeDone(4, "ws-1", "site_host:github.com", Some("github.com"), -1, false)), "a failed mute is said")
+  let said : Array[ProactivityApiEv] = []
+  proactivity_api_dropped(ProactivityApiCmd::MuteScope(4, "ws-1", "site_host:github.com", ScopeMuteMode::Muted, Some("github.com"), None), fn(e) { said.push(e) })
+  debug_assert(said.length() == 1 && said[0] == ProactivityApiEv::MuteScopeDone(4, "ws-1", "site_host:github.com", Some("github.com"), -1, false), "a dropped mute is said failed")
+  // (the service-level failure, success and account cases are the review-3 test's)
+
+  // B6: this client says it can pause.
+  let line = encode_main_to_file_card_host(MainToFileCardHost::ShowProposals(ProactiveProposalsShow::{
+    items: [], undo_banner: None, anchor_rect: test_rect(0.0, 0.0, 800.0, 600.0), selection_bounds: None,
+    target_window_number: 3, appearance: "light", locale: "en",
+  }))
+  debug_assert(line.contains("\"canPause\":true"), "canPause said")
+}
+
+test "proactivity Wave 2a review 3: a failed site mute gives back only what could be offered now, for that very request" {
+  // A mute in flight, then another page in front: the R row of the first page does not come back over the second.
+  let (svc, anchor) = w2a_service()
+  let _ = svc.tick(47_000L)
+  let _ = w2a_offer(svc, anchor, w2a_prop(site_host=Some("docs.example.com")), 48_000L)
+  let req = w2a_mute_req(svc.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 48_500L))
+  debug_assert(req > 0 && svc.shown_proposal_items().length() == 0, "muted at once")
+  w2a_focus_elsewhere(svc, 48_600L)
+  let _ = svc.on_mute_scope_done(req, "ws-1", Some("docs.example.com"), svc.governance.auth_epoch, false, 48_700L)
+  debug_assert(svc.shown_proposal_items().length() == 0, "not back on another page")
+
+  // Muted from its open preview (no clock then): back as a card with a glance window, gone when it ends.
+  let (svc2, anchor2) = w2a_service()
+  let _ = svc2.tick(47_000L)
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(site_host=Some("docs.example.com")), 48_000L)
+  let _ = svc2.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 48_100L)
+  debug_assert(svc2.shown_proposal_items()[0].auto_dismiss_ms is None, "no clock while open")
+  let req2 = w2a_mute_req(svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 48_200L))
+  let back = svc2.on_mute_scope_done(req2, "ws-1", Some("docs.example.com"), svc2.governance.auth_epoch, false, 48_300L)
+  debug_assert(svc2.shown_proposal_items().length() == 1, "back as a card")
+  debug_assert(svc2.shown_proposal_items()[0].auto_dismiss_ms == Some(PROPOSAL_GLANCE_WINDOW_MS.to_int()), "with a glance window")
+  debug_assert(svc2.inline_preview() is None, "not as an open preview")
+  let mut told = false
+  for e in back { match e { ProactivityEffect::LogDiag(d) => if d.event == "mute_site_failed" { told = true }; _ => () } }
+  debug_assert(told, "the failure is told")
+  let _ = svc2.tick(48_300L + PROPOSAL_GLANCE_WINDOW_MS + PROPOSAL_HOST_GRACE_MS)
+  debug_assert(svc2.shown_proposal_items().length() == 0, "and leaves when its window ends")
+
+  // Only that very request settles its rows: another account's or an earlier request's late answer takes nothing.
+  let (svc3, anchor3) = w2a_service()
+  let _ = svc3.tick(47_000L)
+  let _ = w2a_offer(svc3, anchor3, w2a_prop(site_host=Some("docs.example.com")), 48_000L)
+  let first = w2a_mute_req(svc3.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 48_100L))
+  let _ = svc3.on_mute_scope_done(first, "ws-1", Some("docs.example.com"), svc3.governance.auth_epoch, false, 48_200L)
+  debug_assert(svc3.shown_proposal_items().length() == 1, "the first failed: back")
+  let second = w2a_mute_req(svc3.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 48_300L))
+  debug_assert(second == first + 1 && svc3.shown_proposal_items().length() == 0, "muted again")
+  let _ = svc3.on_mute_scope_done(first, "ws-1", Some("docs.example.com"), svc3.governance.auth_epoch, true, 48_400L)
+  let _ = svc3.on_mute_scope_done(second, "ws-1", Some("docs.example.com"), svc3.governance.auth_epoch - 1, true, 48_450L)
+  let _ = svc3.on_mute_scope_done(second, "ws-2", Some("docs.example.com"), svc3.governance.auth_epoch, true, 48_460L)
+  let _ = svc3.on_mute_scope_done(second, "ws-1", Some("other.com"), svc3.governance.auth_epoch, true, 48_470L)
+  debug_assert(svc3.shown_proposal_items().length() == 0, "late or foreign answers change nothing")
+  let _ = svc3.on_mute_scope_done(second, "ws-1", Some("docs.example.com"), svc3.governance.auth_epoch, false, 48_500L)
+  debug_assert(svc3.shown_proposal_items().length() == 1, "this request's 500 still gives the row back")
+  // Held: gone and settled; a later failure for it finds nothing.
+  let third = w2a_mute_req(svc3.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 48_600L))
+  let _ = svc3.on_mute_scope_done(third, "ws-1", Some("docs.example.com"), svc3.governance.auth_epoch, true, 48_700L)
+  let _ = svc3.on_mute_scope_done(third, "ws-1", Some("docs.example.com"), svc3.governance.auth_epoch, false, 48_800L)
+  debug_assert(svc3.shown_proposal_items().length() == 0, "a held mute stays held")
+
+  // No worker to ask: the same failure, the rows come back, and the overlay ends showing them (the rows leave before
+  // the mute is asked, so its at-once failure shows them after the hide, not before it).
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 48_200L })
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let anchor4 = w2a_prime(host.service)
+  let _ = host.service.tick(47_000L)
+  host.apply_service_effects(w2a_offer(host.service, anchor4, w2a_prop(site_host=Some("docs.example.com")), 48_000L))
+  let mute_fx = host.service.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 48_100L)
+  let mut hide_at = -1
+  let mut ask_at = -1
+  for i in 0..<mute_fx.length() {
+    match mute_fx[i] {
+      ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(_)) => hide_at = i
+      ProactivityEffect::CallMuteScope(_, _, _, _) => ask_at = i
+      _ => ()
+    }
+  }
+  debug_assert(hide_at >= 0 && ask_at > hide_at, "the rows leave before the mute is asked")
+  host.apply_service_effects(mute_fx)
+  debug_assert(host.service.shown_proposal_items().length() == 1, "a mute never asked gives its rows back")
+  debug_assert(host.file_card_presenter.proposals_up, "and the overlay ends showing them")
+}
+
+test "proactivity Wave 2a review 4: Copied only once the clipboard has it, and two sites' notes of one title are two anchors" {
+  // Copy: the draft and the row to tell; Insert back: the draft alone (the host's Copy never says Copied for it).
+  let (svc, anchor) = w2a_service()
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  let call = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(svc, call, Ok(w2a_draft(2, "# Plan", false)), 3_200L)
+  let copy_fx = svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 3_300L)
+  let mut ticket : Option[CopyTicket] = None
+  for e in copy_fx { match e { ProactivityEffect::CopyDraftText("# Plan", Some(t)) => ticket = Some(t); _ => () } }
+  debug_assert(ticket is Some(t) && t.item_id == "r-1#2" && t.draft_id == "draft-1" && t.draft_rev == Some(2), "copy carries its opening")
+  debug_assert(svc.on_file_card_host_event(w2a_act(ProposalActionKind::InsertBack), 3_400L).contains(ProactivityEffect::CopyDraftText("# Plan", None)), "insert back tells nothing")
+  debug_assert(encode_main_to_file_card_host(MainToFileCardHost::ProposalCopied("r-1#2")) == "{\"type\":\"proposalCopied\",\"itemId\":\"r-1#2\"}", "the receipt's line")
+
+  // Without a site the key is as it always was.
+  debug_assert(desktop_note_anchor_key("md.obsidian", "Q4 PRD", Some(10L)) == "desktop_note:" + proactivity_sha256_hex("md.obsidian\u{0}Q4 PRD").slice(0, 32).to_string(), "the key without a site is unchanged")
+  // Two sites, one title, one text: two anchors, and the second is not taken for the first one's repeat.
+  let trig = DesktopNoteTrigger::new()
+  let note = fn(origin : String, window : Int64) -> LocalWritingObservation {
+    LocalWritingObservation::{
+      has_strong_url_anchor: false, doc_anchor: None, page_origin: Some(origin), anchor_url: Some(origin + "/docx/Q4VendorCmp"), window_id: Some(window),
+      bundle_id: "com.google.Chrome", app_name: "Chrome", title: Some("Q4 Vendor Comparison"), element_hash: Some("e1"),
+      text: "Compare PDF only, PDF and CSV, or shared sheet link before the 3pm sync", selection_mode: true,
+    }
+  }
+  let t0 = 1_000_000L
+  trig.observe(Some(note("https://acme.feishu.cn", 7L)), t0)
+  let a = match trig.poll_due(t0 + 5_000L, true, false, true) { Some(f) => f.anchor_key; None => { debug_assert(false, "acme fires"); "" } }
+  trig.observe(Some(note("https://beta.feishu.cn", 8L)), t0 + 6_000L)
+  let b = match trig.poll_due(t0 + 11_000L, true, false, true) { Some(f) => f.anchor_key; None => { debug_assert(false, "beta fires too"); "" } }
+  debug_assert(a != "" && b != "" && a != b, "two sites: two anchors")
+  debug_assert(a == desktop_note_anchor_key("com.google.Chrome", "Q4 Vendor Comparison", Some(7L), site_host=Some("acme.feishu.cn")), "the site is in the key")
+}
+
+test "proactivity Wave 2a review 5: Copied only when the system took the draft and its opening is still the open one" {
+  let (svc, anchor) = w2a_service()
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  let call = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(svc, call, Ok(w2a_draft(2, "# Plan", false)), 3_200L)
+  let take = fn(fx : Array[ProactivityEffect]) -> CopyTicket {
+    for e in fx { match e { ProactivityEffect::CopyDraftText(_, Some(t)) => return t; _ => () } }
+    debug_assert(false, "a copy ticket")
+    CopyTicket::{ item_id: "", preview_gen: 0, draft_id: "", draft_rev: None, auth_epoch: 0 }
+  }
+  let told = fn(fx : Array[ProactivityEffect]) -> Int {
+    let mut n = 0
+    for e in fx { match e { ProactivityEffect::SendFileCardHost(MainToFileCardHost::ProposalCopied(_)) => n = n + 1; _ => () } }
+    n
+  }
+  let t = take(svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 3_300L))
+  // The system refused the write: nothing is told.
+  debug_assert(told(svc.copy_landed(t, false, 3_310L)) == 0, "refused: no Copied")
+  // It took it, the opening unchanged: told exactly once.
+  debug_assert(told(svc.copy_landed(t, true, 3_320L)) == 1, "taken: Copied once")
+  // Closed and opened again before the answer: the old opening's write says nothing.
+  let _ = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Collapse), 3_400L)
+  let again = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_500L))
+  let _ = w2a_answer(svc, again, Ok(w2a_draft(2, "# Plan", false)), 3_600L)
+  debug_assert(told(svc.copy_landed(t, true, 3_700L)) == 0, "reopened: the old write says nothing")
+  // Another revision came before the answer (a refinement landed): nothing.
+  let t2 = take(svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 3_800L))
+  let steer = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("更精简")), 3_900L))
+  let _ = w2a_answer(svc, steer, Ok(w2a_draft(3, "# Shorter", false)), 4_000L)
+  debug_assert(told(svc.copy_landed(t2, true, 4_100L)) == 0, "another revision: nothing")
+  // Locked by its check running out: nothing.
+  let t3 = take(svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 4_200L))
+  debug_assert(told(svc.copy_landed(t3, true, 2_000_000L)) == 0, "lapsed: nothing")
+
+  // The host writes through the system's answer, never a blind write: its writer is asked, and Copied waits for it.
+  let asked : Array[(String, (Bool) -> Unit)] = []
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 3_350L }, clipboard_write=fn(text, done) { asked.push((text, done)) })
+  let anchor2 = w2a_prime(host.service)
+  let _ = w2a_offer(host.service, anchor2, w2a_prop(), 3_000L)
+  let call2 = w2a_call(host.service.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(host.service, call2, Ok(w2a_draft(2, "# Plan", false)), 3_200L)
+  host.apply_service_effects(host.service.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 3_300L))
+  debug_assert(asked.length() == 1 && asked[0].0 == "# Plan", "the draft goes through the confirming writer")
+}
+
+// Round 3: the `···` menu's Pause30m and MuteSite on the production pause and mute (`pause_until`,
+// `add_muted_site_host`), in main.pion's real startup order: the store attached on an empty config, then the
+// placeholder ("active", no workspace), then the real (session, workspace).
+fn r3_boot(host : ProactivityHost) -> Unit {
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "active", workspace_id: "" })
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-a", workspace_id: "ws-1" })
+}
+
+// The pull request in front, on a page of `origin`; the sensor up.
+fn r3_front(host : ProactivityHost, origin : String, now : Int64) -> StrongAnchor {
+  host.handle_sensor_admitted(77)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.google.Chrome", page_origin=Some(origin),
+    anchor_url=Some("https://github.com/AFK-surf/Cue/pull/7519"))), now)
+  StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+}
+
+fn r3_offer(host : ProactivityHost, anchor : StrongAnchor, prop : ProposalWire, now : Int64) -> Unit {
+  host.apply_service_effects(w2a_offer(host.service, anchor, prop, now))
+}
+
+fn r3_act(host : ProactivityHost, msg : FileCardHostMessage, now : Int64) -> Array[ProactivityEffect] {
+  let fx = host.service.on_file_card_host_event(msg, now)
+  host.apply_service_effects(fx)
+  fx
+}
+
+test "proactivity R3: the menu's Pause30m is the production pause, kept across a restart in the real startup order" {
+  let wall0 = 1_797_000_000_000L
+  let mut now = 60_000L
+  let mut saved_json = ""
+  let mut writes = 0
+  let h1 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { wall0 + now }))
+  h1.attach_governance_store("", fn(g : PersistedGovernance) {
+    writes += 1
+    saved_json = encode_persisted_governance(g)
+  })
+  r3_boot(h1)
+  let anchor = r3_front(h1, "https://github.com", now)
+  r3_offer(h1, anchor, w2a_prop(), now)
+  debug_assert(h1.service.shown_proposal_items().length() == 1, "offered")
+  let _ = r3_act(h1, w2a_act(ProposalActionKind::Preview), now + 100L)
+  debug_assert(h1.service.inline_preview() is Some(_), "its draft open in place")
+  debug_assert(h1.lane_f_policy_allows(), "Lane F allowed before the pause")
+  now += 200L
+  let before = writes
+  let fx = r3_act(h1, w2a_act(ProposalActionKind::Pause30m), now)
+  debug_assert(fx.contains(ProactivityEffect::PersistPreferences), "PersistPreferences emitted")
+  debug_assert(fx.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "overlay hidden")
+  debug_assert(writes > before && saved_json.contains("\"pausedUntilMs\":" + (wall0 + now + PROPOSAL_PAUSE_MS).to_string()), "the pause is on disk in wall time")
+  debug_assert(h1.service.shown_proposal_items().length() == 0 && h1.service.inline_preview() is None, "rows and the open draft gone")
+  debug_assert(h1.service.is_paused(now) && !h1.service.proposals_enabled() && !h1.lane_f_policy_allows(), "every lane stopped")
+  r3_offer(h1, anchor, w2a_prop(key="r-2", draft="draft-2"), now + 10L)
+  debug_assert(h1.service.shown_proposal_items().length() == 0, "nothing offered while paused")
+  h1.handle_sensor_event(SensorToMain::Focus(test_focus("md.obsidian", selected_text=Some("Draft a PRD for the new app"))), now + 20L)
+  debug_assert(!h1.desktop_note.has_pending(), "no desktop note timer while paused")
+  h1.dispose()
+
+  // Restart 10 s later (a new monotonic clock), in the real order: still paused for what is left, nothing rewritten.
+  let paused_at = now
+  let mut now2 = 5_000L
+  let wall2 = wall0 + paused_at + 10_000L
+  let mut writes2 = 0
+  let h2 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now2 }, wall_ms=Some(fn() { wall2 + (now2 - 5_000L) }))
+  h2.attach_governance_store(saved_json, fn(_ : PersistedGovernance) { writes2 += 1 })
+  r3_boot(h2)
+  debug_assert(writes2 == 0, "restore rewrites nothing")
+  debug_assert(h2.service.paused_until_ms == Some(now2 + PROPOSAL_PAUSE_MS - 10_000L), "the rest of the pause, on the new clock")
+  let anchor2 = r3_front(h2, "https://github.com", now2)
+  debug_assert(h2.service.is_paused(now2) && !h2.service.proposals_enabled() && !h2.lane_f_policy_allows(), "still paused after the restart")
+  r3_offer(h2, anchor2, w2a_prop(), now2)
+  debug_assert(h2.service.shown_proposal_items().length() == 0, "nothing offered after the restart")
+  // On the clock: it ends, and the lanes come back.
+  now2 = 5_000L + PROPOSAL_PAUSE_MS - 10_000L
+  h2.apply_service_effects(h2.service.tick(now2))
+  debug_assert(!h2.service.is_paused(now2) && h2.service.paused_until_ms is None, "the pause ended at its time")
+  debug_assert(h2.service.proposals_enabled() && h2.lane_f_policy_allows(), "proposals and Lane F resume")
+  let anchor3 = r3_front(h2, "https://github.com", now2)
+  r3_offer(h2, anchor3, ProposalWire::{ ..w2a_prop(key="r-3", draft="draft-3"), expires_at_ms: now2 + 120_000L }, now2)
+  debug_assert(h2.service.shown_proposal_items().length() == 1, "offered again")
+  h2.dispose()
+}
+
+// The session id the test vault's account makes (`proactivity_api_step` checks the call's stamp against it).
+fn r3_session() -> String {
+  proactivity_session_id(true, "u1", "lin@example.com")
+}
+
+fn r3_boot_as(host : ProactivityHost, session : String) -> Unit {
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "active", workspace_id: "" })
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: session, workspace_id: "ws-1" })
+}
+
+// Runs the call the host asked of its API worker through the real worker step (stamp, vault and live checks) over a
+// fake transport answering `status`, and hands its answer back to the host. Says the requests sent.
+fn r3_worker_round(
+  w : World,
+  host : ProactivityHost,
+  ctx : ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv],
+  status : Int,
+) -> Array[String] {
+  let sent : Array[String] = []
+  let cmd = match ctx.recv() { Some(c) => c; None => abort("no call asked of the worker") }
+  proactivity_api_step(
+    w,
+    "https://127.0.0.1",
+    comma_host::Place::{ memory: true, dir: "/tmp/r3-mute", keychain_service: "test" },
+    cmd,
+    fn(ev : ProactivityApiEv) { ctx.emit(ev) },
+    host.live,
+    read_identity=Some(fn() { Some(("tok", "u1", "lin@example.com")) }),
+    transport=Some(fn(_o, req, cb) {
+      sent.push(req)
+      let _ = cb(comma_net::ResponseEvent::Head(status, []))
+      let _ = cb(comma_net::ResponseEvent::Body("{\"ok\":true}".to_bytes()))
+      let _ = cb(comma_net::ResponseEvent::End)
+    }),
+  )
+  host.drain()
+  sent
+}
+
+fn r3_mute_req(fx : Array[ProactivityEffect]) -> Int {
+  for e in fx {
+    match e { ProactivityEffect::CallMuteScope(_, _, _, r) => return r; _ => () }
+  }
+  -1
+}
+
+test "proactivity R3: muting the page in front reaches the server through the real worker; held, kept and restored; failed or revoked, let go" (w : World) {
+  let wall0 = 1_797_000_000_000L
+  let now = 60_000L
+  let sess = r3_session()
+
+  // Held: the mute of the page in front is really sent (it is not refused by the mute it turns on), then kept.
+  let mut json1 = ""
+  let (api1, ctx1) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let h1 = ProactivityHost::new(None, None, api_worker=Some(api1), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { wall0 + now }))
+  h1.attach_governance_store("", fn(g : PersistedGovernance) { json1 = encode_persisted_governance(g) })
+  r3_boot_as(h1, sess)
+  let a1 = r3_front(h1, "https://www.docs.google.com", now)
+  r3_offer(h1, a1, w2a_prop(site_host=Some("docs.google.com")), now)
+  debug_assert(h1.service.shown_proposal_items().length() == 1, "offered on the page in front")
+  let fx1 = r3_act(h1, w2a_act(ProposalActionKind::MuteSite, site_host=Some("www.docs.google.com")), now + 100L)
+  debug_assert(r3_mute_req(fx1) > 0, "asked for the normalized site")
+  debug_assert(fx1.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "the overlay goes at once")
+  debug_assert(h1.service.is_site_muted("docs.google.com") && !h1.service.proposals_enabled() && !h1.lane_f_policy_allows(), "muted here at once")
+  debug_assert(!json1.contains("docs.google.com"), "not on disk before the server says it held")
+  let sent1 = r3_worker_round(w, h1, ctx1, 200)
+  debug_assert(sent1.length() == 1 && sent1[0].contains("/scopes/mute") && sent1[0].contains("site_host:docs.google.com"), "one real mute request")
+  debug_assert(h1.service.is_site_muted("docs.google.com") && json1.contains("docs.google.com"), "held: kept, on disk")
+  h1.dispose()
+  let h1b = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 5_000L }, wall_ms=Some(fn() { wall0 + 90_000L }))
+  h1b.attach_governance_store(json1, fn(_ : PersistedGovernance) { () })
+  r3_boot_as(h1b, sess)
+  debug_assert(h1b.service.is_site_muted("www.docs.google.com"), "muted after a restart in the real order")
+  h1b.dispose()
+
+  // Failed (500): the pending mute is let go, nothing was ever written.
+  let mut json2 = ""
+  let (api2, ctx2) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let h2 = ProactivityHost::new(None, None, api_worker=Some(api2), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { wall0 + now }))
+  h2.attach_governance_store("", fn(g : PersistedGovernance) { json2 = encode_persisted_governance(g) })
+  r3_boot_as(h2, sess)
+  let a2 = r3_front(h2, "https://docs.google.com", now)
+  r3_offer(h2, a2, w2a_prop(site_host=Some("docs.google.com")), now)
+  let _ = r3_act(h2, w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.google.com")), now + 100L)
+  let sent2 = r3_worker_round(w, h2, ctx2, 500)
+  debug_assert(sent2.length() == 1, "asked once")
+  debug_assert(!h2.service.is_site_muted("docs.google.com") && !json2.contains("docs.google.com"), "failed: let go, never on disk")
+  debug_assert(h2.service.proposals_enabled() && h2.lane_f_policy_allows(), "the lanes come back")
+  h2.dispose()
+
+  // Another account before the call goes, or proactivity turned off: nothing is sent, nothing kept.
+  for case in ["account", "off"] {
+    let mut json3 = ""
+    let (api3, ctx3) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+    let h3 = ProactivityHost::new(None, None, api_worker=Some(api3), supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { wall0 + now }))
+    h3.attach_governance_store("", fn(g : PersistedGovernance) { json3 = encode_persisted_governance(g) })
+    r3_boot_as(h3, sess)
+    let a3 = r3_front(h3, "https://docs.google.com", now)
+    r3_offer(h3, a3, w2a_prop(site_host=Some("docs.google.com")), now)
+    let _ = r3_act(h3, w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.google.com")), now + 100L)
+    if case == "account" {
+      h3.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-other", workspace_id: "ws-1" })
+    } else {
+      h3.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: sess, workspace_id: "ws-1", proactivity_enabled: false })
+    }
+    let sent3 = r3_worker_round(w, h3, ctx3, 200)
+    debug_assert(sent3.length() == 0, case + ": nothing sent")
+    debug_assert(!h3.service.is_site_muted("docs.google.com") && !json3.contains("docs.google.com"), case + ": nothing kept")
+    h3.dispose()
+  }
+}
+
+test "proactivity R3: a muted site's proposal never shows, on any page, and a failed mute gives back only rows no other mute covers" {
+  // Confirmed mute of docs.google.com; another page in front: a proposal keyed to it, R or T, is not shown.
+  let (svc, _) = w2a_service()
+  let _ = svc.add_muted_site_host("docs.google.com")
+  let left = StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+  w2a_focus_elsewhere(svc, 2_500L)
+  let lane_t = ProposalWire::{ ..w2a_prop(key="t-1", draft="draft-t", site_host=Some("docs.google.com")), lane: ProposalLane::LaneT, draft_id: None }
+  let _ = w2a_offer(svc, left, lane_t, 3_000L)
+  debug_assert(svc.shown_proposal_items().length() == 0, "Lane T of a muted site is not shown on another page")
+  let sibling = ProposalWire::{ ..lane_t, key: "t-2", site_host: Some("mail.google.com") }
+  let _ = w2a_offer(svc, left, sibling, 3_100L)
+  debug_assert(svc.shown_proposal_items().length() == 1, "a sibling site is not muted")
+
+  // A pending mute of team.feishu.cn, then its parent confirmed: the child's failure gives nothing back.
+  let (svc2, anchor2) = w2a_service()
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(site_host=Some("team.feishu.cn")), 3_000L)
+  let req = w2a_mute_req(svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("team.feishu.cn")), 3_100L))
+  debug_assert(req > 0 && svc2.shown_proposal_items().length() == 0, "muted pending")
+  let _ = svc2.add_muted_site_host("feishu.cn")
+  let _ = svc2.on_mute_scope_done(req, "ws-1", Some("team.feishu.cn"), svc2.governance.auth_epoch, false, 3_200L)
+  debug_assert(svc2.shown_proposal_items().length() == 0, "still muted by its parent: not given back")
+  debug_assert(svc2.is_site_muted("team.feishu.cn"), "the parent's mute covers it")
+}
+
+test "proactivity R3: a pending mute is memory only: a revoke lets it go, a ninth waits its turn, answers settle in any order" {
+  let mut row = 0
+  let (svc, anchor) = w2a_service()
+  let _ = svc.add_muted_site_host("old.example.com")
+  let offer_and_mute = fn(site : String, at : Int64) -> Int {
+    row += 1
+    let key = "r-" + row.to_string()
+    let _ = w2a_offer(svc, anchor, w2a_prop(key~, draft="draft-" + row.to_string(), site_host=Some(site)), at)
+    w2a_mute_req(svc.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some(site), item=key + "#2", mail=key), at + 1L))
+  }
+  // A revoke before the answer: the pending one goes, the confirmed one stays.
+  let r0 = offer_and_mute("a.example.com", 3_000L)
+  debug_assert(r0 > 0 && svc.is_site_muted("a.example.com"), "muted at once")
+  let _ = svc.sync_config(ProactivityConfig::{ ..default_proactivity_config(), proactivity_enabled: true, sensor_enabled: true, workspace_id: "ws-1", session_id: "sess-1", device_id: "dev-1", sole_member_personal: false, automatic_messages: true })
+  debug_assert(!svc.is_site_muted("a.example.com") && svc.is_site_muted("old.example.com"), "revoked: pending gone, confirmed kept")
+  let late = svc.on_mute_scope_done(r0, "ws-1", Some("a.example.com"), svc.governance.auth_epoch, true, 3_050L)
+  debug_assert(late.length() == 0 && !svc.is_site_muted("a.example.com"), "a late yes for it settles nothing")
+
+  // Eight wait at once; a ninth is refused before anything changes; each answer settles its own, in any order.
+  let (svc2, anchor2) = w2a_service()
+  let reqs : Array[Int] = []
+  for i in 0..<8 {
+    let key = "m-" + i.to_string()
+    let site = "s" + i.to_string() + ".example.com"
+    let _ = w2a_offer(svc2, anchor2, w2a_prop(key~, draft="d-" + i.to_string(), site_host=Some(site)), 3_000L + i.to_int64() * 10L)
+    reqs.push(w2a_mute_req(svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some(site), item=key + "#2", mail=key), 3_001L + i.to_int64() * 10L)))
+  }
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(key="m-9", draft="d-9", site_host=Some("s9.example.com")), 3_200L)
+  let ninth = svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("s9.example.com"), item="m-9#2", mail="m-9"), 3_201L)
+  debug_assert(w2a_mute_req(ninth) < 0 && !svc2.is_site_muted("s9.example.com") && svc2.shown_proposal_items().length() == 1, "a ninth is refused, its row stays")
+  let held_last = svc2.on_mute_scope_done(reqs[7], "ws-1", Some("s7.example.com"), svc2.governance.auth_epoch, true, 3_300L)
+  let held_first = svc2.on_mute_scope_done(reqs[0], "ws-1", Some("s0.example.com"), svc2.governance.auth_epoch, true, 3_310L)
+  debug_assert(held_last.contains(ProactivityEffect::PersistPreferences) && held_first.contains(ProactivityEffect::PersistPreferences), "each yes is kept on disk")
+  let _ = svc2.on_mute_scope_done(reqs[3], "ws-1", Some("s3.example.com"), svc2.governance.auth_epoch, false, 3_320L)
+  debug_assert(svc2.is_site_muted("s0.example.com") && svc2.is_site_muted("s7.example.com") && !svc2.is_site_muted("s3.example.com"), "settled as answered")
+  debug_assert(svc2.persisted_governance(0L, 3_330L).muted_site_hosts.length() == 2, "only the held ones on disk")
+  let again = svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("s9.example.com"), item="m-9#2", mail="m-9"), 3_340L)
+  debug_assert(w2a_mute_req(again) > 0, "room again: the ninth can be asked")
+}
+
+test "proactivity R3: an immediate hide is always told after a plain one, and a mute tells the overlay once" {
+  // The last row muted (another page in front): a plain hide; the pause right after must still be told at once.
+  let (svc, anchor) = w2a_service()
+  let _ = w2a_offer(svc, anchor, w2a_prop(site_host=Some("docs.example.com")), 3_000L)
+  let muted = svc.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("docs.example.com")), 3_100L)
+  let mut hides = 0
+  for e in muted { match e { ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(false)) => hides += 1; ProactivityEffect::SendFileCardHost(_) => hides += 10; _ => () } }
+  debug_assert(hides == 1, "one plain hide, nothing else told to the overlay")
+  let paused = svc.pause_until(3_200L + PROPOSAL_PAUSE_MS, 3_200L)
+  debug_assert(paused.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "the immediate hide still reaches the host")
+  let again = svc.pause_until(3_300L + PROPOSAL_PAUSE_MS, 3_300L)
+  debug_assert(!again.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "and only once")
+
+  // The page in front muted: one immediate hide, no plain one before it.
+  let (svc2, anchor2) = w2a_service()
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(site_host=Some("github.com")), 3_000L)
+  let fx = svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("github.com")), 3_100L)
+  debug_assert(fx.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(true))), "immediate hide")
+  debug_assert(!fx.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(false))), "no plain hide before it")
+}
+
+test "proactivity R3: the draft open in place goes with its row: a left anchor or a newer revision collapses it and drops late answers" {
+  // R and T together; the R row's draft open, a copy and a refinement in flight; then its page left: T stays.
+  let (svc, _) = w2a_service()
+  w2a_focus_elsewhere(svc, 1_500L)
+  let other = StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/8000", document_edge: false }
+  let anchor = w2a_prime(svc, at=2_000L)
+  let _ = w2a_offer(svc, other, ProposalWire::{ ..w2a_prop(key="t-1", draft="draft-t", site_host=None), lane: ProposalLane::LaneT, draft_id: None }, 2_500L)
+  let _ = w2a_offer(svc, anchor, w2a_prop(), 3_000L)
+  debug_assert(svc.shown_proposal_items().length() == 2, "R and T shown")
+  let call = w2a_call(svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let _ = w2a_answer(svc, call, Ok(w2a_draft(2, "# Plan", false)), 3_200L)
+  let mut ticket : Option[CopyTicket] = None
+  for e in svc.on_file_card_host_event(w2a_act(ProposalActionKind::CopyDraft), 3_250L) {
+    match e { ProactivityEffect::CopyDraftText(_, t) => ticket = t; _ => () }
+  }
+  let mut steer_call : Option[(Int, Int, Int)] = None
+  for e in svc.on_file_card_host_event(w2a_act(ProposalActionKind::Steer, instruction=Some("shorter")), 3_300L) {
+    match e { ProactivityEffect::SteerInlinePreview(_, _, _, _, g, q, a) => steer_call = Some((g, q, a)); _ => () }
+  }
+  let left = svc.on_sensor_event(SensorToMain::Focus(test_focus("com.apple.Notes", anchor_url=None)), 3_400L)
+  debug_assert(left.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::CollapseProposalPreview)), "collapsed as its row leaves")
+  debug_assert(svc.inline_preview() is None && svc.shown_proposal_items().length() == 1, "T stays, the draft is let go")
+  debug_assert(w2a_answer(svc, steer_call, Ok(w2a_draft(3, "# Late", false)), 3_500L).length() == 0, "a late refinement changes nothing")
+  match ticket {
+    Some(t) => debug_assert(!svc.copy_landed(t, true, 3_600L).contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::ProposalCopied(t.item_id))), "no Copied for it")
+    None => debug_assert(false, "a copy was asked")
+  }
+
+  // The same proposal at a newer revision replaces its row: the open draft collapses, its stream's answer is dropped.
+  let (svc2, anchor2) = w2a_service()
+  let _ = w2a_offer(svc2, anchor2, w2a_prop(), 3_000L)
+  let call2 = w2a_call(svc2.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_100L))
+  let up = w2a_offer(svc2, anchor2, ProposalWire::{ ..w2a_prop(), draft_rev: Some(3) }, 3_200L)
+  debug_assert(up.contains(ProactivityEffect::SendFileCardHost(MainToFileCardHost::CollapseProposalPreview)) && svc2.inline_preview() is None, "collapsed by the newer revision")
+  debug_assert(w2a_answer(svc2, call2, Ok(w2a_draft(2, "old", false)), 3_300L).length() == 0, "the old stream's answer is dropped")
+}
+
+test "proactivity R3: an Apply never asked fails at once and can be tried again; a failed row reopened then collapsed still ends" {
+  // No worker to ask: the row leaves Applying (Failed, its clock) and Apply can be pressed again.
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 3_100L })
+  let anchor = w2a_prime(host.service)
+  r3_offer(host, anchor, w2a_prop(), 3_000L)
+  let first = r3_act(host, w2a_act(ProposalActionKind::Apply), 3_100L)
+  debug_assert(first.contains(ProactivityEffect::CallApplyTask("ws-1", "r-1", ProposalLane::LaneR, Some("draft-1"), Some(2), "ie-1")), "asked")
+  debug_assert(host.service.shown_proposal_items()[0].state == Some(ProposalItemState::Failed), "failed at once, not left Applying")
+  let second = host.service.on_file_card_host_event(w2a_act(ProposalActionKind::Apply), 3_150L)
+  debug_assert(second.contains(ProactivityEffect::CallApplyTask("ws-1", "r-1", ProposalLane::LaneR, Some("draft-1"), Some(2), "ie-1")), "can be tried again")
+  host.dispose()
+
+  // Failed, reopened in place, collapsed: its failure's clock again, and it ends.
+  let (svc, anchor2) = w2a_service()
+  let _ = w2a_offer(svc, anchor2, w2a_prop(), 3_000L)
+  let _ = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Apply), 3_100L)
+  let _ = svc.on_apply_task_result("r-1", Some(2), svc.governance.auth_epoch, true, ApplyTaskResult::Failed("http_500", true, true), 3_200L)
+  let _ = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Preview), 3_300L)
+  let _ = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Collapse), 3_400L)
+  debug_assert(svc.shown_proposal_items()[0].auto_dismiss_ms == Some(PROPOSAL_FAILED_MS.to_int()), "the failure's time again")
+  let _ = svc.tick(3_400L + PROPOSAL_FAILED_MS + PROPOSAL_HOST_GRACE_MS)
+  debug_assert(svc.shown_proposal_items().length() == 0, "and it ends")
+}
+
+test "proactivity R3: a quota write before the account is known keeps the pause and mutes waiting to be restored" {
+  let wall0 = 1_797_000_000_000L
+  let owner = proactivity_owner_key("sess-a", "ws-1")
+  let saved = "{\"version\":2,\"day\":\"" + day_key_from_ms(wall0) + "\",\"shownToday\":0,\"t1Today\":0,\"ownerKey\":\"" + owner +
+    "\",\"mutedSiteHosts\":[\"docs.google.com\"],\"pausedUntilMs\":" + (wall0 + 600_000L).to_string() + "}"
+  let mut disk = saved
+  let h = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 5_000L }, wall_ms=Some(fn() { wall0 }))
+  h.attach_governance_store(disk, fn(g : PersistedGovernance) { disk = encode_persisted_governance(g) })
+  h.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "active", workspace_id: "" })
+  // (as Lane F's quota is written: `proactivity_card.pion`)
+  h.apply_service_effects([ProactivityEffect::PersistGovernance(h.service.persisted_governance(wall0, 5_000L))])
+  debug_assert(disk.contains(owner) && disk.contains("docs.google.com") && disk.contains("pausedUntilMs"), "what waits is written back as read")
+  h.dispose()
+  let h2 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 6_000L }, wall_ms=Some(fn() { wall0 + 1_000L }))
+  h2.attach_governance_store(disk, fn(_ : PersistedGovernance) { () })
+  r3_boot(h2)
+  debug_assert(h2.service.is_site_muted("docs.google.com") && h2.service.is_paused(6_000L), "nothing lost across the restart")
+  h2.dispose()
+}
+
+test "proactivity R3: a refinement is taken up to 500 UTF-8 bytes, as the server takes it" {
+  let line = fn(words : String) -> String {
+    "{\"type\":\"proposalAction\",\"action\":\"steer\",\"itemId\":\"r-1#2\",\"instruction\":" + comma_protocol::encode(comma_protocol::jstr(words)) + "}"
+  }
+  let rep = fn(s : String, n : Int) -> String { let b = StringBuilder::new(); for _ in 0..<n { b.write_string(s) }; b.to_string() }
+  debug_assert(parse_file_card_host_line(line(rep("a", 500))) is Some(_), "500 bytes taken")
+  debug_assert(parse_file_card_host_line(line(rep("a", 501))) is None, "501 bytes refused")
+  debug_assert(parse_file_card_host_line(line(rep("改", 166))) is Some(_), "166 Chinese characters (498 bytes) taken")
+  debug_assert(parse_file_card_host_line(line(rep("改", 167))) is None, "167 Chinese characters (501 bytes) refused")
+  debug_assert(parse_file_card_host_line(line(rep("👨‍👩‍👧‍👦", 20))) is Some(_), "20 family emoji (500 bytes) taken")
+  debug_assert(parse_file_card_host_line(line(rep("👨‍👩‍👧‍👦", 21))) is None, "21 family emoji (525 bytes) refused")
+}
+
+test "proactivity R3: a Pause30m from a row this account no longer shows pauses nothing" {
+  let mut writes = 0
+  let h = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 60_000L }, wall_ms=Some(fn() { 1_797_000_000_000L }))
+  h.attach_governance_store("", fn(_ : PersistedGovernance) { writes += 1 })
+  r3_boot(h)
+  let anchor = r3_front(h, "https://github.com", 60_000L)
+  r3_offer(h, anchor, w2a_prop(), 60_000L)
+  debug_assert(h.service.shown_proposal_items().length() == 1, "offered in workspace A")
+  // Workspace B (same account, same helper): A's rows are gone; A's late Pause30m arrives.
+  h.apply_config(ProactivityConfig::{ ..restart_cfg(), session_id: "sess-a", workspace_id: "ws-2" })
+  let before = writes
+  let fx = r3_act(h, w2a_act(ProposalActionKind::Pause30m), 60_100L)
+  debug_assert(!fx.contains(ProactivityEffect::PersistPreferences) && writes == before, "nothing kept for B")
+  debug_assert(!h.service.is_paused(60_100L), "B is not paused")
+  h.dispose()
+
+  // Same account and workspace: a Pause30m naming the row but not its mail key pauses nothing; with both, it pauses.
+  let (svc, anchor2) = w2a_service()
+  let _ = w2a_offer(svc, anchor2, w2a_prop(), 3_000L)
+  let bare = FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+    action: ProposalActionKind::Pause30m, item_id: Some("r-1#2"), mail_key: None, draft_id: None, draft_rev: None,
+    row_generation: None, instruction: None, site_host: None,
+  })
+  let _ = svc.on_file_card_host_event(bare, 3_100L)
+  debug_assert(!svc.is_paused(3_100L), "no mail key: not paused")
+  let fx2 = svc.on_file_card_host_event(w2a_act(ProposalActionKind::Pause30m), 3_200L)
+  debug_assert(fx2.contains(ProactivityEffect::PersistPreferences) && svc.is_paused(3_200L), "the row's own pause holds")
+}
+
+test "proactivity R3: a failed mute gives its rows back only where a real window frame places them" {
+  // A Lane T row of the page in front; muting that page stops everything (its frame forgotten).
+  let lane_t = ProposalWire::{ ..w2a_prop(key="t-1", draft="draft-t", site_host=Some("github.com")), lane: ProposalLane::LaneT, draft_id: None }
+  let left = StrongAnchor::{ anchor_type: AnchorType::Github, key: "github:afk-surf/cue/pull/7519", document_edge: false }
+  let (svc, _) = w2a_service()
+  w2a_focus_elsewhere(svc, 2_500L)
+  let _ = w2a_offer(svc, left, lane_t, 3_000L)
+  debug_assert(svc.shown_proposal_items().length() == 1, "Lane T shown")
+  let req = w2a_mute_req(svc.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("github.com"), item="t-1#2", mail="t-1"), 3_100L))
+  let back = svc.on_mute_scope_done(req, "ws-1", Some("github.com"), svc.governance.auth_epoch, false, 3_200L)
+  for e in back {
+    match e {
+      ProactivityEffect::SendFileCardHost(MainToFileCardHost::ShowProposals(_)) => debug_assert(false, "never shown at a made-up frame")
+      _ => ()
+    }
+  }
+  debug_assert(svc.shown_proposal_items().length() == 0, "not given back without a frame")
+
+  // A real window seen before the answer: given back, placed at it.
+  let (svc2, _) = w2a_service()
+  w2a_focus_elsewhere(svc2, 2_500L)
+  let _ = w2a_offer(svc2, left, lane_t, 3_000L)
+  let req2 = w2a_mute_req(svc2.on_file_card_host_event(w2a_act(ProposalActionKind::MuteSite, site_host=Some("github.com"), item="t-1#2", mail="t-1"), 3_100L))
+  let frame = test_rect(100.0, 100.0, 900.0, 700.0)
+  let _ = svc2.on_sensor_event(SensorToMain::Focus(test_focus("com.apple.Notes", win_frame=Some(frame), anchor_url=None)), 3_150L)
+  let back2 = svc2.on_mute_scope_done(req2, "ws-1", Some("github.com"), svc2.governance.auth_epoch, false, 3_200L)
+  let mut at : Option[SensorRect] = None
+  for e in back2 {
+    match e { ProactivityEffect::SendFileCardHost(MainToFileCardHost::ShowProposals(s)) => at = Some(s.anchor_rect); _ => () }
+  }
+  debug_assert(at == Some(frame), "given back at the real window's frame")
 }

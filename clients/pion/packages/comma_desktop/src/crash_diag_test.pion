@@ -1,0 +1,80 @@
+// Exercise the same native summary writer without raising a fatal signal.
+import "comma_app_state"
+import "comma_store"
+
+extern "C" fn comma_crash_snapshot(out : Ptr, cap : Int) -> Int
+
+fn crash_snapshot() -> String {
+  let p = ptr_alloc(4096L)
+  let n = comma_crash_snapshot(p, 4096)
+  let text = bytes_from_ptr(p, n).to_string()
+  ptr_free(p)
+  text
+}
+
+test "crash diagnostics: private summary, rollover, paired retention and disabled paths" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-diag-" + comma_proc_pid().to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own the test directory")
+  let keep = dir + "/keep.txt"
+  let _ = fs_write_atomic(keep, "untouched")
+  let empty = crash_diag_install("", "", "", "")
+  let blocked = crash_diag_install(keep + "/crashes", "", "", "")
+  crash_tag("ignored")
+  let disabled = crash_snapshot()
+  for i in [10, 9, 8, 12, 6, 5, 7, 11] {
+    let stem = dir + "/crash-" + i.to_string() + "-42"
+    let _ = fs_write_atomic(stem + ".txt", "summary")
+    let _ = fs_write_atomic(stem + ".dmp", "dump")
+  }
+  let installed = crash_diag_install(dir, "1.2.3", "abcdef", "staging")
+  let boot = crash_snapshot()
+  for i in 0..<36 {
+    crash_tag("step:" + i.to_string())
+  }
+  crash_tag("a 中\n文\"b\t_c.d:/-")
+  let long = "012345678901234567890123456789012345678901234567890123456789abc"
+  crash_tag(long + "discard")
+  let route = crash_route(comma_app_state::Route::Chat("never-in-a-report"))
+  crash_tag(route)
+  let summary = crash_snapshot()
+  comma_crash_uninstall()
+  crash_tag("ignored")
+  let after = crash_snapshot()
+  let mut retained = ls_fs_read_text(keep) == Some("untouched")
+  for i in 5..<13 {
+    for ext in [".txt", ".dmp"] {
+      retained = retained && (ls_fs_exists(dir + "/crash-" + i.to_string() + "-42" + ext) == (i >= 8))
+    }
+  }
+  let again = crash_diag_install(dir + "/new", "2", "unknown", "prod")
+  let fresh = crash_snapshot()
+  comma_crash_uninstall()
+  let _ = remove_tree(w, dir, [])
+  debug_assert(!empty && !blocked && disabled == "" && after == "", "disabled means no recording")
+  debug_assert(installed && retained, "five newest pairs and unrelated file")
+  debug_assert(boot == "epoch=0\npid=0\nversion=1.2.3\ncommit=abcdef\nchannel=staging\nbreadcrumbs:\nboot\n", "build only")
+  let mut expected = "breadcrumbs:\n"
+  for i in 7..<36 {
+    expected = expected + "step:" + i.to_string() + "\n"
+  }
+  debug_assert(summary.ends_with(expected + "ab_c.d:/-\n" + long + "\nroute:chat\n") && !summary.contains(dir), "32 sanitized tags in order, no path or chat ID")
+  debug_assert(again && fresh.ends_with("breadcrumbs:\nboot\n"), "fresh install")
+}
+
+test "CH1 a report-shaped directory never evicts a crash report" (w : World) {
+  let dir = join_path(comma_store::temp_dir(), "comma-prune-" + comma_proc_pid().to_string())
+  debug_assert(native_mkdir_exclusive(dir) == 0, "own directory")
+  let fake = dir + "/crash-9999999999-1.txt"
+  debug_assert(native_mkdir_exclusive(fake) == 0, "create directory")
+  for i in 1..<6 {
+    let _ = fs_write_atomic(dir + "/crash-\{i}-1.txt", "summary")
+  }
+  crash_prune(dir)
+  let mut kept = 0
+  for i in 1..<6 {
+    if ls_fs_read_text(dir + "/crash-\{i}-1.txt") == Some("summary") { kept += 1 }
+  }
+  let untouched = ls_fs_kind(fake) == "dir"
+  let _ = remove_tree(w, dir, [])
+  debug_assert(untouched && kept == 5, "kept \{kept}/5 reports")
+}

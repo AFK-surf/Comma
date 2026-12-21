@@ -142,7 +142,8 @@ val devBaseUrl = providers.gradleProperty("comma.devBaseUrl")
     .orElse(providers.environmentVariable("COMMA_DEV_BASE_URL"))
     .orElse(localProperties.map { it.getProperty("comma.devBaseUrl", "http://10.0.2.2:8787") })
 
-fun internalSetting(name: String) = providers.environmentVariable(name)
+val unsignedInternal = providers.gradleProperty("comma.unsignedInternal").orNull == "true"
+fun internalSetting(name: String) = if (unsignedInternal) providers.provider { "" } else providers.environmentVariable(name)
     .orElse(localProperties.map { it.getProperty(name, "") })
 val internalKeystore = internalSetting("COMMA_INTERNAL_KEYSTORE").map {
     val path = it.ifBlank { "${System.getProperty("user.home")}/.comma-android/internal.keystore" }
@@ -223,11 +224,13 @@ val validateInternalSigning = tasks.register("validateInternalSigningConfig") {
         }
     }
 }
-tasks.matching { it.name in setOf("assembleStagingInternal", "bundleStagingInternal",
-    "validateSigningStagingInternal", "packageStagingInternal") }
-    .configureEach { dependsOn(validateInternalSigning) }
-tasks.matching { it.name.contains("StagingInternal") }
-    .configureEach { mustRunAfter(validateInternalSigning) }
+if (!unsignedInternal) {
+    tasks.matching { it.name in setOf("assembleStagingInternal", "bundleStagingInternal",
+        "validateSigningStagingInternal", "packageStagingInternal") }
+        .configureEach { dependsOn(validateInternalSigning) }
+    tasks.matching { it.name.contains("StagingInternal") }
+        .configureEach { mustRunAfter(validateInternalSigning) }
+}
 
 android {
     namespace = "surf.comma.android"
@@ -284,7 +287,7 @@ android {
         create("internal") {
             initWith(getByName("release"))
             isDebuggable = false
-            signingConfig = signingConfigs.getByName("internal")
+            signingConfig = if (unsignedInternal) null else signingConfigs.getByName("internal")
             matchingFallbacks += "release"
         }
         create("benchmark") {
@@ -398,8 +401,7 @@ androidComponents.onVariants(androidComponents.selector().withBuildType("release
         variant.outputs.forEach { it.versionCode.set(playBuildCode) }
     }
 }
-// CI passes `-Pcomma.fixedInternalVersion=true` to run lintVitalStagingInternal with the repository
-// version, so its outputs stay cacheable; the APK build then skips that lint.
+// CI stamps the version after packaging so lint and R8 can reuse the repository version.
 val fixedInternalVersion = providers.gradleProperty("comma.fixedInternalVersion").orNull == "true"
 androidComponents.onVariants(androidComponents.selector().withBuildType("internal")) {
     if (fixedInternalVersion) return@onVariants

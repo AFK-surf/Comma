@@ -598,7 +598,9 @@ config :esbuild,
 config :salix_agent,
   llm: SalixLlm.Provider,
   recommendation_adapter_mod: CommaWeb.RecommendationRuntime,
-  project_knowledge_provider_mod: BridgeForTeams.ProjectKnowledge.AgentProvider,
+  # Disabled by default while ProjectKnowledge has no active production writes
+  # and sourced_context_features are off, avoiding idle 250 ms PG lookups per turn.
+  project_knowledge_provider_mod: nil,
   project_knowledge_provider_timeout_ms: 250
 
 # schedule_manager tool backend (runtime seam — no compile-time dep/cycle).
@@ -636,6 +638,13 @@ config :salix_im, group_triage_intake_gate: SalixWeb.GroupTriageIntakeGate
 config :salix_im, group_triage_fork: SalixWeb.GroupTriageFork
 config :salix_im, group_triage_fork_providers: ~w(slack)
 config :salix_im, group_triage_workers_mod: Salix.Bindings.GroupTriageWorkers
+
+config :salix_im, :team_memory_view,
+  max_bytes: 0,
+  organization: :recency,
+  max_entries: 40,
+  kinds: ~w(decision project_fact follow_up)
+
 # Dynamic Task title refinement once conversation content crosses the threshold
 # (SalixIM.TaskTitleRefinement), using the Task agent's analyze model.
 config :salix_im,

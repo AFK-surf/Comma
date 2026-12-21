@@ -35,7 +35,7 @@ type TaskArchiveMenuChildren = ReactNode | ((trigger: ReactNode) => ReactNode);
  * button after a pointer pick, which Chromium still counts as :focus-visible.
  */
 const taskMoreButtonClassName =
-  "inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-sidebar-bg-item hover:text-sidebar-icon-primary data-[focus-visible]:shadow-focus-gray aria-expanded:bg-sidebar-bg-item aria-expanded:text-sidebar-icon-primary";
+  "inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-xxs text-sidebar-icon-primary outline-none transition-colors duration-[50ms] hover:bg-sidebar-bg-item hover:text-sidebar-icon-primary data-[focus-visible]:shadow-focus-gray aria-expanded:bg-sidebar-bg-item aria-expanded:text-sidebar-icon-primary [&_svg]:size-3.5";
 
 const taskMoreButtonOverlayRevealClassName =
   "opacity-0 group-hover/task-actions:opacity-100 data-[focus-visible]:opacity-100 aria-expanded:opacity-100";

@@ -993,9 +993,11 @@ export const commaClientThemePreferenceSchema = z.enum([
   "custom",
 ]);
 export const commaClientFontSizePreferenceSchema = z.enum([
+  "smaller",
   "small",
   "default",
   "large",
+  "larger",
 ]);
 // An installed font family by name. Null keeps Comma's own typeface.
 export const commaClientFontFamilyPreferenceSchema = z

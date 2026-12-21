@@ -19,7 +19,7 @@ defmodule SalixStore.SlackRouterThreadParticipationsTest do
     :ok
   end
 
-  test "participating status and cache hits atomically renew the 30-day idle TTL" do
+  test "participating status reads do not renew TTL or row version, while writes renew the 30-day TTL" do
     identity = identity("base")
 
     assert :ok = mark_participating(identity)
@@ -43,12 +43,43 @@ defmodule SalixStore.SlackRouterThreadParticipationsTest do
       identity ++ [expired_soon]
     )
 
+    before_read = row(identity)
+    before_columns = expires_columns(identity)
+    before_version = row_version(identity)
+
     assert status(identity) == :participating
 
+    assert row(identity) == before_read
+    assert expires_columns(identity) == before_columns
+    assert row_version(identity) == before_version
+
+    assert :ok = mark_participating(identity)
     renewed = row(identity)
-    assert NaiveDateTime.compare(renewed.expires_at, expired_soon) == :gt
+    {renewed_expires_at, renewed_status_expires_at} = expires_columns(identity)
+    assert NaiveDateTime.compare(renewed_expires_at, expired_soon) == :gt
+    assert NaiveDateTime.compare(renewed_status_expires_at, expired_soon) == :gt
 
     assert_in_delta NaiveDateTime.diff(renewed.expires_at, renewed.observed_at),
+                    30 * @day_seconds,
+                    1
+
+    Repo.query!(
+      """
+      UPDATE slack_router_thread_participations
+      SET expires_at = $7, status_expires_at = $7
+      WHERE group_id = $1 AND connect_id = $2 AND workspace_id = $3
+        AND bot_user_id = $4 AND channel_id = $5 AND thread_ts = $6
+      """,
+      identity ++ [expired_soon]
+    )
+
+    assert :ok = apply(SlackRouterThreadParticipations, :mark_mentioned, identity)
+    mentioned = row(identity)
+    {mentioned_expires_at, mentioned_status_expires_at} = expires_columns(identity)
+    assert NaiveDateTime.compare(mentioned_expires_at, expired_soon) == :gt
+    assert NaiveDateTime.compare(mentioned_status_expires_at, expired_soon) == :gt
+
+    assert_in_delta NaiveDateTime.diff(mentioned.expires_at, mentioned.observed_at),
                     30 * @day_seconds,
                     1
   end
@@ -273,6 +304,21 @@ defmodule SalixStore.SlackRouterThreadParticipationsTest do
       observed_at: observed_at,
       expires_at: expires_at
     }
+  end
+
+  defp expires_columns(identity) do
+    assert %{rows: [[expires_at, status_expires_at]]} =
+             Repo.query!(
+               """
+               SELECT expires_at, status_expires_at
+               FROM slack_router_thread_participations
+               WHERE group_id = $1 AND connect_id = $2 AND workspace_id = $3
+                 AND bot_user_id = $4 AND channel_id = $5 AND thread_ts = $6
+               """,
+               identity
+             )
+
+    {expires_at, status_expires_at}
   end
 
   defp row_version(identity) do

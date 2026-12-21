@@ -34,6 +34,8 @@ static const GUID sd_MF_MT_VIDEO_PRIMARIES = {
     0xdbfbe4d7, 0x0740, 0x4ee0, {0x81, 0x92, 0x85, 0x0a, 0xb0, 0xe2, 0x19, 0x35}};
 static const GUID sd_MF_MT_TRANSFER_FUNCTION = {
     0x5fb0fce9, 0xbe5c, 0x4935, {0xa8, 0x11, 0xec, 0x83, 0x8f, 0x8e, 0xed, 0x93}};
+static const GUID sd_MF_MT_VIDEO_NOMINAL_RANGE = {
+    0xc21b8ee5,0xb956,0x4071,{0x8d,0xaf,0x32,0x5e,0xdf,0x5c,0xab,0x11}};
 static const GUID sd_MF_MT_YUV_MATRIX = {
     0x3e23d450, 0x2c75, 0x4d25, {0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27}};
 static const GUID sd_MF_MT_MPEG_SEQUENCE_HEADER = {
@@ -275,13 +277,15 @@ static struct {
   SdCodec *codec;
   UINT32 credits, rate, header_len;
   BYTE header[4096];
-  int64_t last_idr;
+  int64_t last_idr, last_frame;
+  int idr_miss;
   BYTE *au;
   DWORD length;
 } mf;
 
 static int32_t request_idr = 1;
 static int64_t retry_hw;
+static int hw_failures;
 static uint32_t target_rate = UINT32_MAX;
 static BOOL gpu_frame, mf_reset;
 
@@ -330,7 +334,7 @@ static void close_hw_enc(void) {
 }
 static void fail_mf(void) {
   close_hw_enc();
-  sd_hw_failure(&request_idr, &retry_hw, sd_mono_us(), 0);
+  sd_hw_failure(&request_idr, &retry_hw, &hw_failures, sd_mono_us(), 0);
 }
 
 static BOOL make_blit(SdBlit *b, UINT sw, UINT sh, UINT w, UINT h, DXGI_FORMAT fmt, ID3D11Texture2D **stage) {
@@ -355,10 +359,16 @@ static BOOL make_blit(SdBlit *b, UINT sw, UINT sh, UINT w, UINT h, DXGI_FORMAT f
       FAILED(mf.video->lpVtbl->CreateVideoProcessorOutputView(mf.video, (ID3D11Resource *)b->texture,
                                                               b->enumerator, &v, &b->view)))
     return FALSE;
-  D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = {0};
-  cs.YCbCr_Matrix = 1; // BT.709, full RGB in, studio YUV out
-  mf.vc->lpVtbl->VideoProcessorSetStreamColorSpace(mf.vc, b->processor, 0, &cs);
-  mf.vc->lpVtbl->VideoProcessorSetOutputColorSpace(mf.vc, b->processor, &cs);
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs = {0}, out_cs = {0};
+  in_cs.YCbCr_Matrix = 1;
+  if (fmt == DXGI_FORMAT_NV12) {
+    out_cs.YCbCr_Matrix = 1;
+    out_cs.Nominal_Range = 1; // Studio YUV
+  } else {
+    out_cs.Nominal_Range = 2; // Full RGB
+  }
+  mf.vc->lpVtbl->VideoProcessorSetStreamColorSpace(mf.vc, b->processor, 0, &in_cs);
+  mf.vc->lpVtbl->VideoProcessorSetOutputColorSpace(mf.vc, b->processor, &out_cs);
   if (!stage)
     return TRUE;
   t.Usage = D3D11_USAGE_STAGING;
@@ -391,7 +401,8 @@ static BOOL set_media(BOOL output) {
             SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_INTERLACE_MODE, 2)) &&
             SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_VIDEO_PRIMARIES, 2)) &&
             SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_TRANSFER_FUNCTION, 5)) &&
-            SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_YUV_MATRIX, 1));
+            SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_YUV_MATRIX, 1)) &&
+            SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_VIDEO_NOMINAL_RANGE, 2));
   SdTransform *t = mf.encoder;
   if (output)
     ok = ok && SUCCEEDED(v->SetUINT32(a, &sd_MF_MT_AVG_BITRATE, mf.rate)) &&
@@ -583,16 +594,17 @@ static BOOL receive_mf(void) {
   return FALSE;
 }
 
-static BOOL encode_mf(int64_t mono) {
+static int encode_mf(int64_t mono) {
   uint32_t rate = sd_hw_rate(mf.w, mf.h, target_rate);
   if (mf.rate != rate && codec_value(&sd_AVEncCommonMeanBitRate, rate))
     mf.rate = rate;
-  if (mono - mf.last_idr >= 6000000)
-    request_idr = 1;
-  if (request_idr)
+  BOOL active = mf.last_frame > 0 && mono - mf.last_frame < 1500000;
+  BOOL periodic = mf.last_idr > 0 && mono - mf.last_idr >= (active ? 6000000 : 30000000);
+  mf.last_frame = mono;
+  if (request_idr || periodic)
     codec_value(&sd_AVEncVideoForceKeyFrame, 1);
   if (!await_event(TRUE) || !blit(&mf.convert, mf.scale.texture))
-    return FALSE;
+    return -1;
   SdBuffer *buf = NULL;
   SdSample *sample = NULL;
   BOOL ok = SUCCEEDED(api.MFCreateDXGISurfaceBuffer(&sd_iid_d3d11_texture2d, (IUnknown *)mf.convert.texture,
@@ -605,14 +617,17 @@ static BOOL encode_mf(int64_t mono) {
   SD_DROP(sample);
   SD_DROP(buf);
   if (!ok || !await_event(FALSE) || !receive_mf())
-    return FALSE;
+    return -1;
   if (!mf.header_len)
     cache_header();
-  if (sd_scan_nals(mf.au, mf.length).idr)
+  if (sd_scan_nals(mf.au, mf.length).idr) {
     mf.last_idr = mono;
-  else if (request_idr)
-    return FALSE;
-  return TRUE;
+    mf.idr_miss = 0;
+  } else if (request_idr) {
+    finish_frame();
+    return ++mf.idr_miss < 3 ? 0 : -1;
+  }
+  return 1;
 }
 
 // Keep an owned, scaled BGRA texture until finish_frame, independent of the
@@ -680,9 +695,12 @@ static BOOL encode_dx(ID3D11Texture2D *src, UINT sw, UINT sh, UINT w, UINT h, sd
       GdiFlush();
       if (read_pixels(NULL, dib))
         return TRUE;
-    } else if (blit(&mf.grid, mf.scale.texture) && read_pixels(grid, NULL) && encode_mf(mono)) {
-      gpu_frame = TRUE;
-      return TRUE;
+    } else if (blit(&mf.grid, mf.scale.texture) && read_pixels(grid, NULL)) {
+      int rc = encode_mf(mono);
+      if (rc >= 0) {
+        gpu_frame = rc > 0;
+        return gpu_frame;
+      }
     }
   }
   fail_mf();
@@ -692,7 +710,7 @@ static void encode_upload(const BYTE *pixels, UINT w, UINT h, int64_t mono) {
   if (prepare_mf(w, h, 0, 0)) {
     ID3D11DeviceContext_UpdateSubresource(mf.ctx, (ID3D11Resource *)mf.scale.texture, 0, NULL, pixels, w * 4,
                                           0);
-    if (encode_mf(mono))
+    if (encode_mf(mono) >= 0)
       return;
   }
   fail_mf();
@@ -716,10 +734,10 @@ int32_t sd_os_submit_h264(void *session, const uint8_t *sei, int32_t len,
   free(out);
   free(mf.au);
   mf.au = NULL;
-  if (!rc && idr)
-    request_idr = 0;
+  if (!rc)
+    sd_hw_submitted(&request_idr, &hw_failures, idr);
   if (rc) {
-    sd_hw_failure(&request_idr, &retry_hw, sd_mono_us(), rc == -3);
+    sd_hw_failure(&request_idr, &retry_hw, &hw_failures, sd_mono_us(), rc == -3);
     // Keep the texture alive for software fallback. Only the worker tears
     // down MF, on the next request or before leaving its COM apartment.
     mf_reset = rc != -3;

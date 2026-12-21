@@ -24,10 +24,7 @@ systems/private/*/deps/
 systems/profiles/target/
 systems/profiles/nif/target/
 systems/apps/salix_agent/priv/native/
-systems/native/verified_kernel/.lake/
-systems/native/verified_kernel/.native/
 systems/native/verified_kernel/_build/
-systems/native/verified_kernel/priv/
 systems/station/computer-use/native/macos/ComputerUseHost/.build/
 
 # The canonical install-artifacts workspace is deliberately included. Reject

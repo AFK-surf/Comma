@@ -11,7 +11,7 @@ export type LocalFilePreviewRequest = {
 
 export type LocalFilePreviewState =
   | { status: "loading" }
-  | { status: "ready"; url: string }
+  | { isThumbnail?: boolean; status: "ready"; url: string }
   | { status: "unavailable" };
 
 export type LocalFilePreviewLoader = (
@@ -119,7 +119,11 @@ export function useLocalFilePreviews(
       for (const request of requests) {
         const entry = live.get(request.key);
         if (entry?.preview) {
-          next.set(request.key, { status: "ready", url: entry.preview.url });
+          next.set(request.key, {
+            ...(entry.preview.isThumbnail ? { isThumbnail: true } : {}),
+            status: "ready",
+            url: entry.preview.url,
+          });
         } else if (enabled) {
           next.set(
             request.key,
@@ -145,7 +149,13 @@ export function useLocalFilePreviews(
           entry.preview = preview;
           scheduleState(
             request.key,
-            preview ? { status: "ready", url: preview.url } : { status: "unavailable" }
+            preview
+              ? {
+                  ...(preview.isThumbnail ? { isThumbnail: true } : {}),
+                  status: "ready",
+                  url: preview.url,
+                }
+              : { status: "unavailable" }
           );
         },
         () => {

@@ -265,7 +265,7 @@ pub fn agent_browser_panel_node(
           },
           fn() { comma_ui::cause(fn() { tab_menu_open.set(!signals::untracked(fn() { tab_menu_open.get() })) }) },
           hierarchy=comma_ui::Hierarchy::SecondaryGray,
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
         )
         comma_ui::menu_node(f.layer, btn, tab_menu_open, fn() {
           let st = m.agent_browser.get()
@@ -335,7 +335,7 @@ pub fn agent_browser_panel_node(
               m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ToggleControl))
             },
             hierarchy=if waiting { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
-            size=comma_ui::Size::Xs,
+            size=comma_ui::Size::Small,
             disabled=fn() { !ab_can_control() },
           )
           let _ = btn.min_width(view::Live::Is(Some(120.0)))
@@ -350,7 +350,7 @@ pub fn agent_browser_panel_node(
           ic("ReloadIcon"),
           fn() { msg("common_refresh") },
           fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Reconnect)) },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
           disabled=ab_pending,
         )
         comma_ui::tooltip_node(f.layer, refresh_btn, fn() { msg("common_refresh") }, side=view::Side::Bottom)
@@ -369,7 +369,7 @@ pub fn agent_browser_panel_node(
             }
             m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(next)))
           },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
         )
         comma_ui::tooltip_node(f.layer, place_btn, place_label, side=view::Side::Bottom)
 
@@ -378,7 +378,7 @@ pub fn agent_browser_panel_node(
           ic("MoreHorizontalIcon"),
           fn() { msg("chat_browser_more") },
           fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
         )
         comma_ui::menu_node(f.layer, more_btn, more_open, fn() {
           let st = m.agent_browser.get()
@@ -407,7 +407,7 @@ pub fn agent_browser_panel_node(
             ic("CrossLargeIcon"),
             fn() { msg("chat_browser_hide") },
             fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Closed))) },
-            size=comma_ui::Size::Xs,
+            size=comma_ui::Size::Small,
           )
           comma_ui::tooltip_node(f.layer, hide_btn, fn() { msg("chat_browser_hide") }, side=view::Side::Bottom)
         }
@@ -584,7 +584,7 @@ pub fn agent_browser_panel_node(
                       fn() { msg("chat_browser_reconnect") },
                       fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Reconnect)) },
                       hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                      size=comma_ui::Size::Xs,
+                      size=comma_ui::Size::Small,
                       leading=ic("ReloadIcon"),
                     )
                     // #6944: Busy may be a running action or one with an unknown outcome, which only closing ends.
@@ -594,7 +594,7 @@ pub fn agent_browser_panel_node(
                         fn() { msg("chat_browser_close") },
                         fn() { comma_ui::cause(fn() { confirm_close.set(true) }) },
                         hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                        size=comma_ui::Size::Xs,
+                        size=comma_ui::Size::Small,
                         disabled=ab_pending,
                       )
                     }
@@ -714,7 +714,7 @@ pub fn agent_browser_panel_node(
         ic("ArrowUpIcon"),
         fn() { msg("chat_browser_send_text") },
         send_now,
-        size=comma_ui::Size::Xs,
+        size=comma_ui::Size::Small,
         disabled=fn() { text_field.text() == "" },
       )
       comma_ui::tooltip_node(f.layer, send_btn, fn() { msg("chat_browser_send_text") }, side=view::Side::Top)
@@ -724,7 +724,7 @@ pub fn agent_browser_panel_node(
         ic("CircleInfoIcon"),
         fn() { msg("chat_browser_storage_info") },
         fn() { () },
-        size=comma_ui::Size::Xs,
+        size=comma_ui::Size::Small,
       )
       comma_ui::tooltip_node(
         f.layer,

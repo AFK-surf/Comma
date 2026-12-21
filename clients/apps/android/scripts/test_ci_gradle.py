@@ -85,33 +85,27 @@ class VariantsTest(unittest.TestCase):
             scripts.mkdir()
             runner = root / 'runner'
             runner.mkdir()
-            _stub(scripts / 'keytool', 'while [ "$#" -gt 1 ]; do\n'
-                                       '  if [ "$1" = -keystore ]; then exec touch "$2"; fi\n'
-                                       '  shift\ndone\nexit 1\n')
-            _stub(scripts / 'ci-gradle.sh', """exec python3 - "$@" <<'PYTHON'
-import stat
-import sys
+            (scripts / 'internal_build.py').write_text(
+                "def build_version(): return ('abc', 313, '0.2.0-abc-dirty', True)\n")
+            (scripts / 'stamp-android-version.py').write_text("""
+import os, sys
 from pathlib import Path
-
-props = Path('local.properties')
-assert stat.S_IMODE(props.stat().st_mode) == 0o600
-settings = dict(line.split('=', 1) for line in props.read_text().splitlines())
-assert '--no-configuration-cache' in sys.argv
-for key in ('COMMA_INTERNAL_STORE_PASSWORD', 'COMMA_INTERNAL_KEY_PASSWORD'):
-    assert settings[key] and all(settings[key] not in arg for arg in sys.argv)
+assert not Path('local.properties').exists() or Path('local.properties').read_text() == 'existing=true'
+assert sys.argv[sys.argv.index('--version-code') + 1] == (os.getenv('STAGING_CODE') or '313')
+assert sys.argv[sys.argv.index('--version-name') + 1] == '0.2.0-abc-dirty'
 sys.exit(7)
-PYTHON
 """)
-            env = dict(os.environ, RUNNER_TEMP=str(runner), PATH=f'{scripts}{os.pathsep}{os.environ["PATH"]}')
+            env = dict(os.environ, RUNNER_TEMP=str(runner), ANDROID_HOME=str(root), STAGING_CODE='')
             command = [str(SCRIPT.with_name('ci-staging-apk.sh'))]
             props = root / 'local.properties'
             result = subprocess.run(command, cwd=root, env=env, capture_output=True)
             self.assertEqual(result.returncode, 7, result.stderr)
             self.assertFalse(props.exists())
             self.assertEqual(list(runner.iterdir()), [])
+            env['STAGING_CODE'] = '1001234'
             props.write_text('existing=true')
             result = subprocess.run(command, cwd=root, env=env, capture_output=True)
-            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.returncode, 7, result.stderr)
             self.assertEqual(props.read_text(), 'existing=true')
 
     def test_both_checks_report_and_isolation_failure_takes_precedence(self) -> None:

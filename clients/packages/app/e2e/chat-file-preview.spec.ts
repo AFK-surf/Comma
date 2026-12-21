@@ -1,3 +1,4 @@
+import { useWebShell } from "./fixtures/web-shell";
 import { expect, test } from "@playwright/test";
 import { pdfWithPages, twoPagePdf } from "./fixtures/file-preview/pdf";
 import { expectCompactPreviewToolbar } from "./fixtures/file-preview/toolbar";
@@ -10,36 +11,84 @@ import {
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
 
-test("a chat Markdown attachment opens a shared sidebar tab without fetching document resources", async ({
-  page,
-}) => {
-  const markdown =
-    '# Local report\n\nReadable document.\n\n![remote](https://preview-invalid.example/leak)\n![local](/v1/private-file)\n\n```mermaid\ngraph TD; A[Document] --> B[Done]; click A "https://preview-invalid.example/diagram"\n```\n<script>window.previewExecuted = true</script>';
-  const stub = await startChatSmokeStub({
-    taskTranscript: [
-      {
-        actor_type: "agent",
-        agent_id: "worker_file",
-        message_id: "msg_preview",
-        kind: "message",
-        content: [
-          {
-            type: "file",
-            file_name: "report.md",
-            mime_type: "text/markdown",
-            blob_ref: { uuid: "u", hash: "h", size: markdown.length },
-          },
-        ],
-      },
-    ],
+type PreviewFixture = {
+  name: string;
+  mime: string;
+  body: string | Buffer;
+  id?: string;
+};
+function previewData(files: PreviewFixture[]) {
+  return {
+    taskTranscript: files.map((file, index) => ({
+      actor_type: "agent",
+      agent_id: "worker_preview",
+      message_id: file.id ?? `msg_file_${index}`,
+      kind: "message",
+      content: [
+        {
+          type: "file",
+          file_name: file.name,
+          mime_type: file.mime,
+          blob_ref: { uuid: "u", hash: "h", size: Buffer.byteLength(file.body) },
+        },
+      ],
+    })),
+    // As the attachment endpoint answers: whole or the byte range asked for, as a download under the file's own name.
+    // A browser saving a media file goes to its media URL, which the stub answers with this address.
+    attachmentFiles: Object.fromEntries(
+      files.map((file, index) => [
+        `${file.id ?? `msg_file_${index}`}:0`,
+        { bytes: Buffer.from(file.body), contentType: file.mime, fileName: file.name },
+      ])
+    ),
+  };
+}
+async function startPreview(page: Page, files: PreviewFixture[]) {
+  const stub = await startChatSmokeStub(previewData(files));
+  await installBrowserTestSession(page, {
+    apiBaseUrl: stub.baseUrl,
+    email: "preview-media@comma.local",
+    token: "comma_sess_preview_media",
   });
-  const resourceRequests: string[] = [];
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "preview@comma.local",
-      token: "comma_sess_preview",
+  await page.goto(
+    `/#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
+  );
+  return stub;
+}
+
+test.describe("attachment previews", () => {
+  const shell = useWebShell();
+  async function openPreview(files: PreviewFixture[]) {
+    const stub = await shell.start(previewData(files));
+    await shell.open(
+      `/#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
+    );
+    return stub;
+  }
+  test("a chat Markdown attachment opens a shared sidebar tab without fetching document resources", async ({
+    page,
+  }) => {
+    const markdown =
+      '# Local report\n\nReadable document.\n\n![remote](https://preview-invalid.example/leak)\n![local](/v1/private-file)\n\n```mermaid\ngraph TD; A[Document] --> B[Done]; click A "https://preview-invalid.example/diagram"\n```\n<script>window.previewExecuted = true</script>';
+    await shell.start({
+      taskTranscript: [
+        {
+          actor_type: "agent",
+          agent_id: "worker_file",
+          message_id: "msg_preview",
+          kind: "message",
+          content: [
+            {
+              type: "file",
+              file_name: "report.md",
+              mime_type: "text/markdown",
+              blob_ref: { uuid: "u", hash: "h", size: markdown.length },
+            },
+          ],
+        },
+      ],
     });
+    const resourceRequests: string[] = [];
     // As the attachment endpoint answers: as an attachment under its own name, which a browser downloading from the
     // media URL (the stub's is this address) saves.
     await page.route("**/messages/msg_preview/attachments/0", (route) =>
@@ -58,7 +107,7 @@ test("a chat Markdown attachment opens a shared sidebar tab without fetching doc
       resourceRequests.push(route.request().url());
       return route.abort();
     });
-    await page.goto(
+    await shell.open(
       `/#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
     );
     await page
@@ -96,81 +145,33 @@ test("a chat Markdown attachment opens a shared sidebar tab without fetching doc
     await expect(page.getByRole("tab", { name: "report.md", exact: true })).toHaveCount(
       1
     );
-  } finally {
-    await stub.close();
-  }
-});
-
-type PreviewFixture = {
-  name: string;
-  mime: string;
-  body: string | Buffer;
-  id?: string;
-};
-async function startPreview(page: Page, files: PreviewFixture[]) {
-  const stub = await startChatSmokeStub({
-    taskTranscript: files.map((file, index) => ({
-      actor_type: "agent",
-      agent_id: "worker_preview",
-      message_id: file.id ?? `msg_file_${index}`,
-      kind: "message",
-      content: [
-        {
-          type: "file",
-          file_name: file.name,
-          mime_type: file.mime,
-          blob_ref: { uuid: "u", hash: "h", size: Buffer.byteLength(file.body) },
-        },
-      ],
-    })),
-    // As the attachment endpoint answers: whole or the byte range asked for, as a download under the file's own name.
-    // A browser saving a media file goes to its media URL, which the stub answers with this address.
-    attachmentFiles: Object.fromEntries(
-      files.map((file, index) => [
-        `${file.id ?? `msg_file_${index}`}:0`,
-        { bytes: Buffer.from(file.body), contentType: file.mime, fileName: file.name },
-      ])
-    ),
   });
-  await installBrowserTestSession(page, {
-    apiBaseUrl: stub.baseUrl,
-    email: "preview-media@comma.local",
-    token: "comma_sess_preview_media",
-  });
-  await page.goto(
-    `/#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`
-  );
-  return stub;
-}
 
-for (const format of ["document", "fragment"] as const) {
-  test(`HTML attachment ${format} renders styles and inline scripts in an offline opaque sandbox`, async ({
-    page,
-  }) => {
-    const document =
-      '<!doctype html><html><head><style>body { background: #e8edf5; color: #16324f; } .chapter { background: #fff; border: 4px solid #167d9a; padding: 24px; } .chapter header { display: flex; justify-content: space-between; } .chapter span { background-image: url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'/>"); } </style><link rel="stylesheet" href="./chapter.css"></head><body class="report"><article class="chapter"><header><h1>Styled chapter</h1><span>01</span></header><p>Inline document styles survive preview.</p><p id="script-status">pending</p></article><img src="./chapter.png"><style>@import url("https://preview-invalid.example/style.css");</style><script src="https://preview-invalid.example/external.js"></script><script>window.previewExecuted=true;document.getElementById("script-status").textContent="script-ready";</script>' +
-      '<h1>Safe document</h1><script>parent.previewExecuted=true</script><img src="https://preview-invalid.example/image"><img src="/v1/private-file"><iframe src="https://preview-invalid.example/frame"></iframe></body></html>';
-    const html =
-      format === "document"
-        ? document
-        : document.replace(/<!doctype html>|<\/?(?:html|head|body)\b[^>]*>/gi, "");
-    const requests: string[] = [];
-    await page.route("**/chapter.{css,png}", (route) => {
-      requests.push(route.request().url());
-      return route.abort();
-    });
-    await page.route("**/preview-invalid.example/**", (route) => {
-      requests.push(route.request().url());
-      return route.abort();
-    });
-    await page.route("**/v1/private-file", (route) => {
-      requests.push(route.request().url());
-      return route.abort();
-    });
-    const stub = await startPreview(page, [
-      { name: "document.html", mime: "text/html", body: html },
-    ]);
-    try {
+  for (const format of ["document", "fragment"] as const) {
+    test(`HTML attachment ${format} renders styles and inline scripts in an offline opaque sandbox`, async ({
+      page,
+    }) => {
+      const document =
+        '<!doctype html><html><head><style>body { background: #e8edf5; color: #16324f; } .chapter { background: #fff; border: 4px solid #167d9a; padding: 24px; } .chapter header { display: flex; justify-content: space-between; } .chapter span { background-image: url("data:image/svg+xml,<svg xmlns=\'http://www.w3.org/2000/svg\'/>"); } </style><link rel="stylesheet" href="./chapter.css"></head><body class="report"><article class="chapter"><header><h1>Styled chapter</h1><span>01</span></header><p>Inline document styles survive preview.</p><p id="script-status">pending</p></article><img src="./chapter.png"><style>@import url("https://preview-invalid.example/style.css");</style><script src="https://preview-invalid.example/external.js"></script><script>window.previewExecuted=true;document.getElementById("script-status").textContent="script-ready";</script>' +
+        '<h1>Safe document</h1><script>parent.previewExecuted=true</script><img src="https://preview-invalid.example/image"><img src="/v1/private-file"><iframe src="https://preview-invalid.example/frame"></iframe></body></html>';
+      const html =
+        format === "document"
+          ? document
+          : document.replace(/<!doctype html>|<\/?(?:html|head|body)\b[^>]*>/gi, "");
+      const requests: string[] = [];
+      await page.route("**/chapter.{css,png}", (route) => {
+        requests.push(route.request().url());
+        return route.abort();
+      });
+      await page.route("**/preview-invalid.example/**", (route) => {
+        requests.push(route.request().url());
+        return route.abort();
+      });
+      await page.route("**/v1/private-file", (route) => {
+        requests.push(route.request().url());
+        return route.abort();
+      });
+      await openPreview([{ name: "document.html", mime: "text/html", body: html }]);
       await page
         .getByRole("button", { name: "Open document.html", exact: true })
         .click();
@@ -256,35 +257,32 @@ for (const format of ["document", "fragment"] as const) {
         await page.evaluate(() => Reflect.get(window, "previewExecuted"))
       ).toBeUndefined();
       expect(requests).toEqual([]);
-    } finally {
-      await stub.close();
-    }
-  });
-}
+    });
+  }
 
-test("HTML attachment blocks meta refresh, location.replace, and window.open with zero egress", async ({
-  page,
-}) => {
-  const requests: string[] = [];
-  await page.route("**/preview-invalid.example/**", (route) => {
-    requests.push(route.request().url());
-    return route.abort();
-  });
-  let popupOpened = false;
-  page.on("popup", () => {
-    popupOpened = true;
-  });
+  test("HTML attachment blocks meta refresh, location.replace, and window.open with zero egress", async ({
+    page,
+  }) => {
+    const requests: string[] = [];
+    await page.route("**/preview-invalid.example/**", (route) => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    let popupOpened = false;
+    const onPopup = () => {
+      popupOpened = true;
+    };
+    page.on("popup", onPopup);
 
-  const metaRefreshHtml =
-    '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://preview-invalid.example/meta-redirect"></head><body><h1>Redirecting</h1></body></html>';
-  const replaceHtml =
-    '<!doctype html><html><body><h1>Replace test</h1><script>window.open("https://preview-invalid.example/popup");window.location.replace("https://preview-invalid.example/replace-leak");</script></body></html>';
+    const metaRefreshHtml =
+      '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://preview-invalid.example/meta-redirect"></head><body><h1>Redirecting</h1></body></html>';
+    const replaceHtml =
+      '<!doctype html><html><body><h1>Replace test</h1><script>window.open("https://preview-invalid.example/popup");window.location.replace("https://preview-invalid.example/replace-leak");</script></body></html>';
 
-  const stub = await startPreview(page, [
-    { name: "meta-redirect.html", mime: "text/html", body: metaRefreshHtml },
-    { name: "replace-redirect.html", mime: "text/html", body: replaceHtml },
-  ]);
-  try {
+    await openPreview([
+      { name: "meta-redirect.html", mime: "text/html", body: metaRefreshHtml },
+      { name: "replace-redirect.html", mime: "text/html", body: replaceHtml },
+    ]);
     const blockedMeta = page.waitForEvent("framenavigated", (candidate) =>
       candidate.url().startsWith("chrome-error://")
     );
@@ -312,18 +310,16 @@ test("HTML attachment blocks meta refresh, location.replace, and window.open wit
         .frames()
         .filter((candidate) => candidate.url().includes("preview-invalid.example"))
     ).toEqual([]);
+    page.off("popup", onPopup);
     expect(popupOpened).toBe(false);
     expect(requests).toEqual([]);
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
-test("large (>256 KB) interactive HTML with SVG renders completely without truncation", async ({
-  page,
-}) => {
-  const padding = "<!-- " + "x".repeat(270 * 1024) + " -->\n";
-  const html = `<!doctype html>
+  test("large (>256 KB) interactive HTML with SVG renders completely without truncation", async ({
+    page,
+  }) => {
+    const padding = "<!-- " + "x".repeat(270 * 1024) + " -->\n";
+    const html = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -353,10 +349,7 @@ ${padding}
   </script>
 </body>
 </html>`;
-  const stub = await startPreview(page, [
-    { name: "index.html", mime: "text/html", body: html },
-  ]);
-  try {
+    await openPreview([{ name: "index.html", mime: "text/html", body: html }]);
     await page.getByRole("button", { name: "Open index.html", exact: true }).click();
     const panel = page.getByTestId("file-preview-panel");
     const frame = panel
@@ -371,20 +364,16 @@ ${padding}
     await expect(frame.locator("#status")).toHaveText("toggled");
     await expect(panel.getByText("Showing the first 256 KB.")).toHaveCount(0);
     await expect(panel.getByTestId("file-preview-html-offline-notice")).toHaveCount(0);
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
-test("the file sidebar renders a bounded PDF page and changes pages", async ({
-  page,
-}) => {
-  const fileName =
-    "Annual-report-with-supporting-attachments-and-reviewed-financial-statements-2026.pdf";
-  const stub = await startPreview(page, [
-    { name: fileName, mime: "application/pdf", body: twoPagePdf() },
-  ]);
-  try {
+  test("the file sidebar renders a bounded PDF page and changes pages", async ({
+    page,
+  }) => {
+    const fileName =
+      "Annual-report-with-supporting-attachments-and-reviewed-financial-statements-2026.pdf";
+    await openPreview([
+      { name: fileName, mime: "application/pdf", body: twoPagePdf() },
+    ]);
     await page.getByRole("button", { name: `Open ${fileName}`, exact: true }).click();
     const panel = page.getByTestId("file-preview-panel");
     const { toolbar, download } = await expectCompactPreviewToolbar(panel, fileName);
@@ -446,26 +435,24 @@ test("the file sidebar renders a bounded PDF page and changes pages", async ({
     await expect(
       rail.getByRole("button", { name: "Page 2", exact: true })
     ).toHaveAttribute("aria-current", "page");
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
-test("a PowerPoint deck opens as its slides in the file sidebar", async ({ page }) => {
-  const deck = await readFile(
-    new URL(
-      "../src/components/file-preview/test/fixtures/roadmap.pptx",
-      import.meta.url
-    )
-  );
-  const stub = await startPreview(page, [
-    {
-      name: "roadmap.pptx",
-      mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-      body: deck,
-    },
-  ]);
-  try {
+  test("a PowerPoint deck opens as its slides in the file sidebar", async ({
+    page,
+  }) => {
+    const deck = await readFile(
+      new URL(
+        "../src/components/file-preview/test/fixtures/roadmap.pptx",
+        import.meta.url
+      )
+    );
+    await openPreview([
+      {
+        name: "roadmap.pptx",
+        mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        body: deck,
+      },
+    ]);
     await page.getByRole("button", { name: "Open roadmap.pptx", exact: true }).click();
     const panel = page.getByTestId("file-preview-panel");
     await expectCompactPreviewToolbar(panel, "roadmap.pptx");
@@ -475,38 +462,32 @@ test("a PowerPoint deck opens as its slides in the file sidebar", async ({ page 
     await expect(
       panel.getByText("A preview is not available for this file type.")
     ).toHaveCount(0);
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
-for (const office of [
-  {
-    name: "brief.docx",
-    mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    testId: "file-preview-docx",
-    text: ["Launch Brief", "Appendix"],
-  },
-  {
-    name: "budget.xlsx",
-    mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    testId: "file-preview-sheet",
-    text: ["Q4 Budget", "$1,200.00"],
-  },
-]) {
-  test(`${office.name} opens as its own content in the file sidebar`, async ({
-    page,
-  }) => {
-    const body = await readFile(
-      new URL(
-        `../src/components/file-preview/test/fixtures/${office.name}`,
-        import.meta.url
-      )
-    );
-    const stub = await startPreview(page, [
-      { name: office.name, mime: office.mime, body },
-    ]);
-    try {
+  for (const office of [
+    {
+      name: "brief.docx",
+      mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      testId: "file-preview-docx",
+      text: ["Launch Brief", "Appendix"],
+    },
+    {
+      name: "budget.xlsx",
+      mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      testId: "file-preview-sheet",
+      text: ["Q4 Budget", "$1,200.00"],
+    },
+  ]) {
+    test(`${office.name} opens as its own content in the file sidebar`, async ({
+      page,
+    }) => {
+      const body = await readFile(
+        new URL(
+          `../src/components/file-preview/test/fixtures/${office.name}`,
+          import.meta.url
+        )
+      );
+      await openPreview([{ name: office.name, mime: office.mime, body }]);
       await page
         .getByRole("button", { name: `Open ${office.name}`, exact: true })
         .click();
@@ -517,23 +498,21 @@ for (const office of [
       await expect(
         panel.getByText("A preview is not available for this file type.")
       ).toHaveCount(0);
-    } finally {
-      await stub.close();
-    }
-  });
-}
+    });
+  }
 
-test("a PDF thumbnail glides the pages to the page it names and keeps it chosen on the way", async ({
-  page,
-}) => {
-  const stub = await startPreview(page, [
-    {
-      name: "long.pdf",
-      mime: "application/pdf",
-      body: pdfWithPages(Array.from({ length: 12 }, (_, index) => `Page ${index + 1}`)),
-    },
-  ]);
-  try {
+  test("a PDF thumbnail glides the pages to the page it names and keeps it chosen on the way", async ({
+    page,
+  }) => {
+    await openPreview([
+      {
+        name: "long.pdf",
+        mime: "application/pdf",
+        body: pdfWithPages(
+          Array.from({ length: 12 }, (_, index) => `Page ${index + 1}`)
+        ),
+      },
+    ]);
     await page.getByRole("button", { name: "Open long.pdf", exact: true }).click();
     const panel = page.getByTestId("file-preview-panel");
     await expect(
@@ -596,18 +575,14 @@ test("a PDF thumbnail glides the pages to the page it names and keeps it chosen 
     expect(tops).toEqual(tops.toSorted((a, b) => a - b));
     await expect(panel.getByRole("img", { name: "PDF page 9" })).toBeInViewport();
     await expect(target).toHaveAttribute("aria-current", "page");
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
-test("Request edits sends a dragged PDF area to the Task with its screenshot and its text", async ({
-  page,
-}) => {
-  const stub = await startPreview(page, [
-    { name: "brief.pdf", mime: "application/pdf", body: twoPagePdf() },
-  ]);
-  try {
+  test("Request edits sends a dragged PDF area to the Task with its screenshot and its text", async ({
+    page,
+  }) => {
+    const stub = await openPreview([
+      { name: "brief.pdf", mime: "application/pdf", body: twoPagePdf() },
+    ]);
     await page.getByRole("button", { name: "Open brief.pdf", exact: true }).click();
     const panel = page.getByTestId("file-preview-panel");
     const firstPage = panel.getByRole("img", { name: "PDF page 1" });
@@ -658,35 +633,31 @@ test("Request edits sends a dragged PDF area to the Task with its screenshot and
     await expect(sentMessage).not.toContainText("pdf_region_context");
     await expect(requestEdits).toHaveAttribute("aria-pressed", "false");
     await expect(prompt).toHaveCount(0);
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
-test("image attachments preview from their bytes, and MP3 and MP4 attachments play from their media URL", async ({
-  page,
-}) => {
-  const image = await readFile(
-    new URL(
-      "../../ui/src/components/chat-panel/assets/generated-image-preview.png",
-      import.meta.url
-    )
-  );
-  const audio = await readFile(
-    new URL(
-      "../../ui/src/components/chat-panel/assets/generated-audio-preview.mp3",
-      import.meta.url
-    )
-  );
-  const video = await readFile(
-    new URL("./fixtures/file-preview/sample.mp4", import.meta.url)
-  );
-  const stub = await startPreview(page, [
-    { name: "image.png", mime: "image/png", body: image },
-    { name: "audio.mp3", mime: "audio/mpeg", body: audio },
-    { name: "video.mp4", mime: "video/mp4", body: video },
-  ]);
-  try {
+  test("image attachments preview from their bytes, and MP3 and MP4 attachments play from their media URL", async ({
+    page,
+  }) => {
+    const image = await readFile(
+      new URL(
+        "../../ui/src/components/chat-panel/assets/generated-image-preview.png",
+        import.meta.url
+      )
+    );
+    const audio = await readFile(
+      new URL(
+        "../../ui/src/components/chat-panel/assets/generated-audio-preview.mp3",
+        import.meta.url
+      )
+    );
+    const video = await readFile(
+      new URL("./fixtures/file-preview/sample.mp4", import.meta.url)
+    );
+    await openPreview([
+      { name: "image.png", mime: "image/png", body: image },
+      { name: "audio.mp3", mime: "audio/mpeg", body: audio },
+      { name: "video.mp4", mime: "video/mp4", body: video },
+    ]);
     const panel = page.getByTestId("file-preview-panel");
     const inlineImg = page
       .locator('[data-message-id="msg_file_0"] .comma-chat-inline-images')
@@ -759,11 +730,8 @@ test("image attachments preview from their bytes, and MP3 and MP4 attachments pl
     expect(await inlineVideo.getAttribute("src")).toMatch(
       /^http:\/\/127\.0\.0\.1:\d+\/v1\/.*\/messages\/msg_file_2\/attachments\/0$/
     );
-  } finally {
-    await stub.close();
-  }
+  });
 });
-
 test("SVG Preview context menu attaches the original, copies a PNG and saves the SVG with Toast feedback", async ({
   page,
 }) => {

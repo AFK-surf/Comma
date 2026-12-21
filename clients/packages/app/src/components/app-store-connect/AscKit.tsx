@@ -893,12 +893,17 @@ export function AscConnect({
           hierarchy="secondary-gray"
           isDisabled={checking}
           onPress={check}
-          size="sm"
+          size="medium"
         >
           {messages.asc_shell_connect_done()}
         </Button>
       ) : null}
-      <Button hierarchy="primary-gray" isDisabled={starting} onPress={start} size="sm">
+      <Button
+        hierarchy="primary-gray"
+        isDisabled={starting}
+        onPress={start}
+        size="medium"
+      >
         {task ? messages.asc_shell_connect_open_task() : messages.asc_connect_action()}
       </Button>
     </>
@@ -938,7 +943,7 @@ function AscConnectMark({ size }: { size: "sm" | "lg" }) {
         size === "lg" ? "size-14 rounded-2xl" : "size-8 rounded-lg"
       )}
     >
-      <AppStoreConnectProviderLogo className={size === "lg" ? "size-8" : "size-5"} />
+      <AppStoreConnectProviderLogo className={size === "lg" ? "size-8" : "size-4"} />
     </span>
   );
 }

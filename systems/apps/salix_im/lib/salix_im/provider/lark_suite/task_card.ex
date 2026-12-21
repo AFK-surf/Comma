@@ -28,7 +28,8 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
     Conversations,
     MessageRenderer,
     ProviderConversationInput,
-    TaskCardProjection
+    TaskCardProjection,
+    TaskReplySource
   }
 
   alias SalixIM.MessageRenderer.Surface
@@ -57,20 +58,34 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
           params,
         region
       ) do
+    chat_id = str(chat_id)
+    message_id = str(message_id)
     chat_type = str(params["chat_type"] || "group")
 
-    with :ok <- validate_card_target(str(chat_id), str(message_id), chat_type),
+    with :ok <- validate_card_target(chat_id, message_id, chat_type),
          :ok <- validate_card_connect(connect),
          {:ok, conversation} <-
            Conversations.get_group_conversation_record(group_id, conversation_id),
          :ok <- validate_card_conversation(conversation, group_id, agent_id),
-         :ok <- validate_card_address(connect, str(chat_id), str(message_id), region),
+         {:ok, %{"chat_id" => chat_id, "message_id" => canonical_message_id} = resolved} <-
+           TaskReplySource.resolve_task_card_target(conversation, "#{region.provider}", %{
+             "connect_id" => str(connect["connect_id"]),
+             "chat_id" => chat_id,
+             "message_id" => message_id
+           }),
+         {:ok, message_id} <-
+           resolve_existing_card_message_id(
+             {group_id, conversation_id, str(connect["connect_id"]), chat_id, region},
+             canonical_message_id,
+             Map.get(resolved, "allowed_message_ids", [canonical_message_id])
+           ),
+         :ok <- validate_card_address(connect, chat_id, message_id, region),
          {:ok, attrs} <-
            participant_attrs(
              connect,
              conversation,
-             str(chat_id),
-             str(message_id),
+             chat_id,
+             message_id,
              chat_type,
              region
            ),
@@ -78,7 +93,7 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
            rollup_attrs(
              connect,
              conversation,
-             {str(chat_id), str(message_id), chat_type},
+             {chat_id, message_id, chat_type},
              attrs,
              region
            ),
@@ -121,6 +136,64 @@ defmodule SalixIM.Provider.LarkSuite.TaskCard do
 
   def post(_scope, _connect, _params, _region),
     do: {:error, "only the Router that created this Task can publish its Task card"}
+
+  defp resolve_existing_card_message_id(_ctx, canonical, allowed) when length(allowed) <= 1,
+    do: {:ok, canonical}
+
+  defp resolve_existing_card_message_id(
+         {group_id, conversation_id, connect_id, chat_id, region},
+         canonical,
+         allowed
+       ) do
+    provider = "#{region.provider}"
+
+    keys =
+      Map.new(allowed, fn id ->
+        target = %{
+          "provider" => provider,
+          "projection" => region.task_card_kind,
+          "connect_id" => connect_id,
+          "chat_id" => chat_id,
+          "reply_message_id" => id
+        }
+
+        {ProviderConversationInput.target_key(target), id}
+      end)
+
+    with {:ok, participants} <- list_all_participants(group_id, conversation_id) do
+      matched =
+        for p <- participants,
+            p["provider"] == provider and p["status"] != "removed",
+            key =
+              p["target_key"] ||
+                (is_map(p["target"]) && ProviderConversationInput.target_key(p["target"])),
+            id = Map.get(keys, key),
+            uniq: true,
+            do: id
+
+      cond do
+        canonical in matched -> {:ok, canonical}
+        match?([_], matched) -> {:ok, hd(matched)}
+        true -> {:ok, canonical}
+      end
+    end
+  end
+
+  defp list_all_participants(group_id, conversation_id, cursor \\ nil, acc \\ []) do
+    opts = if cursor, do: [cursor: cursor], else: []
+
+    case Conversations.list_group_conversation_participants(group_id, conversation_id, opts) do
+      {:ok, %{"participants" => page, "has_more" => true, "next_cursor" => next}}
+      when is_binary(next) and next != "" ->
+        list_all_participants(group_id, conversation_id, next, acc ++ page)
+
+      {:ok, %{"participants" => page}} ->
+        {:ok, acc ++ page}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
 
   # A later Task of a thread joins the card already in that chat thread
   # (`SalixIM.TaskCardProjection.rollup_anchor/3`). The anchor card may answer

@@ -5,7 +5,7 @@ defmodule SalixVerifiedKernel do
   states cross the boundary inside opaque 4-tuple handles.
   """
 
-  # Lean may emit these atoms without receiving them in the input envelope.
+  # Kernel operations may emit these atoms without receiving them in the input envelope.
   @protocol_atoms [
     :accepted_input,
     # The agent loop (`loop_step`): effects, notices, facts and outcomes.
@@ -943,6 +943,8 @@ defmodule SalixVerifiedKernel do
   @doc false
   def ensure_atoms_loaded do
     unless :persistent_term.get({__MODULE__, :atoms_loaded}, false) do
+      _ = Application.load(:salix_verified_kernel)
+
       case Application.spec(:salix_verified_kernel, :modules) do
         modules when is_list(modules) and modules != [] ->
           :code.ensure_modules_loaded(modules)

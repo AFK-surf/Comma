@@ -930,6 +930,201 @@ defmodule SalixIM.ProactiveScopeMuteTest do
     end
   end
 
+  describe "MailInteraction.configure_quiet_window/5" do
+    test "supports active, future scheduled, clear, 7-day cap, reason truncation, idempotency, and rejects invalid inputs" do
+      base = %{"metadata" => %{}}
+      two_hours = 2 * 3_600_000
+      seven_days = 7 * 86_400_000
+
+      # 1) Active quiet window (default from_ms = now_ms) with >120 char reason truncated.
+      long_reason = "  " <> String.duplicate("a", 150) <> "  "
+
+      active =
+        MailInteraction.configure_quiet_window(
+          base,
+          @owner,
+          %{"until_ms" => @now_ms + two_hours, "reason" => long_reason, "request_id" => "qw-1"},
+          @now_ms
+        )
+
+      qw = MailInteraction.quiet_window(active, @owner, @now_ms)
+      assert qw["from_ms"] == @now_ms
+      assert qw["until_ms"] == @now_ms + two_hours
+      assert String.length(qw["reason"]) == 120
+      assert qw["updated_at"] == @now_ms
+      assert MailInteraction.upcoming_or_active_quiet_window(active, @owner, @now_ms) == qw
+
+      # Still active 1ms before until_ms; nil at until_ms.
+      assert MailInteraction.quiet_window(active, @owner, @now_ms + two_hours - 1) == qw
+      assert MailInteraction.quiet_window(active, @owner, @now_ms + two_hours) == nil
+
+      assert MailInteraction.upcoming_or_active_quiet_window(
+               active,
+               @owner,
+               @now_ms + two_hours
+             ) == nil
+
+      # Idempotent replay on same request_id (both same timestamp and +5s retry with omitted from_ms);
+      # conflict on different payload.
+      assert MailInteraction.configure_quiet_window(
+               active,
+               @owner,
+               %{
+                 "until_ms" => @now_ms + two_hours,
+                 "reason" => long_reason,
+                 "request_id" => "qw-1"
+               },
+               @now_ms
+             ) == active
+
+      assert MailInteraction.configure_quiet_window(
+               active,
+               @owner,
+               %{
+                 "until_ms" => @now_ms + two_hours,
+                 "reason" => long_reason,
+                 "request_id" => "qw-1"
+               },
+               @now_ms + 5_000
+             ) == active
+
+      assert {:error, :mail_request_conflict} =
+               MailInteraction.configure_quiet_window(
+                 active,
+                 @owner,
+                 %{"until_ms" => @now_ms + two_hours + 60_000, "request_id" => "qw-1"},
+                 @now_ms
+               )
+
+      # 2) Future scheduled quiet window (from_ms > now_ms).
+      future_from = @now_ms + 3_600_000
+      future_until = future_from + two_hours
+
+      scheduled =
+        MailInteraction.configure_quiet_window(
+          active,
+          @owner,
+          %{
+            "from_ms" => future_from,
+            "until_ms" => future_until,
+            "reason" => "下午飞北京",
+            "request_id" => "qw-2"
+          },
+          @now_ms
+        )
+
+      assert MailInteraction.quiet_window(scheduled, @owner, @now_ms) == nil
+      assert MailInteraction.quiet_window(scheduled, @owner, future_from - 1) == nil
+
+      assert %{"from_ms" => ^future_from, "until_ms" => ^future_until, "reason" => "下午飞北京"} =
+               MailInteraction.upcoming_or_active_quiet_window(scheduled, @owner, @now_ms)
+
+      assert %{"from_ms" => ^future_from, "until_ms" => ^future_until} =
+               MailInteraction.quiet_window(scheduled, @owner, future_from)
+
+      # 3) Clear via clear: true and via until_ms: nil.
+      cleared_1 =
+        MailInteraction.configure_quiet_window(
+          scheduled,
+          @owner,
+          %{"clear" => true, "request_id" => "qw-3"},
+          @now_ms
+        )
+
+      assert MailInteraction.upcoming_or_active_quiet_window(cleared_1, @owner, @now_ms) == nil
+      assert MailInteraction.quiet_window(cleared_1, @owner, future_from) == nil
+
+      cleared_2 =
+        MailInteraction.configure_quiet_window(
+          scheduled,
+          @owner,
+          %{"until_ms" => nil, "request_id" => "qw-4"},
+          @now_ms
+        )
+
+      assert MailInteraction.upcoming_or_active_quiet_window(cleared_2, @owner, @now_ms) == nil
+
+      # 4) Exact 7-day window succeeds; 7 days + 1ms is rejected.
+      max_ok =
+        MailInteraction.configure_quiet_window(
+          base,
+          @owner,
+          %{"from_ms" => @now_ms, "until_ms" => @now_ms + seven_days},
+          @now_ms
+        )
+
+      assert MailInteraction.quiet_window(max_ok, @owner, @now_ms)["until_ms"] ==
+               @now_ms + seven_days
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{"from_ms" => @now_ms, "until_ms" => @now_ms + seven_days + 1},
+                 @now_ms
+               )
+
+      # 5) Invalid inputs rejected.
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(base, @owner, %{}, @now_ms)
+
+      # Out-of-range timestamps rejected (far future > 365d, negative, extreme int).
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{
+                   "from_ms" => @now_ms + 400 * 86_400_000,
+                   "until_ms" => @now_ms + 401 * 86_400_000
+                 },
+                 @now_ms
+               )
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{"from_ms" => -1_000, "until_ms" => @now_ms + 60_000},
+                 @now_ms
+               )
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{
+                   "from_ms" => 999_999_999_999_999_999,
+                   "until_ms" => 999_999_999_999_999_999 + 60_000
+                 },
+                 @now_ms
+               )
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{"until_ms" => @now_ms},
+                 @now_ms
+               )
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{"from_ms" => @now_ms + 10_000, "until_ms" => @now_ms + 5_000},
+                 @now_ms
+               )
+
+      assert {:error, :invalid_proactive_quiet_window} =
+               MailInteraction.configure_quiet_window(
+                 base,
+                 @owner,
+                 %{"until_ms" => "not-an-int"},
+                 @now_ms
+               )
+    end
+  end
+
   defp dismissed_entry(key, scope, changed_at) do
     %{
       "owner_id" => @owner,

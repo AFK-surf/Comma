@@ -89,6 +89,24 @@ defmodule SalixAgent.OwnerOrigin do
   def all_standing_memory_origins_preflight?(_origins, _expected_router_conv_id), do: false
 
   @doc """
+  Returns `{:ok, {connect_id, subject_id}}` when `origin` is a human-authored
+  1:1 provider DM eligible for personal-workspace Standing Memory owner lookup,
+  or `:error` otherwise.
+  """
+  @spec personal_dm_principal(term(), String.t() | nil) ::
+          {:ok, {String.t(), String.t()}} | :error
+  def personal_dm_principal(origin, "standard") do
+    if personal_dm_origin_preflight?(origin) do
+      {:provider_user, connect_id, subject_id} = Principal.from_origin(origin)
+      {:ok, {connect_id, subject_id}}
+    else
+      :error
+    end
+  end
+
+  def personal_dm_principal(_origin, _workspace_kind), do: :error
+
+  @doc """
   Whether a single trusted origin is authorized for Standing Memory:
   always accepts `direct_owner_origin?/3`; in personal Workspaces
   (`workspace_kind == "standard"`), also accepts a human-authored 1:1 DM from
@@ -103,16 +121,13 @@ defmodule SalixAgent.OwnerOrigin do
         ) :: boolean()
   def standing_memory_owner_origin?(origin, uid, router_conv_id, workspace_kind, verify_fn)
       when is_function(verify_fn, 2) do
-    cond do
-      direct_owner_origin?(origin, uid, router_conv_id) ->
-        true
-
-      workspace_kind == "standard" and personal_dm_origin_preflight?(origin) ->
-        {:provider_user, connect_id, subject_id} = Principal.from_origin(origin)
-        verify_fn.(connect_id, subject_id) == true
-
-      true ->
-        false
+    if direct_owner_origin?(origin, uid, router_conv_id) do
+      true
+    else
+      case personal_dm_principal(origin, workspace_kind) do
+        {:ok, {connect_id, subject_id}} -> verify_fn.(connect_id, subject_id) == true
+        :error -> false
+      end
     end
   end
 

@@ -7,7 +7,9 @@ import type {
 } from "../quick-chat-host/messages";
 
 // Windows Quick Control Computer overlay for Skydive: a frameless, transparent, always-on-top,
-// initially inactive BrowserWindow. SkydiveHost excludes layered windows from its own capture.
+// initially inactive BrowserWindow. SkydiveHost uses the Magnification API
+// (MagSetWindowFilterList) to exclude QCC panels and host overlays. GDI fallback
+// can include them. System screenshots are unaffected.
 // Main pushes state snapshots into the document via executeJavaScript
 // and receives button clicks via intercepted `comma-skydive://` navigations, keeping the overlay
 // completely sandboxed with zero raw ipcMain channels.
@@ -91,14 +93,15 @@ function defaultWorkArea() {
   return screen.getDisplayNearestPoint(point).workArea;
 }
 
-function defaultCreateWindow(bounds: {
+export function skydiveOverlayOptions(bounds: {
   x: number;
   y: number;
   width: number;
   height: number;
-}): SkydiveOverlayWindowLike {
-  const win = new BrowserWindow({
+}) {
+  return {
     ...bounds,
+    title: "Quick Control Computer",
     show: false,
     frame: false,
     transparent: true,
@@ -114,7 +117,13 @@ function defaultCreateWindow(bounds: {
       contextIsolation: true,
       nodeIntegration: false,
     },
-  });
+  };
+}
+
+function defaultCreateWindow(
+  bounds: Parameters<typeof skydiveOverlayOptions>[0]
+): SkydiveOverlayWindowLike {
+  const win = new BrowserWindow(skydiveOverlayOptions(bounds));
   win.setAlwaysOnTop(true, "screen-saver");
   win.setIgnoreMouseEvents(true, { forward: true });
   return win as unknown as SkydiveOverlayWindowLike;

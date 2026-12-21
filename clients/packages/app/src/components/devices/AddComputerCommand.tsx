@@ -97,7 +97,7 @@ export function DeviceInstallCommand({
             )
           }
           onPress={copy}
-          size="xs"
+          size="small"
         />
       </div>
       <div className="flex items-center gap-sm px-xxs text-xs text-tertiary">

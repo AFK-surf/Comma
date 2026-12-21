@@ -17,8 +17,8 @@
 }
 
 .comma-chat-platform-badge-icon {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   flex: none;
   object-fit: contain;
   color: var(--comma-chat-platform-color);

@@ -1010,6 +1010,67 @@ defmodule BridgeForTeamsWeb.DashboardAPISwarmTaskTest do
     end
   end
 
+  describe "task card and reply source rendering regression" do
+    test "a Task with task_reply_source renders title, status and messages without blank output",
+         %{conn: conn, org: org, project: project} do
+      {:ok, router} = create_agent(project, "card-render-router")
+      {:ok, worker} = create_agent(project, "card-render-worker")
+      router_id = router.salix_agent_id
+
+      attrs = %{
+        "title" => "Single-owner card task",
+        "content" => "Verify dashboard task render",
+        "client_request_id" => "req-card-render-create"
+      }
+
+      {:ok, task_id} =
+        SalixIM.ConversationServer.reserve_task_conversation_id(
+          project.salix_group_id,
+          router_id,
+          worker.salix_agent_id,
+          attrs
+        )
+
+      {:ok, %{"conversation_id" => ^task_id}} =
+        SalixIM.TaskConversationInput.create_with_id(
+          project.salix_group_id,
+          task_id,
+          router_id,
+          worker.salix_agent_id,
+          Map.merge(attrs, %{
+            "schedule" => %{"schedule_id" => nil, "command" => "Verify dashboard task render"},
+            "initial_message_attrs" => %{
+              "kind" => "message",
+              "actor_type" => "agent",
+              "agent_id" => router_id,
+              "content" => "Verify dashboard task render",
+              "metadata" => %{"message_type" => "task_command"},
+              "client_request_id" => "delegate-req-card-render-create"
+            },
+            "source_refs" => %{
+              "task_reply_source" => %{
+                "provider" => "slack",
+                "connect_id" => "sl-1",
+                "channel" => "C0DASH",
+                "thread_ts" => "1787630100.000100"
+              }
+            }
+          })
+        )
+
+      resp =
+        conn
+        |> get(task_path(org, project, task_id))
+        |> json_response(200)
+        |> data()
+
+      assert resp["task"]["id"] == task_id
+      assert resp["task"]["title"] == "Single-owner card task"
+      assert resp["task"]["status"] == "active"
+      assert Enum.any?(resp["messages"], &(text_of(&1) =~ "Verify dashboard task render"))
+    end
+  end
+
   # The test user takes part, so `append_user/5` can write as that user.
   defp create_conversation(project, attrs) do
     SalixIM.ConversationInput.create_group_conversation(

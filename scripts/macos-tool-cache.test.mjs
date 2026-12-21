@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   statSync,
+  renameSync,
+  symlinkSync,
   mkdtempSync,
   mkdirSync,
   writeFileSync,
@@ -201,7 +203,12 @@ test("a trusted run keeps its own slot apart from pull_request guests", () => {
             return [line.slice(0, index), line.slice(index + 1)];
           }),
       );
-      return realpathSync(values.npm_config_store_dir);
+      const store = realpathSync(values.npm_config_store_dir);
+      assert.equal(
+        realpathSync(values.COREPACK_HOME),
+        join(store, "..", "corepack"),
+      );
+      return store;
     };
     // The untrusted pull_request guests of one host share the plain slot;
     // a trusted run restores nothing they wrote there.
@@ -530,82 +537,6 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       rmSync(javaCache(hosts[1]), { recursive: true });
     }
 
-    const leanWorkspace = (host) => {
-      const directory = join(root, host.name, "workspace");
-      const kernel = join(directory, "systems/native/verified_kernel");
-      mkdirSync(kernel, { recursive: true });
-      writeFileSync(
-        join(kernel, "lean-toolchain"),
-        "leanprover/lean4:v4.24.0\n",
-      );
-      execFileSync("git", ["init", "-q", directory]);
-      execFileSync("git", ["-C", directory, "add", "."]);
-      execFileSync("git", [
-        "-C",
-        directory,
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.com",
-        "commit",
-        "-qm",
-        "fixture",
-      ]);
-      return directory;
-    };
-    const leanA = leanWorkspace(hosts[0]);
-    const leanB = leanWorkspace(hosts[1]);
-    const leanFamilies = "lean-toolchain lean-build";
-    const build = (workspace) =>
-      join(workspace, "systems/native/verified_kernel/.lake/build");
-    await job(hosts[0], "main", leanFamilies, leanA);
-    const elanA = readFileSync(
-      join(root, hosts[0].name, "temp", "env"),
-      "utf8",
-    ).match(/^ELAN_HOME=(.+)$/m)[1];
-    utimesSync(stamp, past, past);
-    mkdirSync(elanA, { recursive: true });
-    writeFileSync(join(elanA, "toolchain-fixture"), "pinned compiler");
-    mkdirSync(build(leanA), { recursive: true });
-    writeFileSync(join(build(leanA), "proof.olean"), "compiled proof fixture");
-    assert.match(
-      await job(hosts[0], "post", leanFamilies, leanA),
-      /lean-build: published/,
-    );
-    assert.match(
-      await job(hosts[1], "main", leanFamilies, leanB),
-      /lean-build: restored .* from peers/,
-    );
-    const elanB = readFileSync(
-      join(root, hosts[1].name, "temp", "env"),
-      "utf8",
-    ).match(/^ELAN_HOME=(.+)$/m)[1];
-    assert.equal(
-      readFileSync(join(elanB, "toolchain-fixture"), "utf8"),
-      "pinned compiler",
-    );
-    assert.equal(
-      readFileSync(join(build(leanB), "proof.olean"), "utf8"),
-      "compiled proof fixture",
-    );
-    assert.ok(!elanA.startsWith(hosts[0].shared));
-    assert.ok(!elanB.startsWith(hosts[1].shared));
-    // The peer marker survives VM replacement; guest files do not.
-    rmSync(elanB, { recursive: true });
-    rmSync(build(leanB), { recursive: true });
-    assert.match(
-      await job(hosts[1], "main", leanFamilies, leanB),
-      /lean-build: restored .* from peers/,
-    );
-    assert.equal(
-      readFileSync(join(elanB, "toolchain-fixture"), "utf8"),
-      "pinned compiler",
-    );
-    assert.equal(
-      readFileSync(join(build(leanB), "proof.olean"), "utf8"),
-      "compiled proof fixture",
-    );
-
     // Rust builds retain dependency downloads, compiled crates, and keyed
     // native binaries when the next job lands on another host.
     // A stand-in for rustup: installing writes a toolchain that runs and has
@@ -853,6 +784,110 @@ const installer = fileURLToPath(
   ),
 );
 
+test("Mac PRs can read main installs across host slots without publishing or pruning", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "comma slots-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const shared = join(root, "shared cache");
+  mkdirSync(shared);
+  writeFileSync(
+    join(root, "pnpm"),
+    `#!/bin/sh
+set -eu
+if [ "$1" = install ]; then
+  if [ -f node_modules/source ]; then cat node_modules/source; else echo cold; fi
+  mkdir -p node_modules
+  echo "\${COMMA_NODE_MODULES_SCOPE:-full}" > node_modules/source
+else
+  printf 'prepare '
+  cat node_modules/source
+fi >> calls
+`,
+    { mode: 0o755 },
+  );
+  const guest = (runner, event, slot = "") => {
+    const home = mkdtempSync(join(root, "home-"));
+    const env = {
+      ...process.env,
+      PATH: `${root}:${process.env.PATH}`,
+      HOME: home,
+      GITHUB_ENV: join(home, "env"),
+      GITHUB_EVENT_NAME: event,
+      GITHUB_REF: "refs/heads/main",
+      RUNNER_NAME: runner,
+      RUNNER_OS: "macOS",
+      RUNNER_TOOL_CACHE: join(home, "tools"),
+      SYNCH_CACHE_SHARED_DIRECTORY: shared,
+      SYNCH_CACHE_SLOT: slot,
+      COMMA_ELECTRON_PREFETCH: "0",
+      COMMA_NODE_MODULES_SNAPSHOTS: "1",
+    };
+    writeFileSync(env.GITHUB_ENV, "");
+    execFileSync("bash", [selector, shared], { env });
+    const cache = readFileSync(env.GITHUB_ENV, "utf8").match(/^COMMA_NODE_MODULES_CACHE=(.+)$/m)?.[1];
+    const run = (scope, lock = "a", override = cache) => {
+      const repo = mkdtempSync(join(root, "guest-"));
+      execFileSync("git", ["init", "-q", repo]);
+      writeFileSync(join(repo, "pnpm-lock.yaml"), lock);
+      execFileSync("bash", [installer], {
+        cwd: repo,
+        env: { ...env, COMMA_NODE_MODULES_CACHE: override, COMMA_NODE_MODULES_SCOPE: scope },
+      });
+      return readFileSync(join(repo, "calls"), "utf8").trim();
+    };
+    return { cache, run };
+  };
+  const main = guest("tokyo 1", "push");
+  const pr = guest("tokyo 1", "pull_request");
+  const peer = guest("tokyo 2", "pull_request_target");
+  assert.equal(main.run("e2e"), "cold");
+  assert.equal(main.run("core"), "cold\nprepare core");
+  assert.equal(main.run(""), "cold");
+  const stale = join(main.cache, "stale.tar");
+  writeFileSync(stale, "");
+  const state = () => readdirSync(main.cache, { recursive: true }).sort().map((path) => {
+    const { mtimeMs, size } = statSync(join(main.cache, path));
+    return [path, mtimeMs, size];
+  });
+  for (const [path] of state()) utimesSync(join(main.cache, path), 1, 1);
+  const before = state();
+  assert.equal(pr.run(""), "prepare full");
+  assert.equal(peer.run("e2e"), "prepare e2e");
+  assert.equal(peer.run("core"), "prepare core");
+  assert.equal(peer.run("core", "b"), "core\nprepare core");
+  assert.equal(peer.run("e2e", "b"), "full");
+  assert.equal(peer.run("", "b"), "full");
+  assert.equal(pr.run("", "b", main.cache), "cold");
+  assert.equal(guest("tokyo 2", "pull_request", "tokyo 1-trusted").cache, undefined);
+  assert.equal(guest("tokyo 2", "workflow_dispatch").run(""), "cold");
+  assert.equal(guest("tokyo 2", "pull_request", "isolated").run(""), "cold");
+  assert.equal(guest("other 1", "pull_request").run(""), "cold");
+  assert.deepEqual(state(), before);
+
+  // A missing filtered tree falls back to the exact full tree. Links in
+  // the borrowed slot must not redirect a lookup into another directory.
+  rmSync(join(main.cache, "e2e"), { recursive: true });
+  assert.equal(peer.run("e2e"), "prepare full");
+  const full = join(main.cache, "main");
+  const archive = join(full, readdirSync(full)[0]);
+  const saved = join(root, "copy.tar");
+  renameSync(archive, saved);
+  symlinkSync(saved, archive);
+  assert.equal(peer.run(""), "cold");
+  rmSync(archive);
+  renameSync(saved, archive);
+  renameSync(full, join(pr.cache, "main"));
+  symlinkSync(join(pr.cache, "main"), full);
+  assert.equal(peer.run(""), "cold");
+
+  // A valid archive in the plain slot must not satisfy a trusted guest.
+  rmSync(full);
+  for (const event of ["workflow_dispatch", "push"]) {
+    const trusted = guest("tokyo 1", event);
+    assert.equal(trusted.run("", "a", pr.cache), "cold");
+    assert.equal(trusted.run(""), "cold");
+  }
+});
+
 test("a guest restores main's install and installs only what its lockfile changes", () => {
   const root = mkdtempSync(join(tmpdir(), "comma modules-"));
   try {
@@ -1005,6 +1040,7 @@ test("E2E restores only exact filtered trees and updates only full installs", (t
     "node_modules/@recappi/sdk/sdk.map",
     "node_modules/@neon-rs/load/index.d.mts",
     "node_modules/velopack/lib/index.map",
+    "clients/apps/admin/node_modules/dep/index.js",
     "systems/station/node_modules/dep/index.d.ts",
   ];
   const omitted = [
@@ -1013,6 +1049,9 @@ test("E2E restores only exact filtered trees and updates only full installs", (t
     "clients/node_modules/local/bundle.map",
     "website/node_modules/dep/index.js",
     "systems/other/node_modules/dep/index.js",
+    "observability/grafana/node_modules/dep/index.js",
+    "resources/tool/node_modules/dep/index.js",
+    "clients/apps/bft/node_modules/dep/index.js",
     ...[
       "@effect/tsgo-darwin-arm64",
       "@typescript",
@@ -1256,6 +1295,7 @@ test("a runner without the host-shared cache installs from the store and prefetc
           ...process.env,
           PATH: `${bin}:${process.env.PATH}`,
           COMMA_NODE_MODULES_CACHE: "",
+          CI: "true",
           COMMA_NODE_MODULES_RESTORED: restored,
           COMMA_ELECTRON_PREFETCH: "1",
           electron_config_cache: join(root, "electron-cache"),
@@ -1283,6 +1323,25 @@ test("a runner without the host-shared cache installs from the store and prefetc
     // With dependency scripts, pnpm install runs prepare itself.
     assert.deepEqual(install("true"), [
       "pnpm install --frozen-lockfile --prefer-offline",
+      "electron-prefetch",
+    ]);
+
+    const manifest = join(repo, "clients/package.json");
+    mkdirSync(join(repo, "clients/scripts"));
+    writeFileSync(
+      join(repo, "clients/scripts/prepare.mjs"),
+      'import { appendFileSync } from "node:fs"; appendFileSync(process.env.CALLS, "generated\\n");',
+    );
+    const prepare =
+      "node scripts/prepare.mjs && (sh ../scripts/git-hooks/install.sh 2>/dev/null || true)";
+    writeFileSync(manifest, JSON.stringify({ scripts: { prepare } }));
+    assert.deepEqual(install("true", "--ignore-scripts"), [
+      "generated",
+      "electron-prefetch",
+    ]);
+    writeFileSync(manifest, JSON.stringify({ scripts: { prepare: prepare + " && echo extra" } }));
+    assert.deepEqual(install("true", "--ignore-scripts"), [
+      "pnpm run --if-present prepare",
       "electron-prefetch",
     ]);
   } finally {

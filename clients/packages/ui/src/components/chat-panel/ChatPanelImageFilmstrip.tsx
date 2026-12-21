@@ -22,6 +22,7 @@ import { usePointerPressFeedback } from "./usePointerPressFeedback";
 
 export interface ChatPanelImageFilmstripImage {
   alt: string;
+  loadFullImage?: (signal?: AbortSignal) => Promise<Blob | undefined>;
   onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
   src: string;
 }
@@ -79,6 +80,11 @@ export const ChatPanelImageFilmstrip = ({
 }: ChatPanelImageFilmstripProps) => {
   const messages = useCommaMessages();
   const [ready, setReady] = useState(false);
+  const [fullUrls, setFullUrls] = useState<ReadonlyMap<string, string>>(
+    () => new Map()
+  );
+  const fullUrlsRef = useRef(new Map<string, string>());
+  const failedFullSrcsRef = useRef(new Set<string>());
   const stageRef = useRef<HTMLDivElement | null>(null);
   const boundsRef = useRef<HTMLDivElement | null>(null);
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -88,6 +94,8 @@ export const ChatPanelImageFilmstrip = ({
   const nextButtonRef = useRef<HTMLButtonElement | null>(null);
   const deferredLayoutRef = useRef(false);
   const flushDeferredLayoutRef = useRef<() => void>(() => undefined);
+  const refreshLayoutRef = useRef<() => void>(() => undefined);
+  const pendingFallbackRefreshRef = useRef(false);
   const layoutRef = useRef<FilmstripLayout | null>(null);
   const animationsRef = useRef<Animation[]>([]);
   const navigationGenerationRef = useRef(0);
@@ -204,6 +212,7 @@ export const ChatPanelImageFilmstrip = ({
       deferredLayoutRef.current = false;
       applyLayout();
     };
+    refreshLayoutRef.current = refreshLayout;
     flushDeferredLayoutRef.current = () => {
       if (!deferredLayoutRef.current) return;
       deferredLayoutRef.current = false;
@@ -224,6 +233,7 @@ export const ChatPanelImageFilmstrip = ({
     return () => {
       disposed = true;
       deferredLayoutRef.current = false;
+      refreshLayoutRef.current = () => undefined;
       flushDeferredLayoutRef.current = () => undefined;
       for (const stopWatching of stopWatchingImages) stopWatching();
       window.removeEventListener("resize", handleResize);
@@ -397,6 +407,75 @@ export const ChatPanelImageFilmstrip = ({
   }, [images.length, onNavigate]);
 
   const activeImage = images[index];
+  const activeSrc = activeImage?.src;
+  const activeLoadFullImage = activeImage?.loadFullImage;
+  const loadFullImageRef = useRef(activeLoadFullImage);
+  loadFullImageRef.current = activeLoadFullImage;
+  const hasLoadFullImage = activeLoadFullImage !== undefined;
+
+  useEffect(() => {
+    const loadFullImage = loadFullImageRef.current;
+    if (
+      !activeSrc ||
+      !hasLoadFullImage ||
+      !loadFullImage ||
+      fullUrlsRef.current.has(activeSrc) ||
+      failedFullSrcsRef.current.has(activeSrc)
+    ) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    void loadFullImage(controller.signal).then(
+      (blob) => {
+        if (controller.signal.aborted || !blob) return;
+        const objectUrl = URL.createObjectURL(blob);
+        if (fullUrlsRef.current.has(activeSrc)) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        fullUrlsRef.current.set(activeSrc, objectUrl);
+        setFullUrls(new Map(fullUrlsRef.current));
+      },
+      () => undefined
+    );
+    return () => {
+      controller.abort();
+    };
+  }, [activeSrc, hasLoadFullImage]);
+
+  useEffect(() => {
+    const activeSources = new Set(images.map((image) => image.src));
+    let changed = false;
+    for (const [src, objectUrl] of fullUrlsRef.current) {
+      if (!activeSources.has(src)) {
+        URL.revokeObjectURL(objectUrl);
+        fullUrlsRef.current.delete(src);
+        changed = true;
+      }
+    }
+    for (const src of failedFullSrcsRef.current) {
+      if (!activeSources.has(src)) failedFullSrcsRef.current.delete(src);
+    }
+    if (changed) setFullUrls(new Map(fullUrlsRef.current));
+  }, [images]);
+
+  useLayoutEffect(() => {
+    if (!pendingFallbackRefreshRef.current) return;
+    pendingFallbackRefreshRef.current = false;
+    refreshLayoutRef.current();
+  }, [fullUrls]);
+
+  useEffect(
+    () => () => {
+      for (const objectUrl of fullUrlsRef.current.values()) {
+        URL.revokeObjectURL(objectUrl);
+      }
+      fullUrlsRef.current.clear();
+      failedFullSrcsRef.current.clear();
+    },
+    []
+  );
+
   const hasMultipleImages = images.length > 1;
   // A strip end is an aria-disabled state, never the native attribute: the
   // browser blurs an element the moment it is natively disabled, and the
@@ -432,13 +511,26 @@ export const ChatPanelImageFilmstrip = ({
               draggable={false}
               data-media-context-menu={image.onContextMenu ? "true" : undefined}
               onContextMenu={image.onContextMenu}
+              onLoad={() => refreshLayoutRef.current()}
+              onError={() => {
+                const failedObjectUrl = fullUrlsRef.current.get(image.src);
+                if (!failedObjectUrl) {
+                  refreshLayoutRef.current();
+                  return;
+                }
+                URL.revokeObjectURL(failedObjectUrl);
+                fullUrlsRef.current.delete(image.src);
+                failedFullSrcsRef.current.add(image.src);
+                pendingFallbackRefreshRef.current = true;
+                setFullUrls(new Map(fullUrlsRef.current));
+              }}
               // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Focus enables Shift+F10 on the displayed image without adding a second activation action.
               tabIndex={image.onContextMenu && itemIndex === index ? 0 : undefined}
               key={`${image.src}:${itemIndex}`}
               ref={(element) => {
                 imageElementsRef.current[itemIndex] = element;
               }}
-              src={image.src}
+              src={fullUrls.get(image.src) ?? image.src}
             />
           ))}
         </div>

@@ -19,9 +19,9 @@ export const closeButtonSizeClasses: Record<CloseButtonSize, string> = {
 };
 
 const closeButtonIconClasses: Record<CloseButtonSize, string> = {
-  lg: "comma-icon-slot inline-flex size-5 shrink-0 items-center justify-center [&_svg]:size-full",
-  md: "comma-icon-slot inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-full",
-  sm: "comma-icon-slot inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-full",
+  lg: "comma-icon-slot inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-full",
+  md: "comma-icon-slot inline-flex size-3.5 shrink-0 items-center justify-center [&_svg]:size-full",
+  sm: "comma-icon-slot inline-flex size-3.5 shrink-0 items-center justify-center [&_svg]:size-full",
 };
 
 export interface CloseButtonProps extends Omit<

@@ -1,0 +1,129 @@
+import "comma_net"
+import "comma_tls"
+
+enum UpdatePeer {
+  Silent
+  Stalled
+  Trickle
+}
+
+// A bounded accept loop also ends if the client never reaches the listener.
+// The peer's two-second fallback lets a missing client deadline fail promptly.
+fn update_peer(w : World, peer : UpdatePeer, run : (Int) -> Result[Unit, String]) -> Result[Unit, String] {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0, "loopback listener")
+  let _ = tcp_set_nonblock(w, listener, true)
+  let port = tcp_local_port(w, listener)
+  let accepted = AtomicInt::new(0)
+  let peer_timed_out = AtomicInt::new(0)
+  let stop_accept = AtomicInt::new(0)
+  let done : Channel[Bool] = Channel::new(1)
+  let mut outcome : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      for _ in 0..<1000 {
+        let fd = tcp_accept_nb(w, listener)
+        if fd >= 0 {
+          let _ = accepted.fetch_add(1)
+          match peer {
+            UpdatePeer::Silent => ()
+            UpdatePeer::Stalled => {
+              let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n0123456789abcdef")
+            }
+            UpdatePeer::Trickle => {
+              let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n")
+              for _ in 0..<6 {
+                if done.recv_timeout(70L) is Ok(_) {
+                  tcp_close(w, fd)
+                  return
+                }
+                let _ = tcp_write(w, fd, "x")
+              }
+            }
+          }
+          if done.recv_timeout(2000L) is Err(_) {
+            let _ = peer_timed_out.fetch_add(1)
+          }
+          tcp_close(w, fd)
+          break
+        }
+        if stop_accept.load() != 0 { break }
+        if done.recv_timeout(2L) is Ok(_) { break }
+      }
+    })
+    outcome = run(port)
+    stop_accept.store(1)
+    let _ = done.send(true)
+  })
+  tcp_close(w, listener)
+  debug_assert(accepted.load() == 1, "connected")
+  debug_assert(peer_timed_out.load() == 0, "client deadline fired before peer fallback")
+  outcome
+}
+
+fn silent_update_peer(w : World, run : (Int) -> Result[Unit, String]) -> Unit {
+  match update_peer(w, UpdatePeer::Silent, run) {
+    Err(e) => debug_assert(e.contains("timed out") || e.contains("timeout"), "expected timeout error, got: \{e}")
+    Ok(_) => debug_assert(false, "expected timeout error, got Ok")
+  }
+}
+
+test "CH1 update feed times out while a loopback peer stays silent" (w : World) {
+  silent_update_peer(w, fn(port) {
+    match fetch_text(w, "http://127.0.0.1:\{port}/feed", timeout_ms=200) {
+      Ok(_) => Ok(())
+      Err(e) => Err(e)
+    }
+  })
+}
+
+test "CH1 R2 TLS handshake has its own deadline without a response watchdog" (w : World) {
+  silent_update_peer(w, fn(port) {
+    let o = match comma_net::parse_origin("https://127.0.0.1:\{port}") { Ok(v) => v; Err(e) => panic(e) }
+    comma_net::exchange(w, o, "GET / HTTP/1.1\r\n\r\n", comma_tls::Interrupt::new(), fn(_) { true }, connect_timeout_ms=200)
+  })
+}
+
+test "CH1 R2 silent CONNECT proxy shares the connection deadline" (w : World) {
+  silent_update_peer(w, fn(port) {
+    let o = match comma_net::parse_origin("https://127.0.0.1:443") { Ok(v) => v; Err(e) => panic(e) }
+    let proxy = comma_net::ProxyServer::{ host: "127.0.0.1", port, authorization: None }
+    comma_net::exchange_via(w, o, Some(proxy), "GET / HTTP/1.1\r\n\r\n", comma_tls::Interrupt::new(), fn(_) { true }, connect_timeout_ms=200)
+  })
+}
+
+test "CH1 R2 velopack feed read has a total deadline" (w : World) {
+  silent_update_peer(w, fn(port) {
+    velo_get(w, "http://127.0.0.1:\{port}/feed", fn(_) { true }, total_timeout_ms=200)
+  })
+}
+
+fn installer_peer(w : World, peer : UpdatePeer, expected : String) -> Unit {
+  let body = StringBuilder::new()
+  let outcome = update_peer(w, peer, fn(port) {
+    velo_get(w, "http://127.0.0.1:\{port}/package", fn(b : Bytes) {
+      body.write_bytes(b)
+      true
+    }, idle_timeout_ms=200)
+  })
+  debug_assert(body.to_string() == expected, "installer bytes delivered to the sink")
+  match peer {
+    UpdatePeer::Trickle => debug_assert(outcome is Ok(_), "progress keeps the download alive")
+    _ => match outcome {
+      Err(e) => debug_assert(e.contains("timed out"), "expected download timeout, got: \{e}")
+      Ok(_) => debug_assert(false, "expected download timeout")
+    }
+  }
+}
+
+test "installer idle timeout before headers" (w : World) {
+  installer_peer(w, UpdatePeer::Silent, "")
+}
+
+test "installer idle timeout after a partial body" (w : World) {
+  installer_peer(w, UpdatePeer::Stalled, "0123456789abcdef")
+}
+
+test "installer progress renews the idle deadline for more than two periods" (w : World) {
+  installer_peer(w, UpdatePeer::Trickle, "xxxxxx")
+}

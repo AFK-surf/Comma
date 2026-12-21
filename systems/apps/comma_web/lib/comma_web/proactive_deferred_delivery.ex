@@ -14,8 +14,83 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
 
   use Oban.Worker, queue: :comma_external, max_attempts: 5
 
+  import Ecto.Query, only: [from: 2]
+
+  alias Comma.Repo
   alias CommaWeb.{HomeMail, Proactive, ProactiveCheck}
   alias SalixIM.{ConversationServer, Conversations, MailInteraction, RouterConversationInput}
+
+  @doc """
+  Pulls any scheduled deferred-delivery Oban jobs for `(group_id, owner_id)`
+  earlier to `target_dt` when the owner clears or shortens a temporary quiet
+  window. When the job fires, `deliver_*` re-checks night quiet hours and
+  snoozes again if local night quiet still applies.
+  """
+  @spec reschedule_for_owner(String.t(), String.t(), DateTime.t()) :: {:ok, non_neg_integer()}
+  def reschedule_for_owner(group_id, owner_id, %DateTime{} = target_dt)
+      when is_binary(group_id) and is_binary(owner_id) do
+    worker = Oban.Worker.to_string(__MODULE__)
+
+    {count, _} =
+      from(j in Oban.Job,
+        where:
+          j.worker == ^worker and
+            j.state == "scheduled" and
+            fragment("?->>'group_id' = ?", j.args, ^group_id) and
+            fragment("?->>'owner_id' = ?", j.args, ^owner_id) and
+            j.scheduled_at > ^target_dt,
+        update: [set: [scheduled_at: ^target_dt]]
+      )
+      |> Repo.update_all([])
+
+    {:ok, count}
+  end
+
+  @doc false
+  @spec reconcile_enqueued_job(Oban.Job.t(), map(), integer()) :: {:ok, Oban.Job.t()}
+  def reconcile_enqueued_job(%Oban.Job{id: job_id} = job, payload_or_args, deliver_at_ms)
+      when is_integer(job_id) and is_map(payload_or_args) and is_integer(deliver_at_ms) do
+    workspace_id = payload_or_args["workspace_id"]
+    group_id = payload_or_args["group_id"]
+    home_id = payload_or_args["home_id"]
+    owner_id = payload_or_args["owner_id"]
+
+    if is_binary(workspace_id) and is_binary(group_id) and is_binary(home_id) and
+         is_binary(owner_id) do
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      latest_until_ms =
+        ProactiveCheck.owner_quiet_hours_until_ms(
+          workspace_id,
+          owner_id,
+          %{},
+          "ordinary",
+          now_ms,
+          group_id: group_id,
+          home_id: home_id
+        )
+
+      latest_target_ms = latest_until_ms || now_ms
+
+      if latest_target_ms < deliver_at_ms do
+        target_dt = DateTime.from_unix!(latest_target_ms, :millisecond)
+
+        from(j in Oban.Job,
+          where: j.id == ^job_id and j.state == "scheduled" and j.scheduled_at > ^target_dt,
+          update: [set: [scheduled_at: ^target_dt]]
+        )
+        |> Repo.update_all([])
+
+        {:ok, %{job | scheduled_at: target_dt}}
+      else
+        {:ok, job}
+      end
+    else
+      {:ok, job}
+    end
+  end
+
+  def reconcile_enqueued_job(job, _payload_or_args, _deliver_at_ms), do: {:ok, job}
 
   @spec enqueue_close_advice(map(), integer()) :: {:ok, Oban.Job.t()} | {:error, term()}
   def enqueue_close_advice(payload, deliver_at_ms)
@@ -38,17 +113,23 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
       ))
       |> Map.put("kind", "close_advice")
 
-    args
-    |> new(
-      scheduled_at: DateTime.from_unix!(deliver_at_ms, :millisecond),
-      unique: [
-        period: :infinity,
-        fields: [:worker, :args],
-        keys: [:kind, :group_id, :key, :obs],
-        states: [:available, :scheduled, :executing, :retryable, :completed]
-      ]
-    )
-    |> then(&Oban.insert(Comma.Oban, &1))
+    result =
+      args
+      |> new(
+        scheduled_at: DateTime.from_unix!(deliver_at_ms, :millisecond),
+        unique: [
+          period: :infinity,
+          fields: [:worker, :args],
+          keys: [:kind, :group_id, :key, :obs],
+          states: [:available, :scheduled, :executing, :retryable, :completed]
+        ]
+      )
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    case result do
+      {:ok, job} -> reconcile_enqueued_job(job, args, deliver_at_ms)
+      other -> other
+    end
   end
 
   @spec enqueue_implicit_watch(map(), integer()) :: {:ok, Oban.Job.t()} | {:error, term()}
@@ -59,34 +140,42 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
       |> Map.take(~w(workspace_id group_id home_id owner_id router_agent_id command))
       |> Map.put("kind", "implicit_watch")
 
-    args
-    |> new(
-      scheduled_at: DateTime.from_unix!(deliver_at_ms, :millisecond),
-      unique: [
-        period: :infinity,
-        fields: [:worker, :args],
-        keys: [:kind, :group_id, :command],
-        states: [:available, :scheduled, :executing, :retryable, :completed]
-      ]
-    )
-    |> then(&Oban.insert(Comma.Oban, &1))
+    result =
+      args
+      |> new(
+        scheduled_at: DateTime.from_unix!(deliver_at_ms, :millisecond),
+        unique: [
+          period: :infinity,
+          fields: [:worker, :args],
+          keys: [:kind, :group_id, :command],
+          states: [:available, :scheduled, :executing, :retryable, :completed]
+        ]
+      )
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    case result do
+      {:ok, job} -> reconcile_enqueued_job(job, args, deliver_at_ms)
+      other -> other
+    end
   end
 
   @impl Oban.Worker
   def timeout(_job), do: 30_000
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"kind" => "close_advice"} = args}) do
-    deliver_close_advice(args)
+  def perform(%Oban.Job{args: %{"kind" => "close_advice"} = args} = job) do
+    deliver_close_advice(args, job: job)
   end
 
-  def perform(%Oban.Job{args: %{"kind" => "implicit_watch"} = args}) do
-    deliver_implicit_watch(args)
+  def perform(%Oban.Job{args: %{"kind" => "implicit_watch"} = args} = job) do
+    deliver_implicit_watch(args, job: job)
   end
 
   def perform(_job), do: :ok
 
   @doc false
+  def deliver_close_advice(args, opts \\ [])
+
   def deliver_close_advice(
         %{
           "workspace_id" => workspace_id,
@@ -96,7 +185,8 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
           "router_agent_id" => router_agent_id,
           "key" => key,
           "obs" => obs
-        } = args
+        } = args,
+        opts
       ) do
     now_ms = SystemsClock.system_time(:millisecond)
 
@@ -105,10 +195,27 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
            owner_id,
            %{},
            "ordinary",
-           now_ms
+           now_ms,
+           group_id: group_id,
+           home_id: home_id
          ) do
       quiet_until_ms when is_integer(quiet_until_ms) ->
-        {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+        ProactiveCheck.QuietHours.snooze_job(
+          Keyword.get(opts, :job),
+          quiet_until_ms,
+          now_ms,
+          fn ->
+            ProactiveCheck.owner_quiet_hours_until_ms(
+              workspace_id,
+              owner_id,
+              %{},
+              "ordinary",
+              now_ms,
+              group_id: group_id,
+              home_id: home_id
+            )
+          end
+        )
 
       nil ->
         with {:ok, true} <- Proactive.automatic?(group_id, owner_id) do
@@ -154,17 +261,22 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
     end
   end
 
-  def deliver_close_advice(_args), do: :ok
+  def deliver_close_advice(_args, _opts), do: :ok
 
   @doc false
-  def deliver_implicit_watch(%{
-        "workspace_id" => workspace_id,
-        "group_id" => group_id,
-        "home_id" => home_id,
-        "owner_id" => owner_id,
-        "router_agent_id" => router_agent_id,
-        "command" => %{"key" => key, "request_id" => request} = command
-      }) do
+  def deliver_implicit_watch(args, opts \\ [])
+
+  def deliver_implicit_watch(
+        %{
+          "workspace_id" => workspace_id,
+          "group_id" => group_id,
+          "home_id" => home_id,
+          "owner_id" => owner_id,
+          "router_agent_id" => router_agent_id,
+          "command" => %{"key" => key, "request_id" => request} = command
+        },
+        opts
+      ) do
     now_ms = SystemsClock.system_time(:millisecond)
 
     case ProactiveCheck.owner_quiet_hours_until_ms(
@@ -172,10 +284,27 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
            owner_id,
            %{},
            "ordinary",
-           now_ms
+           now_ms,
+           group_id: group_id,
+           home_id: home_id
          ) do
       quiet_until_ms when is_integer(quiet_until_ms) ->
-        {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+        ProactiveCheck.QuietHours.snooze_job(
+          Keyword.get(opts, :job),
+          quiet_until_ms,
+          now_ms,
+          fn ->
+            ProactiveCheck.owner_quiet_hours_until_ms(
+              workspace_id,
+              owner_id,
+              %{},
+              "ordinary",
+              now_ms,
+              group_id: group_id,
+              home_id: home_id
+            )
+          end
+        )
 
       nil ->
         with {:ok, true} <- Proactive.automatic?(group_id, owner_id),
@@ -226,7 +355,7 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
     end
   end
 
-  def deliver_implicit_watch(_args), do: :ok
+  def deliver_implicit_watch(_args, _opts), do: :ok
 
   @doc false
   def closure_message_text(args, locale) do

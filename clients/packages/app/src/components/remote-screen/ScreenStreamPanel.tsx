@@ -659,7 +659,7 @@ function ScreenPanelControlSegments({
             disabled={value && !canControl}
             hierarchy="tertiary-gray"
             onPress={() => onChoose(value)}
-            size="xs"
+            size="small"
           >
             {label}
           </Button>

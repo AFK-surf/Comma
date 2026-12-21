@@ -531,7 +531,7 @@ defmodule SalixAgent.ScriptRun do
   # already sent the activation's visible reply. Persist an exact,
   # runtime-authored execution fact only after the nested source send
   # actually succeeds. The verified kernel recognizes the fact by its
-  # `script_host` source (`VerifiedKernel/Session/Fact.lean`); the two must
+  # `script_host` source (`SalixVerifiedKernel.Session.Fact`); the two must
   # move together.
   defp visible_reply_egress_events(@source_send_tool, args, result, ctx, nested_tool_call_id) do
     conversation_id = value(args, "conversation_id")

@@ -4,7 +4,7 @@
 <%!-- Assigns: @icon in :expired / :invalid / :denied / :error, plus @title, @body, @error_code, @brand set in the controller; @brand_logo is a boolean. --%>
 <%!-- Classic EEx does NOT auto-escape: assigns are escaped by render_error/1 before reaching this template. --%>
 <%!-- Copy table ({app} = escaped client display name, "the app" when unknown; :invalid NEVER renders the client name): --%>
-<%!--  :expired  This sign-in request expired | Sign-in requests only stay valid for a few minutes. Go back to {app} and start signing in again. | authorization_request_expired --%>
+<%!--  :expired  This sign-in request is no longer valid | This sign-in request expired or was already used. Go back to {app} and start signing in again. | authorization_request_expired --%>
 <%!--  :invalid  This sign-in request isn’t valid | The app sent an invalid sign-in request. Go back and try again — if this keeps happening, contact the app’s developer. | invalid_request --%>
 <%!--  :denied   Sign-in canceled | Nothing was shared with {app}. You can close this tab. | access_denied --%>
 <%!--  :error    Something went wrong | Comma couldn’t process this sign-in. Go back to {app} and try again in a moment. | server_error --%>

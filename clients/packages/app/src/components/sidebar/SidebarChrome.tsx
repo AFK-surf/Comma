@@ -166,7 +166,7 @@ export function SidebarChrome() {
   );
 
   return (
-    <div className="comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between pt-sm">
+    <div className="comma-sidebar-body flex min-h-0 flex-1 flex-col items-center justify-between py-md">
       <div className="flex w-full flex-col items-center gap-xs">
         <nav
           aria-label={messages.nav_primary()}

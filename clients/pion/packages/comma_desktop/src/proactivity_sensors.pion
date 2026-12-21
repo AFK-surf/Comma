@@ -34,6 +34,9 @@ pub let LOCAL_DOC_MAX_AGE_MS : Int64 = 1800000L // 30 minutes
 
 pub let DESKTOP_NOTE_DEBOUNCE_MS : Int64 = 2000L
 pub let DESKTOP_NOTE_COOLDOWN_MS : Int64 = 300000L // 5 minutes
+let DESKTOP_NOTE_MAX_TEXT_BYTES : Int = 2000
+let DESKTOP_NOTE_BACKOFF_MS : Int64 = 60000L
+let DESKTOP_NOTE_QUIET_BACKOFF_MS : Int64 = 1800000L
 pub let DESKTOP_NOTE_DAILY_CAP : Int = 6
 pub let DESKTOP_NOTE_MAX_COOLDOWNS : Int = 256
 
@@ -1154,7 +1157,9 @@ pub fn clean_utf8(raw : String, max_bytes : Int) -> String {
   clip_bytes(cleaned, max_bytes).trim().to_string()
 }
 
-pub fn desktop_note_anchor_key(bundle_id : String, title : String, window_id : Option[Int64]) -> String {
+/// A desktop note's anchor: its app and its title (else its window). On a browser page its site goes in too
+/// (`site_host`), so two sites' notes of one title are two anchors. A note without a site keeps its key.
+pub fn desktop_note_anchor_key(bundle_id : String, title : String, window_id : Option[Int64], site_host~ : Option[String] = None) -> String {
   let suffix = if title != "" {
     title
   } else {
@@ -1163,7 +1168,8 @@ pub fn desktop_note_anchor_key(bundle_id : String, title : String, window_id : O
       None => ""
     }
   }
-  let digest = proactivity_sha256_hex(bundle_id + "\u{0}" + suffix)
+  let site = match site_host { Some(h) => "\u{0}" + h; None => "" }
+  let digest = proactivity_sha256_hex(bundle_id + "\u{0}" + suffix + site)
   "desktop_note:" + digest.slice(0, 32).to_string()
 }
 
@@ -1238,59 +1244,177 @@ pub fn LocalWritingIntent::to_wire(self : LocalWritingIntent) -> String {
   }
 }
 
+fn python_name(name : String) -> Bool {
+  if name == "" || is_ascii_digit(name.code_unit_at(0)) { return false }
+  for i in 0..<name.length() {
+    if !is_ascii_word(name.code_unit_at(i)) { return false }
+  }
+  true
+}
+
+fn python_module(name : String) -> Bool {
+  for part in name.split(".") {
+    if !python_name(part.to_string()) { return false }
+  }
+  true
+}
+
+fn python_imports(names : String) -> Bool {
+  for item in names.split(",") {
+    let parts = item.to_string().trim().to_string().split(" as ")
+    if !python_module(parts[0].to_string()) || parts.length() > 2 ||
+      (parts.length() == 2 && !python_name(parts[1].to_string())) { return false }
+  }
+  true
+}
+
+// Require syntax after an identifier. A sentence such as "Let me draft..." is ordinary prose.
+fn code_declaration(line : String) -> Bool {
+  let split = line.index_of(" ")
+  if split < 0 { return false }
+  let keyword = line.slice(0, split).to_string()
+  let rest = line.slice(split + 1, line.length()).to_string().trim().to_string()
+  if keyword == "import" {
+    return rest.starts_with("{") || rest.starts_with("\"") || rest.starts_with("'") ||
+      rest.contains(" from \"") || rest.contains(" from '") || python_imports(rest)
+  }
+  if keyword == "from" {
+    let parts = rest.split(" import ")
+    return parts.length() == 2 && python_module(parts[0].to_string()) &&
+      (parts[1].to_string() == "*" || python_imports(parts[1].to_string()))
+  }
+  let mut end = 0
+  while end < rest.length() && is_ascii_word(rest.code_unit_at(end)) { end += 1 }
+  if end == 0 { return false }
+  let tail = rest.slice(end, rest.length()).to_string().trim().to_string()
+  match keyword {
+    "const" | "let" | "var" => tail.starts_with("=") || (tail.starts_with(":") && tail.contains("="))
+    "class" | "struct" | "enum" => {
+      let decl = tail.split("#")[0].to_string().trim().to_string()
+      decl.starts_with("{") || decl.starts_with("extends ") || decl == ":" ||
+        (keyword == "class" && decl.starts_with("(") && decl.ends_with("):"))
+    }
+    "def" | "fn" | "function" => tail.starts_with("(")
+    _ => false
+  }
+}
+
+fn stack_frame(line : String) -> Bool {
+  if !line.starts_with("at ") || !line.ends_with(")") { return false }
+  let open = line.index_of(" (")
+  if open <= 3 { return false }
+  let location = line.slice(open + 2, line.length() - 1).to_string()
+  let parts = location.split(":")
+  let n = parts.length()
+  if n < 2 || parts[0].length() == 0 || is_all_digits_range(parts[0].to_string(), 1, 2) { return false }
+  is_all_digits_range(parts[n - 1].to_string(), 1, 10)
+}
+
+// Limit the UTF-16 view before encoding, then clip at a complete UTF-8 character.
+fn bounded_note_text(raw : String) -> String {
+  let limit = DESKTOP_NOTE_MAX_TEXT_BYTES
+  let prefix = if raw.length() > limit { raw.slice(0, limit).to_string() } else { raw }
+  clip_bytes(prefix, limit)
+}
+
+fn code_line(line : String) -> Bool {
+  for prefix in ["$ ", "traceback (", "error:", "panic:", "export default ", "export fn ", "export function ",
+    "export const ", "export class ", "pub fn ", "pub struct ", "pub enum "] {
+    if line.starts_with(prefix) { return true }
+  }
+  code_declaration(line) || stack_frame(line) ||
+    ((line.starts_with("if (") || line.starts_with("for (") || line.starts_with("while (")) && line.contains(") {")) ||
+    (line.starts_with("return ") && line.ends_with(";")) ||
+    line == "}" || line == "};" || line.ends_with("=> {")
+}
+
 fn looks_like_code_snippet(raw : String) -> Bool {
   let trimmed = raw.trim().to_string()
   let lower = proactivity_ascii_lower(trimmed)
-  let prefixes = [
-    "import ", "export ", "const ", "let ", "var ", "function ", "class ",
-    "def ", "fn ", "pub ", "struct ", "enum ", "return ", "if (", "for (", "while (",
-  ]
-  for p in prefixes {
-    if lower.starts_with(p) {
-      return true
-    }
-  }
-  trimmed.contains("=> {") || trimmed.contains("}\n") || trimmed.contains("};")
-}
-
-fn has_prose_structure(text : String) -> Bool {
-  let punct = ["，", "。", "！", "？", "；", ",", ".", "!", "?", ";", ":", "：", "-", "•", "·"]
-  if contains_any(text, punct) {
+  if (lower.starts_with("https://") || lower.starts_with("http://")) && !contains_any(lower, [" ", "\t", "\r", "\n"]) {
     return true
   }
-  let mut words = 0
-  let mut in_word = false
-  let mut cjk = 0
-  for cp in proactivity_decode_codepoints(text) {
-    if cp >= 0x4E00 && cp <= 0x9FFF {
-      cjk = cjk + 1
-    }
-    if cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D {
-      in_word = false
-    } else if !in_word {
-      in_word = true
-      words = words + 1
+  if (trimmed.starts_with("{") && trimmed.ends_with("}")) || (trimmed.starts_with("[") && trimmed.ends_with("]")) {
+    if json::parse(trimmed) is Ok(_) { return true }
+  }
+  // A short example in prose is not a code snippet. Count only nonempty lines.
+  let mut lines = 0
+  let mut code = 0
+  for part in lower.split("\n") {
+    let line = part.to_string().trim().to_string()
+    if line == "" { continue }
+    lines += 1
+    if code_line(line) {
+      if lines == 1 { return true }
+      code += 1
     }
   }
-  words >= 6 || cjk >= 15
+  code * 2 > lines
 }
 
-/// Deterministic <50ms multi-intent classifier (1:1 parity with Electron's `classifyLocalWritingIntent`).
+// Count substantive sentences, ignoring punctuation runs and dots inside words and numbers.
+fn has_two_sentences(text : String) -> Bool {
+  let cps = proactivity_decode_codepoints(text)
+  let mut ended = false
+  let mut content = false
+  for i in 0..<cps.length() {
+    let cp = cps[i]
+    let period = cp == 0x2E && (i + 1 == cps.length() || cps[i + 1] <= 0x20)
+    if period || cp == 0x21 || cp == 0x3F || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F {
+      if content && ended { return true }
+      if content { ended = true }
+      content = false
+    } else if cp > 0x20 && cp != 0x2E {
+      content = true
+    }
+  }
+  false
+}
+
+// Inspect the redacted selection before clean_utf8 flattens tabs and line breaks for the wire.
+fn selection_intent(raw : String, text : String, bytes : Int) -> Option[LocalWritingIntent] {
+  if bytes < 60 { return None }
+  let mut lines = 0
+  let mut rows = 0
+  let mut mail = false
+  let mut greeting = false
+  for part in raw.split("\n") {
+    let line = proactivity_ascii_lower(part.to_string().trim().to_string())
+    if line == "" { continue }
+    if lines == 0 {
+      greeting = line.starts_with("你好") || line.starts_with("您好") ||
+        has_ascii_word(line, "hello") || has_ascii_word(line, "hi") || has_ascii_word(line, "dear")
+    }
+    lines += 1
+    if line.contains("|") || line.contains("\t") { rows += 1 }
+    if line.starts_with("re:") || line.starts_with("subject:") || line.starts_with("from:") { mail = true }
+  }
+  if rows >= 2 { return Some(LocalWritingIntent::Comparison) }
+  if bytes < 90 { return None }
+  let multi = lines >= 2 || has_two_sentences(text)
+  if mail || (greeting && lines >= 2) || (multi && contains_any(text, ["?", "？"])) {
+    return Some(LocalWritingIntent::ReplyDraft)
+  }
+  if bytes >= 180 && (multi || text.split("•").length() >= 3) {
+    return Some(LocalWritingIntent::Summary)
+  }
+  None
+}
+
+/// Explicit deliverables take precedence. Only substantial, structured selections get a fallback.
 pub fn classify_local_writing_intent(
   raw_text : String,
   selection_mode~ : Bool = false,
 ) -> Option[LocalWritingIntent] {
-  let text = clean_utf8(raw_text, 2000)
-  if matches_writing_refusal(text) {
-    return None
-  }
+  let raw = bounded_note_text(raw_text)
+  let text = clean_utf8(raw, DESKTOP_NOTE_MAX_TEXT_BYTES)
   let bytes = proactivity_utf8_bytes(text)
-  if bytes < 12 {
+  if bytes < 12 || matches_writing_refusal(text) || looks_like_code_snippet(raw) {
     return None
   }
   let lower = proactivity_ascii_lower(text)
   // 1. comparison
-  if contains_any(text, ["对比", "比较", "优缺点", "选型", "利弊", "异同"]) ||
+  if contains_any(text, ["对比", "优缺点", "选型", "利弊", "异同", "整理成表格"]) ||
     contains_any(lower, ["pros and cons", "trade-off", "tradeoff", "trade-offs", "tradeoffs"]) ||
     has_ascii_word(lower, "compare") ||
     has_ascii_word(lower, "comparison") ||
@@ -1299,7 +1423,7 @@ pub fn classify_local_writing_intent(
     return Some(LocalWritingIntent::Comparison)
   }
   // 2. summary
-  if contains_any(text, ["总结", "摘要", "纪要", "复盘", "要点", "行动项", "核心结论", "会议记录"]) ||
+  if contains_any(text, ["总结", "摘要", "纪要", "复盘", "要点", "行动项", "核心结论", "会议记录", "梳理一下"]) ||
     contains_any(lower, ["action item", "action items", "tl;dr", "tldr", "meeting notes", "meeting note"]) ||
     has_ascii_word(lower, "summary") ||
     has_ascii_word(lower, "summarize") ||
@@ -1337,30 +1461,11 @@ pub fn classify_local_writing_intent(
     return Some(LocalWritingIntent::Prototype)
   }
   // 5. prd
-  if matches_writing_intent(text) {
+  if matches_writing_intent(text) || lower.contains("turn this into a spec") {
     return Some(LocalWritingIntent::Prd)
   }
-  // 6. selection_mode substantive prose fallback (>= 40 UTF-8 bytes, non-code)
-  if selection_mode && bytes >= 40 {
-    if looks_like_code_snippet(raw_text) || !has_prose_structure(text) {
-      return None
-    }
-    if text.contains("|") || text.contains("对比") || has_ascii_word(lower, "vs") {
-      return Some(LocalWritingIntent::Comparison)
-    }
-    if text.contains("?") ||
-      text.contains("？") ||
-      contains_any(text, ["你好", "您好", "请问", "麻烦", "回复"]) ||
-      has_ascii_word(lower, "hi") ||
-      has_ascii_word(lower, "hello") ||
-      has_ascii_word(lower, "dear") ||
-      lower.contains("re:") ||
-      lower.contains("subject:") {
-      return Some(LocalWritingIntent::ReplyDraft)
-    }
-    return Some(LocalWritingIntent::Summary)
-  }
-  None
+  if text.contains("帮我起草") { return Some(LocalWritingIntent::ReplyDraft) }
+  if selection_mode { selection_intent(raw, text, bytes) } else { None }
 }
 
 #derive(Eq)
@@ -1370,6 +1475,8 @@ pub struct LocalWritingPayload {
   pub text : String
   pub selection_mode : Bool
   pub intent_hint : Option[LocalWritingIntent]
+  // The browser page's https origin, when the writing is on one (`page_origin_host` names a site for it).
+  pub page_origin : Option[String]
 }
 
 pub struct LocalWritingObservation {
@@ -1391,6 +1498,7 @@ pub struct DesktopNoteFire {
   pub anchor : StrongAnchor
   pub anchor_key : String
   pub breakpoint_kind : BreakpointKind
+  pub content_hash : String
   pub payload : LocalWritingPayload
 }
 
@@ -1409,6 +1517,11 @@ pub struct DesktopNoteTrigger {
   mut active_anchor_key : Option[String]
   mut active_window_id : Option[Int64]
   mut pending : Option[PendingDesktopNote]
+  // Selection identity survives a dropped debounce. Never retain the selection itself.
+  mut last_observed_selection : Option[(String, String)]
+  mut copied_selection : Option[(String, String)]
+  mut readonly_webarea_baseline : Option[(String, String)]
+  mut backoff_until_ms : Int64
   triggered_hash_order : Array[String]
   triggered_hash : Map[String, String]
   anchor_cooldown_order : Array[String]
@@ -1424,6 +1537,10 @@ pub fn DesktopNoteTrigger::new() -> DesktopNoteTrigger {
     active_anchor_key: None,
     active_window_id: None,
     pending: None,
+    last_observed_selection: None,
+    copied_selection: None,
+    readonly_webarea_baseline: None,
+    backoff_until_ms: 0L,
     triggered_hash_order: [],
     triggered_hash: Map::new(),
     anchor_cooldown_order: [],
@@ -1437,22 +1554,38 @@ pub fn DesktopNoteTrigger::new() -> DesktopNoteTrigger {
 
 pub fn DesktopNoteTrigger::cancel(self : DesktopNoteTrigger, clear_anchor~ : Bool = false) -> Unit {
   self.pending = None
+  self.readonly_webarea_baseline = None
   if clear_anchor {
+    self.last_observed_selection = None
     self.active_anchor_key = None
     self.active_window_id = None
   }
 }
 
-pub fn DesktopNoteTrigger::reset(self : DesktopNoteTrigger) -> Unit {
+pub fn DesktopNoteTrigger::cancel_selection(self : DesktopNoteTrigger, copied~ : Bool = true) -> Unit {
+  if self.pending is Some(p) && p.payload.selection_mode {
+    if copied { self.copied_selection = Some((p.anchor_key, p.content_hash)) }
+    self.pending = None
+  } else if copied && self.last_observed_selection.is_some() {
+    self.copied_selection = self.last_observed_selection
+  }
+  if !copied { self.last_observed_selection = None }
+}
+
+pub fn DesktopNoteTrigger::reset(self : DesktopNoteTrigger, preserve_daily~ : Bool = false) -> Unit {
   self.cancel(clear_anchor=true)
-  self.triggered_hash_order.clear()
-  self.triggered_hash.clear()
-  self.anchor_cooldown_order.clear()
-  self.anchor_cooldown.clear()
-  self.window_cooldown_order.clear()
-  self.window_cooldown.clear()
-  self.daily_day = ""
-  self.daily_count = 0
+  self.copied_selection = None
+  if !preserve_daily {
+    self.backoff_until_ms = 0L
+    self.triggered_hash_order.clear()
+    self.triggered_hash.clear()
+    self.anchor_cooldown_order.clear()
+    self.anchor_cooldown.clear()
+    self.window_cooldown_order.clear()
+    self.window_cooldown.clear()
+    self.daily_day = ""
+    self.daily_count = 0
+  }
 }
 
 pub fn DesktopNoteTrigger::in_front(self : DesktopNoteTrigger, anchor_key : String) -> Bool {
@@ -1470,6 +1603,7 @@ pub fn DesktopNoteTrigger::observe_non_writing_focus(
   self : DesktopNoteTrigger,
   window_id : Option[Int64],
 ) -> Unit {
+  self.last_observed_selection = None
   let same_win = match (window_id, self.active_window_id) {
     (Some(w), Some(active)) => w == active
     _ => false
@@ -1477,7 +1611,88 @@ pub fn DesktopNoteTrigger::observe_non_writing_focus(
   self.cancel(clear_anchor=!same_win)
 }
 
+fn writing_anchor(lw : LocalWritingObservation, title : String, site : Option[String]) -> StrongAnchor {
+  match lw.doc_anchor {
+    Some(a) if a.anchor_type == AnchorType::Notion || a.anchor_type == AnchorType::Drive => a
+    _ => StrongAnchor::{
+      anchor_type: AnchorType::DesktopNote,
+      key: desktop_note_anchor_key(lw.bundle_id, title, lw.window_id, site_host=site),
+      document_edge: false,
+    }
+  }
+}
+
+// Only called for the small changed spans of a bounded AX sample.
+fn counter_fragment(bytes : Bytes, start : Int, count : Int) -> Bool {
+  let part = Bytes::new(count)
+  for i in 0..<count { part[i] = bytes[start + i] }
+  let mut text = proactivity_ascii_lower(part.to_string())
+  for unit in ["minutes", "minute", "mins", "min", "seconds", "second", "secs", "sec",
+    "hours", "hour", "hrs", "hr", "ago", "刚刚", "秒", "分钟", "分", "小时", "前"] {
+    text = text.replace(unit, "")
+  }
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if !is_ascii_digit(c) && !is_ascii_ws(c) { return false }
+  }
+  true
+}
+
+// Keep the common ends disjoint and on UTF-8 character boundaries. A changed
+// viewport, a large paste or a refreshed clock is not evidence of typing.
+fn is_incremental_typing_edit(prev : String, next : String) -> Bool {
+  if prev == next { return false }
+  let a = prev.to_bytes()
+  let b = next.to_bytes()
+  let m = a.length()
+  let n = b.length()
+  let limit = if m < n { m } else { n }
+  let mut prefix = 0
+  while prefix < limit && a[prefix] == b[prefix] { prefix += 1 }
+  while prefix > 0 && prefix < m && (a[prefix].to_int() & 0xC0) == 0x80 { prefix -= 1 }
+  let mut suffix = 0
+  while prefix + suffix < limit && a[m - suffix - 1] == b[n - suffix - 1] { suffix += 1 }
+  while suffix > 0 && (a[m - suffix].to_int() & 0xC0) == 0x80 { suffix -= 1 }
+  let common = prefix + suffix
+  let removed = m - common
+  let added = n - common
+  if common < 8 || added == 0 || added > 120 || removed > 48 { return false }
+  !(added <= 16 && counter_fragment(b, prefix, added) && counter_fragment(a, prefix, removed))
+}
+
+// Keep one bounded sample for this focus only. Identical polls preserve the
+// original deadline. A non-typing change replaces the baseline and cancels stale work.
+fn DesktopNoteTrigger::observe_readonly_webarea(self : DesktopNoteTrigger, lw : LocalWritingObservation, now_ms : Int64) -> Unit {
+  let (win, element) = match (lw.window_id, lw.element_hash) {
+    (Some(w), Some(e)) if lw.text != "" => (w, e)
+    _ => return self.cancel(clear_anchor=true)
+  }
+  let title = clean_utf8(lw.title.unwrap_or(""), 160)
+  let key = writing_anchor(lw, title, page_origin_host(lw.page_origin)).key
+  // Suite URLs can identify different documents with the same fallback title.
+  let path = lw.anchor_url.unwrap_or("").split("#")[0].to_string().split("?")[0].to_string()
+  let scope_id = proactivity_sha256_hex(win.to_string() + ":" + element + ":" + key + ":" + path)
+  let next = bounded_note_text(lw.text)
+  match self.readonly_webarea_baseline {
+    Some((prev, value)) if prev == scope_id => {
+      if value == next { return }
+      if is_incremental_typing_edit(value, next) {
+        self.observe(Some(LocalWritingObservation::{ ..lw, text: next }), now_ms)
+      } else {
+        self.cancel(clear_anchor=false)
+      }
+    }
+    _ => {
+      self.cancel(clear_anchor=true)
+      if self.copied_selection is Some(pair) && pair.0 == key { self.copied_selection = None }
+    }
+  }
+  self.readonly_webarea_baseline = Some((scope_id, next))
+}
+
 pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[LocalWritingObservation], now_ms : Int64) -> Unit {
+  self.readonly_webarea_baseline = None
+  self.last_observed_selection = None
   let lw = match obs {
     Some(o) => o
     None => {
@@ -1493,6 +1708,9 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
     self.cancel(clear_anchor=true)
     return
   }
+  if lw.text == "" && self.copied_selection.is_none() {
+    return self.observe_non_writing_focus(lw.window_id)
+  }
   let is_allowed_browser_doc = browser_bundle_ids().contains(lw.bundle_id) &&
     (is_allowed_browser_doc_origin(lw.page_origin, anchor_url=lw.anchor_url) || is_doc_anchor)
   if (!is_allowed_browser_doc && is_excluded_writing_bundle(lw.bundle_id)) ||
@@ -1505,29 +1723,37 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
     Some(t) => clean_utf8(t, 160)
     None => ""
   }
-  let target_anchor = match lw.doc_anchor {
-    Some(a) if a.anchor_type == AnchorType::Notion || a.anchor_type == AnchorType::Drive => a
-    _ => StrongAnchor::{
-      anchor_type: AnchorType::DesktopNote,
-      key: desktop_note_anchor_key(lw.bundle_id, title, lw.window_id),
-      document_edge: false,
-    }
-  }
+  // The page's site, when the writing is on one: another site's note of the same title is another anchor.
+  let site = page_origin_host(lw.page_origin)
+  let target_anchor = writing_anchor(lw, title, site)
   let anchor_key = target_anchor.key
+  // Another editor gaining focus says nothing about the old selection. Only a new
+  // selection or a deselection in the source document retires its copy record.
+  let copied = self.copied_selection
+  if lw.selection_mode || (copied is Some(pair) && pair.0 == anchor_key) { self.copied_selection = None }
+  if lw.text == "" { return self.observe_non_writing_focus(lw.window_id) }
   if self.active_anchor_key != Some(anchor_key) {
     self.cancel(clear_anchor=false)
   }
   self.active_anchor_key = Some(anchor_key)
   self.active_window_id = lw.window_id
-  let redacted_text = match redact_sensitive_text_safe(lw.text) {
+  let raw = bounded_note_text(lw.text)
+  if lw.selection_mode {
+    self.last_observed_selection = Some((anchor_key, proactivity_sha256_hex(raw)))
+    if copied == self.last_observed_selection {
+      self.copied_selection = copied
+      self.pending = None
+      return
+    }
+  }
+  let redacted_text = match redact_sensitive_text_safe(raw) {
     RedactionOutcome::Redacted(out, _) => out
     RedactionOutcome::Blocked(_) => {
       self.cancel(clear_anchor=false)
       return
     }
   }
-  let text = clean_utf8(redacted_text, 2000)
-  let intent = match classify_local_writing_intent(text, selection_mode=lw.selection_mode) {
+  let intent = match classify_local_writing_intent(redacted_text, selection_mode=lw.selection_mode) {
     Some(i) => i
     None => {
       self.cancel(clear_anchor=false)
@@ -1538,8 +1764,12 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
     self.cancel(clear_anchor=false)
     return
   }
-  let mode_tag = if lw.selection_mode { "1" } else { "0" }
-  let content_hash = proactivity_sha256_hex(app_name + "\u{0}" + title + "\u{0}" + mode_tag + "\u{0}" + intent.to_wire() + "\u{0}" + text)
+  let text = clean_utf8(redacted_text, DESKTOP_NOTE_MAX_TEXT_BYTES)
+  let site_tag = match site { Some(h) => "\u{0}" + h; None => "" }
+  let content_hash = match self.last_observed_selection {
+    Some(pair) => pair.1
+    None => proactivity_sha256_hex(app_name + "\u{0}" + title + "\u{0}0\u{0}" + intent.to_wire() + "\u{0}" + text + site_tag)
+  }
   if self.triggered_hash.get(anchor_key) == Some(content_hash) {
     self.cancel(clear_anchor=false)
     return
@@ -1559,6 +1789,17 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
   }
   let delay_ms = if lw.selection_mode { SELECTION_PAUSE_MS } else { DESKTOP_NOTE_DEBOUNCE_MS }
   let breakpoint_kind = if lw.selection_mode { BreakpointKind::SelectionPause } else { BreakpointKind::IdlePause }
+  let safe_title : Option[String] = if title == "" {
+    None
+  } else {
+    match redact_sensitive_text_safe(title) {
+      RedactionOutcome::Redacted(out, _) => {
+        let cleaned = clean_utf8(out, 160)
+        if cleaned == "" { None } else { Some(cleaned) }
+      }
+      RedactionOutcome::Blocked(_) => None
+    }
+  }
   self.pending = Some(PendingDesktopNote::{
     dedup_key,
     anchor: target_anchor,
@@ -1568,10 +1809,11 @@ pub fn DesktopNoteTrigger::observe(self : DesktopNoteTrigger, obs : Option[Local
     content_hash,
     payload: LocalWritingPayload::{
       app_name,
-      title: if title == "" { None } else { Some(title) },
+      title: safe_title,
       text,
       selection_mode: lw.selection_mode,
       intent_hint: Some(intent),
+      page_origin: if site.is_some() && lw.page_origin is Some(o) { Some(o.trim().to_string()) } else { None },
     },
     due_at_ms: now_ms + delay_ms,
   })
@@ -1622,6 +1864,25 @@ fn take_i64_cooldown(order : Array[Int64], map : Map[Int64, Int64], key : Int64,
   true
 }
 
+// A skipped decision releases its reservation. Only retryable failures release the exact
+// content hash, and neither case shortens the anchor or window cooldown.
+pub fn DesktopNoteTrigger::refund_uncounted(
+  self : DesktopNoteTrigger,
+  anchor_key : String,
+  content_hash : String,
+  clear_hash~ : Bool = false,
+) -> Unit {
+  if self.daily_count > 0 { self.daily_count -= 1 }
+  if clear_hash { self.clear_triggered_content(anchor_key, content_hash) }
+}
+
+fn DesktopNoteTrigger::clear_triggered_content(self : DesktopNoteTrigger, anchor_key : String, content_hash : String) -> Unit {
+  if self.triggered_hash.get(anchor_key) == Some(content_hash) {
+    self.triggered_hash.remove(anchor_key)
+    order_remove(self.triggered_hash_order, anchor_key)
+  }
+}
+
 /// Checks if the pending 2-second idle debounce has matured and fires `DesktopNoteFire`
 /// if enabled, non-private, within 5-minute anchor/window cooldowns, and under the 6/day cap.
 pub fn DesktopNoteTrigger::poll_due(
@@ -1631,12 +1892,13 @@ pub fn DesktopNoteTrigger::poll_due(
   privacy : Bool,
   has_device : Bool,
   tz_offset_min~ : Int = 0,
+  wall_ms~ : Option[Int64] = None,
 ) -> Option[DesktopNoteFire] {
   let p = match self.pending {
     Some(item) => item
     None => return None
   }
-  if now_ms < p.due_at_ms {
+  if now_ms < p.due_at_ms || now_ms < self.backoff_until_ms {
     return None
   }
   self.pending = None
@@ -1653,7 +1915,7 @@ pub fn DesktopNoteTrigger::poll_due(
       }
     None => ()
   }
-  let day = local_date(now_ms, tz_offset_min~)
+  let day = local_date(wall_ms.unwrap_or(now_ms), tz_offset_min~)
   if self.daily_day != day {
     self.daily_day = day
     self.daily_count = 0
@@ -1681,6 +1943,7 @@ pub fn DesktopNoteTrigger::poll_due(
     anchor: p.anchor,
     anchor_key: p.anchor_key,
     breakpoint_kind: p.breakpoint_kind,
+    content_hash: p.content_hash,
     payload: p.payload,
   })
 }

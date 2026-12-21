@@ -290,7 +290,7 @@ export function AccountsSection({
             hierarchy="primary"
             iconLeading={<PlusSmallIcon />}
             iconTrailing={<ChevronDownSmallIcon />}
-            size="xs"
+            size="small"
           >
             {t.add}
           </Button>
@@ -376,7 +376,7 @@ export function AccountsSection({
       {page && (cursor !== null || page.next !== null) ? (
         <div className="bft-inline-actions">
           {cursor !== null ? (
-            <Button hierarchy="secondary-gray" onPress={() => goTo(null)} size="xs">
+            <Button hierarchy="secondary-gray" onPress={() => goTo(null)} size="small">
               {t.firstPage}
             </Button>
           ) : null}
@@ -384,7 +384,7 @@ export function AccountsSection({
             <Button
               hierarchy="secondary-gray"
               onPress={() => goTo(page.next)}
-              size="xs"
+              size="small"
             >
               {t.nextPage}
             </Button>
@@ -578,7 +578,7 @@ function AccountRow({
           hierarchy="tertiary-gray"
           iconLeading={<MoreHorizontalIcon />}
           iconOnly
-          size="xs"
+          size="small"
         />
         <MenuPopover className="bft-menu-popover" placement="bottom end">
           <Menu aria-label={t.actionsFor(name)}>
@@ -926,7 +926,7 @@ function ImportDialog({
       />
       {file ? (
         <div className="bft-inline-actions">
-          <Button hierarchy="tertiary-gray" onPress={() => setFile(null)} size="xs">
+          <Button hierarchy="tertiary-gray" onPress={() => setFile(null)} size="small">
             {t.removeFile}
           </Button>
         </div>
@@ -999,7 +999,7 @@ function KeyDialog({
                   setProtocol("anthropic_messages");
                   setAuth("bearer");
                 }}
-                size="xs"
+                size="small"
               >
                 {t.useOpenRouter}
               </Button>

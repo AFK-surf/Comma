@@ -149,6 +149,52 @@ defmodule Comma.ProactiveTrUsage do
   end
 
   @doc """
+  Milliseconds until the owner has a draft budget slot again for `kind`
+  (`"prd"`, `"image"`, or `"demo"`): waits for the earliest blocking draft
+  row to leave the 24-hour window (considering both the combined cap of 5
+  and per-kind caps for `draft_image` / `draft_demo`).
+  """
+  def draft_retry_after_ms(owner, kind, %DateTime{} = now) when is_binary(owner) do
+    since = DateTime.add(now, -@day_ms, :millisecond)
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    drafts =
+      Repo.all(
+        from(u in Usage,
+          where: u.owner_user_id == ^owner and u.used_at > ^since and u.kind in @draft_kinds,
+          order_by: [asc: u.used_at, asc: u.id]
+        )
+      )
+
+    total_wait =
+      if length(drafts) >= @daily_drafts,
+        do: max(0, ms(hd(drafts).used_at) + @day_ms - now_ms),
+        else: 0
+
+    kind_wait =
+      case kind do
+        k when k in ["image", "draft_image"] ->
+          images = Enum.filter(drafts, &(&1.kind == "draft_image"))
+
+          if length(images) >= @daily_image_drafts,
+            do: max(0, ms(hd(images).used_at) + @day_ms - now_ms),
+            else: 0
+
+        k when k in ["demo", "draft_demo"] ->
+          demos = Enum.filter(drafts, &(&1.kind == "draft_demo"))
+
+          if length(demos) >= @daily_demo_drafts,
+            do: max(0, ms(hd(demos).used_at) + @day_ms - now_ms),
+            else: 0
+
+        _ ->
+          0
+      end
+
+    max(total_wait, kind_wait)
+  end
+
+  @doc """
   Atomically reserves one draft budget slot (`"prd"`, `"image"`, or `"demo"`)
   under the owner's advisory lock and returns `{:ok, usage_id}` so callers can
   release the reservation if one-shot intent state expired before generation.
@@ -323,6 +369,36 @@ defmodule Comma.ProactiveTrUsage do
   end
 
   def seen?(_owner, _root_key, _evidence_rev, _now), do: false
+
+  @doc """
+  Whether an artifact draft (`"image"` / `"demo"`) for `(root_key, evidence_rev)`
+  was already reserved/dispatched in the last 24 hours.
+  """
+  def artifact_dispatched?(owner, kind, root_key, evidence_rev, %DateTime{} = now)
+      when is_binary(owner) and is_binary(root_key) and is_binary(evidence_rev) do
+    usage_kind =
+      case kind do
+        k when k in ["image", "draft_image"] -> "draft_image"
+        k when k in ["demo", "draft_demo"] -> "draft_demo"
+        _ -> nil
+      end
+
+    if is_binary(usage_kind) do
+      since = DateTime.add(now, -@day_ms, :millisecond)
+
+      Repo.exists?(
+        from(u in Usage,
+          where:
+            u.owner_user_id == ^owner and u.used_at > ^since and u.kind == ^usage_kind and
+              u.root_key == ^root_key and u.evidence_rev == ^evidence_rev
+        )
+      )
+    else
+      false
+    end
+  end
+
+  def artifact_dispatched?(_owner, _kind, _root_key, _evidence_rev, _now), do: false
 
   defp admit(owner, now, decide) do
     case admit_returning_id(owner, now, decide) do

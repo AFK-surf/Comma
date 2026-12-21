@@ -161,9 +161,9 @@ fn sidebar_row(parent : view::View, m : comma_app_state::AppModel, t : comma_app
       if on() { c } else { comma_ui::alpha(c, lit.shown(r)) }
     }))
     // (Tailscale's own mark in the glyph slot: SettingsCategoryIconView's TailscaleIcon)
-    let drawn = if t == comma_app_state::SettingsTab::Tailscale { comma_ui::brand_logo_node(r, "TailscaleProviderLogo", comma_ui::tw(4.5), ink=fn() { comma_ui::colors().sidebar_icon_primary }) } else { None }
+    let drawn = if t == comma_app_state::SettingsTab::Tailscale { comma_ui::brand_logo_node(r, "TailscaleProviderLogo", comma_ui::tw(4.0), ink=fn() { comma_ui::colors().sidebar_icon_primary }) } else { None }
     if drawn is None {
-      let _ = comma_ui::icon_node(r, tab_icon(t), comma_ui::tw(4.5), fn() { comma_ui::colors().sidebar_icon_primary })
+      let _ = comma_ui::icon_node(r, tab_icon(t), comma_ui::tw(4.0), fn() { comma_ui::colors().sidebar_icon_primary })
     }
     let _ = words_node(r, fn() { tab_label(t) }, comma_ui::with_tracking(comma_tokens::type_small, -0.14 / 13.0), fn() { let c = comma_ui::colors(); comma_ui::mix(c.sidebar_text_highlight, lit.shown(r), c.sidebar_text_secondary) })
   })
@@ -379,7 +379,7 @@ fn theme_picker(x : view::View, layer : comma_ui::Layer, m : comma_app_state::Ap
     comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, if open.get() { comma_ui::colors().border_brand } else { comma_ui::colors().border_primary }) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     theme_swatch(b, fn() { theme_look(m.theme.get(), m.studio.get()) })
     let _ = words_node(b, fn() { theme_label(m.theme.get()) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
-    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
   })
   studio_from.v = Some((trigger, open))
   let made = [false]
@@ -461,7 +461,7 @@ fn font_family_picker(x : view::View, layer : comma_ui::Layer, m : comma_app_sta
       let _ = v.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
       let _ = words_node(v, label, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
     })
-    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary })
+    let _ = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_quaternary })
   })
   let made = [false]
   trigger.reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
@@ -767,7 +767,7 @@ fn general_category(c : view::View, f : Frame) -> Unit {
                     airdrop_editing.set(true)
                   },
                   hierarchy=comma_ui::Hierarchy::LinkGray,
-                  size=comma_ui::Size::Sm,
+                  size=comma_ui::Size::Medium,
                   trailing=ic("ChevronRightSmallIcon"),
                   rest_ink=fn() { comma_ui::colors().text_quaternary },
                 )
@@ -969,7 +969,7 @@ fn appearance_category(c : view::View, f : Frame, studio_open : signals::Signal[
       row(card, msg("settings_font_family"), msg("settings_font_family_description"), fn(x : view::View) { font_family_picker(x, f.layer, m) })
     }
     row(card, msg("settings_font_size"), msg("settings_font_size_description"), fn(x : view::View) {
-      let _ = choice(x, f.layer, msg("settings_font_size"), fn() { [("small", msg("settings_font_size_small")), ("default", msg("settings_default")), ("large", msg("settings_font_size_large"))] }, fn() { m.pref("fontSize", "default") }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("fontSize", id)) }, placeholder=msg("settings_font_size_select"))
+      let _ = choice(x, f.layer, msg("settings_font_size"), fn() { [("smaller", msg("settings_font_size_smaller")), ("small", msg("settings_font_size_small")), ("default", msg("settings_default")), ("large", msg("settings_font_size_large")), ("larger", msg("settings_font_size_larger"))] }, fn() { m.pref("fontSize", "default") }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetPref("fontSize", id)) }, placeholder=msg("settings_font_size_select"))
     })
     card.show(fn() { hostapi::window_backdrop_supported() }, fn(v : view::View) -> Unit {
       let _ = v.box(fn(group : view::View) -> Unit {
@@ -1341,7 +1341,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
             }
             let lit = comma_ui::eased_by(ov, shown, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
             let _ = ov.shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() { if more_open.get() || ui::pointing() != ui::Pointing::Mouse { 1.0 } else { lit.shown(ov) } }))
-            let more = comma_ui::button_node(ov, fn() { msg("settings_providers_actions", args=[("name", rname)]) }, fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=ic("MoreHorizontalIcon"), icon_only=true)
+            let more = comma_ui::button_node(ov, fn() { msg("settings_providers_actions", args=[("name", rname)]) }, fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, leading=ic("MoreHorizontalIcon"), icon_only=true)
             comma_ui::menu_node(f.layer, more, more_open, fn() { [comma_ui::menu_item(msg("settings_providers_rename"), fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameAgent) })] }, label=msg("settings_providers_actions", args=[("name", rname)]), width=comma_ui::tw(48.0), ground_first=true)
           })
           agent_picker(x, f, mv, "router", rname)
@@ -1369,7 +1369,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
       // (Add profile is the list's own action over it, as Devices' Add device is; with none yet, the card offers it)
       let any = match shown3 { Some((ps, _, ls)) => ps.length() > 0 || ls.length() > 0; None => false }
       let add = fn(t : view::View) {
-        let _ = comma_ui::button_node(t, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+        let _ = comma_ui::button_node(t, fn() { msg("settings_providers_add_profile") }, fn() { open_models_pick(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("PlusIcon"))
       }
       section(s, msg("settings_providers_profiles"), action?=if any { Some(add) } else { None }, fn(card : view::View) {
         let (profiles, more) = match shown {
@@ -1401,7 +1401,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
             if meters != "" {
               let _ = words_node(x, fn() { meters }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             }
-            let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { models_go(m, comma_app_state::ModelsPage::ModelsProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
+            let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { models_go(m, comma_app_state::ModelsPage::ModelsProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
           }, last=is_last, leading=fn(g : view::View) {
             device_tile(g, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { provider_mark(t, brand, pname) })
           })
@@ -1491,11 +1491,11 @@ pub fn theme_studio(parent : view::View, m : comma_app_state::AppModel, back~ : 
       let _ = h.alpha(view::Live::By(words))
       let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
       let _ = plain_button(h, fn() { msg("settings_theme_custom_back") }, back, fn(b : view::View) {
-        let _ = b.width(view::Live::Is(Some(comma_tokens::space_5xl))).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = b.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
         let _ = b.ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_primary, hand.shown(b)) }))
         studio_press(b, b)
-        let _ = comma_ui::icon_node(b, ic("ChevronLeftSmallIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_secondary })
+        let _ = comma_ui::icon_node(b, ic("ChevronLeftSmallIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_secondary })
       })
       let _ = h.box(fn(d : view::View) -> Unit {
         let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -1866,7 +1866,7 @@ fn settings_subpage_head(page : view::View, back_label : String, title : String,
     let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
     let _ = h.box(fn(b : view::View) -> Unit {
       let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-      let _ = comma_ui::button_node(b, fn() { back_label }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+      let _ = comma_ui::button_node(b, fn() { back_label }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
     })
     let _ = h.box(fn(t : view::View) -> Unit {
       let _ = t.gap(view::Live::Is(comma_tokens::space_xxs))
@@ -2042,7 +2042,7 @@ pub fn settings_modal(f : Frame) -> Unit {
         // pr-[calc(lg+5xl+sm)]`, clear of the close button, its categories alone)
         let _ = card.box(fn(side : view::View) -> Unit {
           let _ = side
-          .width(view::Live::By(fn() { if tabs() { None } else { Some(286.0) } }))
+          .width(view::Live::By(fn() { if tabs() { None } else { Some(settings_rail_width) } }))
           .height(view::Live::By(fn() { if tabs() { Some(comma_tokens::space_6xl) } else { None } }))
           .shrink(view::Live::Is(0.0))
           .padding(view::Live::By(fn() { if tabs() { (comma_tokens::space_lg, 0.0, comma_tokens::space_lg + comma_tokens::space_5xl + comma_tokens::space_sm, 0.0) } else { (comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, 0.0) } }))
@@ -2071,7 +2071,7 @@ pub fn settings_modal(f : Frame) -> Unit {
               // labels' table, inset `5xl - xl` with the column's own `xl` making up the rest; every other page
               // `mx-auto w-[640px] max-w-full`)
               let wide = fn() { let t = shown_tab(); t == Some(comma_app_state::SettingsTab::InboundApi) || t == Some(comma_app_state::SettingsTab::Labels) }
-              let _ = col.width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).max_width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).fills_across(view::Live::By(wide)).margin(view::Live::By(fn() { if wide() { (comma_tokens::space_5xl - comma_tokens::space_xl, 0.0, comma_tokens::space_5xl - comma_tokens::space_xl, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match shown_tab() { Some(t) => settings_detail_shown(m, t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
+              let _ = col.width(view::Live::By(fn() { if wide() { None } else { Some(fit(640.0, card_w() - (if tabs() { 0.0 } else { settings_rail_width }))) } })).max_width(view::Live::By(fn() { if wide() { None } else { Some(640.0) } })).fills_across(view::Live::By(wide)).margin(view::Live::By(fn() { if wide() { (comma_tokens::space_5xl - comma_tokens::space_xl, 0.0, comma_tokens::space_5xl - comma_tokens::space_xl, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })).shrink(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).gap(view::Live::By(fn() { if (match shown_tab() { Some(t) => settings_detail_shown(m, t); None => false }) { 0.0 } else { comma_tokens::space_3xl } }))
               let _ = col.box(fn(h : view::View) -> Unit {
                 let _ = h.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
                 // (the title, a page's own action beside it (Devices' Add device) and its description under it)
@@ -2091,14 +2091,14 @@ pub fn settings_modal(f : Frame) -> Unit {
                         })
                         if action != "" {
                           if t == comma_app_state::SettingsTab::Devices {
-                            let _ = comma_ui::button_node(r, fn() { action }, fn() { open_add_device(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"), disabled=fn() {
+                            let _ = comma_ui::button_node(r, fn() { action }, fn() { open_add_device(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, leading=ic("PlusIcon"), disabled=fn() {
                               // (useDeviceSettingsCategory.tsx `addDisabled={!shownWorkspace}`: the workspace the list was
                               // read for, else the active one; never the account's display name)
                               m.devices.get().workspace == "" && m.ui.workspace_id.get() == ""
                             })
                           } else {
                             let (press, off) = category_action(m, t)
-                            let _ = comma_ui::button_node(r, fn() { action }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=off)
+                            let _ = comma_ui::button_node(r, fn() { action }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=off)
                           }
                         }
                       })
@@ -2175,7 +2175,7 @@ pub fn settings_card_alpha(shown : Double) -> Double {
 /// takes the content's whole width (inset `5xl - xl`), every other page's column `w-[640px] max-w-full` in the middle;
 /// the column's `px-xl` and the head's own `px-xl` already keep it in. 0 where the card is wide enough.
 pub fn settings_head_clearance(card_w : Double, wide : Bool) -> Double {
-  let content = card_w - 286.0
+  let content = card_w - settings_rail_width
   let col = if wide { content - 2.0 * (comma_tokens::space_5xl - comma_tokens::space_xl) } else { fit(640.0, content) }
   let end_in = (content - col) / 2.0 + 2.0 * comma_tokens::space_xl
   let clear = comma_tokens::space_lg + comma_tokens::space_5xl + comma_tokens::space_sm
@@ -2447,6 +2447,7 @@ let settings_row_ms : Double = 50.0
 // (the card's width at which the categories move from the rail to a row over the content: SettingsPage.tsx
 // `settingsTabsMaxWidth`)
 let settings_tabs_max_width : Double = 700.0
+let settings_rail_width : Double = 286.0 // SettingsSidebar w-[286px]
 
 // (`a`, or less where only `room` is left: a size held to the window, never below nothing)
 fn fit(a : Double, room : Double) -> Double {

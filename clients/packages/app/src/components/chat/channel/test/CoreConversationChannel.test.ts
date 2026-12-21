@@ -70,12 +70,23 @@ function scriptView(answer: (name: string, params: unknown) => unknown = () => n
     views,
     show(
       state: Partial<ConversationChannelState> | null,
-      { revision = 1, draftEpoch = 0, sessionId = session.sessionId } = {}
+      {
+        revision = 1,
+        draftEpoch = 0,
+        hosted,
+        sessionId = session.sessionId,
+      }: {
+        revision?: number;
+        draftEpoch?: number;
+        hosted?: boolean;
+        sessionId?: string;
+      } = {}
     ) {
       value = {
         session: { ...session, sessionId },
         revision,
         draftEpoch,
+        ...(hosted !== undefined ? { hosted } : {}),
         lease: { leaseId: "lease_1", subscriberId: "win_main:grp_1/cnv_1" },
         state: state && { ...idleConversationChannelState, status: "ready", ...state },
       };
@@ -582,6 +593,57 @@ describe("a window's channel on a conversation", () => {
     uploaded?.release();
     workerImage?.release();
     channel.stop();
+    vi.restoreAllMocks();
+  });
+
+  it("marks only station-hosted attachment previews as thumbnails", async () => {
+    installNativeBridgeMock({
+      platform: "web",
+      self: { role: "main-window", windowId: "win_main" },
+    });
+    let nextObjectUrl = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(
+      () => `blob:thumb-flag-${++nextObjectUrl}`
+    );
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+
+    const hostedView = scriptView((name) =>
+      name === "chat.readGroupImage" ? png : null
+    );
+    const hostedChannel = open(hostedView.core);
+    hostedView.show({}, { hosted: true });
+    await flush();
+    const hostedAttachment = await hostedChannel.previewLocalFile({
+      fileName: "station.png",
+      index: 0,
+      kind: "attachment",
+      messageId: "msg_1",
+    });
+    expect(hostedAttachment?.isThumbnail).toBe(true);
+    const hostedWorkspaceFile = await hostedChannel.previewLocalFile(
+      "/task/charts/plot.png"
+    );
+    expect(hostedWorkspaceFile?.isThumbnail).toBeUndefined();
+    hostedAttachment?.release();
+    hostedWorkspaceFile?.release();
+    hostedChannel.stop();
+
+    const cloudView = scriptView((name) =>
+      name === "chat.readGroupImage" ? png : null
+    );
+    const cloudChannel = open(cloudView.core);
+    cloudView.show({});
+    await flush();
+    const cloudAttachment = await cloudChannel.previewLocalFile({
+      fileName: "cloud.png",
+      index: 0,
+      kind: "attachment",
+      messageId: "msg_2",
+    });
+    expect(cloudAttachment?.isThumbnail).toBeUndefined();
+    cloudAttachment?.release();
+    cloudChannel.stop();
     vi.restoreAllMocks();
   });
 

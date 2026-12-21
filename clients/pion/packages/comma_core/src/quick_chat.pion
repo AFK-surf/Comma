@@ -486,7 +486,7 @@ fn Core::on_quick_chat_send(
                   c.kind = conversation.kind
                   match conversation.messages {
                     Some(ms) => {
-                      self.merge_canonical(c, ms)
+                      self.merge_canonical(c, ms, question_answers=conversation.question_answers)
                       self.note_awaiting(c)
                       self.keep_chat(c)
                     }

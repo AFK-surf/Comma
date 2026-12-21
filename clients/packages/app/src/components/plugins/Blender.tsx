@@ -239,7 +239,7 @@ export function BlenderDetail({
                 hierarchy="tertiary-gray"
                 isDisabled={blender.pending}
                 onPress={() => void blender.chooseApp()}
-                size="sm"
+                size="medium"
               >
                 {messages.plugins_blender_choose()}
               </Button>
@@ -249,7 +249,7 @@ export function BlenderDetail({
                   hierarchy="secondary-gray"
                   isDisabled={blender.pending}
                   onPress={() => void blender.open()}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.plugins_blender_open()}
                 </Button>

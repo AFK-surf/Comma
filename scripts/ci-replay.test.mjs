@@ -38,21 +38,36 @@ test("Electron shell replay gates the product tests on the build and warmup", (t
   const dir = mkdtempSync(join(tmpdir(), "shell-replay-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const shell = join(import.meta.dirname, "../clients/scripts/electron-shell-e2e.sh");
-  mkdirSync(join(dir, "apps/electron/scripts"), { recursive: true });
+  const clients = join(dir, "clients");
+  const bin = join(dir, "node_modules/.bin");
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(join(clients, "apps/electron/scripts"), { recursive: true });
   writeFileSync(
-    join(dir, "apps/electron/scripts/build-vite-bundles.mts"),
+    join(clients, "apps/electron/scripts/build-vite-bundles.mts"),
     "process.exitCode = Number(process.env.BUILD);"
   );
+  mkdirSync(join(clients, "apps/electron/e2e"), { recursive: true });
   writeFileSync(
-    join(dir, "pnpm"),
+    join(clients, "apps/electron/e2e/prebuild-shell-fixtures.mts"),
+    `import { writeFileSync } from "node:fs";
+process.exitCode = Number(process.env.FIXTURES);
+if (!process.exitCode) writeFileSync(process.env.COMMA_RECORDER_FIXTURE_DIR + "/.done", "");`
+  );
+  writeFileSync(
+    join(bin, "tsx"),
     `#!/usr/bin/env bash
-if [[ "$1" == --filter ]]; then
-  [[ "$COMMA_SKIP_NATIVE_BUILD" == 1 ]] || exit 90
-  touch mesh
-  exit "$MESH"
-fi
+[[ "$COMMA_SKIP_NATIVE_BUILD" == 1 && "$1" == apps/electron/scripts/build-native.ts ]] || exit 90
+touch mesh
+exit "$MESH"
+`,
+    { mode: 0o755 }
+  );
+  writeFileSync(
+    join(bin, "playwright"),
+    `#!/usr/bin/env bash
+[[ "$1" == test ]] || exit 92
 if [[ " $* " == *" --no-deps "* ]]; then
-  test -f mesh && test -f warm || exit 91
+  test -f mesh && test -f warm && test -f "$COMMA_RECORDER_FIXTURE_DIR/.done" || exit 91
   echo product
   exit "$PRODUCT"
 fi
@@ -63,36 +78,38 @@ exit "$WIDGET"
     { mode: 0o755 }
   );
 
-  for (const [build, mesh, widget, product] of [
-    [0, 0, 0, 0],
-    [3, 0, 0, 0],
-    [0, 4, 0, 0],
-    [0, 0, 5, 0],
-    [0, 0, 0, 6],
+  for (const [build, mesh, widget, product, fixtures] of [
+    [0, 0, 0, 0, 0],
+    [3, 0, 0, 0, 0],
+    [0, 4, 0, 0, 0],
+    [0, 0, 5, 0, 0],
+    [0, 0, 0, 6, 0],
+    [0, 0, 0, 0, 7],
   ]) {
-    rmSync(join(dir, "mesh"), { force: true });
-    rmSync(join(dir, "warm"), { force: true });
+    rmSync(join(clients, "mesh"), { force: true });
+    rmSync(join(clients, "warm"), { force: true });
     const run = spawnSync(
       process.execPath,
       [script, "record", "electron-shell", "--", "bash", shell],
       {
-        cwd: dir,
+        cwd: clients,
         env: {
-          PATH: `${dir}:${process.env.PATH}`,
+          PATH: process.env.PATH,
           CI_REPLAY_DIR: dir,
           GITHUB_SHA: "abc123",
           BUILD: String(build),
           MESH: String(mesh),
           WIDGET: String(widget),
           PRODUCT: String(product),
+          FIXTURES: String(fixtures),
         },
         encoding: "utf8",
       }
     );
-    assert.equal(run.status, build || mesh || widget || product, run.stderr);
+    assert.equal(run.status, build || mesh || fixtures || widget || product, run.stderr);
     assert.equal(
       run.stdout,
-      build || mesh || widget ? "widget\n" : "widget\nproduct\n"
+      build || mesh || fixtures || widget ? "widget\n" : "widget\nproduct\n"
     );
     assert.equal(
       readFileSync(join(dir, "electron-shell/output.log"), "utf8"),

@@ -452,7 +452,9 @@ defmodule CommaWeb.OauthIdpConsentTest do
 
       replay = post_decision(token, params)
       assert replay.status == 400
-      assert replay.resp_body =~ "expired"
+      assert replay.resp_body =~ "This sign-in request is no longer valid"
+      assert replay.resp_body =~ "expired or was already used"
+      assert replay.resp_body =~ "authorization_request_expired"
       assert get_resp_header(replay, "location") == []
     end
 

@@ -53,7 +53,7 @@ export function WorkspaceSandboxLimitSection({
               aria-label={messages.admin_change_sandbox_limit()}
               hierarchy="secondary-gray"
               onPress={() => run(model.edit)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_change()}
             </Button>
@@ -93,11 +93,11 @@ export function WorkspaceSandboxLimitSection({
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={() => run(model.cancelEdit)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cancel()}
             </Button>
-            <Button isDisabled={!canReview} size="sm" type="submit">
+            <Button isDisabled={!canReview} size="medium" type="submit">
               {messages.admin_save_sandbox_limit()}
             </Button>
           </div>

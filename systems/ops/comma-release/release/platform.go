@@ -280,12 +280,7 @@ func (p KubectlPlatform) RunPlan(ctx context.Context, state State) (Plan, error)
 	if err != nil {
 		return Plan{}, fmt.Errorf("candidate plan rejected: %w", err)
 	}
-	if state.RequiredMode == ModeBlockedLegacy {
-		err = plan.ValidateLegacyUpgrade()
-	} else {
-		err = plan.Validate()
-	}
-	if err != nil {
+	if err := plan.Validate(); err != nil {
 		return Plan{}, fmt.Errorf("candidate plan rejected: %w", err)
 	}
 	return plan, nil
@@ -758,11 +753,6 @@ func alertRouterSelection(replacements map[string]string) (bool, string, error) 
 func (p KubectlPlatform) jobManifest(spec JobSpec, replacements map[string]string) map[string]any {
 	ids, _ := json.Marshal(spec.AllowedStepIDs)
 	command := fmt.Sprintf("Comma.Release.execute_plan_stage(%q, %q, %s)", spec.Stage, spec.ManifestDigest, string(ids))
-	legacyUpgrade := strings.HasPrefix(spec.Stage, "legacy-")
-	if legacyUpgrade {
-		stage := strings.TrimPrefix(spec.Stage, "legacy-")
-		command = fmt.Sprintf("Comma.Release.execute_legacy_upgrade_stage(%q, %q, %s)", stage, spec.ManifestDigest, string(ids))
-	}
 	if spec.LifecycleEpoch != nil {
 		command = `Comma.SessionLifecycleWriterEpoch.release_command!(
   System.fetch_env!("COMMA_SESSION_LIFECYCLE_EPOCH_ACTION"),
@@ -776,7 +766,7 @@ func (p KubectlPlatform) jobManifest(spec JobSpec, replacements map[string]strin
 	}
 	bootExpression := `SalixStore.PGAuthorityImport.with_dependencies(fn ->
 `
-	if spec.Stage == "cutover" || spec.Stage == "legacy-cutover" {
+	if spec.Stage == "cutover" {
 		// Legacy Conversation conversion schedules repairs through this owner.
 		// Keep its task supervisor without starting online provider workers.
 		bootExpression += `case Process.whereis(SalixIM.ConversationProjectionTasks) do
@@ -804,9 +794,6 @@ end)`
 	// Release Jobs load the same runtime configuration as the serving pods, so they need the same
 	// environment; without it runtime.exs falls back to config_env() and validates staging as production.
 	env := []any{map[string]any{"name": "COMMA_RELEASE_JOB", "value": "1"}, map[string]any{"name": "COMMA_ENVIRONMENT", "value": p.Spec.Environment}, map[string]any{"name": "COMMA_SUBSYSTEMS", "value": releaseSubsystems}, map[string]any{"name": "SALIX_SNOWFLAKE_WORKER_ID", "value": "1023"}, map[string]any{"name": "COMMA_RELEASE_BOOT_EXPRESSION", "value": bootExpression}, map[string]any{"name": "COMMA_RELEASE_EXPRESSION", "value": command}, map[string]any{"name": "REQUIRE_PROVIDER", "value": strconv.FormatBool(p.Spec.RequireProvider)}, map[string]any{"name": "INSTANCE_CONNECTION_NAME", "value": replacements["INSTANCE_CONNECTION_NAME"]}}
-	if legacyUpgrade {
-		env = append(env, map[string]any{"name": "COMMA_LEGACY_UPGRADE", "value": "1"})
-	}
 	if spec.LifecycleEpoch != nil {
 		env = append(env,
 			map[string]any{"name": "COMMA_SESSION_LIFECYCLE_EPOCH_ACTION", "value": string(spec.LifecycleEpoch.Action)},
@@ -850,7 +837,7 @@ while [ "${attempt}" -le 12 ]; do
 done
 trap 'kill "${proxy_pid}" >/dev/null 2>&1 || true' EXIT
 bin/comma eval "$COMMA_RELEASE_BOOT_EXPRESSION"`}, "envFrom": []any{map[string]any{"secretRef": map[string]string{"name": replacements["COMMA_SECRETS_NAME"]}}}, "env": env, "volumeMounts": []any{map[string]any{"name": "salix-config", "mountPath": "/etc/salix", "readOnly": true}}}
-	if spec.Stage == "cutover" || spec.Stage == "legacy-cutover" {
+	if spec.Stage == "cutover" {
 		container["resources"] = map[string]any{
 			"requests": map[string]string{"cpu": "2", "memory": "4Gi"},
 			"limits":   map[string]string{"cpu": "2", "memory": "4Gi"},

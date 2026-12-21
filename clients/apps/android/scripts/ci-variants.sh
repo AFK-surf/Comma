@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Isolation reads the finished debug and benchmark outputs. Compilation
+# Isolation reads the finished debug and benchmark outputs. Assembly
 # writes stagingInternal. Both must pass before any cache is published.
 set -euo pipefail
 unset COMMA_INTERNAL_KEYSTORE COMMA_INTERNAL_KEY_ALIAS COMMA_INTERNAL_STORE_PASSWORD COMMA_INTERNAL_KEY_PASSWORD
@@ -9,7 +9,7 @@ isolation_status=interrupted
 trap '
   echo "Release isolation (exit $isolation_status)"
   if [[ -f $logs/isolation ]]; then cat "$logs/isolation"; fi
-  echo "Staging internal compile and lint (exit $compile_status)"
+  echo "Staging internal assembly and lint (exit $compile_status)"
   if [[ -f $logs/compile ]]; then cat "$logs/compile"; fi
   rm -f "$logs/isolation" "$logs/compile"
   rmdir "$logs"
@@ -20,9 +20,8 @@ trap 'exit 143' TERM
 python3 scripts/verify-release-isolation.py --dexdump "$ANDROID_HOME/build-tools/37.0.0/dexdump" "$@" \
   > "$logs/isolation" 2>&1 &
 isolation=$!
-# Reusing the daemon for staging peaked at 2,891 MiB RSS on four Linux cores.
-# Run Client Checks manually on Tartelet to verify Kotlin memory use on macOS.
-scripts/ci-gradle.sh "$CC_UNENCRYPTED" :app:compileStagingInternalJavaWithJavac :app:lintVitalStagingInternal \
+# Keep signing settings and per-run versions out of the shared caches.
+scripts/ci-gradle.sh "$CC_UNENCRYPTED" :app:assembleStagingInternal -Pcomma.unsignedInternal=true \
   "-Pcomma.clientCore=true" "-Pcomma.fixedInternalVersion=true" > "$logs/compile" 2>&1 &
 compile=$!
 

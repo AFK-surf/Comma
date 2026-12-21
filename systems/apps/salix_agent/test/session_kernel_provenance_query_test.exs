@@ -1,7 +1,7 @@
 defmodule SalixAgent.SessionKernelProvenanceQueryTest do
   @moduledoc """
   Coverage for the provenance query catalog
-  (`runtime/VerifiedKernel/Session/Query/Provenance.lean`).
+  (`SalixVerifiedKernel.Session.Query.Provenance`).
 
   `SalixAgent.OrganizationScopes` reads these queries through the kernel from
   both a handle and a state map.

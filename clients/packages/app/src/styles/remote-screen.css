@@ -1948,8 +1948,8 @@
 
 .comma-screen-card-tile svg,
 .comma-screen-card-mark svg {
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
 }
 
 /* The picture 4px in from the card's top and sides, its corners concentric with the card's. Cropped from the top when

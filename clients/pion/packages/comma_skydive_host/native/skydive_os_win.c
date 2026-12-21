@@ -1,5 +1,5 @@
 /* Windows thin native OS + audio layer for SkydiveHost:
- * - Screen capture: Win32 GDI StretchBlt to top-down 32bpp BGRA DIBSection + cursor overlay
+ * - Screen capture: DXGI, Magnification for window exclusion, GDI fallback
  * - Input injection: SendInput for mouse, scroll, VK keys, KEYEVENTF_UNICODE typing, release_all
  * - Audio: WinMM waveIn (48kHz mono PCM16) + waveOut playback */
 #define COBJMACROS
@@ -8,6 +8,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <tlhelp32.h>
 #include <mmsystem.h>
 #include <initguid.h>
 #include <math.h>
@@ -189,7 +190,99 @@ static void sd_ensure_dpi_aware(void) {
 }
 
 #include "skydive_win_display.h"
+// Only the capture worker uses these caches.
+static DWORD capture_parent;
+static DWORD parent_process_id(void) {
+  if (capture_parent) return capture_parent;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+  PROCESSENTRY32W entry = {0};
+  entry.dwSize = sizeof entry;
+  DWORD self = GetCurrentProcessId();
+  if (Process32FirstW(snapshot,&entry)) {
+    do {
+      if (entry.th32ProcessID == self) {
+        capture_parent = entry.th32ParentProcessID;
+        break;
+      }
+    } while (Process32NextW(snapshot,&entry));
+  }
+  CloseHandle(snapshot);
+  return capture_parent;
+}
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+typedef HRESULT (WINAPI *WindowAttributeFn)(HWND,DWORD,PVOID,DWORD);
+static WindowAttributeFn window_attribute;
+static BOOL window_cloaked(HWND hwnd) {
+  static BOOL resolved;
+  if (!resolved && !window_attribute) {
+    resolved = TRUE;
+    HMODULE dwm = LoadLibraryExW(L"dwmapi.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    FARPROC fn = dwm ? GetProcAddress(dwm,"DwmGetWindowAttribute") : NULL;
+    memcpy(&window_attribute,&fn,sizeof fn);
+  }
+  DWORD cloaked = 0;
+  return window_attribute && SUCCEEDED(window_attribute(hwnd,14 /* DWMWA_CLOAKED */,
+                                                        &cloaked,sizeof cloaked)) && cloaked;
+}
+
+enum { SD_MAX_EXCLUDED = 24 };
+static PVOID volatile overlay_hwnd;
+static volatile LONG overlay_active;
+
+typedef struct {
+  DWORD parent;
+  const int32_t *bounds;
+  HWND *out; // NULL for the DXGI parent-only recheck.
+  int count, cap;
+} QccSearch;
+
+static BOOL CALLBACK find_excluded(HWND hwnd, LPARAM data) {
+  QccSearch *ctx = (QccSearch *)data;
+  DWORD owner = 0;
+  if (!IsWindowVisible(hwnd) || IsIconic(hwnd) || !GetWindowThreadProcessId(hwnd,&owner))
+    return TRUE;
+  WCHAR name[64];
+  if (owner && owner == ctx->parent) {
+    if (!GetWindowTextW(hwnd,name,64) || wcscmp(name,L"Quick Control Computer")) return TRUE;
+  } else if (!ctx->out || owner != GetCurrentProcessId() ||
+             !GetClassNameW(hwnd,name,64) || wcscmp(name,L"CommaSkydiveOverlay")) {
+    return TRUE;
+  }
+  RECT r;
+  const int32_t *b = ctx->bounds;
+  if (!GetWindowRect(hwnd,&r) ||
+      !sd_rects_intersect(r.left,r.top,r.right,r.bottom,b[0],b[1],b[0]+b[2],b[1]+b[3]) ||
+      window_cloaked(hwnd)) return TRUE;
+  if (ctx->out) ctx->out[ctx->count] = hwnd;
+  return ++ctx->count < ctx->cap;
+}
+
+BOOL parent_qcc_on_monitor(const int32_t *bounds) {
+  QccSearch search = {parent_process_id(),bounds,NULL,0,1};
+  if (search.parent) EnumWindows(find_excluded,(LPARAM)&search);
+  return search.count != 0;
+}
+
+static int collect_excluded_windows(const int32_t *bounds,HWND *out,int cap) {
+  if (cap <= 0) return 0;
+  QccSearch search = {parent_process_id(),bounds,out,0,cap};
+  EnumWindows(find_excluded,(LPARAM)&search);
+  // Paint can be queued before the overlay becomes visible to EnumWindows.
+  if (search.count < cap && InterlockedCompareExchange(&overlay_active,0,0)) {
+    HWND panel = InterlockedCompareExchangePointer(&overlay_hwnd,NULL,NULL);
+    for (int i=0; i<search.count; ++i) if (out[i] == panel) return search.count;
+    if (panel) out[search.count++] = panel;
+  }
+  return search.count;
+}
+
+static void close_mag(void);
 #include "skydive_dxgi.h"
+#include "skydive_mag.h"
 
 int32_t sd_os_cursor_pos(int32_t *out_xy) {
   sd_ensure_dpi_aware();
@@ -260,11 +353,24 @@ static int32_t capture_after(uint8_t *buf, int32_t w, int32_t h,
   }
   SetStretchBltMode(mem, HALFTONE);
   SetBrushOrgEx(mem, 0, 0, NULL);
-  // Omit CAPTUREBLT to leave layered windows out of this capture only.
+  HWND excluded[SD_MAX_EXCLUDED];
+  int count = collect_excluded_windows(b,excluded,SD_MAX_EXCLUDED);
+  sd_win_last_mag_error = 0;
+  sd_win_last_capture_backend = SD_DXGI;
   static int64_t frame_seq = 1;
   BOOL draw_pointer = TRUE;
-  BOOL ok = copy_dx(monitor,mem,w,h,b,mono,wall,fence,&draw_pointer,grid,(BYTE *)capture_cache.pixels);
+  BOOL ok = copy_dx(monitor,mem,w,h,b,mono,wall,fence,&draw_pointer,grid,(BYTE *)capture_cache.pixels,count);
   if (!ok) {
+    // DXGI may have declined a frame because a panel opened mid-capture.
+    if (!count) count = collect_excluded_windows(b,excluded,SD_MAX_EXCLUDED);
+    if (count) {
+      ok = copy_mag(mem,w,h,b,excluded,count,mono,wall);
+      if (ok) sd_win_last_capture_backend = SD_MAG;
+    }
+  }
+  if (!ok) {
+    // Keep streaming on failure. GDI can include panels on a composited desktop.
+    sd_win_last_capture_backend = SD_GDI;
     *wall = sd_now_ms();
     *mono = sd_mono_us();
     ok = StretchBlt(mem, 0, 0, w, h, screen, b[0], b[1], b[2], b[3], SRCCOPY);
@@ -1262,7 +1368,7 @@ static void overlay_draw(GpGraphics *g, HDC dc, OverlayFrame *frame, int sw, int
 // The producer never lends the window thread a Pion string.
 static SRWLOCK overlay_lock = SRWLOCK_INIT;
 static OverlayFrame *overlay_pending;
-static HWND overlay_hwnd;
+
 static BOOL overlay_failed = FALSE;
 enum { SD_PAINT = WM_APP + 1, SD_CLEAR, SD_HOVER, SD_RIPPLE };
 
@@ -1457,7 +1563,7 @@ static DWORD WINAPI overlay_thread(void *ready) {
         0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN),
         NULL, NULL, wc.hInstance, NULL);
   }
-  overlay_hwnd = hwnd;
+  InterlockedExchangePointer(&overlay_hwnd,hwnd);
   SetEvent(ready);
   if (hwnd) {
     MSG msg;

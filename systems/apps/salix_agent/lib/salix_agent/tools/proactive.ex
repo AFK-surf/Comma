@@ -66,16 +66,37 @@ defmodule SalixAgent.Tools.Proactive do
       ),
       tool(
         "act",
-        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume, source or scope_rule. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify records that you alerted the user about the matter, quiet records why you stay quiet (when evidence screening did not have shows the matter is already resolved or answered), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. Use scope_rule with key (`slack_channel:<id>`, `github_repo:<owner/repo>`, `mail_sender:<email>`, or `site_host:<host>`) and scope_mode (`muted`, `brief_only`, or `clear`) when the owner asks to mute, downgrade to daily brief, or unmute a channel, repository, sender, or site (inspect active keys via reminder context `scope` or proactive.state `sources`/`scope_rules`). If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
+        "Update proactive matter and reminder state: track, remind, notify, quiet, snooze, draft, handled, link_task, resume, source, scope_rule or quiet_window. Send replies through normal authorized reply tools, never through this state tool.\n\nUse track to record a freshly read source and observation without sending any message. Use remind with source_ref, observation_id, title, exact read recipe and future run_at to create an explicit reminder at a time the user chose. After a background handoff, record your decision on its key before replying: notify records that you alerted the user about the matter, quiet records why you stay quiet (when evidence screening did not have shows the matter is already resolved or answered), and snooze with a reason rechecks the matter at run_at. Apply the user's reply to the same canonical reminder across App/Telegram/WeChat: draft starts the offered work in a Task, snooze reminds later, handled ends it, and link_task or resume repair state. Supply its key from state, handoff evidence, or watch key; snooze takes future Unix milliseconds run_at. Use source to inspect its fresh source. Use scope_rule with key (`slack_channel:<id>`, `github_repo:<owner/repo>`, `mail_sender:<email>`, or `site_host:<host>`) and scope_mode (`muted`, `brief_only`, or `clear`) when the owner asks to mute, downgrade to daily brief, or unmute a channel, repository, sender, or site (inspect active keys via reminder context `scope` or proactive.state `sources`/`scope_rules`). Use quiet_window with quiet_until_at (ISO-8601 or Unix ms, max 7 days), optional quiet_from_at (ISO-8601 or Unix ms, for future windows), optional reason, or clear: true when the owner announces leave, travel, or focus time. If an unquoted reply has several possible subjects, ask which one: omitting key only resolves a single active reminder. Handled does not close an external issue or complete a Task. Confirm only after success.",
         %{
           "action" => %{
             "type" => "string",
             "enum" =>
-              ~w(track remind notify quiet handled snooze draft link_task resume source scope_rule)
+              ~w(track remind notify quiet handled snooze draft link_task resume source scope_rule quiet_window)
           },
           "scope_mode" => %{
             "type" => "string",
             "enum" => ~w(muted brief_only clear)
+          },
+          "quiet_until_at" => %{
+            "oneOf" => [
+              %{"type" => "integer"},
+              %{"type" => "string", "minLength" => 1, "maxLength" => 64}
+            ],
+            "description" =>
+              "ISO-8601 timestamp or Unix milliseconds when the temporary quiet window ends (max 7 days)."
+          },
+          "quiet_from_at" => %{
+            "oneOf" => [
+              %{"type" => "integer"},
+              %{"type" => "string", "minLength" => 1, "maxLength" => 64}
+            ],
+            "description" =>
+              "Optional ISO-8601 timestamp or Unix milliseconds when the temporary quiet window starts (defaults to now; may be in the future)."
+          },
+          "clear" => %{
+            "type" => "boolean",
+            "description" =>
+              "Set true with action=quiet_window to clear an active or scheduled temporary quiet window."
           },
           "source_ref" => string(),
           "observation_id" => string(),
@@ -179,6 +200,10 @@ defmodule SalixAgent.Tools.Proactive do
   defp hint(:invalid_proactive_scope),
     do:
       ". Use a valid canonical scope key (`slack_channel:<id>`, `github_repo:<owner/repo>`, `mail_sender:<email>`, or `site_host:<host>`) from the reminder's `scope` or `proactive.state`, and scope_mode `muted`, `brief_only`, or `clear`."
+
+  defp hint(:invalid_proactive_quiet_window),
+    do:
+      ". Supply quiet_until_at as a future ISO-8601 timestamp or Unix ms (at most 7 days after quiet_from_at/now), or clear: true to remove the temporary quiet window."
 
   defp hint(_reason), do: ""
 

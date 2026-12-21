@@ -73,10 +73,10 @@ export function PullRequestEditDialog({
           value={body}
         />
         <div className="comma-coding-pr-dialog-actions">
-          <Button hierarchy="secondary-gray" onPress={onClose} size="xs">
+          <Button hierarchy="secondary-gray" onPress={onClose} size="small">
             {messages.coding_pr_cancel()}
           </Button>
-          <Button hierarchy="primary" isDisabled={!savable} onPress={save} size="xs">
+          <Button hierarchy="primary" isDisabled={!savable} onPress={save} size="small">
             {messages.coding_pr_save()}
           </Button>
         </div>

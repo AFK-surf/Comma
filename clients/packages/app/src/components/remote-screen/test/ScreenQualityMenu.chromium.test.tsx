@@ -40,11 +40,11 @@ function Toolbar({ initial }: { initial?: ScreenQuality }) {
                 aria-pressed
                 className="bg-sidebar-bg-item"
                 hierarchy="tertiary-gray"
-                size="xs"
+                size="small"
               >
                 {messages.remote_screen_watch()}
               </Button>
-              <Button aria-pressed={false} hierarchy="tertiary-gray" size="xs">
+              <Button aria-pressed={false} hierarchy="tertiary-gray" size="small">
                 {messages.remote_screen_control()}
               </Button>
             </fieldset>

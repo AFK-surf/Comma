@@ -91,7 +91,43 @@ static void benchmark(void) {
   CVPixelBufferRelease(source);
   close_hw_enc();
 }
+#include "skydive_mac_exclude.h"
+
+static void test_companion_windows(void) {
+  assert(sd_is_companion_qcc_window(5,3,3,1,"Quick Control Computer",NULL,NULL));
+  assert(!sd_is_companion_qcc_window(5,3,3,1,"Comma",NULL,NULL));
+  assert(!sd_is_companion_qcc_window(5,3,3,1,NULL,NULL,NULL));
+  assert(sd_is_companion_qcc_window(5,3,6,3,NULL,"surf.comma.QuickChatHost",NULL));
+  assert(sd_is_companion_qcc_window(5,3,6,3,NULL,NULL,"QuickChatHost"));
+  assert(sd_is_companion_qcc_window(5,3,6,3,NULL,NULL,"Comma Quick Chat"));
+  assert(!sd_is_companion_qcc_window(5,3,6,4,NULL,NULL,"QuickChatHost"));
+  assert(!sd_is_companion_qcc_window(5,3,5,3,NULL,NULL,"QuickChatHost"));
+  assert(!sd_is_companion_qcc_window(5,3,6,3,NULL,"surf.comma","Comma"));
+  assert(!sd_is_companion_qcc_window(5,1,6,1,NULL,NULL,"QuickChatHost"));
+  assert(!sd_is_companion_qcc_window(5,0,0,0,"Quick Control Computer",NULL,NULL));
+}
+
+static void test_companion_snapshots(void) {
+  assert(!companion_sig_from_ids([NSMutableArray array]));
+  uint64_t one = companion_sig_from_ids([NSMutableArray arrayWithObject:@17]);
+  uint64_t both = companion_sig_from_ids([NSMutableArray arrayWithObjects:@17,@23,nil]);
+  assert(one && both && one != both);
+  assert(both == companion_sig_from_ids([NSMutableArray arrayWithObjects:@23,@17,nil]));
+  unsigned retries = 0;
+  assert(companion_needs_retry(one,0,&retries));
+  assert(!companion_needs_retry(one,one,&retries) && !retries);
+  assert(companion_needs_retry(both,one,&retries));
+  assert(!companion_needs_retry(0,both,&retries) && !retries);
+  for (unsigned i = 1; i < 5; ++i)
+    assert(companion_needs_retry(both,one,&retries) && retries == i);
+  assert(!companion_needs_retry(both,one,&retries) && !retries);
+  assert(companion_needs_retry(both,0,&retries));
+  assert(!companion_needs_retry(0,0,&retries) && !retries);
+}
+
 int main(void) {
+  @autoreleasepool { test_companion_snapshots(); }
+  test_companion_windows();
   @autoreleasepool {
     static uint8_t pixels[320*192*4];
     h264=accept_frame;

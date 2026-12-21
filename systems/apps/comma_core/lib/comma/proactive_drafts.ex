@@ -116,9 +116,11 @@ defmodule Comma.ProactiveDrafts do
   first draft. A changed revision is `:draft_rev_changed`; a draft inside
   its burn window is `:draft_unavailable`.
 
-  Under the row lock, `commit_handle` receives `%{draft_id, draft_rev}` and
-  must record it on the Home matter first (`:ok`); its error rolls the write
-  back, so an accepted proposal can never get a new body.
+  Under the profile and row locks, PG DML executes first (so deterministic DB
+  errors never touch Home), then `commit_handle` receives `%{draft_id, draft_rev}`
+  (plus `replaced_id` when replacing an unheld orphan row) and records it on the
+  Home matter (`:ok`); any error rolls the PG write back, so an accepted
+  proposal can never get a new body.
   """
   def put(%{} = attrs, %DateTime{} = now, commit_handle) when is_function(commit_handle, 1) do
     {kind, mime, bytes} =
@@ -185,6 +187,7 @@ defmodule Comma.ProactiveDrafts do
           # replaces; a first draft expects none. A burning draft is never
           # revived or replaced before its burn is due.
           expected = Map.get(attrs, :expected_rev)
+          replaces = Map.get(attrs, :replaces)
 
           requested_id =
             case Map.get(attrs, :draft_id) do
@@ -192,33 +195,42 @@ defmodule Comma.ProactiveDrafts do
               _ -> nil
             end
 
-          {id, rev, generation} =
+          {id, rev, generation, replaced_id} =
             cond do
               is_nil(current) ->
                 if is_nil(expected),
-                  do: {requested_id || new_id(), 1, 1},
+                  do: {requested_id || new_id(), 1, 1, nil},
                   else: Repo.rollback(:draft_rev_changed)
 
               burning?(current, now) ->
                 Repo.rollback(:draft_unavailable)
 
               readable?(current, now) and current.draft_rev == expected ->
-                {current.id, current.draft_rev + 1, current.row_generation + 1}
+                if is_binary(requested_id) and requested_id != current.id do
+                  Repo.rollback(:draft_rev_changed)
+                end
+
+                {current.id, current.draft_rev + 1, current.row_generation + 1, nil}
+
+              readable?(current, now) and is_nil(expected) and is_binary(replaces) and
+                  replaces == current.id ->
+                next_id = requested_id || new_id()
+
+                if next_id == current.id do
+                  Repo.rollback(:draft_rev_changed)
+                end
+
+                {next_id, 1, current.row_generation + 1, current.id}
 
               readable?(current, now) ->
                 Repo.rollback(:draft_rev_changed)
 
               is_nil(expected) ->
-                {requested_id || new_id(), 1, current.row_generation + 1}
+                {requested_id || new_id(), 1, current.row_generation + 1, nil}
 
               true ->
                 Repo.rollback(:draft_rev_changed)
             end
-
-          case commit_handle.(%{draft_id: id, draft_rev: rev}) do
-            :ok -> :ok
-            {:error, reason} -> Repo.rollback(reason)
-          end
 
           if current && current.id != id, do: Repo.delete!(current)
 
@@ -243,15 +255,29 @@ defmodule Comma.ProactiveDrafts do
             claim_expires_at: nil
           }
 
-          if current && current.id == id do
-            current |> Ecto.Changeset.change(fields) |> Repo.update!()
-          else
-            Repo.insert!(
-              struct(
-                Draft,
-                Map.merge(fields, %{id: id, expires_at: DateTime.add(now, @ttl_ms, :millisecond)})
+          row =
+            if current && current.id == id do
+              current |> Ecto.Changeset.change(fields) |> Repo.update!()
+            else
+              Repo.insert!(
+                struct(
+                  Draft,
+                  Map.merge(fields, %{
+                    id: id,
+                    expires_at: DateTime.add(now, @ttl_ms, :millisecond)
+                  })
+                )
               )
-            )
+            end
+
+          handle =
+            if is_binary(replaced_id),
+              do: %{draft_id: id, draft_rev: rev, replaced_id: replaced_id},
+              else: %{draft_id: id, draft_rev: rev}
+
+          case commit_handle.(handle) do
+            :ok -> row
+            {:error, reason} -> Repo.rollback(reason)
           end
         end)
     end
@@ -296,6 +322,8 @@ defmodule Comma.ProactiveDrafts do
   def with_locked(id, owner_user_id, workspace_id, draft_rev, now, fun)
       when is_function(fun, 1) and (is_function(now, 0) or is_struct(now, DateTime)) do
     Repo.transaction(fn ->
+      _ = lock_owner_profile(workspace_id, owner_user_id)
+
       row =
         Repo.one(
           from(d in Draft,
@@ -322,6 +350,60 @@ defmodule Comma.ProactiveDrafts do
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
+  end
+
+  @doc """
+  Runs `fun` with the owner's profile and root draft row (or `nil`) locked
+  (`FOR UPDATE`) in the same `Profile -> Draft` lock order as `put/3` and
+  source purges.
+  """
+  def with_root_locked(owner_user_id, workspace_id, root_key, fun)
+      when is_binary(owner_user_id) and is_binary(workspace_id) and is_binary(root_key) and
+             is_function(fun, 1) do
+    Repo.transaction(fn ->
+      _ = lock_owner_profile(workspace_id, owner_user_id)
+
+      current =
+        Repo.one(
+          from(d in Draft,
+            where:
+              d.workspace_id == ^workspace_id and d.owner_user_id == ^owner_user_id and
+                d.root_key == ^root_key,
+            select: struct(d, ^@meta_fields),
+            lock: "FOR UPDATE"
+          )
+        )
+
+      case fun.(current) do
+        {:ok, value} -> value
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  @doc "Marks an already-locked draft row as burning (`burn_at = now + 10 s`)."
+  def burn_locked!(%Draft{} = row, %DateTime{} = now) do
+    burn_at = DateTime.add(now, @burn_ms, :millisecond)
+
+    row
+    |> Ecto.Changeset.change(burn_at: burn_at, row_generation: row.row_generation + 1)
+    |> Repo.update!()
+  end
+
+  @doc "Deletes an already-locked draft row inside the caller's transaction."
+  def delete_locked!(%Draft{} = row) do
+    Repo.delete!(row)
+    :ok
+  end
+
+  defp lock_owner_profile(workspace_id, owner_user_id) do
+    Repo.one(
+      from(p in RecommendationProfile,
+        where: p.workspace_id == ^workspace_id and p.user_id == ^owner_user_id,
+        select: p.id,
+        lock: "FOR UPDATE"
+      )
+    )
   end
 
   @doc """

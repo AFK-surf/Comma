@@ -440,7 +440,7 @@ function runsOf(profiles: readonly StationProfile[]): Run[] {
  * Button's xs is 4xl, so max-h holds a chip to it whatever its stroke (0.5px flat, 1px raised as the Inbox toolbar's
  * buttons) draws as.
  */
-const chipHeight = "max-h-[calc(var(--spacing-3xl)+var(--spacing-xs))]";
+const chipHeight = "h-6 max-h-6";
 
 const propertyMenuMaxWidthClass =
   "w-max min-w-44 max-w-[min(var(--container-xs),calc(100vw-(var(--spacing-lg)*2)))]";
@@ -460,8 +460,8 @@ function propertyChipClass(tone: "pill" | "ghost" | "raised") {
   if (tone === "raised")
     return `${chipHeight} shrink-0 gap-xs rounded-full border-primary bg-fg-button py-0 text-xs shadow-none aria-expanded:bg-tertiary aria-expanded:text-primary`;
   if (tone === "pill")
-    return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-primary bg-fg-button px-md py-0 text-xs font-medium text-primary shadow-xs transition-colors hover:bg-secondary-hover aria-expanded:bg-tertiary aria-expanded:text-primary [[data-segmented-ready=true]_&]:border-transparent [[data-segmented-ready=true]_&]:bg-transparent [[data-segmented-ready=true]_&]:shadow-none [[data-segmented-ready=true]_&]:hover:bg-transparent`;
-  return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-transparent bg-transparent px-md py-0 text-xs font-medium text-secondary shadow-none transition-colors hover:bg-secondary-hover hover:text-primary aria-expanded:bg-tertiary aria-expanded:text-primary`;
+    return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-primary bg-fg-button px-sm py-0 text-xs font-medium text-primary shadow-xs transition-colors hover:bg-secondary-hover aria-expanded:bg-tertiary aria-expanded:text-primary [[data-segmented-ready=true]_&]:border-transparent [[data-segmented-ready=true]_&]:bg-transparent [[data-segmented-ready=true]_&]:shadow-none [[data-segmented-ready=true]_&]:hover:bg-transparent`;
+  return `${chipHeight} shrink-0 gap-xs rounded-full border-[0.5px] border-transparent bg-transparent px-sm py-0 text-xs font-medium text-secondary shadow-none transition-colors hover:bg-secondary-hover hover:text-primary aria-expanded:bg-tertiary aria-expanded:text-primary`;
 }
 
 type PropertyChipItem = DropdownItem & {
@@ -849,7 +849,7 @@ function PropertyChip({
             : {})}
           isDisabled={disabled}
           {...(onKeyDown ? { onKeyDown } : {})}
-          size="xs"
+          size="small"
         >
           {truncate ? <span className="block truncate">{chipText}</span> : chipText}
         </Button>
@@ -2787,11 +2787,11 @@ export function NewStationTaskDialog({
         aria-pressed={taskCloudActive}
         className={propertyChipClass(taskCloudActive ? "pill" : "ghost")}
         hierarchy="secondary-gray"
-        iconLeading={<ListChecksIcon className="size-4" />}
+        iconLeading={<ListChecksIcon className="size-3.5" />}
         isDisabled={pending}
         onKeyDown={submitOnModEnter}
         onPress={() => pickMachineTab(SALIX)}
-        size="xs"
+        size="small"
       >
         Task
       </Button>
@@ -2802,11 +2802,11 @@ export function NewStationTaskDialog({
               aria-pressed={asking}
               className={propertyChipClass(asking ? "pill" : "ghost")}
               hierarchy="secondary-gray"
-              iconLeading={<NoteTextIcon className="size-4" />}
+              iconLeading={<NoteTextIcon className="size-3.5" />}
               isDisabled={pending}
               onKeyDown={submitOnModEnter}
               onPress={() => selectKind("request")}
-              size="xs"
+              size="small"
             >
               Request
             </Button>
@@ -2817,11 +2817,11 @@ export function NewStationTaskDialog({
                 aria-pressed={together}
                 className={propertyChipClass(together ? "pill" : "ghost")}
                 hierarchy="secondary-gray"
-                iconLeading={<BubblesIcon className="size-4" />}
+                iconLeading={<BubblesIcon className="size-3.5" />}
                 isDisabled={pending}
                 onKeyDown={submitOnModEnter}
                 onPress={() => selectKind("together")}
-                size="xs"
+                size="small"
               >
                 Group
               </Button>
@@ -2834,11 +2834,11 @@ export function NewStationTaskDialog({
           aria-pressed
           className={propertyChipClass("pill")}
           hierarchy="secondary-gray"
-          iconLeading={<CodeIcon className="size-4" />}
+          iconLeading={<CodeIcon className="size-3.5" />}
           isDisabled={pending}
           onKeyDown={submitOnModEnter}
           onPress={() => pickMachineTab(SANDBOX)}
-          size="xs"
+          size="small"
         >
           {messages.coding_sandbox()}
         </Button>
@@ -2869,7 +2869,7 @@ export function NewStationTaskDialog({
               isDisabled={pending || Boolean(localTabItem.disabled)}
               onKeyDown={submitOnModEnter}
               onPress={() => pickMachineTab(localTabItem.id)}
-              size="xs"
+              size="small"
             >
               {localTabItem.label}
             </Button>
@@ -2879,11 +2879,11 @@ export function NewStationTaskDialog({
         <Button
           className={propertyChipClass("ghost")}
           hierarchy="secondary-gray"
-          iconLeading={<MacbookIcon className="size-4" />}
+          iconLeading={<MacbookIcon className="size-3.5" />}
           isDisabled={pending}
           onKeyDown={submitOnModEnter}
           onPress={() => setAddingComputer(true)}
-          size="xs"
+          size="small"
         >
           {messages.settings_devices_add()}
         </Button>
@@ -2893,10 +2893,10 @@ export function NewStationTaskDialog({
           aria-label={messages.station_task_machine()}
           className={propertyChipClass("ghost")}
           hierarchy="secondary-gray"
-          iconLeading={<MoreHorizontalIcon className="size-4" />}
+          iconLeading={<MoreHorizontalIcon className="size-3.5" />}
           isDisabled={pending}
           onKeyDown={submitOnModEnter}
-          size="xs"
+          size="small"
         />
         <Popover
           className="z-50 w-60 rounded-2xl border-[0.5px] border-primary bg-popup-primary p-sm shadow-lg outline-none"
@@ -3299,7 +3299,7 @@ export function NewStationTaskDialog({
                   hierarchy="tertiary-gray"
                   isDisabled={pending}
                   onPress={decline}
-                  size="xs"
+                  size="small"
                 >
                   {messages.task_requests_decline()}
                 </Button>
@@ -3316,7 +3316,7 @@ export function NewStationTaskDialog({
                     : {})}
                   isDisabled={createDisabled}
                   onPress={() => void create()}
-                  size="xs"
+                  size="small"
                 >
                   {messages.task_requests_accept()}
                 </Button>
@@ -3338,7 +3338,7 @@ export function NewStationTaskDialog({
                 onPress={() =>
                   void (together ? startTogether() : asking ? send() : create())
                 }
-                size="xs"
+                size="small"
               >
                 {together || asking
                   ? messages.common_send()
@@ -3495,7 +3495,7 @@ export function NewStationTaskDialog({
                   hierarchy="tertiary-gray"
                   isDisabled={pending || agentCard.cancelling === true}
                   onPress={agentCard.onCancel}
-                  size="xs"
+                  size="small"
                 >
                   {messages.agent_request_task_create_cancel()}
                 </Button>
@@ -3506,7 +3506,7 @@ export function NewStationTaskDialog({
                     : {})}
                   isDisabled={inlineDisabled}
                   onPress={submit}
-                  size="xs"
+                  size="small"
                 >
                   {together
                     ? messages.station_task_together_start()

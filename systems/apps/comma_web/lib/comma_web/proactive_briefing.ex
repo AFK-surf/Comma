@@ -133,17 +133,19 @@ defmodule CommaWeb.ProactiveBriefing do
             else: evidence
 
         reply_ok? = reply_eligible?(item)
+        continues = resolved_continues(item, opts)
 
         has_context? =
           length(full_thread) >= 2 or
             fresh_research != [] or
             List.wrap(evidence["research"]) != [] or
-            List.wrap(item["relatedContext"]) != []
+            List.wrap(item["relatedContext"]) != [] or
+            is_map(continues)
 
         if not reply_ok? and not has_context? do
           {message, evidence}
         else
-          input = build_brief_input(item, message, evidence, full_thread, reply_ok?)
+          input = build_brief_input(item, message, evidence, full_thread, reply_ok?, continues)
           now = Keyword.get(opts, :now_at) || SystemsClock.utc_now()
           locale = resolve_locale(profile, opts)
 
@@ -498,7 +500,15 @@ defmodule CommaWeb.ProactiveBriefing do
     ProactiveResearch.merge_findings(existing_list, thread_entry ++ List.wrap(fresh_research))
   end
 
-  defp build_brief_input(item, screening_message, evidence, full_thread, reply_ok?) do
+  defp resolved_continues(item, opts) do
+    case Keyword.fetch(opts, :continues) do
+      {:ok, %{} = continues} -> continues
+      {:ok, _} -> nil
+      :error -> if(is_map(item["continues"]), do: item["continues"], else: nil)
+    end
+  end
+
+  defp build_brief_input(item, screening_message, evidence, full_thread, reply_ok?, continues) do
     facts = item["facts"] || %{}
 
     %{
@@ -515,6 +525,7 @@ defmodule CommaWeb.ProactiveBriefing do
           "due" => get_in(item, ["assessment", "due"]),
           "cost" => get_in(item, ["assessment", "cost"]),
           "reason" => item["reason"],
+          "continues" => continues,
           "screeningMessage" => screening_message,
           "channel" => facts["channelName"],
           "sender" => facts["sender"] || facts["from"] || facts["author"]

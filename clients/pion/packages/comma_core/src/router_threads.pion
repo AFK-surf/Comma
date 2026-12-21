@@ -66,6 +66,9 @@ struct RtDetailEntry {
   target : RouterThreadTarget; conv_key : String; mut status : String; mut root : Option[comma_protocol::SalixMessage]; mut summary : Option[comma_protocol::ThreadSummary]
   mut messages : Array[comma_protocol::SalixMessage]; mut pending : Array[RouterThreadPendingSend]; mut oldest_seq : Option[Int64]; mut has_older : Bool
   mut loading_older : Bool; mut synced_epoch : Int; mut synced_while_live : Bool; mut load_seq : Int; mut error : Option[String]
+  // (the person's messages past the thread's page that decide its questions, as the server sent them beside it:
+  // `question_answers`; `retry_503`: its read failed while the server still indexed what became of its questions)
+  mut qd : Array[comma_protocol::SalixMessage]; mut retry_503 : Bool
 }
 
 struct RtFeedRef { group : String; conversation : String; mut count : Int; mut opened_here : Bool }
@@ -144,6 +147,45 @@ fn rt_merge_replies(existing : Array[comma_protocol::SalixMessage], incoming : A
   out
 }
 
+// (a page's deciders taken into a thread's, one per message, the newer word of one winning: `mergeQd`; a read that
+// replaces the thread forgets those it held)
+fn rt_merge_qd(e : RtDetailEntry, answers : Array[comma_protocol::SalixMessage], replace : Bool) -> Unit {
+  if answers.length() == 0 {
+    if replace { e.qd = [] }
+    return
+  }
+  let out : Array[comma_protocol::SalixMessage] = []
+  let at : Map[String, Int] = Map::new()
+  if !replace {
+    for m in e.qd { at.set(m.message_id, out.length()); out.push(m) }
+  }
+  for m in answers {
+    match at.get(m.message_id) {
+      Some(i) => out[i] = m
+      None => { at.set(m.message_id, out.length()); out.push(m) }
+    }
+  }
+  e.qd = out
+}
+
+// (a read refused while the server still indexes what became of questions, as its answer says it: `isIndexing503`:
+// a 503 whose code is `question_state_indexing`, or whose words (`error.message`, a top-level `message`) say it)
+fn rt_is_indexing_503(r : HttpResult) -> Bool {
+  let body = match r {
+    HttpResult::Answered(503, _, b) => comma_protocol::parse_body(b)
+    _ => return false
+  }
+  if comma_protocol::error_code(body) == Some("question_state_indexing") { return true }
+  let says = fn(m : Option[String]) -> Bool { match m { Some(t) => t.contains("question_state_indexing"); None => false } }
+  match body {
+    Some(b) => {
+      let inner = match b.get("error") { Some(json::Json::Str(_)) | None => None; Some(e) => e.get_str("message") }
+      says(inner) || says(b.get_str("message"))
+    }
+    None => false
+  }
+}
+
 pub fn Core::version_router_threads(self : Core) -> Int { self.rt.ver }
 pub fn Core::router_threads_last_error(self : Core) -> Option[String] { self.rt.last_error }
 fn Core::bump_rt(self : Core) -> Unit { self.rt.ver = self.rt.ver + 1 }
@@ -194,7 +236,7 @@ fn Core::rt_ensure_thread(self : Core, t : RouterThreadTarget) -> RtDetailEntry 
   match self.rt.threads.get(key) {
     Some(e) => { lru_touch(self.rt.thread_lru, key); e }
     None => {
-      let e = RtDetailEntry::{ target: t, conv_key: rt_conv_key(t.workspace, t.group, t.conversation), status: "loading", root: None, summary: None, messages: [], pending: [], oldest_seq: None, has_older: false, loading_older: false, synced_epoch: -1, synced_while_live: false, load_seq: 0, error: None }
+      let e = RtDetailEntry::{ target: t, conv_key: rt_conv_key(t.workspace, t.group, t.conversation), status: "loading", root: None, summary: None, messages: [], pending: [], oldest_seq: None, has_older: false, loading_older: false, synced_epoch: -1, synced_while_live: false, load_seq: 0, error: None, qd: [], retry_503: false }
       self.rt.threads.set(key, e); lru_touch(self.rt.thread_lru, key); self.rt_evict_threads(); e
     }
   }
@@ -445,7 +487,12 @@ fn Core::rt_observe_snapshot(self : Core, c : ChatState, unread_count : Option[I
     match (self.rt.live_lists.get(k), self.rt.lists.get(k)) { (Some(f), Some(e)) if rt_conv_key(f.workspace, f.group, f.conversation) == c_key && e.status == "ready" && e.synced_epoch < next_epoch => self.rt_load_list(f, false, true); _ => () }
   }
   for k in self.rt.live_threads.keys() {
-    match (self.rt.live_threads.get(k), self.rt.threads.get(k)) { (Some(t), Some(d)) if rt_conv_key(t.workspace, t.group, t.conversation) == c_key && d.status == "ready" && d.synced_epoch < next_epoch => self.rt_catch_up_thread(t); _ => () }
+    match (self.rt.live_threads.get(k), self.rt.threads.get(k)) {
+      // (a thread whose read the server refused while it indexed its questions is read again once it says it is done)
+      (Some(t), Some(d)) if rt_conv_key(t.workspace, t.group, t.conversation) == c_key && d.status == "error" && d.retry_503 && threads_indexed == Some(true) => { let _ = self.rt_load_thread(t, true, false, false) }
+      (Some(t), Some(d)) if rt_conv_key(t.workspace, t.group, t.conversation) == c_key && d.status == "ready" && d.synced_epoch < next_epoch => self.rt_catch_up_thread(t)
+      _ => ()
+    }
   }
 }
 
@@ -752,7 +799,8 @@ fn Core::rt_drop_failed_send(self : Core, t_key : String, crid : String, prev_s 
 }
 
 fn Core::on_rt_http(self : Core, gen : Int, req : RtReq, r : HttpResult, timed_out : Bool) -> Unit {
-  self.on_product(gen, r, timed_out, fn(v) { self.on_rt_ok(req, v) }, fn(e) { self.on_rt_err(req, e) })
+  let indexing = rt_is_indexing_503(r)
+  self.on_product(gen, r, timed_out, fn(v) { self.on_rt_ok(req, v) }, fn(e) { self.on_rt_err(req, e, indexing~) })
 }
 
 fn Core::rt_apply_read_all_summary(self : Core, c_key : String, s : comma_protocol::ThreadSummary, read_all_seq : Int64) -> comma_protocol::ThreadSummary {
@@ -797,8 +845,11 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
         }
       }
       self.rt_finish_prefetch(e, pref)
+      // (answered, however it reads: no longer one to read again once indexed)
+      e.retry_503 = false
       let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.status = if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.to_string()); self.bump_rt(); if ahead { self.rt_ahead_settled(t_key, false) }; return } }
       e.root = Some(page.root); e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, replace)
+      rt_merge_qd(e, page.question_answers, replace)
       match page.thread_summary { Some(s) => { e.summary = Some(s); set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, s.unread, RT_MAX_WATERMARK_ENTRIES) }; None => () }
       e.has_older = page.has_older; e.oldest_seq = match page.covered { Some(r) => Some(r.first); None => if e.messages.length() > 0 { e.messages[0].seq } else { page.root.seq } }
       self.rt_reconcile_pending(e); e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.target.conversation); e.status = "ready"; e.error = None; self.bump_rt()
@@ -810,6 +861,7 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
       let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.error = Some(err.to_string()); self.bump_rt(); return } }
       if page.has_newer { let _ = self.rt_load_thread(e.target, true, true, false); return }
       e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, false)
+      rt_merge_qd(e, page.question_answers, false)
       match page.thread_summary { Some(s) => { e.summary = Some(s); set_bounded_bool(self.rt.unread_by_root, self.rt.unread_root_lru, t_key, s.unread, RT_MAX_WATERMARK_ENTRIES) }; None => () }
       self.rt_reconcile_pending(e); e.synced_epoch = ep; e.synced_while_live = self.rt_chat_is_live(e.target.conversation); e.status = "ready"; e.error = None; self.bump_rt()
     }
@@ -819,6 +871,7 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
       e.loading_older = false
       let page = match comma_protocol::decode_thread_messages_page(v, "$") { Ok(p) => p; Err(err) => { e.error = Some(err.to_string()); self.bump_rt(); return } }
       e.messages = rt_merge_replies(e.messages, page.data, page.root.message_id, false); e.has_older = page.has_older
+      rt_merge_qd(e, page.question_answers, false)
       let next_old = match page.covered { Some(r) => Some(r.first); None => if e.messages.length() > 0 { e.messages[0].seq } else { None } }
       match next_old { Some(n) if n < before => e.oldest_seq = Some(n); _ => e.has_older = false }
       e.error = None; self.bump_rt()
@@ -864,12 +917,12 @@ fn Core::on_rt_ok(self : Core, req : RtReq, v : json::Json) -> Unit {
   }
 }
 
-fn Core::on_rt_err(self : Core, req : RtReq, err : comma_protocol::ApiError) -> Unit {
+fn Core::on_rt_err(self : Core, req : RtReq, err : comma_protocol::ApiError, indexing~ : Bool = false) -> Unit {
   match req {
     RtReq::List(g, l_key, seq, _, bg, _) => if g == self.rt.generation { match self.rt.lists.get(l_key) { Some(e) if e.load_seq == seq => { e.loading_more = false; e.status = if bg || e.items.length() > 0 { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () } }
     RtReq::Thread(g, t_key, seq, _, bg, _, pref, ahead) => if g == self.rt.generation {
       if ahead { self.rt_ahead_settled(t_key, false) }
-      match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { self.rt_finish_prefetch(e, pref); e.status = if err.status == Some(404) { "not-found" } else if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () }
+      match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { self.rt_finish_prefetch(e, pref); e.retry_503 = indexing; e.status = if err.status == Some(404) { "not-found" } else if bg || e.root is Some(_) { "ready" } else { "error" }; e.error = Some(err.message); self.bump_rt() }; _ => () }
     }
     RtReq::CatchUp(g, t_key, seq, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) if e.load_seq == seq => { if err.status == Some(404) { e.status = "not-found" }; e.error = Some(err.message); self.bump_rt() }; _ => () } }
     RtReq::Older(g, t_key, _) => if g == self.rt.generation { match self.rt.threads.get(t_key) { Some(e) => { e.loading_older = false; e.error = Some(err.message); self.bump_rt() }; None => () } }
@@ -942,17 +995,6 @@ fn Core::rt_question_in(self : Core, conv : String, question : String) -> Option
   None
 }
 
-fn Core::rt_answered(self : Core, conv : String, question : String) -> Option[comma_protocol::QuestionAnswer] {
-  if self.rt.threads.length() == 0 { return None }
-  for m in self.rt_messages_of(conv) {
-    if !m.is_user() { continue }
-    for b in raw_blocks(m) {
-      match comma_protocol::decode_question_answer(b) { Some(a) => if a.question_message_id == question { return Some(a) }; None => () }
-    }
-  }
-  None
-}
-
 ///|
 /// The question cards of one Router thread (its root and replies) with what became of each, as a chat's are
 /// (`chat_cards`): the chat folds the messages that hold them out of its own.
@@ -960,27 +1002,81 @@ pub fn Core::router_thread_questions(self : Core, t : RouterThreadTarget) -> Arr
   let out : Array[QuestionCardView] = []
   let e = match self.rt.threads.get(rt_thread_key(t)) { Some(e) => e; None => return out }
   let c = match self.chats.get(t.conversation) { Some(c) => c; None => return out }
-  let msgs : Array[comma_protocol::SalixMessage] = []
-  match e.root { Some(r) => msgs.push(r); None => () }
-  for m in e.messages { msgs.push(m) }
-  // (a question nothing was done to on its card: what the thread after it says became of it, as the chat's are read:
-  // replied to in words, or replaced by a later question)
-  let settled = settled_questions_in(msgs, e.pending.length() > 0)
+  let (msgs, settled) = self.rt_thread_states(c, e)
   let seen : Map[String, Bool] = Map::new()
   for m in msgs {
     for b in raw_blocks(m) {
       match comma_protocol::decode_question(b, m.message_id) {
         Some(q) if !seen.contains(q.message_id) => {
           seen.set(q.message_id, true)
-          let state = match (self.card_state(c, q.message_id), settled.get(q.message_id)) {
-            (CardState::Open, Some(s)) => s
-            (s, _) => s
-          }
-          out.push(QuestionCardView::{ card: q, state })
+          out.push(QuestionCardView::{ card: q, state: settled.get(q.message_id).unwrap_or(CardState::Open) })
         }
         _ => ()
       }
     }
   }
   out
+}
+
+// (a thread's messages, root first, and what became of each of its questions, decided within the thread alone
+// (`resolveThreadQuestionStates`): its own messages, then the deciders not among them: its answers past its page the
+// server sent beside it, its replies on their way (one aimed at a message decides only that one; one aimed at none is
+// the person's words after the last), and the chat's card answers on their way to its questions)
+fn Core::rt_thread_states(self : Core, c : ChatState, e : RtDetailEntry) -> (Array[comma_protocol::SalixMessage], Map[String, CardState]) {
+  let msgs : Array[comma_protocol::SalixMessage] = []
+  match e.root { Some(r) => msgs.push(r); None => () }
+  for m in e.messages { msgs.push(m) }
+  let external : Array[comma_protocol::SalixMessage] = []
+  for m in e.qd { external.push(m) }
+  let mut plain_sending = false
+  for p in e.pending {
+    if p.reply_to_message_id == "" {
+      plain_sending = true
+      continue
+    }
+    let pairs : Array[(String, json::Json)] = [
+      ("message_id", comma_protocol::jstr("pending:" + p.client_request_id)),
+      ("kind", comma_protocol::jstr("message")),
+      ("actor_type", comma_protocol::jstr("user")),
+      ("content", json::Json::Array([comma_protocol::jobj([("type", comma_protocol::jstr("text")), ("text", comma_protocol::jstr(p.text))])])),
+      ("client_request_id", comma_protocol::jstr(p.client_request_id)),
+      ("created_at", comma_protocol::jint(p.created_at)),
+      ("reply_to_message_id", comma_protocol::jstr(p.reply_to_message_id)),
+      ("delivery", comma_protocol::jstr("sending")),
+    ]
+    match comma_protocol::decode_message(comma_protocol::jobj(pairs), "$") { Ok(m) => external.push(m); Err(_) => () }
+  }
+  let ids : Map[String, Bool] = Map::new()
+  for m in msgs { ids.set(m.message_id, true) }
+  let prefix = "question-answer:"
+  for s in c.sends {
+    if !s.client_request_id.starts_with(prefix) { continue }
+    let q = s.client_request_id.slice(prefix.length(), s.client_request_id.length()).to_string()
+    if ids.contains(q) {
+      match self.send_decider(c, s) { Some(d) => external.push(d); None => () }
+    }
+  }
+  (msgs, settled_questions_in(msgs, plain_sending, external))
+}
+
+// What became of question `question` on its card where only a loaded Router thread of chat `c` shows it (the
+// answer-side states, as `card_state` is for the chat's own): Open when no thread holds it.
+fn Core::rt_card_state(self : Core, c : ChatState, question : String) -> CardState {
+  for k in self.rt.thread_lru {
+    match self.rt.threads.get(k) {
+      Some(e) if e.target.conversation == c.conversation_id => {
+        let mut holds = match e.root { Some(r) => r.message_id == question; None => false }
+        for m in e.messages { if m.message_id == question { holds = true } }
+        if holds {
+          let (_, settled) = self.rt_thread_states(c, e)
+          return match settled.get(question) {
+            Some(CardState::Replied) | Some(CardState::Replaced) | None => CardState::Open
+            Some(st) => st
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  CardState::Open
 }

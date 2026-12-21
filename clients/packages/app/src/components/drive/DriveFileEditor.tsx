@@ -48,7 +48,7 @@ export function DriveFileEditor({
             hierarchy="tertiary-gray"
             isDisabled={saving}
             onPress={onCancel}
-            size="xs"
+            size="small"
           >
             {messages.drive_editor_cancel()}
           </Button>
@@ -56,7 +56,7 @@ export function DriveFileEditor({
             data-testid="drive-file-editor-save"
             isDisabled={saving || text === initialText}
             onPress={save}
-            size="xs"
+            size="small"
           >
             {messages.drive_editor_save()}
           </Button>

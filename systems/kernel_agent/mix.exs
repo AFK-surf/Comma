@@ -2,7 +2,7 @@ defmodule KernelAgent.MixProject do
   use Mix.Project
 
   # A standalone agent runtime over the verified kernel. Its only dependency is
-  # the kernel, so every decision it needs must come from Lean.
+  # the kernel, so every decision it needs must come from salix_verified_kernel.
   def project do
     [
       app: :kernel_agent,

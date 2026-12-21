@@ -3,6 +3,7 @@
 static VTCompressionSessionRef vt;
 static int vt_w, vt_h;
 static int64_t retry_hw;
+static int hw_failures;
 static CFMutableDataRef access_unit;
 static BOOL access_unit_idr;
 static int32_t request_idr;
@@ -187,9 +188,9 @@ int32_t sd_os_submit_h264(void *session, const uint8_t *sei, int32_t len,
   }
   int rc = push(session,CFDataGetBytePtr(au),CFDataGetLength(au));
   CFRelease(au);
-  if (!rc && access_unit_idr) request_idr = 0;
+  if (!rc) sd_hw_submitted(&request_idr,&hw_failures,access_unit_idr);
   if (rc) {
-    request_idr = 1;
+    sd_hw_failure(&request_idr,&retry_hw,&hw_failures,sd_mono_us(),rc == -3);
     if (rc != -3) close_hw_enc();
   }
   return rc;

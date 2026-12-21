@@ -189,6 +189,9 @@ struct BackgroundMouseDispatcher {
     }
 
     func click(at windowLocalPoint: CGPoint, button: MouseButton = .left, clicks: Int = 1) throws {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         guard (1 ... 3).contains(clicks) else {
             throw ComputerUseError.invalidArgument("clicks must be 1, 2, or 3")
         }
@@ -242,6 +245,9 @@ struct BackgroundMouseDispatcher {
     }
 
     func hover(at windowLocalPoint: CGPoint) throws {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         try checkInterruption()
         postMouseEvent(try makeHoverEvent(at: windowLocalPoint))
     }
@@ -277,6 +283,9 @@ struct BackgroundMouseDispatcher {
     }
 
     func scroll(at windowLocalPoint: CGPoint, dx: Int32, dy: Int32) throws {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         // Let the app hit-test the scroll container before the wheel arrives.
         try hover(at: windowLocalPoint)
         try checkInterruption()
@@ -286,6 +295,9 @@ struct BackgroundMouseDispatcher {
     }
 
     func scroll(at windowLocalPoint: CGPoint, direction: String, pages: Int = 1) throws {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         guard (1 ... ComputerUseCLI.maxScrollPages).contains(pages) else {
             throw ComputerUseError.invalidArgument("pages must be an integer from 1 to \(ComputerUseCLI.maxScrollPages)")
         }
@@ -315,6 +327,9 @@ struct BackgroundMouseDispatcher {
 
     /// Primitives for driving a drag externally (e.g. from DaemonCursor which owns timing).
     func startDrag(at windowLocalPoint: CGPoint, button: MouseButton = .left) throws -> DragHandle {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         try checkInterruption()
         let timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
         let base = nextBackgroundSyntheticEventNumber()
@@ -621,6 +636,9 @@ struct BackgroundMouseDispatcher {
             eventSink(event)
             return
         }
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            return
+        }
         if !BackgroundSkyLight.postToPid(targetPID, event: event, attachAuthMessage: false) {
             event.postToPid(targetPID)
         }
@@ -691,6 +709,22 @@ private func nextBackgroundSyntheticEventNumber() -> Int64 {
 
 struct BackgroundKeyboardDispatcher {
     let targetPID: pid_t
+    var useSkyLightAuth: Bool = false
+    var eventSink: ((CGEvent) -> Void)? = nil
+
+    private func postKeyEvent(_ event: CGEvent) {
+        if let eventSink {
+            eventSink(event)
+            return
+        }
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            return
+        }
+        if useSkyLightAuth, BackgroundSkyLight.postToPid(targetPID, event: event, attachAuthMessage: true) {
+            return
+        }
+        event.postToPid(targetPID)
+    }
 
     /// Post `text` as synthetic key events carrying Unicode strings.
     ///
@@ -707,6 +741,9 @@ struct BackgroundKeyboardDispatcher {
     /// virtualKey at 0 (kVK_ANSI_A) and let the Unicode payload override the
     /// displayed character.
     func typeText(_ text: String) throws {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         guard text.isEmpty == false else { return }
 
         // One event per grapheme cluster: Chrome/Blink coalesces events that
@@ -732,15 +769,13 @@ struct BackgroundKeyboardDispatcher {
                     throw ComputerUseError.invalidArgument("keyboard event creation failed")
                 }
 
-                // Keyboard stays on the public per-pid route; the Chromium
-                // trust workaround is specific to synthesized mouse events.
                 down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
                 down.timestamp = downTick
-                down.postToPid(targetPID)
+                postKeyEvent(down)
 
                 up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
                 up.timestamp = upTick
-                up.postToPid(targetPID)
+                postKeyEvent(up)
             }
 
             // Brief pause between grapheme clusters so Blink's input event
@@ -752,6 +787,9 @@ struct BackgroundKeyboardDispatcher {
     }
 
     func press(keyCombination: String, shouldContinue: (() -> String?)? = nil) throws {
+        if eventSink == nil, ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: targetPID) {
+            throw LiveControlRejectedError("unsupported_action")
+        }
         let combo: KeyCombination
         do { combo = try KeyCombination.parse(keyCombination) } catch {
             throw shouldContinue != nil ? (LiveControlRejectedError("unsupported_action") as Error) : error
@@ -763,14 +801,14 @@ struct BackgroundKeyboardDispatcher {
             var rem = combinedFlags
             for m in pressedMods.reversed() {
                 rem.subtract(m.flags)
-                if let e = try? buildKeyEvent(keyCode: m.virtualKey, flags: rem, isDown: false, timestamp: timestamp) { e.postToPid(targetPID) }
+                if let e = try? buildKeyEvent(keyCode: m.virtualKey, flags: rem, isDown: false, timestamp: timestamp) { postKeyEvent(e) }
             }
             throw pressedMods.isEmpty ? (LiveControlRejectedError(reason) as Error) : LiveControlPartialExecutionError(reason)
         }
         for modifier in combo.modifiers {
             try checkBeforePress()
             let event = try buildKeyEvent(keyCode: modifier.virtualKey, flags: modifier.flags, isDown: true, timestamp: timestamp)
-            event.postToPid(targetPID); pressedMods.append(modifier); combinedFlags.formUnion(modifier.flags)
+            postKeyEvent(event); pressedMods.append(modifier); combinedFlags.formUnion(modifier.flags)
         }
         try checkBeforePress()
 
@@ -780,7 +818,7 @@ struct BackgroundKeyboardDispatcher {
             isDown: true,
             timestamp: timestamp
         )
-        down.postToPid(targetPID)
+        postKeyEvent(down)
 
         let up = try buildKeyEvent(
             keyCode: combo.keyCode,
@@ -788,7 +826,7 @@ struct BackgroundKeyboardDispatcher {
             isDown: false,
             timestamp: timestamp
         )
-        up.postToPid(targetPID)
+        postKeyEvent(up)
 
         // Peel off modifiers in reverse. Each modifier-up event must show the
         // flags state *after* it is released — i.e. with every modifier
@@ -802,7 +840,7 @@ struct BackgroundKeyboardDispatcher {
                 isDown: false,
                 timestamp: timestamp
             )
-            event.postToPid(targetPID)
+            postKeyEvent(event)
         }
     }
 

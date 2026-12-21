@@ -548,7 +548,7 @@ function RunnerRow({
               hierarchy="tertiary-gray"
               iconLeading={<MoreHorizontalIcon />}
               iconOnly
-              size="xs"
+              size="small"
             />
             <MenuPopover className="bft-menu-popover" placement="bottom end">
               <Menu aria-label={t.actionsFor(name)}>

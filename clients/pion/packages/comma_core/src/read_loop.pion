@@ -143,7 +143,10 @@ fn Core::read_follow(self : Core, c : ChatState) -> Unit {
     }
   } else {
     let sc = match c.message_scope { Some(s) => Some(s.as_str()); None => None }
-    self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, cov_tail_end(c.coverage), thread_scope=sc))
+    let after_seq = cov_tail_end(c.coverage)
+    // (resumed after a seq under `scope=main`: the questions still open asked for their deciders, `openQuestionIds`)
+    let open_ids = if after_seq.is_some() && c.message_scope == Some(comma_protocol::ThreadScope::Main) && c.kind != "agent_task" { self.open_question_ids(c) } else { [] }
+    self.chat_path(c.group_id, c.conversation_id, comma_protocol::conversation_events_path(c.group_id, c.conversation_id, after_seq, thread_scope=sc, open_question_ids=open_ids))
   }
   match self.open_stream(path) {
     Some(id) => {
@@ -346,7 +349,7 @@ fn Core::took_detail(self : Core, c : ChatState, v : json::Json, etag : String) 
       self.took_shown_run(c, comma_protocol::conversation_run(v))
       match conversation.messages {
         Some(ms) => {
-          self.merge_canonical(c, ms, resumed=conversation.after_seq.is_some())
+          self.merge_canonical(c, ms, resumed=conversation.after_seq.is_some(), question_answers=conversation.question_answers)
           self.note_awaiting(c)
           self.keep_chat(c)
           self.keep_sends(c)

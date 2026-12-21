@@ -1,6 +1,5 @@
 import {
   electron,
-  electronTestDirectory,
   electronWait,
   expect,
   loadedMainWindow,
@@ -8,6 +7,8 @@ import {
 } from "./electron-test";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ElectronApplication, Page } from "@playwright/test";
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
@@ -36,7 +37,7 @@ type ReceiverGlobals = typeof globalThis & {
  * on a port it picks; the launch has Main report it when the helper says it listens, so the test waits for that
  * event, not for a process table.
  */
-async function launchReceivingComma() {
+async function launchReceivingComma(userDataDir: string) {
   const api = await startChatSmokeStub({
     extraRoutes: (_request, url, response) => {
       if (url.pathname !== `/v1/comma/task-request-invites/${inviteToken}`)
@@ -61,7 +62,6 @@ async function launchReceivingComma() {
       return true;
     },
   });
-  const userDataDir = await electronTestDirectory("comma-nearby-e2e-");
   recordElectronOnboardingCompleted(userDataDir, [api.userId]);
   const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env;
   let app: ElectronApplication | undefined;
@@ -145,6 +145,7 @@ async function launchReceivingComma() {
     let senderOutput = "";
     /** Sends the invite link alone, no files, as another Comma's nearby list does over AirDrop. */
     const sendInvite = () => {
+      senderOutput = "";
       sender = spawn(helper, [
         "send",
         "--name",
@@ -182,6 +183,7 @@ async function launchReceivingComma() {
       const ended =
         sender && sender.exitCode === null ? once(sender, "exit") : undefined;
       await card.getByRole("button", { name: "Close" }).click();
+      await expect(window.locator(".comma-nearby")).not.toHaveAttribute("data-open");
       await electronWait(
         launched,
         "the sender's helper to hear the answer and end",
@@ -212,17 +214,29 @@ async function launchReceivingComma() {
   }
 }
 
+// Both invitations end in a decline. Wait for the card and sender to finish
+// before the next invitation uses the same receiver.
+let receiving: Awaited<ReturnType<typeof launchReceivingComma>>;
+let profile: string;
+test.beforeAll(async () => {
+  profile = await mkdtemp(join(tmpdir(), "comma-nearby-e2e-"));
+  receiving = await launchReceivingComma(profile);
+});
+
+test.afterAll(async () => {
+  try {
+    await receiving?.close();
+  } finally {
+    if (profile) await rm(profile, { recursive: true, force: true });
+  }
+});
+
 test(
   "a received nearby invite shows its connect card in the open main window",
   { tag: "@mac" },
   async () => {
-    const receiving = await launchReceivingComma();
-    try {
-      receiving.sendInvite();
-      await receiving.closeCard(receiving.main);
-    } finally {
-      await receiving.close();
-    }
+    receiving.sendInvite();
+    await receiving.closeCard(receiving.main);
   }
 );
 
@@ -230,32 +244,27 @@ test(
   "a received nearby invite opens the closed main window and shows its connect card there",
   { tag: "@mac" },
   async () => {
-    const receiving = await launchReceivingComma();
-    try {
-      const { app, main } = receiving;
-      const gone = main.waitForEvent("close", { timeout: 0 });
-      // As its close button does: Comma keeps running in the menu bar.
-      expect(await closeElectronWindow(app, main)).toBe("closed");
-      await gone;
+    const { app, main } = receiving;
+    const gone = main.waitForEvent("close", { timeout: 0 });
+    // As its close button does: Comma keeps running in the menu bar.
+    expect(await closeElectronWindow(app, main)).toBe("closed");
+    await gone;
 
-      receiving.sendInvite();
-      const opened = await electronWait(
-        app,
-        "a main window to open for the invite",
-        async () => ({
-          senderOutput: receiving.senderOutput(),
-          windows: app.windows().map((page) => page.url()),
-        }),
-        () => loadedMainWindow(app)
-      );
-      await receiving.closeCard(opened);
-      // Main shows the window it opened, not only its page.
-      const window = await app.browserWindow(opened);
-      expect(await window.evaluate((browserWindow) => browserWindow.isVisible())).toBe(
-        true
-      );
-    } finally {
-      await receiving.close();
-    }
+    receiving.sendInvite();
+    const opened = await electronWait(
+      app,
+      "a main window to open for the invite",
+      async () => ({
+        senderOutput: receiving.senderOutput(),
+        windows: app.windows().map((page) => page.url()),
+      }),
+      () => loadedMainWindow(app)
+    );
+    await receiving.closeCard(opened);
+    // Main shows the window it opened, not only its page.
+    const window = await app.browserWindow(opened);
+    expect(await window.evaluate((browserWindow) => browserWindow.isVisible())).toBe(
+      true
+    );
   }
 );

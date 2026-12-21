@@ -1,0 +1,465 @@
+// A TIFF decoded for the preview (tiff_decode.pion, TiffFilePreview.tsx over tiff.ts): little- and big-endian, grey,
+// RGB and RGBA, uncompressed, PackBits and LZW strips decoded to the right pixels; a broken or hostile header refused
+// before it reads past its bytes or asks for more memory than a picture may take. Which files preview as pictures:
+// `.avif`, `.bmp`, `.ico`, `.tif`, `.tiff`, and a name with no known kind whose MIME type is `image/*`.
+
+import "comma_app_state"
+import "pixels"
+import "view"
+
+// (a TIFF of one strip: its byte order, sides, bits a sample, samples a pixel, photometric, compression and the strip
+// as written; the IFD after the strip)
+fn tf_make(le : Bool, w : Int, h : Int, bits : Int, samples : Int, photometric : Int, compression : Int, strip : Array[Int], extra~ : Array[(Int, Int, Int)] = []) -> Bytes {
+  let out : Array[Int] = []
+  let u16 = fn(v : Int) { if le { out.push(v & 0xFF); out.push((v >> 8) & 0xFF) } else { out.push((v >> 8) & 0xFF); out.push(v & 0xFF) } }
+  let u32 = fn(v : Int) { if le { out.push(v & 0xFF); out.push((v >> 8) & 0xFF); out.push((v >> 16) & 0xFF); out.push((v >> 24) & 0xFF) } else { out.push((v >> 24) & 0xFF); out.push((v >> 16) & 0xFF); out.push((v >> 8) & 0xFF); out.push(v & 0xFF) } }
+  if le { out.push(0x49); out.push(0x49) } else { out.push(0x4D); out.push(0x4D) }
+  u16(42)
+  let ifd = 8 + strip.length() + (strip.length() % 2)
+  u32(ifd)
+  for b in strip {
+    out.push(b)
+  }
+  if strip.length() % 2 == 1 {
+    out.push(0)
+  }
+  // (tag, type, count, value): SHORT values inline at the field's start
+  let tags : Array[(Int, Int, Int, Int)] = [
+    (256, 3, 1, w),
+    (257, 3, 1, h),
+    (258, 3, 1, bits),
+    (259, 3, 1, compression),
+    (262, 3, 1, photometric),
+    (273, 4, 1, 8),
+    (277, 3, 1, samples),
+    (278, 3, 1, h),
+    (279, 4, 1, strip.length()),
+  ]
+  for x in extra {
+    tags.push((x.0, 4, 1, x.2))
+  }
+  u16(tags.length())
+  for t in tags {
+    let (tag, kind, count, v) = t
+    u16(tag)
+    u16(kind)
+    u32(count)
+    if kind == 3 {
+      u16(v)
+      u16(0)
+    } else {
+      u32(v)
+    }
+  }
+  u32(0)
+  tf_bytes(out)
+}
+
+fn tf_bytes(xs : Array[Int]) -> Bytes {
+  let b = Bytes::new(xs.length())
+  for i, x in xs {
+    b[i] = x.to_byte()
+  }
+  b
+}
+
+fn tf_px(img : TiffImage, x : Int, y : Int) -> (Int, Int, Int, Int) {
+  let at = (y * img.width + x) * 4
+  (img.rgba[at].to_int(), img.rgba[at + 1].to_int(), img.rgba[at + 2].to_int(), img.rgba[at + 3].to_int())
+}
+
+// (LZW as TIFF writes it, of `data` each byte its own code: Clear, the codes at 9 bits, End; short data never widens)
+fn tf_lzw(data : Array[Int]) -> Array[Int] {
+  let codes : Array[Int] = [256]
+  for d in data {
+    codes.push(d)
+  }
+  codes.push(257)
+  let out : Array[Int] = []
+  let mut acc = 0
+  let mut nbits = 0
+  for c in codes {
+    acc = (acc << 9) | c
+    nbits += 9
+    while nbits >= 8 {
+      out.push((acc >> (nbits - 8)) & 0xFF)
+      nbits -= 8
+      acc = acc & ((1 << nbits) - 1)
+    }
+  }
+  if nbits > 0 {
+    out.push((acc << (8 - nbits)) & 0xFF)
+  }
+  out
+}
+
+test "P-183 TIFF: little-endian RGB, big-endian grey, RGBA, PackBits and LZW strips decode to their pixels" {
+  // (2×2 RGB, II, uncompressed: red, green / blue, white)
+  match decode_tiff(tf_make(true, 2, 2, 8, 3, 2, 1, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])) {
+    Ok(img) => {
+      debug_assert(img.width == 2 && img.height == 2, "2 by 2")
+      debug_assert(tf_px(img, 0, 0) == (255, 0, 0, 255) && tf_px(img, 1, 0) == (0, 255, 0, 255), "the first row red then green")
+      debug_assert(tf_px(img, 0, 1) == (0, 0, 255, 255) && tf_px(img, 1, 1) == (255, 255, 255, 255), "the second blue then white")
+    }
+    Err(_) => debug_assert(false, "II RGB decoded")
+  }
+  // (3×1 grey, MM, white is zero (photometric 0))
+  match decode_tiff(tf_make(false, 3, 1, 8, 1, 0, 1, [0, 128, 255])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0) == (255, 255, 255, 255) && tf_px(img, 1, 0) == (127, 127, 127, 255) && tf_px(img, 2, 0) == (0, 0, 0, 255), "MM grey inverted")
+    Err(_) => debug_assert(false, "MM grey decoded")
+  }
+  // (1×1 RGBA, MM, its alpha kept)
+  match decode_tiff(tf_make(false, 1, 1, 8, 4, 2, 1, [10, 20, 30, 40])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0) == (10, 20, 30, 40), "RGBA kept")
+    Err(_) => debug_assert(false, "RGBA decoded")
+  }
+  // (4×1 grey, PackBits: one run of 3 × 200, then one literal 7)
+  match decode_tiff(tf_make(true, 4, 1, 8, 1, 1, 32773, [0xFE, 200, 0x00, 7])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 200 && tf_px(img, 2, 0).0 == 200 && tf_px(img, 3, 0).0 == 7, "PackBits runs and literals")
+    Err(_) => debug_assert(false, "PackBits decoded")
+  }
+  // (2×2 RGB, LZW)
+  let px = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  match decode_tiff(tf_make(true, 2, 2, 8, 3, 2, 5, tf_lzw(px))) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0) == (1, 2, 3, 255) && tf_px(img, 1, 1) == (10, 11, 12, 255), "LZW decoded")
+    Err(_) => debug_assert(false, "LZW decoded")
+  }
+  // (drawn: made a PNG the host draws, its sides the TIFF's)
+  let tif = tf_make(true, 2, 2, 8, 3, 2, 1, [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+  debug_assert(picture_sides(tif) == Some((2, 2)), "a TIFF's sides from its header")
+  match drawable_picture(tif) {
+    Ok(png) => {
+      debug_assert(pixels::is_png(png) && pixels::image_size(png) == Some((2, 2)), "a 2×2 PNG")
+      match pixels::decode_png(png) {
+        Some((_w, _h, rgba)) => debug_assert(rgba[0].to_int() == 255 && rgba[1].to_int() == 0 && rgba[4].to_int() == 0 && rgba[5].to_int() == 255, "its pixels the TIFF's")
+        None => debug_assert(false, "the PNG reads")
+      }
+    }
+    Err(_) => debug_assert(false, "drawable")
+  }
+  // (any other picture as it is)
+  let png = png_of(3, 2, fn(_x : Int, _y : Int) { 0x3366CC })
+  debug_assert(drawable_picture(png) is Ok(same) && same == png, "a PNG as it is")
+}
+
+test "P-183 TIFF: a broken or hostile header is refused, never read past its bytes nor decoded past the bounds" {
+  debug_assert(decode_tiff(tf_bytes([0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10])) is Err(TiffRefused::NotTiff), "not a TIFF")
+  debug_assert(decode_tiff(tf_bytes([0x49, 0x49, 42, 0])) is Err(TiffRefused::TiffBroken), "cut after its magic")
+  // (its IFD past its end)
+  debug_assert(decode_tiff(tf_bytes([0x49, 0x49, 42, 0, 0xFF, 0xFF, 0, 0, 0, 0])) is Err(TiffRefused::TiffBroken), "IFD past its end")
+  let far = tf_make(true, 1, 1, 8, 1, 1, 1, [9])
+  // (the strip's offset rewritten to point a megabyte past the file)
+  let at = {
+    let mut i = 8
+    while i + 12 <= far.length() {
+      if far[i].to_int() == 0x11 && far[i + 1].to_int() == 0x01 {
+        break
+      }
+      i += 1
+    }
+    i
+  }
+  far[at + 8] = 0x00.to_byte()
+  far[at + 10] = 0x10.to_byte()
+  debug_assert(decode_tiff(far) is Err(TiffRefused::TiffBroken), "a strip past its end")
+  // (sides past the bounds: 65535 × 65535 asks 17 GB; never allocated)
+  debug_assert(decode_tiff(tf_make(true, 65535, 65535, 8, 3, 2, 1, [0, 0, 0])) is Err(TiffRefused::TiffBroken), "too many pixels")
+  debug_assert(decode_tiff(tf_make(true, 0, 5, 8, 3, 2, 1, [0, 0, 0])) is Err(TiffRefused::TiffBroken), "no width")
+  // (a kind not read: JPEG compression, 4 bits a sample, planes apart)
+  debug_assert(decode_tiff(tf_make(true, 1, 1, 8, 3, 2, 7, [0, 0, 0])) is Err(TiffRefused::TiffUnsupported), "JPEG in TIFF")
+  debug_assert(decode_tiff(tf_make(true, 1, 1, 4, 1, 1, 1, [0])) is Err(TiffRefused::TiffUnsupported), "4 bits")
+  debug_assert(decode_tiff(tf_make(true, 1, 1, 8, 3, 2, 1, [0, 0, 0], extra=[(284, 3, 2)])) is Err(TiffRefused::TiffUnsupported), "planes apart")
+  // (a tag's values pointing past the file: 300 strip offsets at an offset beyond it)
+  debug_assert(decode_tiff(tf_make(true, 1, 1, 8, 1, 1, 1, [0], extra=[(273, 4, 0x7FFFFF00)])) is Err(TiffRefused::TiffBroken), "a tag's values past its end")
+  // (a file past 32 MB refused before it is read)
+  let big = Bytes::new(tiff_preview_max_bytes + 1)
+  big[0] = 0x49.to_byte()
+  big[1] = 0x49.to_byte()
+  big[2] = 42.to_byte()
+  debug_assert(decode_tiff(big) is Err(TiffRefused::TiffTooLarge), "past 32 MB")
+  // (a PackBits strip that says more than its bytes: broken, never drawn with zeros in their place)
+  debug_assert(decode_tiff(tf_make(true, 4, 1, 8, 1, 1, 32773, [0x03, 1, 2])) is Err(TiffRefused::TiffBroken), "a short PackBits strip")
+  // (an uncompressed strip shorter than its rows)
+  debug_assert(decode_tiff(tf_make(true, 2, 2, 8, 3, 2, 1, [1, 2, 3, 4, 5, 6])) is Err(TiffRefused::TiffBroken), "a short raw strip")
+  // (an LZW code never made yet, and LZW codes that end early)
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 5, [0x80, 0x7F, 0xFF, 0xF0])) is Err(TiffRefused::TiffBroken), "an unknown LZW code")
+  debug_assert(decode_tiff(tf_make(true, 8, 1, 8, 1, 1, 5, tf_lzw([1, 2, 3]))) is Err(TiffRefused::TiffBroken), "LZW short of its rows")
+  // (strips that cover fewer rows than the picture: broken)
+  debug_assert(decode_tiff(tf_build(true, 1, 3, [(258, 3, [8]), (262, 3, [1]), (277, 3, [1]), (278, 3, [1])], [[7]])) is Err(TiffRefused::TiffBroken), "one strip of three rows' worth")
+  // (a palette of 16-bit indices, a predictor not known: not read, never drawn in the wrong colours)
+  debug_assert(decode_tiff(tf_build(true, 1, 1, [(258, 3, [16]), (262, 3, [3]), (277, 3, [1]), (320, 3, Array::make(3 * 65536, 0))], [[0, 0]])) is Err(TiffRefused::TiffUnsupported), "a 16-bit palette")
+  debug_assert(decode_tiff(tf_build(true, 1, 1, [(258, 3, [8]), (262, 3, [1]), (277, 3, [1]), (317, 3, [3])], [[0]])) is Err(TiffRefused::TiffUnsupported), "floating-point predictor")
+}
+
+// (a TIFF of `strips` (each its bytes), its tags beside width, height, offsets and counts: (tag, type 3 or 4, values),
+// values past 4 bytes written after the strips)
+fn tf_build(le : Bool, w : Int, h : Int, tags : Array[(Int, Int, Array[Int])], strips : Array[Array[Int]]) -> Bytes {
+  let out : Array[Int] = []
+  let put16 = fn(at : Int, v : Int) { if le { out[at] = v & 0xFF; out[at + 1] = (v >> 8) & 0xFF } else { out[at] = (v >> 8) & 0xFF; out[at + 1] = v & 0xFF } }
+  let put32 = fn(at : Int, v : Int) { if le { out[at] = v & 0xFF; out[at + 1] = (v >> 8) & 0xFF; out[at + 2] = (v >> 16) & 0xFF; out[at + 3] = (v >> 24) & 0xFF } else { out[at] = (v >> 24) & 0xFF; out[at + 1] = (v >> 16) & 0xFF; out[at + 2] = (v >> 8) & 0xFF; out[at + 3] = v & 0xFF } }
+  let grow = fn(n : Int) -> Int { let at = out.length(); for _k in 0..<n { out.push(0) }; at }
+  let _ = grow(8)
+  out[0] = if le { 0x49 } else { 0x4D }
+  out[1] = out[0]
+  put16(2, 42)
+  let offsets : Array[Int] = []
+  let counts : Array[Int] = []
+  for st in strips {
+    offsets.push(out.length())
+    counts.push(st.length())
+    for x in st {
+      out.push(x)
+    }
+  }
+  let all : Array[(Int, Int, Array[Int])] = [(256, 4, [w]), (257, 4, [h]), (273, 4, offsets), (279, 4, counts)]
+  for t in tags {
+    all.push(t)
+  }
+  // (sorted by tag, as a reader expects)
+  for x in 1..<all.length() {
+    let mut y = x
+    while y > 0 && all[y - 1].0 > all[y].0 {
+      let t = all[y - 1]
+      all[y - 1] = all[y]
+      all[y] = t
+      y -= 1
+    }
+  }
+  if out.length() % 2 == 1 {
+    out.push(0)
+  }
+  let ifd = grow(2 + all.length() * 12 + 4)
+  put32(4, ifd)
+  put16(ifd, all.length())
+  for i, t in all {
+    let (tag, kind, vals) = t
+    let e = ifd + 2 + i * 12
+    put16(e, tag)
+    put16(e + 2, kind)
+    put32(e + 4, vals.length())
+    let unit = if kind == 3 { 2 } else { 4 }
+    let field = if vals.length() * unit <= 4 { e + 8 } else { let at = grow(vals.length() * unit); put32(e + 8, at); at }
+    for k, v in vals {
+      if kind == 3 { put16(field + k * 2, v) } else { put32(field + k * 4, v) }
+    }
+  }
+  tf_bytes(out)
+}
+
+// (LZW as TIFF writes it, each byte its own code, from code lists each after a Clear: the code width growing as the
+// reader's table does (511, 1023, 2047), back to 9 after a Clear)
+fn tf_lzw_parts(parts : Array[Array[Int]]) -> Array[Int] {
+  let width = fn(next : Int) -> Int { if next >= 2047 { 12 } else if next >= 1023 { 11 } else if next >= 511 { 10 } else { 9 } }
+  // (each code with its width, as the reader takes them)
+  let codes : Array[(Int, Int)] = []
+  let mut next = 258
+  for part in parts {
+    codes.push((256, width(next)))
+    next = 258
+    for j, c in part {
+      codes.push((c, width(next)))
+      // (the reader adds an entry for each code after the first)
+      if j >= 1 && next < 4096 {
+        next += 1
+      }
+    }
+  }
+  codes.push((257, width(next)))
+  let out : Array[Int] = []
+  let mut acc = 0L
+  let mut nbits = 0
+  for cw in codes {
+    let (c, w) = cw
+    acc = (acc << w) | c.to_int64()
+    nbits += w
+    while nbits >= 8 {
+      out.push(((acc >> (nbits - 8)) & 0xFFL).to_int())
+      nbits -= 8
+      acc = acc & ((1L << nbits) - 1L)
+    }
+  }
+  if nbits > 0 {
+    out.push(((acc << (8 - nbits)) & 0xFFL).to_int())
+  }
+  out
+}
+
+test "P-183 TIFF: several strips, 16-bit samples both byte orders, differencing, a palette, LZW wider codes and a Clear, Deflate" {
+  // (3 rows in strips of one row each)
+  match decode_tiff(tf_build(true, 2, 3, [(258, 3, [8]), (262, 3, [1]), (277, 3, [1]), (278, 3, [1])], [[10, 11], [20, 21], [30, 31]])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 10 && tf_px(img, 1, 1).0 == 21 && tf_px(img, 0, 2).0 == 30, "each strip its row")
+    Err(_) => debug_assert(false, "several strips decoded")
+  }
+  // (16-bit grey: the high byte, II and MM)
+  match decode_tiff(tf_build(true, 2, 1, [(258, 3, [16]), (262, 3, [1]), (277, 3, [1])], [[0x34, 0x12, 0xFF, 0xAB]])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 0x12 && tf_px(img, 1, 0).0 == 0xAB, "II 16-bit")
+    Err(_) => debug_assert(false, "II 16-bit decoded")
+  }
+  match decode_tiff(tf_build(false, 2, 1, [(258, 3, [16]), (262, 3, [1]), (277, 3, [1])], [[0x12, 0x34, 0xAB, 0xFF]])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 0x12 && tf_px(img, 1, 0).0 == 0xAB, "MM 16-bit")
+    Err(_) => debug_assert(false, "MM 16-bit decoded")
+  }
+  // (differencing, 8-bit: 10, +5, +5 → 10, 15, 20; 16-bit across the byte: 0x00F0, +0x0020 → 0x0110)
+  match decode_tiff(tf_build(true, 3, 1, [(258, 3, [8]), (262, 3, [1]), (277, 3, [1]), (317, 3, [2])], [[10, 5, 5]])) {
+    Ok(img) => debug_assert(tf_px(img, 1, 0).0 == 15 && tf_px(img, 2, 0).0 == 20, "8-bit differencing")
+    Err(_) => debug_assert(false, "8-bit differencing decoded")
+  }
+  match decode_tiff(tf_build(false, 2, 1, [(258, 3, [16]), (262, 3, [1]), (277, 3, [1]), (317, 3, [2])], [[0x00, 0xF0, 0x00, 0x20]])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 0x00 && tf_px(img, 1, 0).0 == 0x01, "16-bit differencing carries into the high byte")
+    Err(_) => debug_assert(false, "16-bit differencing decoded")
+  }
+  // (a palette: index 1 is red, 2 blue; its channels 256 entries apart)
+  let pal = Array::make(768, 0)
+  pal[1] = 0xFFFF
+  pal[512 + 2] = 0xFFFF
+  match decode_tiff(tf_build(true, 2, 1, [(258, 3, [8]), (262, 3, [3]), (277, 3, [1]), (320, 3, pal)], [[1, 2]])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0) == (255, 0, 0, 255) && tf_px(img, 1, 0) == (0, 0, 255, 255), "the palette's colours")
+    Err(_) => debug_assert(false, "palette decoded")
+  }
+  // (LZW: a code made from the one before it (AAAAAA from 65, 258, 259))
+  let kwk = { let out : Array[Int] = []; let mut acc = 0; let mut nb = 0; for c in [256, 65, 258, 259, 257] { acc = (acc << 9) | c; nb += 9; while nb >= 8 { out.push((acc >> (nb - 8)) & 0xFF); nb -= 8; acc = acc & ((1 << nb) - 1) } }; if nb > 0 { out.push((acc << (8 - nb)) & 0xFF) }; out }
+  match decode_tiff(tf_make(true, 6, 1, 8, 1, 1, 5, kwk)) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 65 && tf_px(img, 5, 0).0 == 65, "codes made as they are read")
+    Err(_) => debug_assert(false, "LZW KwKwK decoded")
+  }
+  // (600 codes: past 511 entries the codes 10 bits wide; then a Clear and 9 bits again)
+  let first : Array[Int] = []
+  for i in 0..<600 {
+    first.push(i % 251)
+  }
+  let second = [7, 8, 9, 10]
+  let all : Array[Int] = []
+  for x in first {
+    all.push(x)
+  }
+  for x in second {
+    all.push(x)
+  }
+  match decode_tiff(tf_make(true, 604, 1, 8, 1, 1, 5, tf_lzw_parts([first, second]))) {
+    Ok(img) => {
+      let mut same = true
+      for i, x in all {
+        if tf_px(img, i, 0).0 != x {
+          same = false
+        }
+      }
+      debug_assert(same, "every byte through the wider codes and the Clear")
+    }
+    Err(_) => debug_assert(false, "LZW wide decoded")
+  }
+  // (Deflate, stored block in zlib: 78 01, final stored block of 3 bytes, its Adler-32 0x011B0097)
+  match decode_tiff(tf_make(true, 3, 1, 8, 1, 1, 8, [0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, 40, 50, 60, 0x01, 0x1B, 0x00, 0x97])) {
+    Ok(img) => debug_assert(tf_px(img, 0, 0).0 == 40 && tf_px(img, 2, 0).0 == 60, "Deflate decoded")
+    Err(_) => debug_assert(false, "Deflate decoded")
+  }
+  // (raw Deflate, no wrapping: no trailer to check)
+  match decode_tiff(tf_make(true, 3, 1, 8, 1, 1, 32946, [0x01, 0x03, 0x00, 0xFC, 0xFF, 40, 50, 60])) {
+    Ok(img) => debug_assert(tf_px(img, 1, 0).0 == 50, "raw Deflate decoded")
+    Err(_) => debug_assert(false, "raw Deflate decoded")
+  }
+}
+
+test "P-183 TIFF: every pixel there but the compressed stream cut, overlong or its checksum wrong: broken" {
+  // (Deflate: the Adler-32 wrong)
+  debug_assert(decode_tiff(tf_make(true, 3, 1, 8, 1, 1, 8, [0x78, 0x01, 0x01, 0x03, 0x00, 0xFC, 0xFF, 40, 50, 60, 0, 0, 0, 0])) is Err(TiffRefused::TiffBroken), "a wrong Adler-32")
+  // (Deflate: a block that is not the last and nothing after it)
+  debug_assert(decode_tiff(tf_make(true, 3, 1, 8, 1, 1, 32946, [0x00, 0x03, 0x00, 0xFC, 0xFF, 40, 50, 60])) is Err(TiffRefused::TiffBroken), "the stream never ends")
+  // (Deflate: more bytes than the rows)
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 32946, [0x01, 0x03, 0x00, 0xFC, 0xFF, 40, 50, 60])) is Err(TiffRefused::TiffBroken), "the stream makes more than its rows")
+  // (Deflate: cut inside its block)
+  debug_assert(decode_tiff(tf_make(true, 3, 1, 8, 1, 1, 32946, [0x01, 0x05, 0x00, 0xFA, 0xFF, 40, 50, 60])) is Err(TiffRefused::TiffBroken), "a stored block cut short")
+  // (PackBits: the pixels there, the literal run it began cut by the strip's end)
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 32773, [0x03, 1, 2])) is Err(TiffRefused::TiffBroken), "a literal run cut")
+  // (PackBits: a repeat run with its byte missing)
+  debug_assert(decode_tiff(tf_make(true, 4, 1, 8, 1, 1, 32773, [0x01, 1, 2, 0xFF])) is Err(TiffRefused::TiffBroken), "a repeat run without its byte")
+  // (PackBits: a run past the rows)
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 32773, [0xFD, 9])) is Err(TiffRefused::TiffBroken), "a run past the rows")
+  // (PackBits a row at a time: a run across two rows broken, one per row read; a cut run after the rows broken, a
+  // no-op after them read)
+  debug_assert(decode_tiff(tf_make(true, 2, 2, 8, 1, 1, 32773, [0xFD, 9])) is Err(TiffRefused::TiffBroken), "a run across rows")
+  match decode_tiff(tf_make(true, 2, 2, 8, 1, 1, 32773, [0xFF, 9, 0xFF, 8])) {
+    Ok(img) => debug_assert(tf_px(img, 1, 0).0 == 9 && tf_px(img, 0, 1).0 == 8, "a run each row")
+    Err(_) => debug_assert(false, "a run each row decoded")
+  }
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 32773, [0x01, 1, 2, 0x05])) is Err(TiffRefused::TiffBroken), "a run begun after the rows, cut")
+  match decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 32773, [0x01, 1, 2, 0x80])) {
+    Ok(img) => debug_assert(tf_px(img, 1, 0).0 == 2, "a no-op after the rows")
+    Err(_) => debug_assert(false, "a no-op after the rows read")
+  }
+  // (LZW: the pixels there, no End code)
+  let no_end = { let out : Array[Int] = []; let mut acc = 0; let mut nb = 0; for c in [256, 1, 2] { acc = (acc << 9) | c; nb += 9; while nb >= 8 { out.push((acc >> (nb - 8)) & 0xFF); nb -= 8; acc = acc & ((1 << nb) - 1) } }; if nb > 0 { out.push((acc << (8 - nb)) & 0xFF) }; out }
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 5, no_end)) is Err(TiffRefused::TiffBroken), "LZW without its End code")
+  // (LZW: more bytes than the rows before the End code)
+  debug_assert(decode_tiff(tf_make(true, 2, 1, 8, 1, 1, 5, tf_lzw([1, 2, 3]))) is Err(TiffRefused::TiffBroken), "LZW past its rows")
+}
+
+test "P-191 preview kinds: .avif .bmp .ico .tif .tiff and a nameless image/* preview as pictures; their sides read" {
+  for n in ["scan.tiff", "scan.TIF", "photo.avif", "logo.bmp", "favicon.ico", "shot.png"] {
+    debug_assert(comma_app_state::preview_as(n) == comma_app_state::PreviewAs::AsImage, "\{n} a picture")
+  }
+  debug_assert(comma_app_state::preview_as("upload", mime="image/png") == comma_app_state::PreviewAs::AsImage, "no extension, image/png")
+  debug_assert(comma_app_state::preview_as("upload", mime="image/tiff; charset=binary") == comma_app_state::PreviewAs::AsImage, "no extension, image/tiff")
+  debug_assert(comma_app_state::preview_as("blob.dat", mime="IMAGE/WEBP") == comma_app_state::PreviewAs::AsImage, "an unknown extension, image/webp")
+  debug_assert(comma_app_state::preview_as("upload", mime="image/svg+xml") == comma_app_state::PreviewAs::AsSvg, "image/svg+xml a vector")
+  debug_assert(comma_app_state::preview_as("upload", mime="application/octet-stream") == comma_app_state::PreviewAs::AsNone, "bytes no picture")
+  debug_assert(comma_app_state::preview_as("notes.md", mime="image/png") == comma_app_state::PreviewAs::AsMarkdown, "a known extension over the MIME type")
+  // (BMP: its info header; ICO: its first picture, 0 for 256)
+  let bmp = Bytes::new(54)
+  bmp[0] = 0x42.to_byte()
+  bmp[1] = 0x4D.to_byte()
+  bmp[18] = 40.to_byte()
+  bmp[22] = 0xE2.to_byte()
+  bmp[23] = 0xFF.to_byte()
+  bmp[24] = 0xFF.to_byte()
+  bmp[25] = 0xFF.to_byte()
+  debug_assert(picture_sides(bmp) == Some((40, 30)), "a top-down BMP 40×30")
+  let ico = Bytes::new(22)
+  ico[2] = 1.to_byte()
+  ico[4] = 1.to_byte()
+  ico[6] = 0.to_byte()
+  ico[7] = 48.to_byte()
+  debug_assert(picture_sides(ico) == Some((256, 48)), "an ICO 256×48")
+}
+
+test "P-183 Drive preview: a .tiff shows as its decoded picture at its ratio; a broken one says it could not be previewed" {
+  let tif = tf_make(true, 4, 2, 8, 3, 2, 1, { let a : Array[Int] = []; for _i in 0..<8 { a.push(200); a.push(40); a.push(40) }; a })
+  let file = fn(id : String, name : String, mime : String) -> comma_app_state::DriveFile {
+    comma_app_state::DriveFile::{ id, space: "s-smoke", path: [], name, folder: false, size: 4096L, modified_ms: comma_app_state::fixture_now_ms, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "", mime }
+  }
+  let bad = tf_make(true, 65535, 65535, 8, 3, 2, 1, [0, 0, 0])
+  set_file_reader(Some(fn(id : String) -> Option[Result[Bytes, String]] {
+    if id == "t-ok" || id == "t-nameless" { Some(Ok(tif)) } else if id == "t-bad" { Some(Ok(bad)) } else { None }
+  }))
+  let (m, _fx, t) = dpt_drive([file("t-ok", "scan.tiff", ""), file("t-bad", "broken.tif", ""), file("t-nameless", "upload", "image/tiff")])
+  for id in ["t-ok", "t-nameless"] {
+    m.act(comma_app_state::AppAction::PreviewFile(Some(id)))
+    t.run_for(500.0)
+    let name = if id == "t-ok" { "scan.tiff" } else { "upload" }
+    let pic = t.get(view::Role::Group, label=name)
+    debug_assert(pic.rect.2 > 0.0 && (pic.rect.2 / pic.rect.3 - 2.0).abs() < 0.05, "\{name}: drawn at its 2:1 ratio: \{pic.rect.2}×\{pic.rect.3}")
+    debug_assert(t.query(view::Role::Alert, label=msg("file_preview_failed")) is None, "\{name}: no failure said")
+  }
+  m.act(comma_app_state::AppAction::PreviewFile(Some("t-bad")))
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("file_preview_failed")) is Some(_), "a broken TIFF says it could not be previewed")
+  t.dispose()
+  set_file_reader(None)
+}
+
+test "CH2 tiff refuses an oversized strip before inflating it" {
+  // Each non-final Deflate block expands to 4096 zero bytes.
+  let block = [236, 193, 1, 13, 0, 0, 0, 194, 160, 247, 79, 109, 15, 7, 20, 0, 0, 0, 240, 110, 0, 0, 0, 255, 255]
+  let strip : Array[Int] = []
+  for _ in 0..<65536 {
+    for x in block {
+      strip.push(x)
+    }
+  }
+  for _ in 0..<51600 {
+    strip.push(0)
+  }
+  match decode_tiff(tf_make(true, 4096, 4096, 16, 8, 2, 8, strip)) {
+    Err(TiffRefused::TiffTooLarge) => ()
+    _ => debug_assert(false, "reject by strip budget")
+  }
+}

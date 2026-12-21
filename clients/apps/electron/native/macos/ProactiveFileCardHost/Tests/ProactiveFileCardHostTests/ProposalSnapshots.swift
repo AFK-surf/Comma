@@ -11,12 +11,10 @@ import Testing
 //
 //   PROPOSAL_SNAPSHOT_DIR=<dir> swift test --filter ProposalSnapshots
 //
-// The rows are drawn by the views the panel shows (ProposalStackView) and the field
-// by the same Core Animation layers with the rows' masks (FieldLayers, ProposalField),
-// rendered offscreen by CARenderer over a drawn browser window, the rows 16pt inside
-// its bottom-right corner as ProposalPlacementSolver puts them. Here the backdrop
-// samples the drawn window below it in the same layer tree; on screen it samples the
-// windows below the panel, which only a capture on an unlocked Mac shows.
+// The surface is drawn by the views the panel shows (ProposalStackView: the solid plate,
+// its shadows, the rows, the preview and the menu), with the panel's own room around it
+// (ProposalField), rendered offscreen by CARenderer over a drawn browser window, 16pt inside
+// its bottom-right corner (or below a selection) as ProposalPlacementSolver puts it.
 //
 // What the rows say is Main's: each scene is one `showProposals` line Main itself wrote
 // (Tests/Fixtures/show-proposals.golden.jsonl, kept by Main's own test through the real
@@ -66,9 +64,10 @@ enum ProposalGolden {
 }
 
 @Suite(.serialized) @MainActor struct ProposalSnapshots {
-    static let canvas = CGSize(width: 1000, height: 640)
+    /// The scene's size (a taller one for the flow film, which needs room under its selection).
+    nonisolated(unsafe) static var canvas = CGSize(width: 1000, height: 640)
     /// The focused window, in the canvas's top-left terms.
-    static let window = CGRect(x: 24, y: 24, width: 952, height: 592)
+    nonisolated(unsafe) static var window = CGRect(x: 24, y: 24, width: 952, height: 592)
     static let now = Date(timeIntervalSince1970: 1_796_907_000)
 
     struct Scene {
@@ -147,20 +146,12 @@ enum ProposalGolden {
                 }
             }
         }
-        // The field's masks for the rows with an undo, for measuring its shape.
-        let model = ProposalModel()
-        model.load(try ProposalGolden.scenario("en: an R and a T row, with a discard's undo").content, now: Self.now)
-        let kinds: [(FieldMetrics.Mask, String)] = [(.blur, "blur"), (.edge, "edge"), (.halo, "halo"), (.tint, "tint")]
-        for (kind, label) in kinds {
-            let mask = try #require(ProposalField.mask(kind, content: model.contentSize, scale: 2))
-            try SnapshotRenderer.writePNG(mask, to: directory.appendingPathComponent("measure/mask-\(label).png"))
-        }
     }
 
-    /// A line of the page 4–14pt above the rows' top edge, as the field covers it: it may go
-    /// soft, but never sharp above and gone below. For each of light and dark, English and
-    /// Chinese, the contrast of the line's top pixel rows against its bottom ones is measured
-    /// (top-edge.json) and held to 2:1.
+    /// A line of the page 4–14pt above the surface's top edge: the solid plate blurs nothing
+    /// behind it, so the line keeps its contrast from its top pixel rows to its bottom ones
+    /// (only the plate's soft shadow may touch it). For each of light and dark, English and
+    /// Chinese, that contrast is measured (top-edge.json) and held to 1.25:1.
     @Test(.enabled(if: snapshotDirectory != nil))
     func topEdge() throws {
         let directory = URL(fileURLWithPath: try #require(snapshotDirectory), isDirectory: true)
@@ -192,26 +183,19 @@ enum ProposalGolden {
                 "scene": name, "topContrast": measured.top, "bottomContrast": measured.bottom, "ratio": measured.ratio,
                 "inkFromPt": measured.inkAbove.top, "inkToPt": measured.inkAbove.bottom,
             ])
-            #expect(measured.ratio <= 2, "\(name): \(measured)")
+            #expect(measured.ratio <= 1.25, "\(name): \(measured)")
         }
         let json = try JSONSerialization.data(withJSONObject: results, options: [.prettyPrinted, .sortedKeys])
         try json.write(to: directory.appendingPathComponent("top-edge.json"))
     }
 
-    /// The rows over `stage`, with their field or without it.
+    /// The surface over `stage`, or the stage alone.
     static func probe(
-        stage: some View, model: ProposalModel, dark: Bool, canvas: CGSize, content: CGRect, field withField: Bool
+        stage: some View, model: ProposalModel, dark: Bool, canvas: CGSize, content: CGRect, field withSurface: Bool
     ) -> CGImage? {
-        let scheme: ColorScheme = dark ? .dark : .light
-        let contentRenderer = ImageRenderer(content: ProposalStackView(model: model).environment(\.colorScheme, scheme))
-        contentRenderer.scale = 2
-        contentRenderer.isOpaque = false
         let stageRenderer = ImageRenderer(content: stage)
         stageRenderer.scale = 2
-        guard let contentImage = contentRenderer.cgImage, let background = stageRenderer.cgImage else { return nil }
-        func frame(_ rect: CGRect) -> CGRect {
-            CGRect(x: rect.minX, y: canvas.height - rect.maxY, width: rect.width, height: rect.height)
-        }
+        guard let background = stageRenderer.cgImage else { return nil }
         let root = CALayer()
         root.anchorPoint = .zero
         root.frame = CGRect(origin: .zero, size: canvas)
@@ -219,31 +203,36 @@ enum ProposalGolden {
         backgroundLayer.frame = root.bounds
         backgroundLayer.contents = background
         root.addSublayer(backgroundLayer)
-        let contentLayer = CALayer()
-        contentLayer.frame = frame(content)
-        contentLayer.contents = contentImage
-        contentLayer.contentsScale = 2
-        contentLayer.contentsGravity = .topLeft
-        if withField {
-            let size = content.size
-            let insets = ProposalField.insets
-            let fieldRect = CGRect(
-                x: content.minX - insets.left, y: content.minY - insets.top,
-                width: size.width + insets.left + insets.right, height: size.height + insets.top + insets.bottom
-            )
-            let field = FieldLayers(style: .backdrop)
-            field.configure(
-                size: fieldRect.size,
-                content: CGRect(origin: CGPoint(x: insets.left, y: insets.top), size: size),
-                masks: ProposalField.masks(content: size, scale: 2),
-                tone: FieldTone.of(dark: dark)
-            )
-            field.root.frame = frame(fieldRect)
-            root.addSublayer(field.root)
-            root.addSublayer(contentLayer)
-            field.apply(presented: true, content: contentLayer)
+        if withSurface, let surface = surfaceLayer(model: model, dark: dark, content: content, canvas: canvas) {
+            root.addSublayer(surface)
         }
         return OffscreenRender.image(of: root, size: canvas, scale: 2, at: CACurrentMediaTime())
+    }
+
+    /// The panel's content as a layer: the surface with its shadows' and menu's room around it,
+    /// placed so the surface's own frame is `content` (top-left terms of `canvas`).
+    static func surfaceLayer(model: ProposalModel, dark: Bool, content: CGRect, canvas: CGSize) -> CALayer? {
+        let scheme: ColorScheme = dark ? .dark : .light
+        let insets = model.insets
+        let renderer = ImageRenderer(
+            content: ProposalStackView(model: model)
+                .padding(EdgeInsets(top: insets.top, leading: insets.left, bottom: insets.bottom, trailing: insets.right))
+                .environment(\.colorScheme, scheme)
+        )
+        renderer.scale = 2
+        renderer.isOpaque = false
+        guard let image = renderer.cgImage else { return nil }
+        let size = CGSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+        // The surface is pinned to the image's corner it keeps (`SurfacePin`), inside the room.
+        let x = model.pin.leading ? content.minX - insets.left : content.maxX + insets.right - size.width
+        let y = model.pin.top ? content.minY - insets.top : content.maxY + insets.bottom - size.height
+        let rect = CGRect(x: x, y: y, width: size.width, height: size.height)
+        let layer = CALayer()
+        layer.frame = CGRect(x: rect.minX, y: canvas.height - rect.maxY, width: rect.width, height: rect.height)
+        layer.contents = image
+        layer.contentsScale = 2
+        layer.contentsGravity = .topLeft
+        return layer
     }
 
     /// The rows following their window through a drag that also resizes it: each frame,
@@ -311,8 +300,11 @@ enum ProposalGolden {
     }
 
     /// `scene` drawn over its window; into `model` when given (the rows already on screen).
+    /// `prepare` changes the model after Main's list loads (a preview, a menu, a morph frame).
     static func image(
-        _ scene: Scene, window: CGRect = window, content placed: CGRect? = nil, model given: ProposalModel? = nil
+        _ scene: Scene, window: CGRect = window, content placed: CGRect? = nil, model given: ProposalModel? = nil,
+        stage stageOverride: AnyView? = nil, background drawn: CGImage? = nil, opacity: Float = 1,
+        prepare: ((ProposalModel) -> Void)? = nil
     ) -> CGImage? {
         let model = given ?? ProposalModel()
         model.frozenNow = now
@@ -321,14 +313,19 @@ enum ProposalGolden {
         shown.appearance = scene.dark ? .dark : .light
         model.load(shown, now: now)
         model.hovered = scene.hovered
-        let scheme: ColorScheme = scene.dark ? .dark : .light
+        prepare?(model)
 
-        let contentRenderer = ImageRenderer(content: ProposalStackView(model: model).environment(\.colorScheme, scheme))
-        contentRenderer.scale = 2
-        contentRenderer.isOpaque = false
-        let stage = ImageRenderer(content: BrowserWindowStage(dark: scene.dark, chinese: scene.chinese, window: window))
-        stage.scale = 2
-        guard let contentImage = contentRenderer.cgImage, let background = stage.cgImage else { return nil }
+        let background: CGImage
+        if let drawn {
+            background = drawn
+        } else {
+            let stage = ImageRenderer(
+                content: stageOverride ?? AnyView(BrowserWindowStage(dark: scene.dark, chinese: scene.chinese, window: window))
+            )
+            stage.scale = 2
+            guard let image = stage.cgImage else { return nil }
+            background = image
+        }
 
         let root = CALayer()
         root.anchorPoint = .zero
@@ -338,30 +335,10 @@ enum ProposalGolden {
         backgroundLayer.contents = background
         root.addSublayer(backgroundLayer)
 
-        let size = model.contentSize
-        let content = placed ?? contentRect(size, window: window)
-        let insets = ProposalField.insets
-        let fieldRect = CGRect(
-            x: content.minX - insets.left, y: content.minY - insets.top,
-            width: size.width + insets.left + insets.right, height: size.height + insets.top + insets.bottom
-        )
-        let field = FieldLayers(style: .backdrop)
-        field.configure(
-            size: fieldRect.size,
-            content: CGRect(origin: CGPoint(x: insets.left, y: insets.top), size: size),
-            masks: ProposalField.masks(content: size, scale: 2),
-            tone: FieldTone.of(dark: scene.dark)
-        )
-        field.root.frame = layerFrame(fieldRect)
-        root.addSublayer(field.root)
-
-        let contentLayer = CALayer()
-        contentLayer.frame = layerFrame(content)
-        contentLayer.contents = contentImage
-        contentLayer.contentsScale = 2
-        contentLayer.contentsGravity = .topLeft
-        root.addSublayer(contentLayer)
-        field.apply(presented: true, content: contentLayer)
+        let content = placed ?? contentRect(model.contentSize, window: window)
+        guard let surface = surfaceLayer(model: model, dark: scene.dark, content: content, canvas: canvas) else { return nil }
+        surface.opacity = opacity
+        root.addSublayer(surface)
         return OffscreenRender.image(of: root, size: canvas, scale: 2, at: CACurrentMediaTime())
     }
 }
@@ -401,7 +378,52 @@ struct BrowserWindowStage: View {
         .environment(\.colorScheme, dark ? .dark : .light)
     }
 
+    @ViewBuilder
     private var windowBody: some View {
+        if window.width < 500 { narrowBody } else { wideBody }
+    }
+
+    /// The same issue laid out for a narrow window: its title bar with the lights, and the page wrapping in it.
+    private var narrowBody: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                ForEach([Color(red: 1, green: 0.37, blue: 0.34), Color(red: 1, green: 0.74, blue: 0.18),
+                         Color(red: 0.16, green: 0.79, blue: 0.25)], id: \.self) { color in
+                    Circle().fill(color).frame(width: 12, height: 12)
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.fill").font(.system(size: 9, weight: .semibold)).foregroundStyle(quiet)
+                    Text("github.com/acme/web").font(.system(size: 12)).foregroundStyle(quiet).lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 24)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(dark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(dark ? Color(red: 0.12, green: 0.13, blue: 0.15) : Color(red: 0.93, green: 0.935, blue: 0.94))
+            Rectangle().fill(line).frame(height: 0.5)
+            VStack(alignment: .leading, spacing: 14) {
+                Text(chinese ? "Q4 复盘：硬件毛利缺口卡住了 PDF 导出 #7102" : "Q4 review: hardware margin gap blocks the PDF export #7102")
+                    .font(.system(size: 18)).foregroundStyle(ink).fixedSize(horizontal: false, vertical: true)
+                Text(chinese ? "陈琳 两小时前开启" : "Lin Chen opened this 2 hours ago").font(.system(size: 12)).foregroundStyle(quiet)
+                Rectangle().fill(line).frame(height: 0.5)
+                Text(chinese
+                    ? "财务刚标出硬件毛利比预测高了 3.4 个点。三点同步会前要把 Q4 复盘做成一份 PDF。"
+                    : "Finance flagged hardware margins 3.4 points above the forecast. We need the Q4 review as one PDF before the 3pm sync.")
+                    .font(.system(size: 13)).foregroundStyle(ink).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                Text(chinese
+                    ? "我把共享表格里的毛利表更新了。还缺：预测基线用哪一版？"
+                    : "I updated the margin table in the shared sheet. Still open: which forecast baseline do we use?")
+                    .font(.system(size: 13)).foregroundStyle(ink).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(page)
+        }
+    }
+
+    private var wideBody: some View {
         VStack(spacing: 0) {
             titleBar
             Rectangle().fill(line).frame(height: 0.5)

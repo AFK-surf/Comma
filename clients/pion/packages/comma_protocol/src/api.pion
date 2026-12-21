@@ -165,6 +165,24 @@ pub fn enc(id : String) -> String {
   url::percent_encode(id, url::EncodeSet::Component)
 }
 
+fn form_enc(s : String) -> String {
+  let sb = StringBuilder::new()
+  let hex = "0123456789ABCDEF"
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2A || c == 0x2D || c == 0x2E || c == 0x5F {
+      sb.write_byte(c.to_byte())
+    } else if c == 0x20 {
+      sb.write_byte((0x2B).to_byte())
+    } else {
+      sb.write_byte((0x25).to_byte())
+      sb.write_byte(hex.code_unit_at(c >> 4).to_byte())
+      sb.write_byte(hex.code_unit_at(c & 0x0F).to_byte())
+    }
+  }
+  sb.to_string()
+}
+
 // --- Routes ------------------------------------------------------------------------------------------------------
 
 pub let WORKSPACES_PATH : String = "/v1/comma/workspaces"
@@ -178,6 +196,14 @@ pub fn conversation_path(group : String, conversation : String) -> String {
   "/v1/comma/groups/" + enc(group) + "/conversations/" + enc(conversation)
 }
 
+// The question cards whose deciders a `scope=main` read asks the server for (`open_question_ids`, chat/http.ts
+// `params.set("open_question_ids", ids.join(","))`): none said when there are none.
+fn write_open_question_ids(sb : StringBuilder, ids : Array[String]) -> Unit {
+  if ids.length() > 0 {
+    sb.write_string("&open_question_ids=" + enc(ids.join(",")))
+  }
+}
+
 // `listMessages` (chat/http.ts:316).
 pub fn messages_path(
   group : String,
@@ -186,6 +212,7 @@ pub fn messages_path(
   before : Option[Int64],
   after : Option[Int64],
   thread_scope~ : Option[String] = None,
+  open_question_ids~ : Array[String] = [],
 ) -> String {
   let sb = StringBuilder::new()
   sb.write_string(conversation_path(group, conversation))
@@ -203,6 +230,7 @@ pub fn messages_path(
     Some(sc) if sc == "main" || sc == "all" => sb.write_string("&scope=" + sc)
     _ => ()
   }
+  write_open_question_ids(sb, open_question_ids)
   sb.to_string()
 }
 
@@ -250,6 +278,7 @@ pub fn conversation_events_path(
   conversation : String,
   after_seq : Option[Int64],
   thread_scope~ : Option[String] = None,
+  open_question_ids~ : Array[String] = [],
 ) -> String {
   let sb = StringBuilder::new()
   sb.write_string(conversation_path(group, conversation))
@@ -263,6 +292,7 @@ pub fn conversation_events_path(
     Some(sc) if sc == "main" || sc == "all" => sb.write_string("&scope=" + sc)
     _ => ()
   }
+  write_open_question_ids(sb, open_question_ids)
   sb.to_string()
 }
 

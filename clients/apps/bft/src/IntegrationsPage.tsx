@@ -121,7 +121,7 @@ function OAuthSection({ org, initial }: { org: string; initial: BftOAuthSection 
                 aria-label={actionFor(app.label)}
                 hierarchy="secondary-gray"
                 onPress={() => setEditing(app)}
-                size="xs"
+                size="small"
               >
                 {action}
               </Button>
@@ -137,7 +137,7 @@ function OAuthSection({ org, initial }: { org: string; initial: BftOAuthSection 
                       action: () => api.deleteOAuthApp(org, app.provider).then(setData),
                     })
                   }
-                  size="xs"
+                  size="small"
                 >
                   {s.remove}
                 </Button>
@@ -356,7 +356,7 @@ function ComposioSection({
               }
               hierarchy="secondary-gray"
               onPress={() => setEditing(true)}
-              size="xs"
+              size="small"
             >
               {data.api_key_configured ? s.edit : t.oauth.setUp}
             </Button>
@@ -372,7 +372,7 @@ function ComposioSection({
                     action: () => api.deleteComposio(org).then(setData),
                   })
                 }
-                size="xs"
+                size="small"
               >
                 {s.remove}
               </Button>
@@ -482,7 +482,7 @@ function SignalSection({ org, initial }: { org: string; initial: BftSignalSectio
               aria-label={t.signal.changeFor}
               hierarchy="secondary-gray"
               onPress={() => setEditing(true)}
-              size="xs"
+              size="small"
             >
               {data.effective_e164 ? t.signal.change : t.oauth.setUp}
             </Button>

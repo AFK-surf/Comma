@@ -75,11 +75,7 @@ test "proactivity wire: anchor_trigger_json sets on_demand_draft only for local 
   let cases = root.get_array("cases").unwrap_or([])
   debug_assert(cases.length() == 9, "expected 9 shared wire cases")
 
-  let empty_ctx = TriggerContext::{
-    companions: ImmArray::from_array([]),
-    docs: ImmArray::from_array([]),
-    live: None,
-  }
+  let empty_ctx = trigger_context([], [])
 
   for c in cases {
     let cid = c.get_str("id").unwrap_or("unknown")
@@ -104,6 +100,7 @@ test "proactivity wire: anchor_trigger_json sets on_demand_draft only for local 
       title: pwc_opt_str(lw_obj, "title"),
       text: lw_obj.get_str("text").unwrap_or(""),
       selection_mode: lw_obj.get_bool("selection_mode").unwrap_or(false),
+      page_origin: pwc_opt_str(lw_obj, "page_origin"),
       intent_hint: match pwc_opt_str(lw_obj, "intent_hint") {
         Some(ih) => pwc_intent_from_wire(ih)
         None => None
@@ -266,20 +263,29 @@ test "proactivity wire: parse_trigger_answer_json and on_trigger_answer replay a
     }
     debug_assert(saw_show_proposals, "on_trigger_answer must emit ShowProposals: " + cid)
 
-    // First click on Preview emits OpenDraftPreview(draft_id, None) — never Some(0).
+    // First click on Preview: a text draft (no kind, or `prd`) grows in place and streams there; an image or a demo
+    // opens its own window. Either way at no revision (never Some(0)), and once.
     let expected_did = full_prop.get_str("draft_id").unwrap_or("")
-    let click1 = svc.on_file_card_host_event(
-      FileCardHostMessage::ProposalAction(ProposalActionEvent::{
-        action: ProposalActionKind::Preview,
-        item_id: Some(shown.id),
-        mail_key: Some(shown.mail_key),
-        draft_id: shown.draft_id,
-        draft_rev: None,
-        row_generation: None,
-      }),
-      1_300L,
-    )
+    let inline = shown.artifact_kind is None || shown.artifact_kind == Some("prd")
+    let click = fn(at : Int64) -> Array[ProactivityEffect] {
+      svc.on_file_card_host_event(
+        FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+          action: ProposalActionKind::Preview,
+          item_id: Some(shown.id),
+          mail_key: Some(shown.mail_key),
+          draft_id: shown.draft_id,
+          draft_rev: None,
+          row_generation: None,
+          instruction: None,
+          site_host: None,
+        }),
+        at,
+      )
+    }
+    let click1 = click(1_300L)
     let mut open_count = 0
+    let mut stream_count = 0
+    let mut preview_count = 0
     for fx in click1 {
       match fx {
         ProactivityEffect::OpenDraftPreview(did, rev) => {
@@ -287,31 +293,34 @@ test "proactivity wire: parse_trigger_answer_json and on_trigger_answer replay a
           debug_assert(did == expected_did, "OpenDraftPreview draft_id matches: " + cid)
           debug_assert(rev is None, "OpenDraftPreview expected_draft_rev must be None (never Some(0)): " + cid)
         }
+        ProactivityEffect::StreamInlinePreview(_, did, rev, _, _, _) => {
+          stream_count = stream_count + 1
+          debug_assert(did == expected_did, "StreamInlinePreview draft_id matches: " + cid)
+          debug_assert(rev is None, "StreamInlinePreview expected_draft_rev must be None (never Some(0)): " + cid)
+        }
+        ProactivityEffect::SendFileCardHost(MainToFileCardHost::ShowProposalPreview(_)) => preview_count = preview_count + 1
         _ => ()
       }
     }
-    debug_assert(open_count == 1, "first Preview click opens draft preview once: " + cid)
+    if inline {
+      debug_assert(stream_count == 1 && preview_count == 1, "a text draft's first Preview streams in place once: " + cid)
+      debug_assert(open_count == 0, "a text draft's Preview opens no window: " + cid)
+    } else {
+      debug_assert(open_count == 1, "an image or demo's first Preview opens its window once: " + cid)
+      debug_assert(stream_count == 0, "an image or demo's Preview streams nothing in place: " + cid)
+    }
 
-    // Double-click immediately after must emit 0 additional OpenDraftPreview effects.
-    let click2 = svc.on_file_card_host_event(
-      FileCardHostMessage::ProposalAction(ProposalActionEvent::{
-        action: ProposalActionKind::Preview,
-        item_id: Some(shown.id),
-        mail_key: Some(shown.mail_key),
-        draft_id: shown.draft_id,
-        draft_rev: None,
-        row_generation: None,
-      }),
-      1_305L,
-    )
-    let mut open_count2 = 0
+    // Double-click immediately after must emit neither again (singleflight).
+    let click2 = click(1_305L)
+    let mut again = 0
     for fx in click2 {
       match fx {
-        ProactivityEffect::OpenDraftPreview(_, _) => open_count2 = open_count2 + 1
+        ProactivityEffect::OpenDraftPreview(_, _) => again = again + 1
+        ProactivityEffect::StreamInlinePreview(_, _, _, _, _, _) => again = again + 1
         _ => ()
       }
     }
-    debug_assert(open_count2 == 0, "double-click Preview must not re-open (singleflight): " + cid)
+    debug_assert(again == 0, "double-click Preview must not re-open or re-stream (singleflight): " + cid)
   }
 }
 
@@ -336,6 +345,7 @@ test "proactivity wire: intent_only image and demo with explicit Some(0) never e
       source_kind: Some(AnchorType::DesktopNote),
       expires_at_ms: 120_000L,
       require_at_anchor: true,
+      site_host: None,
     }
     let answer = TriggerAnswer::{
       ok: true,
@@ -364,6 +374,8 @@ test "proactivity wire: intent_only image and demo with explicit Some(0) never e
         draft_id: Some("draft-" + kind),
         draft_rev: None,
         row_generation: None,
+        instruction: None,
+        site_host: None,
       }),
       1_300L,
     )
@@ -375,5 +387,138 @@ test "proactivity wire: intent_only image and demo with explicit Some(0) never e
       !fx.contains(ProactivityEffect::OpenDraftPreview("draft-" + kind, Some(0))),
       "OpenDraftPreview must never pass Some(0) for " + kind,
     )
+  }
+}
+
+fn pwc_draft(did : String, rev : Int) -> ProactiveDraftPreview {
+  ProactiveDraftPreview::{
+    draft_id: did,
+    draft_rev: rev,
+    row_generation: 1,
+    mail_key: "",
+    intent_epoch: "",
+    evidence_rev: "ev-1",
+    title: "Comparison",
+    body_markdown: "| A | B |\n|---|---|\n| 1 | 2 |",
+    artifact_kind: PreviewArtifactKind::Prd,
+    artifact_mime: "text/markdown",
+    image_base64: "",
+    image_bytes: Bytes::new(0).to_imm(),
+    image_content_hash: "",
+    image_verified_dims: None,
+    demo_html: "",
+    snapshot_at_ms: 0L,
+    valid_until_ms: 1_000_000L,
+    expires_at_ms: 0L,
+    stale_unverified: false,
+    discussion_updated: false,
+    contributing_sources: [].to_imm(),
+  }
+}
+
+// The opening's stream call: (expected rev, generation, request, auth epoch).
+fn pwc_stream(fx : Array[ProactivityEffect]) -> Option[(Option[Int], Int, Int, Int)] {
+  for e in fx {
+    match e {
+      ProactivityEffect::StreamInlinePreview(_, _, rev, g, q, a) => return Some((rev, g, q, a))
+      _ => ()
+    }
+  }
+  None
+}
+
+// The rows' line to the host, as `encode_main_to_file_card_host` writes it: its only item.
+fn pwc_shown_row(fx : Array[ProactivityEffect]) -> Option[json::Json] {
+  let mut row : Option[json::Json] = None
+  for e in fx {
+    match e {
+      ProactivityEffect::SendFileCardHost(MainToFileCardHost::ShowProposals(show)) =>
+        match json::parse(encode_main_to_file_card_host(MainToFileCardHost::ShowProposals(show))) {
+          Ok(v) => {
+            let items = v.get_array("items").unwrap_or([])
+            if items.length() == 1 { row = Some(items[0]) }
+          }
+          Err(_) => ()
+        }
+      _ => ()
+    }
+  }
+  row
+}
+
+test "proactivity wire: an on-demand text draft keeps the revision it was made at across collapse, steer and reopen" (w : World) {
+  let root = pwc_cases_json(w)
+  let mut case : Option[json::Json] = None
+  for c in root.get_array("cases").unwrap_or([]) {
+    if c.get_str("id") == Some("feishu_comparison_on_demand") { case = Some(c) }
+  }
+  let c = match case { Some(c) => c; None => abort("missing feishu_comparison_on_demand") }
+  let req = match c.get("trigger_request") { Some(o) => o; None => abort("missing trigger_request") }
+  let full = match c.get("full_trigger_response") { Some(o) => o; None => abort("missing full_trigger_response") }
+  let did = match full.get("proposal") { Some(p) => p.get_str("draft_id").unwrap_or(""); None => abort("missing proposal") }
+  let answer = parse_trigger_answer_json(200, comma_protocol::encode(full))
+  let akey = req.get_str("anchor_key").unwrap_or("")
+  let anchor = StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: akey, document_edge: true }
+  let svc = pwc_service(1_000L)
+  svc.set_active_local_writing_anchor(Some(akey))
+  let _ = svc.on_trigger_answer(anchor, pwc_breakpoint_from_wire(req.get_str("breakpoint_kind").unwrap_or("selection_pause")),
+    svc.governance.auth_epoch, answer, 1_200L, wall_ms=1_200L, has_local_writing=true)
+  let shown = svc.shown_proposal_items()[0]
+  debug_assert(shown.intent_only && shown.draft_rev is None, "offered as an intent only")
+  let act = fn(action : ProposalActionKind, instruction : Option[String], at : Int64) -> Array[ProactivityEffect] {
+    svc.on_file_card_host_event(
+      FileCardHostMessage::ProposalAction(ProposalActionEvent::{
+        action,
+        item_id: Some(shown.id),
+        mail_key: Some(shown.mail_key),
+        draft_id: shown.draft_id,
+        draft_rev: None,
+        row_generation: None,
+        instruction,
+        site_host: None,
+      }),
+      at,
+    )
+  }
+  // 1. The first Preview streams at no revision.
+  let (rev1, g1, q1, a1) = match pwc_stream(act(ProposalActionKind::Preview, None, 1_300L)) {
+    Some(s) => s
+    None => abort("first Preview streams in place")
+  }
+  debug_assert(rev1 is None, "first Preview streams at no revision")
+  // 2. The draft is made at revision 1; collapsed, the row says so and is no longer an intent only.
+  let _ = svc.on_inline_preview(did, g1, q1, a1, Ok(pwc_draft(did, 1)), 1_400L, wall_ms=1_400L)
+  let row1 = match pwc_shown_row(act(ProposalActionKind::Collapse, None, 1_500L)) {
+    Some(r) => r
+    None => abort("collapse shows the rows again")
+  }
+  debug_assert(row1.get_i64("draftRev") == Some(1L), "collapsed row carries draftRev 1")
+  debug_assert(row1.get_bool("intentOnly") != Some(true), "collapsed row is no longer intentOnly")
+  // 3. Reopened: it streams at revision 1.
+  let (rev2, g2, q2, a2) = match pwc_stream(act(ProposalActionKind::Preview, None, 1_600L)) {
+    Some(s) => s
+    None => abort("second Preview streams in place")
+  }
+  debug_assert(rev2 == Some(1), "reopen streams at revision 1")
+  let _ = svc.on_inline_preview(did, g2, q2, a2, Ok(pwc_draft(did, 1)), 1_700L, wall_ms=1_700L)
+  // 4. Refined to revision 3, collapsed and reopened: revision 3.
+  let mut steer : Option[(Int, Int, Int)] = None
+  for e in act(ProposalActionKind::Steer, Some("Shorter"), 1_800L) {
+    match e {
+      ProactivityEffect::SteerInlinePreview(_, _, _, _, g, q, a) => steer = Some((g, q, a))
+      _ => ()
+    }
+  }
+  let (g3, q3, a3) = match steer { Some(s) => s; None => abort("steer asked") }
+  let _ = svc.on_inline_preview(did, g3, q3, a3, Ok(pwc_draft(did, 3)), 1_900L, wall_ms=1_900L)
+  let row3 = match pwc_shown_row(act(ProposalActionKind::Collapse, None, 2_000L)) {
+    Some(r) => r
+    None => abort("collapse shows the rows again")
+  }
+  debug_assert(row3.get_i64("draftRev") == Some(3L), "collapsed row carries draftRev 3")
+  debug_assert(row3.get_bool("intentOnly") != Some(true), "collapsed row stays no longer intentOnly")
+  match pwc_stream(act(ProposalActionKind::Preview, None, 2_100L)) {
+    Some((rev, _, _, _)) => debug_assert(rev == Some(3), "reopen streams at revision 3")
+    None => abort("third Preview streams in place")
   }
 }

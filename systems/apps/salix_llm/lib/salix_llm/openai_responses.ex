@@ -1,5 +1,5 @@
 defmodule SalixLlm.OpenAIResponses do
-  @moduledoc "OpenAI Responses transport entry point. Lean owns the protocol."
+  @moduledoc "OpenAI Responses transport entry point. The verified kernel owns the protocol."
 
   def complete(messages, tools, opts \\ nil),
     do: SalixLlm.Http.complete("responses", messages, tools, opts)

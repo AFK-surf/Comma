@@ -186,7 +186,7 @@ function SwarmGovernanceSection({
         <p className="bft-quiet bft-quiet-inline" role="alert">
           {t.governanceUnavailable}
         </p>
-        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={retry} size="medium">
           {messages.states.retry}
         </Button>
       </FormSection>
@@ -303,7 +303,7 @@ function MemberImPolicySection({
         <p className="bft-quiet bft-quiet-inline" role="alert">
           {t.memberImPolicyUnavailable}
         </p>
-        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={retry} size="medium">
           {messages.states.retry}
         </Button>
       </FormSection>
@@ -473,7 +473,7 @@ function MemberImPolicySection({
               hierarchy="secondary-gray"
               isDisabled={!canChange || healthLoading}
               onPress={runHealthCheck}
-              size="xs"
+              size="small"
             >
               {healthLoading
                 ? t.memberImHealthChecking
@@ -831,7 +831,7 @@ function TeamsBilling({
             hierarchy="secondary-gray"
             isDisabled={write.busy}
             onPress={() => write.run(() => api.teamsBillingPortal(org), openBillingUrl)}
-            size="sm"
+            size="medium"
           >
             {t.manageBilling}
           </Button>
@@ -910,7 +910,7 @@ function TeamsBilling({
             <Button
               isDisabled={renewalDisabled || stripeSeatsInvalid}
               onPress={() => renew(seats)}
-              size="sm"
+              size="medium"
             >
               {t.renewBilling}
             </Button>
@@ -925,7 +925,7 @@ function TeamsBilling({
                   setShowLocal(true);
                   switchChannel("m2square");
                 }}
-                size="xs"
+                size="small"
               >
                 {t.renewShowLocal}
               </Button>
@@ -1172,7 +1172,7 @@ function LocalPayerForm({
             {t.renewEstimate(`${country.display_currency} ${estimated}`)}
           </p>
         ) : null}
-        <Button isDisabled={disabled || !canRenew} onPress={renew} size="sm">
+        <Button isDisabled={disabled || !canRenew} onPress={renew} size="medium">
           {t.renewBilling}
         </Button>
       </FormActions>
@@ -1255,7 +1255,7 @@ function OrganizationForm({
           <Button
             hierarchy="secondary-gray"
             onPress={() => file.current?.click()}
-            size="xs"
+            size="small"
           >
             {t.iconUpload}
           </Button>
@@ -1263,7 +1263,7 @@ function OrganizationForm({
             <Button
               hierarchy="tertiary-gray"
               onPress={() => set({ icon: null })}
-              size="xs"
+              size="small"
             >
               {t.iconRemove}
             </Button>
@@ -1361,7 +1361,7 @@ function CliSection({
                       action: () => onRevoke(session.id),
                     })
                   }
-                  size="xs"
+                  size="small"
                 >
                   {t.revoke}
                 </Button>

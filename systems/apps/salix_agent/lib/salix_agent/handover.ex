@@ -216,7 +216,7 @@ defmodule SalixAgent.Handover do
         "has_boundary"
       ])
 
-    # Single-pass observed-call check reusing Lean `HandoverPolicy.expired`
+    # Single-pass observed-call check reusing `HandoverPolicy.expired?`
     # without live-window projection or JSON sizing on warm caches.
     timing_facts = Map.merge(%{"now_ms" => now_ms, "cache_ttl_ms" => ttl}, extra_clean)
 

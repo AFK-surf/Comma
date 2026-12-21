@@ -1728,9 +1728,11 @@ defmodule SalixIM.LarkProviderTest do
       assert {:ok, %{"ok" => true}} = deliver(ctx, in_thread.("om_again", "thanks", []))
       assert [_input] = router_inputs(ctx, "om_again")
 
-      # Leaving a thread never followed changes nothing and says so the same way.
+      # Leaving a thread never followed persists `:left` so triage and derived joins stay quiet.
       assert {:ok, %{"status" => "left"}} =
                call(ctx, "lark.leave_thread", %{"chat_id" => @group, "thread_id" => "omt_never"})
+
+      assert SalixIM.LarkThreads.status(ctx.connect, @group, "omt_never") == :left
     end
 
     test "a message of a joined thread runs no control command", ctx do
@@ -2692,16 +2694,16 @@ defmodule SalixIM.LarkProviderTest do
       assert_received {:lark_api, "POST", ["im", "v1", "messages"], %{"receive_id" => @user},
                        %{"receive_id_type" => "open_id"}}
 
-      # A person can be named by email: verified via directory and sent to resolved open_id.
-      assert {:ok, %{"user_id" => @user, "user_id_type" => "open_id"}} =
+      # A person can be named by another kind of ID.
+      assert {:ok, %{"user_id" => "alice@example.com", "user_id_type" => "email"}} =
                call(ctx, "lark.send_message", %{
-                 "user_id" => "alice@acme.test",
+                 "user_id" => "alice@example.com",
                  "user_id_type" => "email",
                  "text" => "A word."
                })
 
-      assert_received {:lark_api, "POST", ["im", "v1", "messages"], %{"receive_id" => @user},
-                       %{"receive_id_type" => "open_id"}}
+      assert_received {:lark_api, "POST", ["im", "v1", "messages"],
+                       %{"receive_id" => "alice@example.com"}, %{"receive_id_type" => "email"}}
 
       # It does not fall back to the chat of the source.
       assert {:ok, %{"user_id" => @user}} =

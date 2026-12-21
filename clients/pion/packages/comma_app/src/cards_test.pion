@@ -1,0 +1,8 @@
+test "cards: invalid calendar fields never index a month or display a weekday" {
+  debug_assert(parse_iso_date("2026-99-99") is None && parse_iso_date("2026-00-01T12:00Z") is None, "reject invalid dates before formatting")
+  debug_assert(weekday_of(2026, 1, 32) == 0 && weekday_of(2026, 1, 0) == 0, "invalid day")
+  for month in [-1, 0, 13] {
+    debug_assert(weekday_of(2026, month, 1) == 0, "invalid month")
+  }
+  debug_assert(weekday_of(2026, 1, 1) == 4, "Thursday")
+}

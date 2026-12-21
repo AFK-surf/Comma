@@ -1372,7 +1372,7 @@ function FormatToolbar({
             ref={linkField}
             value={linking}
           />
-          <Button hierarchy="tertiary-gray" size="xs" type="submit">
+          <Button hierarchy="tertiary-gray" size="small" type="submit">
             {messages.file_preview_document_format_apply()}
           </Button>
         </form>

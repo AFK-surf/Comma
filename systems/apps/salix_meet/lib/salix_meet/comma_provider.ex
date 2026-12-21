@@ -765,21 +765,8 @@ defmodule SalixMeet.CommaProvider do
     task_id = trim(ref["task_conversation_id"])
     origin_id = trim(ref["conversation_id"])
 
-    file_blocks =
-      if state["status"] == "done" and task_id != "" do
-        case CommaChat.publish_artifacts(
-               meeting_id,
-               state,
-               build_artifacts_payload(state, notes_text)
-             ) do
-          {:ok, blocks} when is_list(blocks) -> blocks
-          _ -> []
-        end
-      else
-        []
-      end
-
-    with :ok <-
+    with {:ok, file_blocks} <- maybe_publish_artifacts(meeting_id, state, task_id, notes_text),
+         :ok <-
            deliver_notes(
              state,
              meeting_id,
@@ -792,6 +779,21 @@ defmodule SalixMeet.CommaProvider do
            Store.checkpoint_delivery(meeting_id, claim, %{"comma_notes" => "sent"}),
          do: :ok
   end
+
+  defp maybe_publish_artifacts(meeting_id, %{"status" => "done"} = state, task_id, notes_text)
+       when is_binary(task_id) and task_id != "" do
+    case CommaChat.publish_artifacts(
+           meeting_id,
+           state,
+           build_artifacts_payload(state, notes_text)
+         ) do
+      {:ok, blocks} when is_list(blocks) -> {:ok, blocks}
+      {:error, reason} -> {:error, reason}
+      other -> {:error, {:unexpected_publish_artifacts_result, other}}
+    end
+  end
+
+  defp maybe_publish_artifacts(_meeting_id, _state, _task_id, _notes_text), do: {:ok, []}
 
   defp deliver_notes(state, meeting_id, task_id, origin_id, notes_text, file_blocks) do
     result =

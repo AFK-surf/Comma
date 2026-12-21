@@ -104,7 +104,7 @@ test "files: a message's attachment is asked for no more than its bound and kept
 test "files: over 10 MB fails from the size the answer names; a refusal keeps the server's code; a bad source asks nothing" {
   let h = wx_host()
   h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
-  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 0-10000000/50000000")], "x"), "a large file")
+  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 0-0/50000000")], "x"), "a large file")
   match h.core.media(MX_ATT) {
     MediaRead::MediaFailed(c) => debug_assert(c == "too_large", "too_large")
     _ => debug_assert(false, "failed")

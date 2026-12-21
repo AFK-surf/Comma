@@ -1,0 +1,54 @@
+import "comma_protocol"
+
+fn ws_retry_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_ms", "sess_ms", "u1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"sess_ms\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  h
+}
+
+test "CH1 workspace recovery observes backoff and Retry-After" {
+  let h = ws_retry_host()
+  let path = comma_protocol::WORKSPACES_PATH
+  debug_assert(h.respond("GET", path, 502, "{}"), "initial GET")
+  h.advance(999L)
+  debug_assert(!h.has_request("GET", path), "no early retry")
+  h.advance(1L)
+  debug_assert(h.respond_with("GET", path, 429, [("Retry-After", "5")], "{}"), "retry after one second")
+  h.advance(4999L)
+  debug_assert(!h.has_request("GET", path), "honor server delay")
+  h.advance(1L)
+  debug_assert(h.respond("GET", path, 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}"), "second retry")
+  debug_assert(h.core.has_workspace("ws_1") && h.core.workspaces_error is None, "recovered without restart")
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", path), "success stops retries")
+}
+
+test "CH1 workspace retries stop at sign-out or exhaustion" {
+  let path = comma_protocol::WORKSPACES_PATH
+  let h = ws_retry_host()
+  let _ = h.respond("GET", path, 502, "{}")
+  h.cmd(CoreCmd::SignOut)
+  h.advance(30000L)
+  debug_assert(!h.has_request("GET", path), "no request after sign-out")
+  let b = ws_retry_host()
+  for delay in [1000L, 2000L, 4000L, 8000L, 16000L] {
+    debug_assert(b.respond("GET", path, 200, "{}"), "malformed page retried")
+    b.advance(delay)
+  }
+  debug_assert(b.respond("GET", path, 502, "{}"), "fifth retry")
+  b.advance(60000L)
+  debug_assert(!b.has_request("GET", path), "bounded retries")
+}
+
+test "CH1 R2 a huge Retry-After cannot strand the workspace list" {
+  let h = ws_retry_host()
+  let path = comma_protocol::WORKSPACES_PATH
+  debug_assert(h.respond_with("GET", path, 429, [("Retry-After", "999999999")], "{}"), "initial GET")
+  h.advance(59999L)
+  debug_assert(!h.has_request("GET", path), "respect the capped delay")
+  h.advance(1L)
+  debug_assert(h.respond("GET", path, 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"One\",\"status\":\"ready\"}]}"), "retry at sixty seconds")
+  debug_assert(h.core.has_workspace("ws_1"), "workspace recovered")
+}

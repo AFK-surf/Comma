@@ -158,12 +158,22 @@ fn deflate_codes(b : DeflateBits, kind : Int) -> Option[(DeflateCode, DeflateCod
   Some((DeflateCode::of(lens, 0, literals)?, DeflateCode::of(lens, literals, dists)?))
 }
 
+// Only allocate for bytes actually reached. All writes are contiguous.
+fn inflate_grow(out : Bytes, need : Int, most : Int) -> Bytes {
+  let cap = if out.length() > most / 2 { most } else { out.length() * 2 }
+  let next = Bytes::new(if cap < need { need } else { cap })
+  for i in 0..<out.length() {
+    next[i] = out[i]
+  }
+  next
+}
+
 ///|
 /// The first `most` bytes of what `data` holds deflated from `start` to `end` (all of them where there are no more); None
 /// where they are damaged.
 pub fn inflate_start(data : Bytes, start : Int, end : Int, most : Int) -> Option[Bytes] {
   let b = DeflateBits::{ data, end, at: start, buf: 0, n: 0 }
-  let out = Bytes::new(most)
+  let mut out = Bytes::new(if most < 4096 { most } else { 4096 })
   let mut n = 0
   let mut last = false
   while !last && n < most {
@@ -178,6 +188,10 @@ pub fn inflate_start(data : Bytes, start : Int, end : Int, most : Int) -> Option
       let len = b.take(16)
       if b.take(16) != 0xFFFF - len || b.over() {
         return None
+      }
+      let need = if len > most - n { most } else { n + len }
+      if need > out.length() {
+        out = inflate_grow(out, need, most)
       }
       for _ in 0..<len {
         if n >= most {
@@ -198,6 +212,9 @@ pub fn inflate_start(data : Bytes, start : Int, end : Int, most : Int) -> Option
         return None
       }
       if s < 256 {
+        if n == out.length() {
+          out = inflate_grow(out, n + 1, most)
+        }
         out[n] = s.to_byte()
         n += 1
       } else if s == 256 {
@@ -216,6 +233,9 @@ pub fn inflate_start(data : Bytes, start : Int, end : Int, most : Int) -> Option
           return None
         }
         let to = if n + len < most { n + len } else { most }
+        if to > out.length() {
+          out = inflate_grow(out, to, most)
+        }
         while n < to {
           out[n] = out[n - dist]
           n += 1
@@ -223,5 +243,5 @@ pub fn inflate_start(data : Bytes, start : Int, end : Int, most : Int) -> Option
       }
     }
   }
-  Some(if n == most { out } else { out.slice(0, n) })
+  Some(if n == out.length() { out } else { out.slice(0, n) })
 }

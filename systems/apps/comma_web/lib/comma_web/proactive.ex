@@ -10,6 +10,9 @@ defmodule CommaWeb.Proactive do
   """
 
   require Logger
+  import Ecto.Query, only: [from: 2]
+  alias Comma.Data.{MemberSourceItem, TaskCollaborator}
+  alias Comma.Repo
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
   alias CommaWeb.{HomeMail, MemberSourceIngest, ProactiveWatch}
 
@@ -265,6 +268,52 @@ defmodule CommaWeb.Proactive do
     end
   end
 
+  def act(%{"action" => "quiet_window"} = args, ctx) do
+    with :ok <- delegated(args, ctx),
+         {:ok, workspace, owner} <- scope(ctx),
+         {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
+         true <- authorized.agent_id == ctx.agent_id and authorized.session_id == ctx.session_id,
+         {:ok, params} <- build_quiet_window_params(args),
+         {:ok, saved} <-
+           ConversationServer.configure_proactive_quiet_window(
+             ctx.group_id,
+             home,
+             owner,
+             Map.put(params, "request_id", args["request_id"])
+           ) do
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      target_ms =
+        case saved["quiet_window"] do
+          %{"from_ms" => from_ms, "until_ms" => until_ms}
+          when is_integer(from_ms) and is_integer(until_ms) and from_ms <= now_ms and
+                 now_ms < until_ms ->
+            until_ms
+
+          _ ->
+            now_ms
+        end
+
+      with :ok <-
+             reschedule_quiet_deferred(
+               workspace["id"],
+               ctx.group_id,
+               home,
+               owner,
+               ctx.agent_id,
+               args["request_id"],
+               target_ms,
+               now_ms
+             ) do
+        {:ok, saved}
+      end
+    else
+      false -> {:error, :comma_home_router_required}
+      {:error, _} = err -> err
+      _ -> {:error, :invalid_proactive_quiet_window}
+    end
+  end
+
   def act(%{"action" => "track"} = args, ctx) do
     with {:ok, _, owner} <- scope(ctx),
          {:ok, _, authorized, home} <- HomeMail.context(%{"id" => owner}, %{}, ctx.group_id),
@@ -370,7 +419,23 @@ defmodule CommaWeb.Proactive do
   end
 
   # A draft starts work in a Task, so only the owner's own message admits it,
-  # not a background handoff alone.
+  # not a background handoff alone. `quiet_window` additionally requires a direct
+  # human principal (rejecting schedules and API keys that unwrap to their creator).
+  defp delegated(%{"action" => "quiet_window"}, ctx) do
+    cond do
+      SalixAgent.ToolCallProvenance.proactive_handoff_only?(
+        SalixAgent.ToolCallProvenance.origins(ctx)
+      ) ->
+        {:error, :proactive_handoff_not_delegation}
+
+      not direct_human_principal?(ctx) ->
+        {:error, :proactive_handoff_not_delegation}
+
+      true ->
+        :ok
+    end
+  end
+
   defp delegated(%{"action" => action}, ctx) when action in ~w(draft scope_rule) do
     if SalixAgent.ToolCallProvenance.proactive_handoff_only?(
          SalixAgent.ToolCallProvenance.origins(ctx)
@@ -380,6 +445,507 @@ defmodule CommaWeb.Proactive do
   end
 
   defp delegated(_args, _ctx), do: :ok
+
+  defp direct_human_principal?(ctx) do
+    case SalixStore.ActingPerson.get(ctx) do
+      {:person, %{"source_actor_type" => actor_type} = origin, _source}
+      when actor_type in ["user", "provider_user"] ->
+        case SalixAgent.Principal.from_origin(origin) do
+          {:comma_user, _} -> true
+          {:provider_user, _, _} -> true
+          _ -> false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  defp reschedule_quiet_deferred(
+         workspace_id,
+         group_id,
+         home_id,
+         owner_id,
+         router_agent_id,
+         request_id,
+         target_ms,
+         now_ms
+       ) do
+    target_dt = DateTime.from_unix!(target_ms, :millisecond)
+
+    profile_id =
+      case Comma.Recommendations.get_runtime_profile(workspace_id, owner_id) do
+        {:ok, %{id: id}} when is_binary(id) -> id
+        _ -> nil
+      end
+
+    with :ok <-
+           reschedule_profile_items(profile_id, target_ms, now_ms),
+         :ok <-
+           reschedule_owner_oban_jobs(group_id, owner_id, profile_id, target_dt) do
+      reschedule_quiet_snoozed_entries(
+        group_id,
+        home_id,
+        owner_id,
+        router_agent_id,
+        request_id,
+        target_ms,
+        now_ms
+      )
+    end
+  end
+
+  defp reschedule_profile_items(nil, _target_ms, _now_ms), do: :ok
+
+  defp reschedule_profile_items(profile_id, target_ms, now_ms) when is_binary(profile_id) do
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(i.attention) and
+          fragment("?->>'outcome' = 'deferred'", i.attention) and
+          fragment("?->>'reason' = 'quiet_hours'", i.attention) and
+          fragment("(?->>'next_at') ~ '^\\d+$'", i.attention) and
+          fragment("(?->>'next_at')::bigint > ?", i.attention, ^target_ms),
+      update: [
+        set: [
+          attention:
+            fragment(
+              "jsonb_set(?, '{next_at}', to_jsonb(?::bigint))",
+              i.attention,
+              ^target_ms
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(i.attention) and
+          fragment("?->>'prep_deferred_reason' = 'quiet_hours'", i.attention) and
+          fragment("(?->>'prep_deferred_until') ~ '^\\d+$'", i.attention) and
+          fragment("(?->>'prep_deferred_until')::bigint > ?", i.attention, ^target_ms),
+      update: [
+        set: [
+          attention:
+            fragment(
+              "jsonb_set(?, '{prep_deferred_until}', to_jsonb(?::bigint))",
+              i.attention,
+              ^target_ms
+            )
+        ]
+      ]
+    )
+    |> Repo.update_all([])
+
+    with :ok <- maybe_enqueue_due_quiet_deferred(profile_id, target_ms, now_ms),
+         :ok <- CommaWeb.ProactiveCheck.schedule_wakeup(profile_id, now_ms, strict?: true) do
+      :ok
+    end
+  end
+
+  defp maybe_enqueue_due_quiet_deferred(profile_id, target_ms, now_ms)
+       when target_ms <= now_ms do
+    if due_quiet_deferred_exists?(profile_id, now_ms) or
+         CommaWeb.ProactiveMeetingPrep.due?(profile_id, now_ms) do
+      CommaWeb.ProactiveCheck.maybe_enqueue_followup(profile_id,
+        check_prep?: true,
+        strict?: true
+      )
+    else
+      :ok
+    end
+  end
+
+  defp maybe_enqueue_due_quiet_deferred(_profile_id, _target_ms, _now_ms), do: :ok
+
+  defp due_quiet_deferred_exists?(profile_id, now_ms) do
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(i.attention) and
+          fragment("?->>'outcome' = 'deferred'", i.attention) and
+          fragment("?->>'reason' = 'quiet_hours'", i.attention) and
+          fragment("(?->>'next_at') ~ '^\\d+$'", i.attention) and
+          fragment("(?->>'next_at')::bigint <= ?", i.attention, ^now_ms),
+      limit: 1
+    )
+    |> Repo.exists?()
+  end
+
+  @doc false
+  def reschedule_owner_oban_jobs(
+        group_id,
+        owner_id,
+        profile_id,
+        %DateTime{} = target_dt,
+        opts \\ []
+      ) do
+    sleep_ms = Keyword.get(opts, :barrier_sleep_ms, 25)
+    max_polls = Keyword.get(opts, :barrier_max_polls, 20)
+    on_poll_wait = Keyword.get(opts, :on_poll_wait)
+
+    reschedule_owner_oban_jobs_loop(
+      group_id,
+      owner_id,
+      profile_id,
+      target_dt,
+      sleep_ms,
+      max_polls,
+      on_poll_wait
+    )
+  end
+
+  defp reschedule_owner_oban_jobs_loop(
+         group_id,
+         owner_id,
+         profile_id,
+         target_dt,
+         sleep_ms,
+         polls_left,
+         on_poll_wait
+       ) do
+    case executing_quiet_snoozed_count(group_id, owner_id, profile_id) do
+      0 ->
+        pull_scheduled_quiet_oban_jobs(group_id, owner_id, profile_id, target_dt)
+        :ok
+
+      _count when polls_left > 0 ->
+        pull_scheduled_quiet_oban_jobs(group_id, owner_id, profile_id, target_dt)
+        if is_function(on_poll_wait, 0), do: on_poll_wait.()
+        SystemsClock.sleep(sleep_ms)
+
+        reschedule_owner_oban_jobs_loop(
+          group_id,
+          owner_id,
+          profile_id,
+          target_dt,
+          sleep_ms,
+          polls_left - 1,
+          on_poll_wait
+        )
+
+      _count ->
+        {:error, :quiet_reschedule_in_progress}
+    end
+  end
+
+  defp pull_scheduled_quiet_oban_jobs(group_id, owner_id, profile_id, %DateTime{} = target_dt) do
+    {:ok, _} =
+      CommaWeb.ProactiveDeferredDelivery.reschedule_for_owner(group_id, owner_id, target_dt)
+
+    if is_binary(profile_id) do
+      brief_worker = Oban.Worker.to_string(CommaWeb.ProactiveMorningBrief)
+      audit_worker = Oban.Worker.to_string(CommaWeb.ProactiveFirstAudit)
+
+      from(j in Oban.Job,
+        where:
+          j.worker in ^[brief_worker, audit_worker] and
+            j.state == "scheduled" and
+            fragment("coalesce(?->>'quiet_snoozed', '') = 'true'", j.meta) and
+            fragment(
+              "(?->>'quiet_snoozed_attempt' IS NULL OR ((?->>'quiet_snoozed_attempt') ~ '^\\d+$' AND (?->>'quiet_snoozed_attempt')::int = ?))",
+              j.meta,
+              j.meta,
+              j.meta,
+              j.attempt
+            ) and
+            fragment("?->>'profile_id' = ?", j.args, ^profile_id) and
+            j.scheduled_at > ^target_dt,
+        update: [set: [scheduled_at: ^target_dt]]
+      )
+      |> Repo.update_all([])
+    end
+
+    task_worker = Oban.Worker.to_string(CommaWeb.ProactiveTask)
+
+    from(j in Oban.Job,
+      where:
+        j.worker == ^task_worker and
+          j.state == "scheduled" and
+          fragment("coalesce(?->>'quiet_snoozed', '') = 'true'", j.meta) and
+          fragment(
+            "(?->>'quiet_snoozed_attempt' IS NULL OR ((?->>'quiet_snoozed_attempt') ~ '^\\d+$' AND (?->>'quiet_snoozed_attempt')::int = ?))",
+            j.meta,
+            j.meta,
+            j.meta,
+            j.attempt
+          ) and
+          fragment("?->>'group_id' = ?", j.args, ^group_id) and
+          j.scheduled_at > ^target_dt,
+      update: [set: [scheduled_at: ^target_dt]]
+    )
+    |> Repo.update_all([])
+
+    collab_worker = Oban.Worker.to_string(CommaWeb.CollaborationNotice)
+
+    member_collab_ids =
+      from(c in TaskCollaborator,
+        where: c.group_id == ^group_id,
+        select: fragment("?::text", c.id)
+      )
+
+    from(j in Oban.Job,
+      where:
+        j.worker == ^collab_worker and
+          j.state == "scheduled" and
+          fragment("coalesce(?->>'quiet_snoozed', '') = 'true'", j.meta) and
+          fragment(
+            "(?->>'quiet_snoozed_attempt' IS NULL OR ((?->>'quiet_snoozed_attempt') ~ '^\\d+$' AND (?->>'quiet_snoozed_attempt')::int = ?))",
+            j.meta,
+            j.meta,
+            j.meta,
+            j.attempt
+          ) and
+          j.scheduled_at > ^target_dt and
+          (fragment("?->>'group_id' = ?", j.args, ^group_id) or
+             fragment("?->>'to' = ?", j.args, ^owner_id) or
+             (fragment("?->>'op' = 'member'", j.args) and
+                fragment("?->>'collaborator_id'", j.args) in subquery(member_collab_ids))),
+      update: [set: [scheduled_at: ^target_dt]]
+    )
+    |> Repo.update_all([])
+
+    fallback_worker = Oban.Worker.to_string(CommaWeb.ProactiveUnreadFallback)
+
+    from(j in Oban.Job,
+      where:
+        j.worker == ^fallback_worker and
+          j.state == "scheduled" and
+          fragment("coalesce(?->>'quiet_snoozed', '') = 'true'", j.meta) and
+          fragment(
+            "(?->>'quiet_snoozed_attempt' IS NULL OR ((?->>'quiet_snoozed_attempt') ~ '^\\d+$' AND (?->>'quiet_snoozed_attempt')::int = ?))",
+            j.meta,
+            j.meta,
+            j.meta,
+            j.attempt
+          ) and
+          fragment("?->>'group_id' = ?", j.args, ^group_id) and
+          fragment("?->>'owner_user_id' = ?", j.args, ^owner_id) and
+          j.scheduled_at > ^target_dt,
+      update: [set: [scheduled_at: ^target_dt]]
+    )
+    |> Repo.update_all([])
+
+    :ok
+  end
+
+  defp executing_quiet_snoozed_count(group_id, owner_id, profile_id) do
+    deferred_worker = Oban.Worker.to_string(CommaWeb.ProactiveDeferredDelivery)
+    brief_worker = Oban.Worker.to_string(CommaWeb.ProactiveMorningBrief)
+    audit_worker = Oban.Worker.to_string(CommaWeb.ProactiveFirstAudit)
+    task_worker = Oban.Worker.to_string(CommaWeb.ProactiveTask)
+    collab_worker = Oban.Worker.to_string(CommaWeb.CollaborationNotice)
+    fallback_worker = Oban.Worker.to_string(CommaWeb.ProactiveUnreadFallback)
+
+    member_collab_ids =
+      from(c in TaskCollaborator,
+        where: c.group_id == ^group_id,
+        select: fragment("?::text", c.id)
+      )
+
+    profile_match_count =
+      if is_binary(profile_id) do
+        from(j in Oban.Job,
+          where:
+            j.worker in ^[brief_worker, audit_worker] and
+              j.state == "executing" and
+              fragment("coalesce(?->>'quiet_snoozed', '') = 'true'", j.meta) and
+              fragment(
+                "(?->>'quiet_snoozed_attempt') ~ '^\\d+$' AND (?->>'quiet_snoozed_attempt')::int = ?",
+                j.meta,
+                j.meta,
+                j.attempt
+              ) and
+              fragment("?->>'profile_id' = ?", j.args, ^profile_id),
+          select: count(j.id)
+        )
+        |> Repo.one()
+      else
+        0
+      end
+
+    owner_match_count =
+      from(j in Oban.Job,
+        where:
+          j.state == "executing" and
+            fragment("coalesce(?->>'quiet_snoozed', '') = 'true'", j.meta) and
+            fragment(
+              "(?->>'quiet_snoozed_attempt') ~ '^\\d+$' AND (?->>'quiet_snoozed_attempt')::int = ?",
+              j.meta,
+              j.meta,
+              j.attempt
+            ) and
+            ((j.worker == ^deferred_worker and
+                fragment("?->>'group_id' = ?", j.args, ^group_id) and
+                fragment("?->>'owner_id' = ?", j.args, ^owner_id)) or
+               (j.worker == ^task_worker and
+                  fragment("?->>'group_id' = ?", j.args, ^group_id)) or
+               (j.worker == ^collab_worker and
+                  (fragment("?->>'group_id' = ?", j.args, ^group_id) or
+                     fragment("?->>'to' = ?", j.args, ^owner_id) or
+                     (fragment("?->>'op' = 'member'", j.args) and
+                        fragment("?->>'collaborator_id'", j.args) in subquery(member_collab_ids)))) or
+               (j.worker == ^fallback_worker and
+                  fragment("?->>'group_id' = ?", j.args, ^group_id) and
+                  fragment("?->>'owner_user_id' = ?", j.args, ^owner_id))),
+        select: count(j.id)
+      )
+      |> Repo.one()
+
+    profile_match_count + owner_match_count
+  end
+
+  defp quiet_auto_request_id?(req_id) when is_binary(req_id) do
+    String.starts_with?(req_id, "quiet:") or String.starts_with?(req_id, "qw-resched:")
+  end
+
+  defp quiet_auto_request_id?(_), do: false
+
+  defp reschedule_quiet_snoozed_entries(
+         group_id,
+         home_id,
+         owner_id,
+         router_agent_id,
+         request_id,
+         target_ms,
+         now_ms
+       ) do
+    case Conversations.get_group_conversation_record(group_id, home_id) do
+      {:ok, conversation} ->
+        run_at = max(target_ms, now_ms + 1_000)
+
+        MailInteraction.entries(conversation)
+        |> Enum.reduce_while(:ok, fn {key, entry}, :ok ->
+          if is_map(entry) and
+               entry["owner_id"] == owner_id and
+               entry["automatic"] == true and
+               is_nil(entry["decision"]) do
+            step1 =
+              case get_in(entry, ["pending", "command"]) do
+                %{"action" => "snooze"} = pending_cmd ->
+                  if quiet_auto_request_id?(pending_cmd["request_id"]) do
+                    case ConversationServer.mail_interaction(
+                           group_id,
+                           home_id,
+                           owner_id,
+                           router_agent_id,
+                           pending_cmd
+                         ) do
+                      {:ok, updated_entry} ->
+                        {:ok, updated_entry}
+
+                      {:error, reason}
+                      when reason in [
+                             :mail_source_changed,
+                             :mail_source_handled,
+                             :mail_operation_pending,
+                             :proactive_disabled
+                           ] ->
+                        :skip
+
+                      {:error, reason} ->
+                        {:error, reason}
+                    end
+                  else
+                    {:ok, entry}
+                  end
+
+                _ ->
+                  {:ok, entry}
+              end
+
+            case step1 do
+              :skip ->
+                {:cont, :ok}
+
+              {:error, reason} ->
+                {:halt, {:error, reason}}
+
+              {:ok, current} ->
+                if is_map(current) and
+                     current["state"] == "snoozed" and
+                     current["followup_reason"] == "quiet_hours" and
+                     quiet_auto_request_id?(current["request_id"]) and
+                     is_integer(current["run_at"]) and
+                     current["run_at"] > run_at do
+                  suffix =
+                    :crypto.hash(:sha256, "#{request_id || target_ms}:#{key}")
+                    |> Base.encode16(case: :lower)
+                    |> binary_part(0, 24)
+
+                  cmd = %{
+                    "action" => "snooze",
+                    "key" => key,
+                    "generation" => current["generation"],
+                    "request_id" => "qw-resched:" <> suffix,
+                    "run_at" => run_at,
+                    "reason" => "quiet_hours"
+                  }
+
+                  case ConversationServer.mail_interaction(
+                         group_id,
+                         home_id,
+                         owner_id,
+                         router_agent_id,
+                         cmd
+                       ) do
+                    {:ok, _} ->
+                      {:cont, :ok}
+
+                    {:error, reason}
+                    when reason in [
+                           :mail_source_changed,
+                           :mail_source_handled,
+                           :mail_operation_pending,
+                           :proactive_disabled
+                         ] ->
+                      {:cont, :ok}
+
+                    {:error, reason} ->
+                      {:halt, {:error, reason}}
+                  end
+                else
+                  {:cont, :ok}
+                end
+            end
+          else
+            {:cont, :ok}
+          end
+        end)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp build_quiet_window_params(%{"clear" => true}), do: {:ok, %{"clear" => true}}
+
+  defp build_quiet_window_params(args) when is_map(args) do
+    with {:ok, until_ms} <- parse_quiet_window_ts(args["quiet_until_at"], false),
+         {:ok, from_ms} <- parse_quiet_window_ts(args["quiet_from_at"], true) do
+      {:ok,
+       %{
+         "from_ms" => from_ms,
+         "until_ms" => until_ms,
+         "reason" => args["reason"]
+       }}
+    end
+  end
+
+  defp parse_quiet_window_ts(nil, true), do: {:ok, nil}
+
+  defp parse_quiet_window_ts(ts, _optional?) when is_integer(ts), do: {:ok, ts}
+
+  defp parse_quiet_window_ts(ts, _optional?) when is_binary(ts) do
+    case DateTime.from_iso8601(String.trim(ts)) do
+      {:ok, dt, _offset} -> {:ok, DateTime.to_unix(dt, :millisecond)}
+      _ -> {:error, :invalid_proactive_quiet_window}
+    end
+  end
+
+  defp parse_quiet_window_ts(_, _optional?), do: {:error, :invalid_proactive_quiet_window}
 
   defp action_generation(value, request) do
     if value["request_id"] == request,

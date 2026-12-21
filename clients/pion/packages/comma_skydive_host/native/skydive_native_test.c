@@ -44,15 +44,24 @@ static void windows_media(void) {
   assert(!sd_win_mic_denied(NULL) && !sd_win_mic_denied(L"") && !sd_win_mic_denied(L"Allow"));
   assert(!sd_win_mic_denied(L"Den") && !sd_win_mic_denied(L"DenyAll"));
   assert(sd_win_mic_denied(L"Deny") && sd_win_mic_denied(L"dEnY"));
-  assert(sd_hw_rate(32,24,0)==800000 && sd_hw_rate(3840,2160,0)==3000000);
-  assert(sd_hw_rate(1280,720,0)==1500000 && sd_hw_rate(1280,720,420000)==420000);
+  assert(sd_hw_rate(32,24,0)==500000 && sd_hw_rate(3840,2160,0)==3200000);
+  assert(sd_hw_rate(1280,720,0)==3118694 && sd_hw_rate(1280,720,420000)==420000);
   int32_t idr=0;
   int64_t retry=0;
-  sd_hw_failure(&idr,&retry,100,1);
-  assert(idr && retry==0);
-  idr=0;
-  sd_hw_failure(&idr,&retry,100,0);
-  assert(idr && retry==5000100);
+  int failures=0;
+  const int64_t deadlines[]={5000100,20000100,80000100,INT64_MAX,INT64_MAX};
+  for (size_t i=0; i<sizeof deadlines/sizeof *deadlines; ++i) {
+    sd_hw_failure(&idr,&retry,&failures,100,0);
+    assert(idr && retry==deadlines[i]);
+    int count=failures;
+    idr=0;
+    sd_hw_failure(&idr,&retry,&failures,101,1);
+    assert(idr && retry==deadlines[i] && failures==count);
+  }
+  sd_hw_submitted(&idr,&failures,1);
+  assert(!idr && failures==0);
+  sd_hw_failure(&idr,&retry,&failures,100,0);
+  assert(retry==deadlines[0]);
 
   const uint8_t full[]={0,0,0,1,103,11,0,0,1,104,22,0,0,0,1,101,33};
   const uint8_t sei[]={0,0,1,6,42};
@@ -73,7 +82,19 @@ static void windows_media(void) {
   assert(!idr && !memcmp(out,delta,5) && !memcmp(out+5,sei,5) && !memcmp(out+10,delta+5,5));
 }
 
+static void test_monitor_overlap(void) {
+  assert(sd_rects_intersect(-1920,0,0,1080,-50,50,50,100));
+  assert(sd_rects_intersect(0,0,10,10,9,9,12,12));
+  assert(!sd_rects_intersect(-1920,0,0,1080,0,0,1,1));
+  assert(!sd_rects_intersect(0,0,10,10,1,10,3,11));
+  assert(!sd_rects_intersect(1,1,1,2,0,0,3,3));
+  assert(!sd_rects_intersect(0,0,3,3,1,2,2,2));
+  assert(!sd_rects_intersect(0,0,3,3,2,1,1,2));
+  assert(!sd_rects_intersect(1,2,2,1,0,0,3,3));
+}
+
 int main(void) {
+  test_monitor_overlap();
   windows_media();
   keyboard_layouts();
   assert(sd_reopen_capture(SD_CAPTURE, 0, 0, 0, 20, 10));

@@ -46,7 +46,7 @@ pub fn input_node(
   let sm = size == ControlSize::ControlSm
   let height = if sm { tw(9.0) } else { tw(10.0) }
   let px = if sm { tw(3.0) } else { tw(3.5) }
-  let icon_side = if sm { tw(4.0) } else { tw(5.0) }
+  let icon_side = tw(4.0)
   let icon_room = if sm { tw(9.0) } else { tw(10.0) }
   let typed : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let typed_ready : signals::Signal[Bool] = signals::signal(false)

@@ -243,7 +243,7 @@ function AdminSurface({
               aria-label={messages.admin_account_menu({ email: userEmail })}
               className="admin-account-trigger"
               hierarchy="tertiary-gray"
-              size="sm"
+              size="medium"
             >
               <span className="admin-account-trigger-content">
                 <span aria-hidden="true" className="admin-account-avatar">
@@ -296,7 +296,7 @@ function AdminSurface({
               iconLeading={<PanelLeftIcon />}
               iconOnly
               onPress={() => run(shell.toggleSidebar)}
-              size="sm"
+              size="medium"
             />
             <span aria-hidden="true" className="admin-topbar-divider" />
             <div className="admin-topbar-breadcrumb">

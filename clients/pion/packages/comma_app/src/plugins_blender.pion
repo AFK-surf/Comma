@@ -24,7 +24,7 @@ pub fn blender_section(body : view::View, m : comma_app_state::AppModel, p : com
       let found = match shown { Some(x) => x; None => return }
       let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, 0.0, comma_tokens::space_md, 0.0)))
       let button = fn(words : String, hierarchy : comma_ui::Hierarchy, act : comma_app_state::BlenderAct) {
-        let x = comma_ui::button_node(v, fn() { words }, fn() { blender_do(m, act) }, hierarchy~, size=comma_ui::Size::Sm, disabled=fn() { b.pending.get() })
+        let x = comma_ui::button_node(v, fn() { words }, fn() { blender_do(m, act) }, hierarchy~, size=comma_ui::Size::Medium, disabled=fn() { b.pending.get() })
         let _ = x.height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
       }
       button(msg("plugins_blender_choose"), comma_ui::Hierarchy::TertiaryGray, comma_app_state::BlenderAct::BlenderChoose)

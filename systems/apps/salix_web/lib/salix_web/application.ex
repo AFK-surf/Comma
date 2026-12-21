@@ -79,7 +79,6 @@ defmodule SalixWeb.Application do
        url: SystemsRuntime.fetch_env!(:salix_web, :site_rate_limit_redis_url)},
       # Site-API node-local _api.json config cache.
       SalixWeb.SiteAPI.State,
-      SalixWeb.OAuthEgressProxy.Limiter,
       # Admin dashboard Phoenix endpoint. Started in every env (so LiveViewTest
       # can drive it) with `server: false` (config) — it opens NO listener of
       # its own and is invoked as a plug by SalixWeb.Endpoint for `/dash/*`,

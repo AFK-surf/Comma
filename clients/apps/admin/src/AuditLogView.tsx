@@ -42,7 +42,7 @@ export function AuditLogView({ model }: { model: AuditLogModel }) {
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -164,7 +164,11 @@ function AuditFilters({ model }: { model: AuditLogModel }) {
         value={actorDraft}
       />
       {isFiltered(filters) ? (
-        <Button hierarchy="link-gray" onPress={() => run(model.clearFilters)} size="sm">
+        <Button
+          hierarchy="link-gray"
+          onPress={() => run(model.clearFilters)}
+          size="medium"
+        >
           {messages.admin_clear()}
         </Button>
       ) : null}
@@ -194,7 +198,7 @@ function AuditEventRows({
         description={<span role="alert">{state.message}</span>}
         title={messages.admin_audit_load_failed()}
       >
-        <Button hierarchy="secondary-gray" onPress={onRetry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={onRetry} size="medium">
           {messages.admin_retry()}
         </Button>
       </AdminRow>
@@ -227,7 +231,7 @@ function AuditEventRows({
                 iconLeading={<ChevronRightSmallIcon />}
                 iconOnly
                 onPress={() => onSelect(event)}
-                size="sm"
+                size="medium"
               />
             </Tooltip>
           }
@@ -247,7 +251,7 @@ function AuditEventRows({
               hierarchy="secondary-gray"
               isDisabled={state.loadingMore}
               onPress={onLoadMore}
-              size="sm"
+              size="medium"
             >
               {state.loadingMore
                 ? messages.admin_loading()
@@ -375,7 +379,7 @@ function AuditLogContent({
                       iconLeading={<ChevronRightSmallIcon />}
                       iconOnly
                       onPress={() => onSelect(event)}
-                      size="sm"
+                      size="medium"
                     />
                   </Tooltip>
                 </td>
@@ -398,7 +402,7 @@ function AuditLogContent({
             hierarchy="secondary-gray"
             isDisabled={state.loadingMore}
             onPress={onLoadMore}
-            size="sm"
+            size="medium"
           >
             {state.loadingMore ? messages.admin_loading() : messages.admin_load_more()}
           </Button>

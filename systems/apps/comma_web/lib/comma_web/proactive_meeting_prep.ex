@@ -120,27 +120,32 @@ defmodule CommaWeb.ProactiveMeetingPrep do
       "prep_start_ms" => start_ms,
       "prep_checked_at" => now_ms,
       "prep_deferred_start_ms" => nil,
-      "prep_deferred_until" => nil
+      "prep_deferred_until" => nil,
+      "prep_deferred_reason" => nil
     })
   end
 
   def mark_checked(_item, _now_ms), do: :ok
 
   @doc "Atomically records a temporary prep deferral so the occurrence retries before meeting start."
+  def mark_deferred(item, next_at_ms, now_ms, opts \\ [])
+
   def mark_deferred(
         %{"record" => %MemberSourceItem{} = record, "prep_start_ms" => start_ms},
         next_at_ms,
-        now_ms
+        now_ms,
+        opts
       )
-      when is_integer(next_at_ms) do
+      when is_integer(next_at_ms) and is_list(opts) do
     MemberSourceItems.merge_attention(record, %{
       "prep_deferred_start_ms" => start_ms,
       "prep_deferred_until" => next_at_ms,
+      "prep_deferred_reason" => Keyword.get(opts, :reason),
       "prep_checked_at" => now_ms
     })
   end
 
-  def mark_deferred(_item, _next_at_ms, _now_ms), do: :ok
+  def mark_deferred(_item, _next_at_ms, _now_ms, _opts), do: :ok
 
   defp skip_occurrence?(%MemberSourceItem{attention: %{} = attention}, start_ms, now_ms) do
     cond do

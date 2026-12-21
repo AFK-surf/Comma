@@ -268,10 +268,31 @@ fn inbox_paging(m : comma_app_state::AppModel) -> (Bool, Bool, Bool) {
 // filter that matches none of them, or a server that keeps answering the same page, never reads on without end)
 let inbox_end_idle_pages : Int = 20
 
+// Changes of list identity reset both the pagination budget and request motion.
+#derive(Eq)
+struct InboxScope {
+  workspace : String
+  section : comma_app_state::InboxSection
+  unread : Bool
+  filters : comma_app_state::InboxFilters
+  router : String
+  thread_filter : (Bool, String)
+}
+
+fn inbox_scope(m : comma_app_state::AppModel, threads~ : Bool = false) -> InboxScope {
+  let ws = m.ui.workspace_id.get()
+  InboxScope::{
+    workspace: if ws == "" { m.account.get().workspace } else { ws },
+    section: m.rt_section(), unread: m.inbox_unread_only.get(), filters: m.inbox_filters.get(),
+    router: if threads { m.rt.target.get() } else { "" },
+    thread_filter: if threads { m.rt_inbox_filter() } else { (false, "") },
+  }
+}
+
 // (ScrollAreaLoadMore, `quiet`: nothing drawn at the list's end. The next page is asked for as the end comes within
 // one port of the port's foot (`rootMargin: 0px 0px 100% 0px`), and again while a page read still leaves it there
 // (a first page the filter hides); not while the last read failed (the failure's notice has the Retry), and after
-// `inbox_end_idle_pages` that listed nothing new not until the end has left and come back)
+// `inbox_end_idle_pages` empty pages wait for Load more or for the end to leave and return)
 // `paging`, `count` and `ask`: the list's (whether there is a next page, it is being read, its read failed; how many
 // rows it lists; ask for it): the Tasks' by default, the Router threads' for theirs.
 fn inbox_end(
@@ -282,13 +303,14 @@ fn inbox_end(
   paging? : () -> (Bool, Bool, Bool),
   count? : () -> Int,
   ask? : () -> Unit,
-  key? : () -> String,
-) -> Unit {
-  let key_now = match key { Some(k) => k; None => fn() { "" } }
+  key~ : () -> InboxScope,
+) -> (() -> Bool, () -> Unit) {
+  let key_now = key
   let key_seen = signals::ref_new(signals::untracked(key_now))
   let paging_now = match paging { Some(p) => p; None => fn() { inbox_paging(m) } }
   let count_now = match count { Some(c) => c; None => fn() { m.inbox_shown().length() } }
   let ask_now = match ask { Some(a) => a; None => fn() { m.act(comma_app_state::AppAction::LoadMoreInbox) } }
+  let paused = signals::signal(false)
   let armed = signals::ref_new(true)
   let was_loading = signals::ref_new(false)
   let idle = signals::ref_new(0)
@@ -300,10 +322,11 @@ fn inbox_end(
       None => None
     }
     (key_now(), more, loading, failed, near)
-  }, fn(k : (String, Bool, Bool, Bool, Option[Bool])) -> Unit {
+  }, fn(k : (InboxScope, Bool, Bool, Bool, Option[Bool])) -> Unit {
     let (key_is, more, loading, failed, near) = k
     // (another list (another Router chat, section or filter): asked afresh, nothing of the last one's tries kept)
     if key_is != key_seen.v {
+      paused.set(false)
       key_seen.v = key_is
       armed.v = true
       was_loading.v = false
@@ -314,6 +337,7 @@ fn inbox_end(
     if was_loading.v && !loading {
       idle.v = if rows == listed.v { idle.v + 1 } else { 0 }
       armed.v = idle.v < inbox_end_idle_pages
+      paused.set(!armed.v)
     }
     was_loading.v = loading
     if !more || loading {
@@ -321,6 +345,7 @@ fn inbox_end(
     }
     match near {
       Some(false) => {
+        paused.set(false)
         armed.v = true
         idle.v = 0
       }
@@ -331,6 +356,25 @@ fn inbox_end(
           ask_now()
         }
       None => ()
+    }
+  })
+  let resume = fn() {
+    let (more, loading, failed) = paging_now()
+    paused.get() && more && !loading && !failed
+  }
+  (resume, fn() {
+    if !signals::untracked(resume) { return }
+    idle.v = 0
+    listed.v = signals::untracked(count_now)
+    armed.v = true
+    paused.set(false)
+    ask_now()
+    // A host can decline the request without ever entering loading.
+    // Keep a manual retry reachable, without starting another automatic burst.
+    let (more, loading, failed) = signals::untracked(paging_now)
+    if more && !loading && !failed {
+      armed.v = false
+      paused.set(true)
     }
   })
 }
@@ -374,7 +418,7 @@ fn inbox_filter_footer(parent : view::View, m : comma_app_state::AppModel) -> Un
       }
       m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered()))
       m.act(comma_app_state::AppAction::SetInboxUnreadOnly(false))
-    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, trailing=ic("XIcon"))
+    }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, trailing=ic("XIcon"))
   })
 }
 
@@ -613,7 +657,7 @@ fn inbox_filter_menu(
   let filt = if quiet {
     inbox_quiet_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_filters.get().filtered() }, open=fn() { open.get() })
   } else {
-    toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_narrowed() })
+    toolbar_icon_button(tools, "Filter2Icon", fn() { msg("inbox_filters_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, on=fn() { m.inbox_filters.get().filtered() })
   }
   let h = f.layer.holder(filt)
   // (its panels close with it, however it closes)
@@ -1003,8 +1047,13 @@ pub fn inbox_rail(
           ]
           if shows_tasks { all } else { [all[0]] }
         }, label=msg("inbox_actions"), width=comma_ui::tw(44.0))
-        // (with Router threads the filters are the section row's)
+        // (with Router threads, Unread only and the filters are the section row's)
         tools.show(fn() { !m.rt_enabled() }, fn(slot : view::View) -> Unit {
+          let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+          let unread = toolbar_icon_button(slot, "InboxMarkUnreadIcon", fn() { msg("inbox_threads_unread_only") }, fn() {
+            m.act(comma_app_state::AppAction::SetInboxUnreadOnly(!signals::untracked(fn() { m.inbox_unread_only.get() })))
+          }, on=fn() { m.inbox_unread_only.get() })
+          comma_ui::tooltip_node(f.layer, unread, fn() { msg("inbox_threads_unread_only") }, side=view::Side::Bottom)
           inbox_filter_menu(slot, f, on_menu_open~, register_menu~)
         })
       })
@@ -1037,8 +1086,11 @@ pub fn inbox_rail(
       let invitations = fn() { if shows_tasks() { m.more.invitations.get() } else { [] } }
       // (the requests, collaboration invitations, and people_joined rows among the Tasks by when
       // each came or last changed, InboxView.tsx `mergeByTime` + `applyInboxRequestFilters`: D07; the threads with them)
-      let listed = fn() {
-        let others = if shows_tasks() { inbox_filtered_non_task_items(m) } else { [] }
+      let other_rows = signals::computed(fn(_last : Option[Array[comma_app_state::TaskItem]]) {
+        if shows_tasks() { inbox_filtered_non_task_items(m) } else { [] }
+      })
+      let current_rows = fn() {
+        let others = other_rows.get()
         let ts = m.rt_inbox_rows()
         if ts.length() == 0 {
           inbox_merged(rows(), others)
@@ -1049,6 +1101,66 @@ pub fn inbox_rail(
           }
           inbox_merged(rows(), more)
         }
+      }
+      // Keep departing request keys until their heights reach zero. A virtual row
+      // being recycled during ordinary scrolling is not a newly arrived request.
+      let leaving : signals::Signal[Array[comma_app_state::TaskItem]] = signals::signal([])
+      let previous = signals::ref_new(signals::untracked(fn() { other_rows.get() }))
+      let arrivals : Map[String, Double] = Map::new()
+      let expiry : Map[String, Double] = Map::new()
+      let last_scope = signals::ref_new(signals::untracked(fn() { inbox_scope(m) }))
+      list.reacts(fn() { (inbox_scope(m), other_rows.get()) }, fn(pair : (InboxScope, Array[comma_app_state::TaskItem])) {
+        let (context, now) = pair
+        let old = previous.v
+        previous.v = now
+        if last_scope.v != context || ui::reduced_motion() || !shows_tasks() {
+          last_scope.v = context
+          arrivals.clear()
+          expiry.clear()
+          leaving.set([])
+          return
+        }
+        let until = list.cause_at() + comma_tokens::ms_feedback_out
+        let ids : Map[String, Bool] = Map::new()
+        let was : Map[String, Bool] = Map::new()
+        let added : Array[String] = []
+        for r in old { was.set(r.id, true) }
+        for r in now {
+          ids.set(r.id, true)
+          expiry.remove(r.id)
+          if !was.contains(r.id) && comma_app_state::inbox_request_of(r.id) is Some(_) { arrivals.set(r.id, until); added.push(r.id) }
+        }
+        let keep : Array[comma_app_state::TaskItem] = []
+        for r in signals::untracked(fn() { leaving.get() }) {
+          if !ids.contains(r.id) { keep.push(r) }
+        }
+        let mut removed = false
+        for r in old {
+          if !ids.contains(r.id) && comma_app_state::inbox_request_of(r.id) is Some(_) {
+            keep.push(r)
+            expiry.set(r.id, until)
+            arrivals.remove(r.id)
+            removed = true
+          }
+        }
+        leaving.set(keep)
+        if removed || added.length() > 0 {
+          let _ = list.at_moment(until, fn() {
+            for id in added {
+              if arrivals.get(id) == Some(until) { arrivals.remove(id) }
+            }
+            if !removed { return }
+            let rest : Array[comma_app_state::TaskItem] = []
+            for x in signals::untracked(fn() { leaving.get() }) {
+              if expiry.get(x.id).unwrap_or(0.0) > until { rest.push(x) } else { expiry.remove(x.id) }
+            }
+            leaving.set(rest)
+          })
+        }
+      }, at_start=false)
+      let listed = fn() {
+        let now = current_rows()
+        if leaving.get().length() == 0 { now } else { inbox_merged(now, leaving.get()) }
       }
       follow_request_failures(list, m)
       // (the list while it has a row to show or a next page to read: a page may hold only what the filter hides; else
@@ -1125,6 +1237,22 @@ pub fn inbox_rail(
               at.set(k, InboxWindowRow::InvCard(inv))
             }
           }
+          let exiting : Map[String, String] = Map::new()
+          if leaving.get().length() > 0 {
+            let gone : Map[String, Bool] = Map::new()
+            for t in leaving.get() { gone.set(t.id, true) }
+            match _was {
+              Some((before, data)) => {
+                for key in before {
+                  match data.get(key) {
+                    Some(InboxWindowRow::ReqItem(t, _, _)) => if gone.contains(t.id) { exiting.set(t.id, key) }
+                    _ => ()
+                  }
+                }
+              }
+              None => ()
+            }
+          }
           let groups = comma_app_state::inbox_groups(listed(), m.clock.get(), zh=locale() == comma_i18n::Locale::ZhCn)
           let mut first_group = invs.length() == 0
           for g in groups {
@@ -1152,7 +1280,7 @@ pub fn inbox_rail(
               }
               match comma_app_state::inbox_request_of(id) {
                 Some((sent, rid)) => {
-                  let k = "rq:" + id + "|" + t.title + "|" + t.assignee + "|" + inbox_request_look(m.settings_feed.get(), sent, rid)
+                  let k = exiting.get(id).unwrap_or("rq:" + id + "|" + t.title + "|" + t.assignee + "|" + inbox_request_look(m.settings_feed.get(), sent, rid))
                   keys.push(k)
                   at.set(k, InboxWindowRow::ReqItem(t, sent, rid))
                 }
@@ -1233,8 +1361,8 @@ pub fn inbox_rail(
                   }
                   let _ = card.box(fn(acts : view::View) -> Unit {
                     let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
-                    let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_accept") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AcceptInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=busy)
-                    let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_decline") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DeclineInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
+                    let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_accept") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AcceptInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=busy)
+                    let _ = comma_ui::button_node(acts, fn() { msg("workspace_invitation_decline") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DeclineInvitation(bid, bver)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=busy)
                   })
                 })
               }
@@ -1246,7 +1374,19 @@ pub fn inbox_rail(
               }
               Some(InboxWindowRow::ReqItem(t, sent, rid)) => {
                 let id = t.id
-                inbox_request_row(row, f, t, sent, rid, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, on_open=fn() { on_row_open(true) }, on_menu_open~, register_menu~)
+                let arriving = arrivals.get(id).unwrap_or(0.0) > row.cause_at()
+                let share = request_motion(row, fn() {
+                  for x in leaving.get() { if x.id == id { return false } }
+                  true
+                }, arriving)
+                let body = row.box(fn(body : view::View) {
+                  let _ = body.shrink(view::Live::Is(0.0))
+                  inbox_request_row(body, f, t, sent, rid, fn() { is_open(id) }, fn() { match looks.get(id) { Some(x) => x.1; None => false } }, fn() { match looks.get(id) { Some(x) => x.2; None => "" } }, on_open=fn() { on_row_open(true) }, on_menu_open~, register_menu~)
+                })
+                let _ = row.clips(view::Live::By(fn() { share() < 0.999 })).height(view::Live::By(fn() {
+                  let progress = share()
+                  if progress >= 0.999 { None } else { Some(body.laid_size_told().unwrap_or((0.0, 0.0)).1 * progress) }
+                }))
               }
               Some(InboxWindowRow::CollabItem(t)) => {
                 let id = t.id
@@ -1308,19 +1448,19 @@ pub fn inbox_rail(
           }, est=inbox_row_est_height, gap=comma_tokens::space_xxs, at_once=true, slop=ui::touch_slop(), bar=comma_ui::scroll_bar(), bar_by_hand=true, end_room=fn() { comma_tokens::space_md })
           // (each list's next page as the list's end comes: the Tasks' where the section lists them, never under Threads;
           // the threads' where it lists them, a page the filter hides read on, `inbox_end_idle_pages` at most)
-          inbox_end(lane, sc, scroll, m, paging=fn() { if shows_tasks() { inbox_paging(m) } else { (false, false, false) } })
-          inbox_end(lane, sc, scroll, m, paging=fn() {
+          let tasks = inbox_end(lane, sc, scroll, m, key=fn() { inbox_scope(m) }, paging=fn() {
+            if shows_tasks() { inbox_paging(m) } else { (false, false, false) }
+          })
+          let threads = inbox_end(lane, sc, scroll, m, key=fn() { inbox_scope(m, threads=true) }, paging=fn() {
             let l = m.rt.inbox_list.get()
             if shows_threads() { (l.has_more, l.loading_more, l.status == "error") } else { (false, false, false) }
-          }, count=fn() { m.rt_inbox_rows().length() }, ask=fn() { m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxMore)) }, key=fn() {
-            // (the list it pages: the Router chat, the section, Unread only, the Threads platform and All's filters)
-            let (unread_only, platform) = m.rt_inbox_filter()
-            let f = m.inbox_filters.get()
-            let parts = [m.rt.target.get(), (match m.rt_section() { comma_app_state::InboxSection::InboxAll => "all"; comma_app_state::InboxSection::InboxTasks => "tasks"; comma_app_state::InboxSection::InboxThreads => "threads" }), (if unread_only { "unread" } else { "" }), platform]
-            for s in [comma_app_state::inbox_by_status, comma_app_state::inbox_by_request, comma_app_state::inbox_by_platform, comma_app_state::inbox_by_schedule] {
-              parts.push(s + "=" + (match f.chosen(s) { Some(c) => c.join(","); None => "*" }))
-            }
-            parts.join("|")
+          }, count=fn() { m.rt_inbox_rows().length() }, ask=fn() { m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::InboxMore)) })
+          // All has one end, even when both independent sources paused.
+          sc.show(fn() { (tasks.0)() || (threads.0)() }, fn(footer : view::View) {
+            let _ = comma_ui::button_node(footer, fn() { msg("common_load_more") }, fn() {
+              (tasks.1)()
+              (threads.1)()
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
           })
         })
       })
@@ -1802,7 +1942,7 @@ fn follow_request_failures(v : view::View, m : comma_app_state::AppModel) -> Uni
 // (`InboxRequestLoadMore`: a sm secondary button in the middle, `px-md py-sm`; off while its page is read)
 fn inbox_more_requests(parent : view::View, m : comma_app_state::AppModel) -> Unit {
   let _ = parent.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-  let _ = comma_ui::button_node(parent, fn() { msg("inbox_load_more_requests") }, fn() { request_do(m, comma_app_state::SettingsCmd::MoreTaskRequests) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { m.settings_feed.get().busy.contains("task_requests_more") })
+  let _ = comma_ui::button_node(parent, fn() { msg("inbox_load_more_requests") }, fn() { request_do(m, comma_app_state::SettingsCmd::MoreTaskRequests) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { m.settings_feed.get().busy.contains("task_requests_more") })
 }
 
 // (a request's row (InboxRequestRowView, InboxSentRowView): the standard Inbox row. One that waits for the owner: its
@@ -2026,15 +2166,15 @@ fn cft_reply_card(parent : view::View, m : comma_app_state::AppModel, request : 
       let _ = card.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
         if p.status == "publish_uncertain" {
-          let _ = comma_ui::button_node(acts, fn() { msg("cft_review_confirm") }, fn() { request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftConfirm)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+          let _ = comma_ui::button_node(acts, fn() { msg("cft_review_confirm") }, fn() { request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftConfirm)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=busy)
         } else {
           let _ = comma_ui::button_node(acts, fn() { msg(if pending { "cft_review_publish" } else { "cft_review_retry" }) }, fn() {
             let words = signals::untracked(draft)
             request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftPublish(if can_edit { Some(words) } else { None })))
-          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { busy() || (can_edit && (too_long() || draft_length(draft()) == 0)) })
+          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { busy() || (can_edit && (too_long() || draft_length(draft()) == 0)) })
         }
         if pending {
-          let _ = comma_ui::button_node(acts, fn() { msg("cft_review_keep") }, fn() { request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftKeep)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+          let _ = comma_ui::button_node(acts, fn() { msg("cft_review_keep") }, fn() { request_do(m, comma_app_state::SettingsCmd::ReplyCftRequest(request, comma_app_state::CftAnswer::CftKeep)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=busy)
         }
       })
     }
@@ -2268,14 +2408,14 @@ fn waiting_request_pane(parent : view::View, f : Frame, r : comma_app_state::Inc
           })
           let _ = foot.box(fn(acts : view::View) -> Unit {
             let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-            let _ = comma_ui::button_node(acts, fn() { msg("task_requests_decline") }, fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(r.id, "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
+            let _ = comma_ui::button_node(acts, fn() { msg("task_requests_decline") }, fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(r.id, "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=busy)
             let create_disabled = fn() { busy() || (run.cloud.get() && run.active_model(m) is None) }
             let _ = comma_ui::button_node(acts, fn() { msg("station_task_create") }, fn() {
               match run.place(m) {
                 Some(place) => request_do(m, comma_app_state::SettingsCmd::AcceptTaskRequestOn(r.id, place))
                 None => ()
               }
-            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=create_disabled)
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=create_disabled)
           })
         })
       })
@@ -2327,7 +2467,7 @@ fn sent_request_pane(parent : view::View, f : Frame, r : comma_app_state::SentRe
   })
   request_pane_frame(parent, r.title, fn(h : view::View) {
     let ss = comma_app_state::sent_sender_status(r)
-    let more = comma_ui::button_node(h, fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=busy)
+    let more = comma_ui::button_node(h, fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=busy)
     chip_menu(f.layer, more, menu_open, fn() {
       if r.status == "pending" {
         [comma_ui::menu_item(msg("task_requests_withdraw_request"), fn() { request_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(r.id)) }, icon=ic("ResetIcon"))]
@@ -2534,12 +2674,12 @@ fn invitation_detail(parent : view::View, f : Frame, c : comma_app_state::Collab
           cell(fn(cv : view::View) {
             let _ = comma_ui::button_node(cv, fn() { msg("people_decline") }, fn() {
               m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AnswerCollaboration(c.id, "decline"))))
-            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy, full_width=true)
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=busy, full_width=true)
           })
           cell(fn(cv : view::View) {
             let _ = comma_ui::button_node(cv, fn() { msg("people_join") }, fn() {
               m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::AnswerCollaboration(c.id, "accept"))))
-            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=busy, full_width=true)
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=busy, full_width=true)
           })
         })
       })
@@ -2626,4 +2766,19 @@ fn inbox_collab_pane(parent : view::View, f : Frame, cid : String) -> Unit {
 /// cut with "…" where it does not fit, by the words' look (`max_lines=1`), never here.
 pub fn inbox_subtitle(text : String) -> String {
   preview_line(text, text.length())
+}
+
+// TaskRequestInbox.tsx CARD_EXIT, reversed for arrival.
+fn request_motion(row : view::View, present : () -> Bool, arriving : Bool) -> () -> Double {
+  let way = comma_ui::Eased::new(if arriving { 0.0 } else { 1.0 })
+  row.reacts(present, fn(on : Bool) {
+    comma_ui::cause(fn() {
+      way.go(row, if on { 1.0 } else { 0.0 }, comma_tokens::ms_feedback_out, comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 })
+    })
+  })
+  let share = fn() { if ui::reduced_motion() { if present() { 1.0 } else { 0.0 } } else { way.shown(row) } }
+  let _ = row.group_alpha(view::Live::By(share)).points(view::Live::By(present))
+    .scale(view::Live::By(fn() { 0.97 + 0.03 * share() }))
+    .offset(view::Live::By(fn() { (0.0, comma_tokens::space_md * (1.0 - share())) }))
+  share
 }

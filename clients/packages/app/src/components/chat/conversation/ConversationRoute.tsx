@@ -302,7 +302,7 @@ function NotInTask() {
       <Button
         hierarchy="secondary-gray"
         onPress={() => void navigate({ replace: true, to: "/tasks" })}
-        size="sm"
+        size="medium"
       >
         {m.people_not_in_task_back()}
       </Button>

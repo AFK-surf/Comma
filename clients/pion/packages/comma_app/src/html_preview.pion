@@ -366,18 +366,26 @@ pub fn html_preview_panel(
   bytes : Bytes,
   fill~ : Bool = false,
   fill_height? : () -> Double,
+  external_blocked~ : Bool = false,
+  fallback_compact~ : Bool = false,
+  notice_bottom~ : Bool = false,
+  corners~ : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0),
 ) -> Unit {
   if bytes.length() > html_preview_max_bytes {
     html_preview_too_large_node(parent, fill~)
     return
   }
-  let blocked = detect_blocked_external_resources(bytes)
+  let blocked = external_blocked || detect_blocked_external_resources(bytes)
+  let slot_corners = if blocked && notice_bottom {
+    (corners.0, corners.1, 0.0, 0.0)
+  } else if blocked && !notice_bottom {
+    (0.0, 0.0, corners.2, corners.3)
+  } else {
+    corners
+  }
   let mounted_ok = [false]
-  let _ = parent.box(fn(wrap : view::View) -> Unit {
-    if fill {
-      let _ = wrap.fill()
-    }
-    let notice = wrap.box(fn(n : view::View) -> Unit {
+  let make_notice = fn(wrap : view::View) -> view::View {
+    wrap.box(fn(n : view::View) -> Unit {
       let _ = n
       .laid_nowhere(view::Live::Is(true))
       .shrink(view::Live::Is(0.0))
@@ -385,19 +393,31 @@ pub fn html_preview_panel(
       .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
       .says(view::Live::Is(Some(view::said(view::Role::Status, label="file-preview-html-offline-notice"))))
       let _ = words_node(n, fn() { msg("file_preview_html_external_blocked") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let rule_edges = if notice_bottom {
+        (Some(0.0), Some(0.0), Some(0.0), None)
+      } else {
+        (Some(0.0), None, Some(0.0), Some(0.0))
+      }
       let _ = n.box(fn(rule : view::View) -> Unit {
-        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+        let _ = rule.over(view::Live::Is(true), edges=rule_edges).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
       })
     })
+  }
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    if fill {
+      let _ = wrap.fill()
+    }
+    let top_notice : Option[view::View] = if !notice_bottom { Some(make_notice(wrap)) } else { None }
     let frame = wrap.box(fn(slot : view::View) -> Unit {
       let _ = slot.fill().fills_across(view::Live::Is(true))
-      if try_web_slot(slot, WebSlot::HtmlPreviewSlot(id, bytes)) {
+      if try_web_slot(slot, WebSlot::HtmlPreviewSlot(id, bytes, slot_corners)) {
         mounted_ok[0] = true
         let _ = slot
-        .ground(view::Live::Is(comma_tokens::palette_base_white))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
         .says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html:" + id))))
       }
     })
+    let bottom_notice : Option[view::View] = if notice_bottom { Some(make_notice(wrap)) } else { None }
     if mounted_ok[0] {
       // (the web view is as tall as the room given; the highlighted source below grows with its lines instead, so it
       // never runs over what follows it)
@@ -410,7 +430,14 @@ pub fn html_preview_panel(
         }
       }
       if blocked {
-        let _ = notice.laid_nowhere(view::Live::Is(false))
+        match top_notice {
+          Some(n) => { let _ = n.laid_nowhere(view::Live::Is(false)) }
+          None => ()
+        }
+        match bottom_notice {
+          Some(n) => { let _ = n.laid_nowhere(view::Live::Is(false)) }
+          None => ()
+        }
       }
     } else {
       // No native web view mounted: hide the empty frame slot and fall back to syntax-highlighted HTML source.
@@ -422,17 +449,25 @@ pub fn html_preview_panel(
           let _ = words_node(at, fn() { msg("file_preview_text_truncated") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
         }
       }
+      let pad = if fallback_compact {
+        (comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)
+      } else if fill {
+        (comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg)
+      } else {
+        (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0)
+      }
+      let corner = if fallback_compact { comma_tokens::radius_md } else { comma_tokens::radius_xl }
       if fill {
         let _ = comma_ui::scroll_area_node(wrap, fn(s : view::View) {
-          let _ = s.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = s.padding(view::Live::Is(pad)).gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html-source:" + id))))
           let _ = ui::words_picked(s)
-          let _ = code_block_node(s, "html", text, corner=comma_tokens::radius_xl, collapsible=false)
+          let _ = code_block_node(s, "html", text, corner~, collapsible=false)
           said_cut(s)
         }, label=name, by_hand=true)
       } else {
         let _ = wrap.box(fn(s : view::View) -> Unit {
-          let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0))).gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html-source:" + id))))
-          let _ = code_block_node(s, "html", text, corner=comma_tokens::radius_xl, collapsible=false)
+          let _ = s.padding(view::Live::Is(pad)).gap(view::Live::Is(comma_tokens::space_md)).says(view::Live::Is(Some(view::said(view::Role::Group, label="file-preview-html-source:" + id))))
+          let _ = code_block_node(s, "html", text, corner~, collapsible=false)
           said_cut(s)
         })
       }

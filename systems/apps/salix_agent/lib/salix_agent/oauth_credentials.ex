@@ -47,7 +47,6 @@ defmodule SalixAgent.OAuthCredentials do
   """
 
   alias SalixAgent.{OAuthStore, Principal}
-  alias SalixStore.OAuth.{EgressPolicy, EgressProxyToken}
 
   # willow resolver.go: refreshLeeway = 60 * time.Second.
   @refresh_leeway_ms 60_000
@@ -105,49 +104,18 @@ defmodule SalixAgent.OAuthCredentials do
          {:ok, governance} <- governance(refs, group_id, tenant) do
       opts = opts |> Keyword.put(:group_id, group_id) |> Keyword.put(:governance, governance)
 
-      requested_vars = MapSet.new(refs, & &1.env_var)
-
-      Enum.reduce_while(refs, {:ok, [], []}, fn ref, {:ok, acc, extra_acc} ->
+      Enum.reduce_while(refs, {:ok, []}, fn ref, {:ok, acc} ->
         case resolve_one(ref, tenant, bindings, opts) do
-          {:ok, value, secret, extras} ->
-            {:cont, {:ok, [{ref.env_var, value, secret} | acc], extras ++ extra_acc}}
-
           {:ok, value, secret} ->
-            {:cont, {:ok, [{ref.env_var, value, secret} | acc], extra_acc}}
+            {:cont, {:ok, [{ref.env_var, value, secret} | acc]}}
 
           {:error, reason} ->
             {:halt, {:error, resolve_error(ref, reason)}}
         end
       end)
       |> case do
-        {:ok, resolved, extras} ->
-          extras
-          |> Enum.reverse()
-          |> Enum.reduce_while({:ok, [], MapSet.new()}, fn {env_var, _val, _sec} = item,
-                                                           {:ok, acc, seen_extra} ->
-            cond do
-              MapSet.member?(requested_vars, env_var) ->
-                {:halt,
-                 {:error,
-                  "oauth credential_env cannot bind #{env_var}: reserved for controlled oauth egress proxy base URL"}}
-
-              MapSet.member?(seen_extra, env_var) ->
-                {:cont, {:ok, acc, seen_extra}}
-
-              true ->
-                {:cont, {:ok, [item | acc], MapSet.put(seen_extra, env_var)}}
-            end
-          end)
-          |> case do
-            {:ok, filtered_extras, _seen} ->
-              {:ok, Enum.reverse(resolved) ++ Enum.reverse(filtered_extras)}
-
-            {:error, _} = err ->
-              err
-          end
-
-        error ->
-          error
+        {:ok, resolved} -> {:ok, Enum.reverse(resolved)}
+        error -> error
       end
     end
   end
@@ -498,21 +466,17 @@ defmodule SalixAgent.OAuthCredentials do
          {:ok, conn_id} <- connection_id(binding),
          {:ok, conn} <- load_connection(conn_id),
          :ok <- check_status(conn),
-         {:ok, org_policy} <- check_member_org_policy(ref, conn, opts) do
-      if member_egress_proxy_required?(ref, conn, org_policy, opts) do
-        resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts)
-      else
-        with {:ok, value} <-
-               resolve_conn_value(
-                 ref,
-                 tenant,
-                 conn_id,
-                 conn,
-                 Keyword.put(opts, :binding, binding)
-               ) do
-          {:ok, value, secret_value?(ref, conn)}
-        end
-      end
+         {:ok, org_policy} <- check_member_org_policy(ref, conn, opts),
+         :ok <- check_member_command_policy(ref, conn, org_policy, opts),
+         {:ok, value} <-
+           resolve_conn_value(
+             ref,
+             tenant,
+             conn_id,
+             conn,
+             Keyword.put(opts, :binding, binding)
+           ) do
+      {:ok, value, secret_value?(ref, conn)}
     end
   end
 
@@ -540,109 +504,71 @@ defmodule SalixAgent.OAuthCredentials do
     end
   end
 
+  defp check_member_org_policy(%{provider: "slack", value: value}, _conn, opts)
+       when value != "client_id" do
+    case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(opts[:group_id]) do
+      {:ok, org_policy} ->
+        {:ok, org_policy}
+
+      {:error, :org_policy_unavailable} ->
+        {:error,
+         "organization member IM policy is currently unavailable; refusing to resolve slack credential"}
+    end
+  end
+
   defp check_member_org_policy(_ref, _conn, _opts), do: {:ok, :not_applicable}
 
-  defp member_egress_proxy_required?(
+  defp check_member_command_policy(
          %{provider: provider, alias: alias_name, value: value},
          conn,
-         org_policy,
+         {:team, policy},
          opts
        )
-       when provider in ["feishu", "lark"] do
-    if opts[:for_command] == true and alias_name == "#{provider}-member" and value != "client_id" do
-      case org_policy do
-        {:team, %{disabled_personal_im_capabilities: [_ | _]}} ->
-          true
+       when provider in ["feishu", "lark"] and value != "client_id" do
+    if opts[:for_command] == true and alias_name == "#{provider}-member" do
+      cond do
+        policy.disabled_personal_im_capabilities != [] ->
+          {:error,
+           "#{provider}-member credential cannot be injected into commands while organization policy disables personal IM capabilities; use web.http_request or personal_im.send_message instead"}
 
-        {:team, %{require_directory_email_match: true}} ->
-          true
+        SalixStore.OAuth.LarkSuite.OrgPolicy.has_member_im_send_scope?(provider, conn) ->
+          {:error,
+           "#{provider}-member credential with IM send scopes cannot be injected into commands in a Team Workspace; use web.http_request for reads/docs or personal_im.send_message for sending messages"}
 
-        _other ->
-          not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(opts[:group_id]) and
-            EgressPolicy.has_member_im_send_scope?(provider, conn)
+        true ->
+          :ok
       end
     else
-      false
+      :ok
     end
   end
 
-  defp member_egress_proxy_required?(
+  defp check_member_command_policy(
          %{provider: "slack", value: value},
          conn,
-         _org_policy,
+         {:team, policy},
          opts
-       ) do
-    opts[:for_command] == true and value != "client_id" and
-      not SalixStore.OAuth.LarkSuite.OrgPolicy.personal_sole_owner_group?(opts[:group_id]) and
-      EgressPolicy.has_member_im_send_scope?("slack", conn)
-  end
+       )
+       when value != "client_id" do
+    if opts[:for_command] == true do
+      cond do
+        policy.disabled_personal_im_capabilities != [] ->
+          {:error,
+           "slack credential cannot be injected into commands while organization policy disables personal IM capabilities; use web.http_request or personal_im.send_message instead"}
 
-  defp member_egress_proxy_required?(_ref, _conn, _org_policy, _opts), do: false
+        SalixStore.OAuth.LarkSuite.OrgPolicy.has_member_im_send_scope?("slack", conn) ->
+          {:error,
+           "slack credential with write scopes cannot be injected into commands in a Team Workspace; use web.http_request for read-only Slack API calls or personal_im.send_message for sending messages"}
 
-  defp resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts) do
-    owner = opts[:acting_for]
-    base = OAuthStore.public_base_url() |> normalize_public_base_url()
-
-    with {:ok, adapter} <- adapter_for(ref.provider),
-         :ok <- validate_value(adapter, ref.value, conn),
-         :ok <- require_egress_owner(ref.provider, owner),
-         {:ok, base_url} <- require_egress_base_url(ref.provider, base),
-         {:ok, proxy_token} <-
-           EgressProxyToken.mint(%{
-             tenant_id: tenant,
-             group_id: opts[:group_id],
-             provider: ref.provider,
-             alias: ref.alias,
-             connection_id: conn_id,
-             owner: owner
-           }) do
-      base_env_var = "#{String.upcase(ref.provider)}_API_BASE_URL"
-
-      proxy_url =
-        if ref.provider == "slack",
-          do: "#{base_url}/v1/oauth/egress-proxy/slack/api",
-          else: "#{base_url}/v1/oauth/egress-proxy/#{ref.provider}"
-
-      {:ok, proxy_token, true, [{base_env_var, proxy_url, false}]}
+        true ->
+          :ok
+      end
     else
-      {:error, reason} when is_binary(reason) -> {:error, reason}
-      {:error, reason} -> {:error, "mint oauth egress proxy token: #{format_reason(reason)}"}
+      :ok
     end
   end
 
-  defp require_egress_owner(_provider, owner) when is_binary(owner) and owner != "", do: :ok
-
-  defp require_egress_owner(provider, _owner) do
-    cred_label = if provider == "slack", do: "slack", else: "#{provider}-member"
-
-    {:error,
-     "#{cred_label} credential with IM send scopes requires an acting owner for oauth egress proxy"}
-  end
-
-  defp require_egress_base_url(_provider, base) when is_binary(base) and base != "",
-    do: {:ok, base}
-
-  defp require_egress_base_url(provider, _base) do
-    cred_label = if provider == "slack", do: "slack", else: "#{provider}-member"
-
-    {:error,
-     "#{cred_label} credential with IM send scopes requires oauth egress proxy (public_base_url is not configured); use im.call_api for reads or personal_im.send_message for owner-confirmed sends"}
-  end
-
-  defp normalize_public_base_url(url) when is_binary(url) do
-    trimmed = url |> String.trim() |> String.trim_trailing("/")
-
-    case URI.parse(trimmed) do
-      %URI{scheme: scheme, host: host}
-      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
-        trimmed
-
-      _ ->
-        nil
-    end
-  end
-
-  defp normalize_public_base_url(_url), do: nil
+  defp check_member_command_policy(_ref, _conn, _org_policy, _opts), do: :ok
 
   defp resolve_conn_value(ref, tenant, conn_id, conn, opts) do
     if ref.provider == @remote_mcp do

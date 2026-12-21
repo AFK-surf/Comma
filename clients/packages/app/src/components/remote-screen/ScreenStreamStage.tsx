@@ -1045,7 +1045,7 @@ export function ScreenStreamStage({
           <Button
             hierarchy="secondary-gray"
             onPress={() => peer.current?.retry()}
-            size="sm"
+            size="medium"
           >
             {messages.remote_screen_retry()}
           </Button>

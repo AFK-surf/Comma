@@ -205,9 +205,9 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
           data-recorder-motion="logo"
         >
           {phase === "saved" ? (
-            <CircleCheckIcon className="size-2xl text-fg-success-primary" />
+            <CircleCheckIcon className="size-xl text-fg-success-primary" />
           ) : phase === "error" ? (
-            <CircleXIcon className="size-2xl text-fg-error-primary" />
+            <CircleXIcon className="size-xl text-fg-error-primary" />
           ) : (
             <CommaMark
               className="text-primary"
@@ -280,7 +280,7 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
               {onRevealInDrive && (
                 <Button
                   hierarchy="secondary-gray"
-                  size="xs"
+                  size="small"
                   data-slot="meeting-recorder-reveal-in-drive"
                   isDisabled={fileActionPending !== undefined}
                   isPending={fileActionPending === "reveal"}
@@ -295,7 +295,7 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
               {onOpenFile && (
                 <Button
                   hierarchy="tertiary-gray"
-                  size="xs"
+                  size="small"
                   data-slot="meeting-recorder-open-file"
                   isDisabled={fileActionPending !== undefined}
                   isPending={fileActionPending === "open"}
@@ -418,7 +418,7 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
               // chevron offers it, so the card keeps its width and one action.
               <div className="comma-recorder-start-group">
                 <Button
-                  size="xs"
+                  size="small"
                   hierarchy="secondary-gray"
                   className="comma-recorder-start"
                   data-slot="meeting-recorder-start"
@@ -465,7 +465,7 @@ export const MeetingRecorder = (props: MeetingRecorderProps) => {
             {notice}
             {permission === "suspected_denied" && onOpenPermissionSettings && (
               <Button
-                size="xs"
+                size="small"
                 hierarchy="link-gray"
                 onPress={onOpenPermissionSettings}
               >

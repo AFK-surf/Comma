@@ -27,7 +27,7 @@ pub let HTML_PREVIEW_SHELL_CSP : String = "default-src 'none'; style-src 'unsafe
 
 ///|
 /// Fixed outer shell HTML served at `/` that frames the untrusted document inside an opaque-origin sandboxed iframe.
-pub let HTML_PREVIEW_SHELL_HTML : String = "<!doctype html><html style=\"height:100%;margin:0;padding:0\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;overflow:hidden;background:#fff}</style></head><body><iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"/document\"></iframe></body></html>"
+pub let HTML_PREVIEW_SHELL_HTML : String = "<!doctype html><html style=\"height:100%;margin:0;padding:0\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;color-scheme:light dark;background:transparent}iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;overflow:hidden;background:transparent}</style></head><body><iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"/document\"></iframe></body></html>"
 
 ///|
 /// Strict offline CSP sent on the HTML preview document at `/document` (`htmlPreviewRuntimeCsp` in `chat-contract/html-preview/runtime.ts`).
@@ -116,7 +116,12 @@ fn html_preview_serve(bytes : Bytes, req : ui::SiteRequest, reply : ui::SiteRepl
 ///|
 /// Mounts an offline sandboxed HTML preview for `bytes` inside `slot` (`WebSlot::HtmlPreviewSlot`).
 /// Returns `false` if the file exceeds `comma_app_state::html_preview_max_bytes` or this system has no web view.
-pub fn mount_html_preview(slot : view::View, _id : String, bytes : Bytes) -> Bool {
+pub fn mount_html_preview(
+  slot : view::View,
+  _id : String,
+  bytes : Bytes,
+  corners~ : (Double, Double, Double, Double) = (0.0, 0.0, 0.0, 0.0),
+) -> Bool {
   if bytes.length() > comma_app_state::html_preview_max_bytes {
     return false
   }
@@ -128,6 +133,11 @@ pub fn mount_html_preview(slot : view::View, _id : String, bytes : Bytes) -> Boo
     return false
   }
   let _ = slot.owns(fn() { page.close() })
-  let _ = ui::native(slot, page, kept=true).fill().fills_across(view::Live::Is(true))
+  let has_corners = corners.0 > 0.0 || corners.1 > 0.0 || corners.2 > 0.0 || corners.3 > 0.0
+  if has_corners {
+    let _ = ui::native(slot, page, corners=fn() { corners }, kept=true).fill().fills_across(view::Live::Is(true))
+  } else {
+    let _ = ui::native(slot, page, kept=true).fill().fills_across(view::Live::Is(true))
+  }
   true
 }

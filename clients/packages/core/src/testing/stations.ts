@@ -223,12 +223,14 @@ export class FakeStation {
         `${decodeURIComponent(at[1]!)}/${q.get("name") ?? ""}`
       );
       if (!file) return reply(404, { error: "no such file" });
-      if (at[2] === "files")
+      if (at[2] === "files") {
+        const served = q.get("thumb") === "1" && file.thumb ? file.thumb : file;
         return {
           status: 200,
-          headers: [["content-type", file.type]],
-          body: file.bytes,
+          headers: [["content-type", served.type]],
+          body: served.bytes,
         };
+      }
       const offset = Number(q.get("offset") ?? 0);
       const length = Math.min(Number(q.get("length") ?? PART), this.partBytes);
       return {
@@ -331,7 +333,10 @@ export class FakeStation {
   partBytes = PART;
 
   /** The files sessions keep in their uploads, by `session/name`, as `GET /sessions/:key/files` serves them. */
-  readonly files = new Map<string, { type: string; bytes: Uint8Array }>();
+  readonly files = new Map<
+    string,
+    { type: string; bytes: Uint8Array; thumb?: { type: string; bytes: Uint8Array } }
+  >();
 
   /** The station's chats by thread: their entries, and where the viewer read to. */
   readonly threads = new Map<

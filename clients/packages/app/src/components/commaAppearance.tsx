@@ -38,7 +38,12 @@ export type CommaThemePreference =
   | "signal-light"
   | "signal-dark"
   | "custom";
-export type CommaFontSizePreference = "small" | "default" | "large";
+export type CommaFontSizePreference =
+  | "smaller"
+  | "small"
+  | "default"
+  | "large"
+  | "larger";
 export type CommaCustomSchemePreference = "system" | "light" | "dark";
 
 /** Comma brand blue that seeds the Signal theme pair. */

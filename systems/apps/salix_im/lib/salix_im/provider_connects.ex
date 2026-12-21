@@ -2963,28 +2963,43 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  @doc "Return true only for an unexpired Feishu bot-participated thread."
-  def feishu_thread_participating?(connect, chat_id, thread_id) when is_map(connect) do
-    group_id = trim(connect["group_id"])
-    connect_id = trim(connect["connect_id"])
-    chat_id = trim(chat_id)
-    thread_id = trim(thread_id)
-
-    with :ok <- require_thread_participation_identity(group_id, connect_id, chat_id, thread_id),
-         key <- Keys.ctl_im_feishu_thread_participation(group_id, connect_id, chat_id, thread_id),
-         true <- feishu_thread_participation_active?(connect, chat_id, thread_id) do
-      _ =
-        touch_feishu_thread_participation(key, %{
-          "last_active_at" => now(),
-          "expires_at" => now() + feishu_thread_participation_ttl_ms()
-        })
-
-      true
+  @doc "Record a derived Feishu thread unless already `:left`; does not renew active markers."
+  def record_feishu_thread_participation_if_not_left(connect, chat_id, thread_id)
+      when is_map(connect) do
+    if SalixIM.LarkSuiteInboundGate.privacy_connect?(connect) do
+      :ok
     else
-      false -> false
-      {:error, _reason} -> false
+      with {:ok, key, id} <- feishu_thread_key_identity(connect, chat_id, thread_id) do
+        ts = now()
+        exp = ts + feishu_thread_participation_ttl_ms()
+
+        feishu_thread_cas_update(key, fn
+          nil ->
+            Map.merge(id, %{"created_at" => ts, "last_active_at" => ts, "expires_at" => exp})
+
+          cur ->
+            cond do
+              num(cur["expires_at"]) > ts and feishu_id_match?(cur, id) ->
+                {:unchanged, cur}
+
+              not is_nil(cur["left_at"]) ->
+                {:error, :thread_left}
+
+              true ->
+                cur
+                |> Map.merge(id)
+                |> Map.put_new("created_at", ts)
+                |> Map.merge(%{"last_active_at" => ts, "expires_at" => exp})
+                |> Map.delete("left_at")
+            end
+        end)
+      end
     end
   end
+
+  @doc "Return true only for an unexpired Feishu bot-participated thread without extending its TTL."
+  def feishu_thread_participating?(connect, chat_id, thread_id) when is_map(connect),
+    do: feishu_thread_participation_active?(connect, chat_id, thread_id)
 
   @doc "Read an unexpired Feishu participation marker without extending its TTL."
   def feishu_thread_participation_active?(connect, chat_id, thread_id) when is_map(connect) do
@@ -3014,30 +3029,62 @@ defmodule SalixIM.ProviderConnects do
   end
 
   @doc """
-  Stop following one Feishu group thread on the Router's request: the marker
-  expires now, so an unmentioned reply no longer reaches the Router. A later
-  reply of the bot into the thread (`record_feishu_thread_participation/3`)
-  follows it again. A thread never followed has nothing to clear.
+  Stop following one Feishu group thread on the Router's request: marks it
+  `:left` (creating the tombstone when absent, except for an absent
+  `chat_id == thread_id` created-group mark), so unmentioned replies and group
+  triage stay quiet. A later reply of the bot into the thread
+  (`record_feishu_thread_participation/3`) follows it again.
   """
   def leave_feishu_thread_participation(connect, chat_id, thread_id) when is_map(connect) do
+    with {:ok, key, id} <- feishu_thread_key_identity(connect, chat_id, thread_id),
+         {:ok, kind} <- SalixIM.LarkSuiteInboundGate.connect_kind(connect) do
+      if kind == "privacy" do
+        :ok
+      else
+        same? = id["chat_id"] == id["thread_id"]
+        ts = now()
+
+        feishu_thread_cas_update(key, fn
+          nil when same? ->
+            {:unchanged, %{}}
+
+          nil ->
+            Map.merge(id, %{"expires_at" => 0, "left_at" => ts})
+
+          cur ->
+            if num(cur["expires_at"]) <= 0 and not is_nil(cur["left_at"]) and
+                 feishu_id_match?(cur, id),
+               do: {:unchanged, cur},
+               else: cur |> Map.merge(id) |> Map.merge(%{"expires_at" => 0, "left_at" => ts})
+        end)
+      end
+    end
+  end
+
+  defp feishu_thread_key_identity(connect, chat_id, thread_id) do
     group_id = trim(connect["group_id"])
     connect_id = trim(connect["connect_id"])
     chat_id = trim(chat_id)
     thread_id = trim(thread_id)
 
     with :ok <- require_thread_participation_identity(group_id, connect_id, chat_id, thread_id) do
-      key = Keys.ctl_im_feishu_thread_participation(group_id, connect_id, chat_id, thread_id)
-      timestamp = now()
+      id = %{
+        "group_id" => group_id,
+        "connect_id" => connect_id,
+        "chat_id" => chat_id,
+        "thread_id" => thread_id
+      }
 
-      case CasRecord.update(
-             key,
-             &(&1 |> Map.put("expires_at", 0) |> Map.put("left_at", timestamp)),
-             create: false
-           ) do
-        {:ok, _record} -> :ok
-        {:error, :not_found} -> :ok
-        {:error, _reason} = error -> error
-      end
+      {:ok, Keys.ctl_im_feishu_thread_participation(group_id, connect_id, chat_id, thread_id), id}
+    end
+  end
+
+  defp feishu_id_match?(cur, id), do: Enum.all?(id, fn {k, v} -> cur[k] == v end)
+
+  defp feishu_thread_cas_update(key, fun) do
+    case CasRecord.update(key, fun) do
+      {:ok, _record} -> :ok
+      {:error, _reason} = error -> error
     end
   end
 
@@ -3534,20 +3581,26 @@ defmodule SalixIM.ProviderConnects do
       end
     end
 
-    fits? = &(bytes.(pre_deliveries ++ [&1]) <= @max_pre_delivery_bytes)
+    fits_one? = &(bytes.(pre_deliveries ++ [&1]) <= @max_pre_delivery_bytes)
+    fits_many? = &(bytes.(pre_deliveries ++ &1) <= @max_pre_delivery_bytes)
+
+    knowledge_opts =
+      opts
+      |> Keyword.put(:channel_knowledge_fits?, fits_one?)
+      |> Keyword.put(:pre_deliveries_fits?, fits_many?)
 
     with false <- context_only_router_input?(metadata),
          true <- pre_deliveries == [] or bytes.(pre_deliveries) < @max_pre_delivery_bytes,
-         %{} = knowledge <-
-           SalixIM.GroupTriage.Knowledge.mention_pre_delivery(
+         [_ | _] = added <-
+           SalixIM.GroupTriage.Knowledge.channel_pre_deliveries(
              group,
              router_agent,
              metadata,
              source_id,
-             Keyword.put(opts, :channel_knowledge_fits?, fits?)
+             knowledge_opts
            ),
-         true <- bytes.(pre_deliveries ++ [knowledge]) <= @max_pre_delivery_bytes do
-      pre_deliveries ++ [knowledge]
+         true <- bytes.(pre_deliveries ++ added) <= @max_pre_delivery_bytes do
+      pre_deliveries ++ added
     else
       _none -> pre_deliveries
     end

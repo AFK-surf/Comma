@@ -193,20 +193,20 @@ pub fn build_matrix_cell(root : view::View, row : MatrixRow, state : MatrixState
           let _ = p.box(fn(col : view::View) -> Unit {
             let _ = col.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
             let _ = button_group_node(col, ["List", "Board", "Feed"], chosen, dot=1, label="View")
-            let _ = button_node(col, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Xs, dot=true)
+            let _ = button_node(col, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Small, dot=true)
           })
         } else {
           let _ = p.box(fn(grid : view::View) -> Unit {
             let _ = grid.gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
             let _ = grid.box(fn(r1 : view::View) -> Unit {
               let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-              let _ = button_node(r1, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Xs, disabled=fn() { is_disabled })
-              let _ = button_node(r1, fn() { "Cancel" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Xs, disabled=fn() { is_disabled })
+              let _ = button_node(r1, fn() { "Save" }, fn() { () }, hierarchy=Hierarchy::Primary, size=Size::Small, disabled=fn() { is_disabled })
+              let _ = button_node(r1, fn() { "Cancel" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Small, disabled=fn() { is_disabled })
             })
             let _ = grid.box(fn(r2 : view::View) -> Unit {
               let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-              let _ = button_node(r2, fn() { "More" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, disabled=fn() { is_disabled })
-              let _ = button_node(r2, fn() { "Delete" }, fn() { () }, hierarchy=Hierarchy::Destructive, size=Size::Xs, disabled=fn() { is_disabled })
+              let _ = button_node(r2, fn() { "More" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Small, disabled=fn() { is_disabled })
+              let _ = button_node(r2, fn() { "Delete" }, fn() { () }, hierarchy=Hierarchy::Destructive, size=Size::Small, disabled=fn() { is_disabled })
             })
           })
         }
@@ -215,11 +215,11 @@ pub fn build_matrix_cell(root : view::View, row : MatrixRow, state : MatrixState
       cell_host(root, false, fn(p : view::View, _layer : Layer) {
         let _ = p.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-          let _ = button_node(r, fn() { "Round add" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, leading=comma_icons::outlined_plus_large, icon_only=true, corner=comma_tokens::radius_full, disabled=fn() { is_disabled })
+          let _ = button_node(r, fn() { "Round add" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, leading=comma_icons::outlined_plus_large, icon_only=true, corner=comma_tokens::radius_full, disabled=fn() { is_disabled })
           let _ = icon_button_node(r, comma_icons::outlined_settings_gear_2, fn() { "Settings" }, fn() { () }, disabled=fn() { is_disabled })
           let _ = close_button_node(r, fn() { "Close" }, fn() { () }, size=CloseSize::CloseLg, disabled=fn() { is_disabled })
           let _ = shell_icon_button_node_toggle(r, comma_icons::outlined_home_roof, comma_icons::filled_home_roof, fn() { is_open }, fn() { "Home toggle" }, fn() { () }, disabled=fn() { is_disabled })
-          let _ = button_node(r, fn() { "Pill" }, fn() { () }, hierarchy=if is_open { Hierarchy::Primary } else { Hierarchy::SecondaryGray }, size=Size::Xs, corner=comma_tokens::radius_full, disabled=fn() { is_disabled })
+          let _ = button_node(r, fn() { "Pill" }, fn() { () }, hierarchy=if is_open { Hierarchy::Primary } else { Hierarchy::SecondaryGray }, size=Size::Small, corner=comma_tokens::radius_full, disabled=fn() { is_disabled })
         })
       })
     MatrixRow::PlainButton =>
@@ -272,7 +272,7 @@ pub fn build_matrix_cell(root : view::View, row : MatrixRow, state : MatrixState
     MatrixRow::Menu =>
       cell_host(root, true, fn(p : view::View, layer : Layer) {
         let open = signals::signal(false)
-        let trig = button_node(p, fn() { "Actions" }, fn() { cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, trailing=comma_icons::outlined_chevron_down_small, disabled=fn() { is_disabled })
+        let trig = button_node(p, fn() { "Actions" }, fn() { cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, trailing=comma_icons::outlined_chevron_down_small, disabled=fn() { is_disabled })
         menu_node(layer, trig, open, fn() {
           [
             menu_item("Rename", fn() { () }, icon=comma_icons::outlined_edit_big),
@@ -340,9 +340,9 @@ pub fn build_matrix_cell(root : view::View, row : MatrixRow, state : MatrixState
         let pop_open = signals::signal(false)
         let _ = p.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-          let tip_btn = button_node(r, fn() { "Info" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, disabled=fn() { is_disabled })
+          let tip_btn = button_node(r, fn() { "Info" }, fn() { () }, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, disabled=fn() { is_disabled })
           tooltip_node(layer, tip_btn, fn() { "Quick hint" }, side=view::Side::Bottom, shortcut=["⌘", "I"], disabled=fn() { is_disabled })
-          let pop_btn = button_node(r, fn() { "Details" }, fn() { cause(fn() { pop_open.set(!signals::untracked(fn() { pop_open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, disabled=fn() { is_disabled })
+          let pop_btn = button_node(r, fn() { "Details" }, fn() { cause(fn() { pop_open.set(!signals::untracked(fn() { pop_open.get() })) }) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, disabled=fn() { is_disabled })
           popup_node(layer, pop_btn, pop_open, fn(body : view::View) {
             let _ = body.gap(view::Live::Is(comma_tokens::space_xs))
             let _ = text_node(body, fn() { "Popup panel" }, role=comma_tokens::type_small, weight=comma_tokens::weight_semibold)

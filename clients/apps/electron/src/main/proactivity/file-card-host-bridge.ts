@@ -3,7 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname } from "node:path";
 import log from "electron-log/main";
 import { z } from "zod";
-import type { AnchorType } from "./anchor-trigger";
+import type { AnchorType, LocalWritingIntent } from "./anchor-trigger";
 
 export interface FileCardRect {
   x: number;
@@ -67,6 +67,9 @@ export interface ProactiveProposalFloatItem {
   draftId?: string;
   draftRev?: number;
   artifactKind?: "prd" | "image" | "demo";
+  deliverableFormat?: LocalWritingIntent;
+  intentOnly?: boolean;
+  siteHost?: string;
   intentEpoch: string;
   sourceKind: AnchorType;
   state?: "applying" | "failed" | "created";
@@ -91,11 +94,33 @@ export interface ProactiveProposalsShow {
   selectionBounds?: FileCardRect;
   targetWindowNumber: number;
   appearance: "system" | "light" | "dark";
+  locale?: string;
+  canPause?: boolean;
+}
+
+export interface ProposalPreviewWire {
+  itemId: string;
+  mailKey?: string;
+  draftId?: string;
+  draftRev?: number;
+  title?: string;
+  deliverableFormat?: LocalWritingIntent;
+  artifactKind?: "prd" | "image" | "demo";
+  siteHost?: string;
+  bodyMarkdown?: string;
+  streaming?: boolean;
+  verified?: boolean;
+  steerBusy?: boolean;
+  steerError?: string;
 }
 
 export type MainToFileCardHost =
   | FileCardShow
   | ProactiveProposalsShow
+  | ({ type: "showProposalPreview" } & ProposalPreviewWire)
+  | ({ type: "updateProposalPreview" } & ProposalPreviewWire)
+  | { type: "collapseProposalPreview" }
+  | { type: "proposalCopied"; itemId: string }
   | { type: "hideProposals"; immediate?: boolean }
   | {
       type: "repositionProposals";
@@ -140,15 +165,42 @@ export const fileCardHostMessageSchema = z.union([
     ]),
   }),
   z.strictObject({ type: z.literal("shown"), cardId: z.string().min(1).max(128) }),
-  z.strictObject({
-    type: z.literal("proposalAction"),
-    action: z.enum(["preview", "apply", "dismiss", "undo_discard", "open_task"]),
-    itemId: z.string().min(1).max(128).optional(),
-    mailKey: z.string().min(1).max(256).optional(),
-    draftId: z.string().min(1).max(128).optional(),
-    draftRev: z.number().int().positive().optional(),
-    rowGeneration: z.number().int().nonnegative().optional(),
-  }),
+  z
+    .strictObject({
+      type: z.literal("proposalAction"),
+      action: z.enum([
+        "preview",
+        "apply",
+        "dismiss",
+        "undo_discard",
+        "open_task",
+        "pop_out",
+        "copy_draft",
+        "insert_back",
+        "create_task",
+        "steer",
+        "collapse",
+        "pause_30m",
+        "mute_site",
+      ]),
+      itemId: z.string().min(1).max(128).optional(),
+      mailKey: z.string().min(1).max(256).optional(),
+      draftId: z.string().min(1).max(128).optional(),
+      draftRev: z.number().int().nonnegative().optional(),
+      rowGeneration: z.number().int().nonnegative().optional(),
+      instruction: z
+        .string()
+        .min(1)
+        .max(500)
+        .refine((s) => Buffer.byteLength(s, "utf8") <= 500 && !s.includes("\0"))
+        .optional(),
+      siteHost: z.string().min(1).max(160).optional(),
+    })
+    .refine(
+      (msg) =>
+        (msg.action !== "steer" || msg.instruction !== undefined) &&
+        (msg.action !== "mute_site" || msg.siteHost !== undefined)
+    ),
   z.strictObject({
     type: z.literal("proposalsHeld"),
     items: z
@@ -357,6 +409,34 @@ export class FileCardHostBridge {
     }
     this.#process.write(
       `${JSON.stringify({ type: "hideProposals", ...(immediate ? { immediate: true } : {}) } satisfies MainToFileCardHost)}\n`
+    );
+  }
+
+  showProposalPreview(preview: ProposalPreviewWire) {
+    if (!this.#process || !this.#ready) return;
+    this.#process.write(
+      `${JSON.stringify({ type: "showProposalPreview", ...preview } satisfies MainToFileCardHost)}\n`
+    );
+  }
+
+  updateProposalPreview(preview: ProposalPreviewWire) {
+    if (!this.#process || !this.#ready) return;
+    this.#process.write(
+      `${JSON.stringify({ type: "updateProposalPreview", ...preview } satisfies MainToFileCardHost)}\n`
+    );
+  }
+
+  collapseProposalPreview() {
+    if (!this.#process || !this.#ready) return;
+    this.#process.write(
+      `${JSON.stringify({ type: "collapseProposalPreview" } satisfies MainToFileCardHost)}\n`
+    );
+  }
+
+  proposalCopied(itemId: string) {
+    if (!this.#process || !this.#ready) return;
+    this.#process.write(
+      `${JSON.stringify({ type: "proposalCopied", itemId } satisfies MainToFileCardHost)}\n`
     );
   }
 

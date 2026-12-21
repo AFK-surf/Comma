@@ -314,9 +314,11 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   }
   let calls : Channel[comma_net::NetEvent] = Channel::new(0)
   let queue : ui::EventQueue[comma_net::NetEvent] = ui::EventQueue::new()
+  let dir = data_dir(w, opts, info)
+  let diagnostics = role.main && dir != "" && crash_diag_install(dir + "/crashes", info.version, info.commit, info.channel.name())
   let place = comma_host::Place::{
     memory: false,
-    dir: data_dir(w, opts, info),
+    dir,
     keychain_service: secret_service(opts.channel, info),
   }
   // (an inheriting build's first launches: what the Electron app it replaced kept on this computer, taken over before the
@@ -446,7 +448,6 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let mini = comma_host::install_mini_app_host(bridge, log=fn(s : String) { hostapi::log(s) })
   // (this device's desktop preferences read before the window: an icon turned off never shows; the desk worker reads and
   // keeps them from then on)
-  let dir = data_dir(w, opts, info)
   let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
   // (what wakes the update checks' frames, the window shown or not: its own thread below)
   let update_clock = UpdateClock::new()
@@ -654,7 +655,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   // (told to the station worker before its Shutdown is sent: a tick that comes first starts no launcher)
   let station_quit = AtomicInt::new(0)
   let apply_at_quit = fn() { quit_ctl.update_at_quit.apply_once(fn(v : String) { hostapi::update_apply("Comma " + v) }) }
-  let begin_quit = fn() -> Bool { quit_ctl.begin() }
+  let begin_quit = fn() -> Bool {
+    if diagnostics && !quit_ctl.quitting() { crash_tag("shutdown") }
+    quit_ctl.begin()
+  }
   // (the loop's side of the quit: the window kept hidden, even when a second launch brings it back (the host shows it
   // before it tells the app, with the keyboard's focus, until this frame); once all registered workers have stopped, or
   // the time is up, the process ends)
@@ -857,7 +861,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       if window_up.recv() == Some(true) {
-        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh_lib=mesh_library_path(w, resources_dir(w)), idle=presence_idle_reader())
+        comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place, downloads=downloads_dir(w), mesh_lib=mesh_library_path(w, resources_dir(w)), idle=presence_idle_reader(), log=fn(line : String) { hostapi::log(line) })
       }
     })
     spawn(s, fn() -> Unit { voice_audio_core.run_loop(w, s, voice_audio_ch) })
@@ -1061,6 +1065,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     ui::run(
       "Comma",
       fn(root : view::View) {
+        if diagnostics {
+          crash_tag("window:open")
+          root.reacts(fn() { if bridge.model.settings.get() is Some(_) { "route:settings" } else { crash_route(bridge.model.route.get()) } }, crash_tag)
+        }
         if !said_up {
           said_up = true
           // (what was said before the log began, in order, then the handoff's retry let go. On Windows the host's
@@ -1204,7 +1212,7 @@ fn demo(w : World, run_app : String) -> Int {
   comma_app::set_web_views(Some(fn(slot : view::View, what : comma_app::WebSlot) -> Bool {
     match what {
       comma_app::WebSlot::MiniAppSlot(id) => mini.mount(slot, id)
-      comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => comma_host::mount_html_preview(slot, id, bytes)
+      comma_app::WebSlot::HtmlPreviewSlot(id, bytes, corners) => comma_host::mount_html_preview(slot, id, bytes, corners=corners)
       comma_app::WebSlot::DynamicUiSlot(ui) => comma_host::mount_dynamic_ui(slot, ui)
       _ => false
     }
@@ -1373,6 +1381,8 @@ pub fn main(world : World) -> Int {
         }
       }
       let secrets = comma_host::open_secret_store(place)
+      let retry_every_raw = env_get(world, "COMMA_HANDOFF_RETRY_EVERY_MS").unwrap_or("").to_int().unwrap_or(-1)
+      let retry_every_ms = if retry_every_raw >= 50 { retry_every_raw } else { HANDOFF_RETRY_EVERY_MS }
       let t0 = handoff_now_ms()
       let first = run_electron_handoff(world, desktop_os(), info.channel, app_id(info), place.dir, secrets, bundled_synch(world, resources_dir(world)), hooks~, log=fn(line : String) { io_eprintln(line) }, until_ms=t0 + HANDOFF_RETRY_WINDOW_MS)
       // (`COMMA_HANDOFF_FOLLOW=1`: then tried again as the window's launch does, within its time, before saying where it
@@ -1380,7 +1390,7 @@ pub fn main(world : World) -> Int {
       let (station, drive) = if env_get(world, "COMMA_HANDOFF_FOLLOW").unwrap_or("") == "1" && hooks.stop_after < 0 && handoff_waits(first) {
         follow_electron_handoff(world, desktop_os(), info.channel, app_id(info), place.dir, bundled_synch(world, resources_dir(world)), first, t0, fn() { false }, fn(v : (String, String), _ : Bool) {
           io_eprintln("handoff: told " + v.0 + " / " + v.1 + " at " + (handoff_now_ms() - t0).to_string() + " ms")
-        }, log=fn(line : String) { io_eprintln(line) })
+        }, log=fn(line : String) { io_eprintln(line) }, retry_every_ms~)
       } else {
         first
       }

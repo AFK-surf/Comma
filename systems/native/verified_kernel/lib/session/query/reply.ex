@@ -440,8 +440,24 @@ defmodule SalixVerifiedKernel.Session.Query.Reply do
       |> Enum.map(fn message -> sv(sv(message, "trusted_origin"), "conversation_id") end)
       |> Data.uniq()
 
+    passive =
+      Data.enum_fold(sv(state, "messages", []), [], fn acc, message ->
+        id = sv(message, "id", 0)
+        src = sv(message, "source_message_id")
+
+        if sv(message, "role") === "user" and sv(message, "no_wake") === true and
+             is_integer(id) and Data.greater?(id, last_ack) and present_binary?(src),
+           do: [src | acc],
+           else: acc
+      end)
+
+    active_all =
+      if Enum.any?(all, &(&1 not in passive)),
+        do: Enum.reject(all, &(&1 in passive)),
+        else: all
+
     ids = source_ids(comma)
-    if others? and length(conversations) == 1 and ids != [], do: ids, else: all
+    if others? and length(conversations) == 1 and ids != [], do: ids, else: active_all
   end
 
   def activation_candidate(state), do: derive(state, comma_sources(state))

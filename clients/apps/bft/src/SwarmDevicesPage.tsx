@@ -192,7 +192,7 @@ export function RowMenu({ name, items }: { name: string; items: RowAction[] }) {
         hierarchy="tertiary-gray"
         iconLeading={<MoreHorizontalIcon />}
         iconOnly
-        size="xs"
+        size="small"
       />
       <MenuPopover className="bft-menu-popover" placement="bottom end">
         <Menu aria-label={t.actionsFor(name)}>
@@ -497,7 +497,7 @@ function DevicesSection({
             hierarchy="tertiary-gray"
             isDisabled={loading}
             onPress={refresh}
-            size="xs"
+            size="small"
           >
             {t.refresh}
           </Button>
@@ -506,14 +506,14 @@ function DevicesSection({
               <Button
                 hierarchy="secondary-gray"
                 onPress={() => setSettingUp(true)}
-                size="sm"
+                size="medium"
               >
                 {t.addHardware}
               </Button>
               <Button
                 hierarchy="primary"
                 onPress={() => setAddingComputer(true)}
-                size="sm"
+                size="medium"
               >
                 {t.addComputer}
               </Button>
@@ -839,7 +839,7 @@ function ComputeSection({
         manage && !data.cloud_vm?.runner ? (
           <Button
             hierarchy="secondary-gray"
-            size="sm"
+            size="medium"
             onPress={() => setInstallOpen(true)}
           >
             {t.installHost}

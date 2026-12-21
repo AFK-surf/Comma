@@ -11,7 +11,8 @@ defmodule SalixIM.QQTaskCard do
     Conversations,
     ConversationServer,
     ProviderConversationInput,
-    ProviderObservations
+    ProviderObservations,
+    TaskReplySource
   }
 
   alias SalixIM.Provider.QQ
@@ -30,6 +31,11 @@ defmodule SalixIM.QQTaskCard do
            Conversations.get_group_conversation_record(group, conversation_id),
          true <-
            conversation["kind"] == "agent_task" and conversation["created_by_agent_id"] == agent,
+         :ok <-
+           TaskReplySource.validate_task_card_target(conversation, "qq", %{
+             "connect_id" => str(connect["connect_id"]),
+             "chat_id" => chat
+           }),
          target = %{
            "provider" => "qq",
            "projection" => @kind,

@@ -9,7 +9,7 @@ defmodule SalixVoice.LiveControl.Session do
   @fatal ~w(user_takeover lease_lost screen_locked outcome_unknown)
   @errors @fatal ++
             ~w(secure_input permission_denied capture_failed unsupported_action transport_error invalid_frame bounds model_unavailable)
-  @reasons @errors ++ ~w(stale_target geom_changed duplicate_action_id)
+  @reasons @errors ++ ~w(stale_target geom_changed duplicate_action_id wait_timeout)
   @raw_reasons @reasons ++
                  ~w(step_failed command_failed command_timeout max_steps too_many_rejections handoff_in_progress unsupported_platform invalid_action model_response)
   @handoff_reasons ~w(complex multi_file history background approval unsafe)
@@ -514,7 +514,9 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   defp record_cmd(list, outcome, hist) when is_binary(outcome) do
-    keys = ~w(action target key name system dx dy submit typed_len url outcome)a
+    keys =
+      ~w(action target key repeat name system dx dy submit typed_len url steps until outcome)a
+
     acts = for a <- Enum.take(hist || [], -3), do: Map.take(a, keys)
     if acts == [], do: list, else: Enum.take(list ++ [%{actions: acts, outcome: outcome}], -3)
   end
@@ -627,7 +629,8 @@ defmodule SalixVoice.LiveControl.Session do
 
   defp confirmed(%{result: {:ok, action, _, _, _} = result} = p, text) do
     cond do
-      action["type"] in ~w(click double_click right_click drag scroll key wait zoom) ->
+      action["type"] in ~w(click double_click right_click drag scroll key zoom) or
+          (action["type"] == "wait" and is_integer(action["ms"])) ->
         if normalize_draft(text) == p.norm, do: result
 
       action["type"] in ~w(open_app done system) ->
@@ -648,8 +651,16 @@ defmodule SalixVoice.LiveControl.Session do
 
   defp expired?(deadline), do: deadline != nil and now() >= deadline
 
-  defp with_base(%{ax_state: %{seq: seq}}, opts), do: Map.put(opts, :ax_base_seq, seq)
+  defp with_base(%{ax_state: %{seq: seq} = ax}, opts) do
+    if ocr_only_ax?(ax), do: opts, else: Map.put(opts, :ax_base_seq, seq)
+  end
+
   defp with_base(_, opts), do: opts
+
+  defp ocr_only_ax?(%{nodes: nodes}) when is_map(nodes),
+    do: map_size(nodes) > 0 and Enum.all?(nodes, fn {_, n} -> n["role"] == "text" end)
+
+  defp ocr_only_ax?(_), do: false
 
   # Only the command worker owns the baseline. Cancellation drops it with the worker.
   defp context(s, f) do
@@ -659,7 +670,8 @@ defmodule SalixVoice.LiveControl.Session do
     missed = s[:ax_missed] || 0
 
     keep_ax? =
-      s[:ax_mode] != "off" and is_nil(update) and s[:ax_state] != nil and not is_nil(win_id) and
+      s[:ax_mode] != "off" and is_nil(update) and s[:ax_state] != nil and
+        not ocr_only_ax?(s[:ax_state]) and not is_nil(win_id) and
         missed < 1 and f["geom_gen"] == s[:last_geom_gen] and win_id == s[:last_win_id]
 
     {ax, change} =
@@ -676,8 +688,26 @@ defmodule SalixVoice.LiveControl.Session do
     hash = :erlang.phash2(f["jpeg_base64"])
     stuck = if hash == s[:last], do: s.stuck + 1, else: 0
 
-    no_effect? =
-      posted and last.action in @no_effect_actions and last[:effect_changed] == false
+    no_effect_action? =
+      posted and
+        (last.action in @no_effect_actions or
+           (last.action == "batch" and List.last(last[:steps] || []) in @no_effect_actions))
+
+    no_effect? = no_effect_action? and last[:effect_changed] == false
+
+    loop_sigs =
+      if posted and last.action != "system" do
+        action_sig =
+          Map.take(
+            last,
+            ~w(action at dx dy key repeat name url typed_len submit system steps until completed_steps)a
+          )
+
+        state_digest = {hash, ax_state_digest(ax)}
+        Enum.take((s[:loop_sigs] || []) ++ [{action_sig, state_digest}], -36)
+      else
+        s[:loop_sigs] || []
+      end
 
     active_app? = is_binary(app) and String.trim(app) != ""
 
@@ -699,11 +729,39 @@ defmodule SalixVoice.LiveControl.Session do
       ax_empty?: ax_empty?,
       ax_missed: if(keep_ax?, do: missed + 1, else: 0),
       no_effect?: no_effect?,
+      loop_sigs: loop_sigs,
       last: hash,
       last_geom_gen: f["geom_gen"],
       last_win_id: win_id,
       private_ui: private
     })
+  end
+
+  defp ax_state_digest(%{nodes: nodes}) when is_map(nodes), do: :erlang.phash2(nodes)
+  defp ax_state_digest(_), do: nil
+
+  @doc false
+  def detect_cycle(sigs, max_period \\ 12, repeats \\ 2, min_loop \\ 6)
+      when is_list(sigs) and is_integer(max_period) and max_period >= 1 and
+             is_integer(repeats) and repeats >= 2 and is_integer(min_loop) and min_loop >= 1 do
+    len = length(sigs)
+
+    Enum.find_value(1..max_period, 0, fn p ->
+      n = max(p * repeats, min_loop)
+
+      if len >= n do
+        tail = Enum.take(sigs, -n)
+        if periodic?(tail, p), do: p, else: nil
+      else
+        nil
+      end
+    end)
+  end
+
+  defp periodic?(tail, p) do
+    tail
+    |> Enum.zip(Enum.drop(tail, p))
+    |> Enum.all?(fn {a, b} -> a == b end)
   end
 
   defp rebuild(prev, %{"v" => 1, "upsert" => add, "remove" => del, "truncated" => cut} = ax, seq)
@@ -713,7 +771,20 @@ defmodule SalixVoice.LiveControl.Session do
     case {ax["mode"], prev} do
       {"unchanged", %{seq: ^base} = state} when is_integer(base) and add == [] and del == [] ->
         change = if cut, do: "unchanged_truncated", else: "unchanged"
-        {%{state | seq: seq}, change}
+
+        if ocr_only_ax?(state) do
+          {%{seq: seq, nodes: %{}}, change}
+        else
+          {%{state | seq: seq}, change}
+        end
+
+      {"unchanged", state} when base in [nil, :missing] and add == [] and del == [] ->
+        if ocr_only_ax?(state) do
+          change = if cut, do: "unchanged_truncated", else: "unchanged"
+          {%{seq: seq, nodes: %{}}, change}
+        else
+          {nil, nil}
+        end
 
       {"clear", _} when base in [nil, :missing] and add == [] and del == [] ->
         {nil, "clear"}
@@ -744,7 +815,7 @@ defmodule SalixVoice.LiveControl.Session do
     end
   end
 
-  @roles ~w(button text_field search_field link tab menu_item checkbox radio popup row cell)
+  @roles ~w(button text_field search_field link tab menu_item checkbox radio popup row cell text)
   defp node_pair(node) do
     with %{"id" => id, "role" => role, "rect_pt" => rect} <- node,
          true <- is_integer(id) and id >= 0 and role in @roles,
@@ -786,7 +857,10 @@ defmodule SalixVoice.LiveControl.Session do
   end
 
   defp run(s, cmd, proposal) do
-    ctx = Map.merge(s, cmd) |> Map.merge(%{history: [], step: 0, rejected: 0, stuck: 0})
+    ctx =
+      Map.merge(s, cmd)
+      |> Map.merge(%{history: [], step: 0, rejected: 0, stuck: 0, loop_sigs: []})
+
     result = attempt(fn -> loop(ctx, s.barrier, nil, proposal) end)
     Proc.send(s.owner, {Proc.self(), result})
   end
@@ -829,6 +903,7 @@ defmodule SalixVoice.LiveControl.Session do
     with {:ok, f} <- frame || observe(s, opts),
          observe_ms = if(frame, do: 0, else: now() - observing),
          ctx = context(s, f),
+         0 <- detect_cycle_or_log(ctx, s),
          model_ctx = Map.delete(ctx, :typed_inputs),
          {:ok, a, meta, space, model_ms} <- predicted || infer(model_ctx, s.text, f) do
       cached = if s.step == 0, do: "prefetch", else: "piggyback"
@@ -860,11 +935,29 @@ defmodule SalixVoice.LiveControl.Session do
           :abort
       end
     else
+      {:loop_detected, history} -> {:finish, "max_steps", history}
       {:error, r} -> {:error, r, s.history}
     end
   end
 
-  defp admit(_s, %{"type" => type}, deadline) when type in ~w(done handoff wait zoom),
+  defp detect_cycle_or_log(ctx, s) do
+    case detect_cycle(ctx.loop_sigs) do
+      0 ->
+        0
+
+      period ->
+        Logger.info(
+          "live_control.loop_detected session_id=#{s.session_id} period=#{period} step=#{s.step}"
+        )
+
+        {:loop_detected, ctx.history}
+    end
+  end
+
+  defp admit(_s, %{"type" => type}, deadline) when type in ~w(done handoff zoom),
+    do: if(expired?(deadline), do: :expired, else: :ok)
+
+  defp admit(_s, %{"type" => "wait", "ms" => _}, deadline),
     do: if(expired?(deadline), do: :expired, else: :ok)
 
   defp admit(s, _, deadline),
@@ -919,6 +1012,18 @@ defmodule SalixVoice.LiveControl.Session do
     terminal = a["done"] == true
     say = a["say"]
     device_action = Map.drop(a, ~w(done say))
+    is_batch? = device_action["type"] == "batch"
+
+    verify_terminal? =
+      terminal and
+        if is_batch? do
+          case List.last(device_action["steps"] || []) do
+            %{"type" => last_type} -> last_type in @no_effect_actions
+            _ -> false
+          end
+        else
+          device_action["type"] in @no_effect_actions
+        end
 
     payload = %{
       action_id: id,
@@ -928,7 +1033,11 @@ defmodule SalixVoice.LiveControl.Session do
       anchor_window_id: get_in(f, ["active_window", "window_id"])
     }
 
-    payload = if terminal, do: payload, else: Map.put(payload, :return_frame_after_ms, 80)
+    payload =
+      if not terminal or verify_terminal? or is_batch?,
+        do: Map.put(payload, :return_frame_after_ms, 80),
+        else: payload
+
     sent = now()
 
     receipt =
@@ -945,17 +1054,27 @@ defmodule SalixVoice.LiveControl.Session do
     public = Map.new(fields, &{&1, receipt[&1]}) |> Map.put("snapped_ax", point)
 
     public =
-      if is_boolean(receipt["effect_changed"]),
-        do: Map.put(public, "effect_changed", receipt["effect_changed"]),
-        else: public
+      public
+      |> then(fn p ->
+        if is_boolean(receipt["effect_changed"]),
+          do: Map.put(p, "effect_changed", receipt["effect_changed"]),
+          else: p
+      end)
+      |> put_if_int("completed_steps", receipt["completed_steps"])
+      |> put_if_int("total_steps", receipt["total_steps"])
 
     step(s, device_action, timing, id, public)
 
+    partial_batch? =
+      is_batch? and is_integer(receipt["completed_steps"]) and
+        is_integer(receipt["total_steps"]) and
+        receipt["completed_steps"] < receipt["total_steps"]
+
     case receipt do
       %{"outcome" => "posted", "post_action_ts_ms" => ts} when is_number(ts) ->
-        input = a["text"] || a["url"] || a["name"]
-        inputs = s[:typed_inputs] || []
-        s = if input in [nil, ""], do: s, else: Map.put(s, :typed_inputs, [input | inputs])
+        new_inputs = collect_typed_inputs(device_action, receipt["completed_steps"])
+        inputs = Enum.reduce(new_inputs, s[:typed_inputs] || [], &[&1 | &2])
+        s = if new_inputs == [], do: s, else: Map.put(s, :typed_inputs, inputs)
         history = s.history ++ [history_entry(s.step, device_action, receipt, f)]
         barrier = %{min_capture_ts_ms: ts, min_frame_seq: f["frame_seq"] + 1}
 
@@ -965,16 +1084,20 @@ defmodule SalixVoice.LiveControl.Session do
 
           next ->
             with :continue <- end_act(s, barrier) do
-              if terminal,
-                do: complete(%{s | history: history}, say || "Done", s.step),
-                else: loop(%{s | history: history, rejected: 0}, barrier, next)
+              if terminal and not partial_batch? and
+                   not (verify_terminal? and receipt["effect_changed"] == false) do
+                complete(%{s | history: history}, say || "Done", s.step)
+              else
+                loop(%{s | history: history, rejected: 0}, barrier, next)
+              end
             end
         end
 
       %{"outcome" => "rejected", "reason" => r} when r in @fatal or r == "secure_input" ->
         {:error, r, s.history}
 
-      %{"outcome" => "rejected", "reason" => r} when r in ["stale_target", "geom_changed"] ->
+      %{"outcome" => "rejected", "reason" => r}
+      when r in ["stale_target", "geom_changed", "wait_timeout"] ->
         opts = if r == "geom_changed", do: Map.delete(opts, :zoom_rect), else: opts
         entry = %{step: s.step, action: device_action["type"], outcome: "rejected", reason: r}
 
@@ -998,6 +1121,21 @@ defmodule SalixVoice.LiveControl.Session do
         else: base
 
     base =
+      if is_integer(receipt["completed_steps"]) and is_integer(receipt["total_steps"]) and
+           receipt["completed_steps"] < receipt["total_steps"] do
+        base
+        |> Map.put(:completed_steps, receipt["completed_steps"])
+        |> Map.put(:total_steps, receipt["total_steps"])
+        |> then(fn m ->
+          if is_binary(receipt["reason"]) and receipt["reason"] in @reasons,
+            do: Map.put(m, :reason, receipt["reason"]),
+            else: m
+        end)
+      else
+        base
+      end
+
+    base =
       case receipt["snapped_ax"] do
         %{"role" => r} when is_binary(r) and r != "" ->
           Map.put(base, :target, String.byte_slice(r, 0, 40))
@@ -1015,6 +1153,13 @@ defmodule SalixVoice.LiveControl.Session do
     end
   end
 
+  defp history_details(%{"type" => "batch", "steps" => steps}) when is_list(steps),
+    do: %{steps: Enum.map(steps, & &1["type"])}
+
+  defp history_details(%{"type" => "key", "key" => k, "repeat" => r})
+       when is_integer(r) and r > 1,
+       do: %{key: k, repeat: r}
+
   defp history_details(%{"type" => "key", "key" => k}), do: %{key: k}
   defp history_details(%{"type" => "open_app", "name" => n}), do: %{name: n}
 
@@ -1026,7 +1171,30 @@ defmodule SalixVoice.LiveControl.Session do
 
   defp history_details(%{"type" => "scroll", "dx" => dx, "dy" => dy}), do: %{dx: dx, dy: dy}
   defp history_details(%{"type" => "system", "action" => act}), do: %{system: act}
+
+  defp history_details(%{"type" => "wait", "until" => u}) when is_binary(u),
+    do: %{until: u}
+
   defp history_details(_), do: %{}
+
+  defp put_if_int(map, key, val) when is_integer(val), do: Map.put(map, key, val)
+  defp put_if_int(map, _, _), do: map
+
+  defp collect_typed_inputs(%{"type" => "batch", "steps" => steps}, completed)
+       when is_list(steps) do
+    executed = if is_integer(completed), do: Enum.take(steps, max(completed, 0)), else: steps
+    Enum.flat_map(executed, &collect_typed_inputs(&1, nil))
+  end
+
+  defp collect_typed_inputs(%{"type" => type} = a, _completed)
+       when type in ~w(type open_url open_app) do
+    case a["text"] || a["url"] || a["name"] do
+      v when is_binary(v) and v != "" -> [v]
+      _ -> []
+    end
+  end
+
+  defp collect_typed_inputs(_, _), do: []
 
   defp url_origin(url) when is_binary(url) do
     with {:ok, %URI{scheme: s, host: h, port: p}} <- URI.new(url),
@@ -1080,11 +1248,19 @@ defmodule SalixVoice.LiveControl.Session do
     end)
 
     unless type in ~w(done handoff) do
-      action = Map.drop(a, ~w(text name url key))
+      action = sanitize_step_action(a)
       event = %{command_id: s.id, step: s.step, action_id: id, action: action, receipt: receipt}
       emit(s, "step", Map.merge(event, metrics))
     end
   end
+
+  defp sanitize_step_action(%{"type" => "batch", "steps" => steps} = a) when is_list(steps) do
+    a
+    |> Map.drop(~w(text name url key))
+    |> Map.put("steps", Enum.map(steps, &Map.drop(&1, ~w(text name url key))))
+  end
+
+  defp sanitize_step_action(a), do: Map.drop(a, ~w(text name url key))
 
   defp now, do: SystemsClock.monotonic_time(:millisecond)
 end

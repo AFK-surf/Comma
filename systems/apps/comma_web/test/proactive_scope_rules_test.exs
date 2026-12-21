@@ -1515,6 +1515,12 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
   defp deliver_direct_home!(group_id, home, owner_id, ctx, profile, item, req_suffix) do
     {:ok, _history, snap} = ProactiveDirectHome.snapshot_history(group_id, home)
 
+    {reply_channel_id, reply_thread_ts} =
+      case Regex.run(~r|/archives/([A-Z0-9]+)/p(\d{10})(\d{6})|, to_string(item["url"])) do
+        [_, ch_id, sec, frac] -> {ch_id, "#{sec}.#{frac}"}
+        _ -> {"C0BEVT4QPC7", "1795000001.000100"}
+      end
+
     direct =
       ProactiveDirectHome.build(%{
         home: home,
@@ -1526,8 +1532,11 @@ defmodule CommaWeb.ProactiveScopeRulesTest do
             "actionable" => true,
             "suggested_actions" => [
               %{
-                "kind" => "sandbox_repo",
-                "repo" => %{"owner" => "AFK-surf", "name" => "Cue"}
+                "kind" => "reply_slack",
+                "channel_id" => reply_channel_id,
+                "thread_ts" => reply_thread_ts,
+                "channel_name" => "marketing-alerts",
+                "body" => "收到，我稍后看一下。"
               }
             ]
           }

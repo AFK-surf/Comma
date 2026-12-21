@@ -863,3 +863,540 @@ test "HomeReel: To decide pill aligns 12pt x 12pt from content panel top-left an
   debug_assert(early_title_y > rest_title_y, "opening lifts from below resting y: early_y=\{early_title_y} rest_y=\{rest_title_y}")
   t.dispose()
 }
+
+// (step motion, `homeDeckMotion.ts`: the reel at 1440 x 900 on three cards; each card's original message (its quote)
+// is drawn by the whole card only, never by its side glance, so it tells where that card is and at what scale)
+let reel_step_quotes : Array[String] = ["Can we cut Q4 tonight?", "Please approve the GPUs.", "Can we extend v1?"]
+let reel_step_titles : Array[String] = ["Ship Q4 release", "Approve staging budget", "Review API deprecation"]
+
+fn reel_step_open() -> (comma_app_state::AppModel, ui::Tester) {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("r-1", reel_step_titles[0], "Alice asked if the Q4 cut is ready.", reel_step_quotes[0], "https://example.com/q4"),
+    reel_test_row("r-2", reel_step_titles[1], "Finance needs sign-off.", reel_step_quotes[1], "https://example.com/gpu"),
+    reel_test_row("r-3", reel_step_titles[2], "Partner asked for 2 weeks.", reel_step_quotes[2], "https://example.com/api"),
+  ])))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(600.0)
+  (m, t)
+}
+
+// (the drawn node whose words hold `q`, the most opaque one: x, y, w, alpha)
+fn reel_words_drawn(t : ui::Tester, q : String) -> Option[(Double, Double, Double, Double)] {
+  let mut best : Option[(Double, Double, Double, Double)] = None
+  for d in t.drawn() {
+    if d.words.contains(q) {
+      match best {
+        Some((_, _, _, a)) if a >= d.alpha => ()
+        _ => best = Some((d.x, d.y, d.w, d.alpha))
+      }
+    }
+  }
+  best
+}
+
+// (as `reel_words_drawn`, there for sure)
+fn reel_words_must(t : ui::Tester, q : String) -> (Double, Double, Double, Double) {
+  match reel_words_drawn(t, q) {
+    Some(at) => at
+    None => {
+      debug_assert(false, "drawn: " + q)
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+// (the instances seen: more than a hundredth opaque)
+fn reel_seen(all : Array[(Double, Double)]) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for at in all {
+    if at.1 > 0.01 {
+      out.push(at)
+    }
+  }
+  out
+}
+
+// (every drawn instance of a card's title, the whole card's and its glance's: (x, alpha) each)
+fn reel_title_drawn(t : ui::Tester, title : String) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for d in t.drawn() {
+    if d.words == title {
+      out.push((d.x, d.alpha))
+    }
+  }
+  out
+}
+
+// (the opacity of the faintest GPU layer drawn (a group at its `group_alpha`, which `drawn()` does not fold into its
+// nodes' opacity: a layer's pop instance, kind 15, carries it), 1 with none)
+fn reel_layer_alpha(t : ui::Tester) -> Double {
+  let mut least = 1.0
+  for inst in t.drawn_instances() {
+    if inst.length() > 11 && inst[5] == 15.0 && inst[11] < least {
+      least = inst[11]
+    }
+  }
+  least
+}
+
+// (the cards' faces as drawn, whole cards and glances alike: centre x, width and opacity (a group's own aside))
+fn reel_faces(t : ui::Tester) -> Array[(Double, Double, Double)] {
+  let out : Array[(Double, Double, Double)] = []
+  for d in t.drawn() {
+    if d.ground == card_bg() && d.h > 300.0 && d.w > 300.0 && d.w < 1000.0 {
+      out.push((d.x + d.w / 2.0, d.w, d.alpha))
+    }
+  }
+  out
+}
+
+// (the most opaque glance face (fainter than a whole card's) whose centre lies within (lo, hi))
+fn reel_glance_between(t : ui::Tester, lo : Double, hi : Double) -> Double {
+  let mut most = 0.0
+  for f in reel_faces(t) {
+    if f.0 > lo && f.0 < hi && f.2 < 0.99 && f.2 > most {
+      most = f.2
+    }
+  }
+  most
+}
+
+// (how much of the screen a card leaving the middle covers on its way to the side place `side_x`: the whole card, at its
+// quote's opacity times its group's, over its glance travelling with it)
+fn reel_side_cover(t : ui::Tester, quote : String, x0 : Double, w0 : Double, side_x : Double) -> Double {
+  let (whole, at) = match reel_card_span(t, quote, x0, w0) {
+    Some((l, r, _, a)) => (a * reel_layer_alpha(t), (l + r) / 2.0)
+    None => (0.0, side_x)
+  }
+  let glance = reel_glance_between(t, at - 4.0, at + 4.0)
+  1.0 - (1.0 - whole) * (1.0 - glance)
+}
+
+// (the instance of a card's title at most this opaque, or 0)
+fn reel_title_alpha(t : ui::Tester, title : String) -> Double {
+  let mut most = 0.0
+  for at in reel_title_drawn(t, title) {
+    if at.1 > most {
+      most = at.1
+    }
+  }
+  most
+}
+
+// (a whole card's horizontal span from its quote as drawn, against where that quote lies at rest (`x0`, `w0`) in the
+// card centred on the window: its scale is the quote's width over its resting width)
+fn reel_card_span(t : ui::Tester, q : String, x0 : Double, w0 : Double) -> Option[(Double, Double, Double, Double)] {
+  match reel_words_drawn(t, q) {
+    Some((x, _, w, a)) if a > 0.01 => {
+      let s = w / w0
+      let cx = x - (x0 - 720.0) * s
+      let half = reel_card_width(1440.0) * s / 2.0
+      Some((cx - half, cx + half, s, a))
+    }
+    _ => None
+  }
+}
+
+test "HomeReel step motion: the card leaving and the card coming in keep the row's gap all the way (Next and Previous), on one curve" {
+  let (_, t) = reel_step_open()
+  let rest : Array[(Double, Double)] = []
+  let (ax, _, aw, _) = reel_words_must(t, reel_step_quotes[0])
+  debug_assert((aw - 0.0).abs() > 1.0, "quote drawn with a width: \{aw}")
+  // (each card's quote at rest in the middle: the first now, the second once stepped to)
+  rest.push((ax, aw))
+  t.key(ui::key_code_right)
+  t.run_for(700.0)
+  let (bx, _, bw, _) = reel_words_must(t, reel_step_quotes[1])
+  rest.push((bx, bw))
+  t.key(ui::key_code_left)
+  t.run_for(700.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "back on the first card")
+  for pass in 0..<2 {
+    let (from, to) = if pass == 0 { (0, 1) } else { (1, 0) }
+    t.key(if pass == 0 { ui::key_code_right } else { ui::key_code_left })
+    let mut both = 0
+    let mut scaled = false
+    let mut elapsed = 0.0
+    while elapsed < 320.0 {
+      t.run_for(16.0)
+      elapsed = elapsed + 16.0
+      let leaving = reel_card_span(t, reel_step_quotes[from], rest[from].0, rest[from].1)
+      let coming = reel_card_span(t, reel_step_quotes[to], rest[to].0, rest[to].1)
+      match (leaving, coming) {
+        (Some((ll, lr, ls, _)), Some((cl, cr, cs, _))) => {
+          both += 1
+          if ls < 0.99 || cs < 0.99 {
+            scaled = true
+          }
+          // (Next: the leaving card goes left, the coming one is right of it; Previous the other way)
+          let gap = if pass == 0 { cl - lr } else { ll - cr }
+          debug_assert(gap >= 40.0, "pass \{pass} +\{elapsed}ms: the two cards keep apart (gap \{gap}pt, scales \{ls} \{cs})")
+        }
+        _ => ()
+      }
+    }
+    debug_assert(both >= 8, "pass \{pass}: both cards drawn through the step (\{both} frames)")
+    debug_assert(scaled, "pass \{pass}: the cards' scale is drawn (so the gap is measured)")
+    t.run_for(400.0)
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel step motion: the side a card leaves to is never left empty: its whole card fades into its glance as the glance fades in" {
+  let (_, t) = reel_step_open()
+  let d = reel_step_distance(reel_card_width(1440.0))
+  let rest : Array[(Double, Double)] = []
+  let (ax, _, aw, _) = reel_words_must(t, reel_step_quotes[0])
+  rest.push((ax, aw))
+  t.key(ui::key_code_right)
+  t.run_for(700.0)
+  let (bx, _, bw, _) = reel_words_must(t, reel_step_quotes[1])
+  rest.push((bx, bw))
+  t.key(ui::key_code_left)
+  t.run_for(700.0)
+  for pass in 0..<2 {
+    // (Next: the first card goes to the left place; Previous: the second card goes to the right place)
+    let goes = if pass == 0 { 0 } else { 1 }
+    let side_x = if pass == 0 { 720.0 - d } else { 720.0 + d }
+    t.key(if pass == 0 { ui::key_code_right } else { ui::key_code_left })
+    let mut elapsed = 0.0
+    while elapsed < 320.0 {
+      t.run_for(16.0)
+      elapsed = elapsed + 16.0
+      let cover = reel_side_cover(t, reel_step_quotes[goes], rest[goes].0, rest[goes].1, side_x)
+      debug_assert(cover >= 0.3, "pass \{pass} +\{elapsed}ms: the place the card goes to is never empty (\{cover})")
+    }
+    t.run_for(500.0)
+    let glance = reel_glance_between(t, side_x - 2.0, side_x + 2.0)
+    debug_assert((glance - reel_peer_opacity).abs() < 0.02, "pass \{pass}: its glance at rest there at 0.4: \{glance}")
+    debug_assert((reel_title_alpha(t, reel_step_titles[goes]) - reel_peer_opacity).abs() < 0.02, "pass \{pass}: its glance's words at rest at 0.4")
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel step motion: a glance moved past the near side fades out with the row, never gone in one frame" {
+  let (_, t) = reel_step_open()
+  let d = reel_step_distance(reel_card_width(1440.0))
+  t.key(ui::key_code_right)
+  t.run_for(700.0)
+  let near = reel_glance_between(t, 720.0 - d - 2.0, 720.0 - d + 2.0)
+  debug_assert((near - reel_peer_opacity).abs() < 0.02, "the first card's glance at the left place: \{near}")
+  // (the first card goes from one place left to two: out of sight, faded on the row's own curve; nothing else is
+  // further left than one place and a tenth)
+  t.key(ui::key_code_right)
+  t.run_for(32.0)
+  let early = reel_glance_between(t, -10000.0, 720.0 - 1.1 * d)
+  debug_assert(early > 0.05, "+32ms: the far glance still fading: \{early}")
+  t.run_for(218.0)
+  let late = reel_glance_between(t, -10000.0, 720.0 - 1.1 * d)
+  debug_assert(late < 0.01, "+250ms: the far glance gone: \{late}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel step motion: Next then Previous before the step ends settles on the first card with clean sides" {
+  let (_, t) = reel_step_open()
+  t.key(ui::key_code_right)
+  t.run_for(80.0)
+  t.key(ui::key_code_left)
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "back on 1 / 3")
+  let center = reel_seen(reel_title_drawn(t, reel_step_titles[0]))
+  debug_assert(center.length() == 1 && center[0].1 > 0.99, "only the whole first card, opaque: \{center.length()}")
+  let near = reel_seen(reel_title_drawn(t, reel_step_titles[1]))
+  debug_assert(near.length() == 1 && (near[0].1 - reel_peer_opacity).abs() < 0.02, "one glance of the second card at 0.4: \{near.length()}")
+  debug_assert(reel_title_alpha(t, reel_step_titles[2]) < 0.01, "the third card, two places off, unseen")
+  debug_assert(reel_words_drawn(t, reel_step_quotes[1]) is None || reel_words_must(t, reel_step_quotes[1]).3 < 0.01, "no whole second card left behind")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel lift motion: a dismissed card rises on the surface curve and the row closes the gap 100ms later" {
+  let (_, t) = reel_step_open()
+  let (_, _, w0, _) = reel_words_must(t, reel_step_quotes[0])
+  let d = reel_step_distance(reel_card_width(1440.0))
+  t.key(1101) // 'e'
+  t.run_for(44.0)
+  match reel_words_drawn(t, reel_step_quotes[0]) {
+    Some((_, _, w, _)) => {
+      let k = (1.0 - w / w0) / (1.0 - reel_lift_scale)
+      debug_assert(k > 0.4, "+44ms: the lift past a fifth of its way (ease-out, not linear 0.2): \{k}")
+    }
+    None => debug_assert(false, "+44ms: the lifted card is drawn")
+  }
+  t.run_for(36.0)
+  // (the third card, two places right, waits: nothing on its way in between one and two places right yet)
+  let far_80 = reel_glance_between(t, 720.0 + 1.05 * d, 720.0 + 1.95 * d)
+  debug_assert(far_80 < 0.01, "+80ms: the row waits for the lifted card: \{far_80}")
+  t.run_for(220.0)
+  let far_300 = reel_glance_between(t, 720.0 + 0.9 * d, 720.0 + 1.5 * d)
+  debug_assert(far_300 > 0.2, "+300ms: the row has closed the gap, the third card near: \{far_300}")
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 2") is Some(_), "the second card fills the middle: 1 / 2")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+// (the faces as said: centre x off the middle in steps, width, opacity)
+fn reel_faces_said(t : ui::Tester) -> String {
+  let d = reel_step_distance(reel_card_width(1440.0))
+  let mut out = ""
+  for f in reel_faces(t) {
+    out = out + " [\{((f.0 - 720.0) / d * 100.0).round() / 100.0} w\{f.1.round()} a\{(f.2 * 100.0).round() / 100.0}]"
+  }
+  out
+}
+
+// (a card's centre x and scale from its quote as drawn, and how opaque it is (its quote's times its group's), or None)
+fn reel_card_pose(t : ui::Tester, q : String, x0 : Double, w0 : Double) -> Option[(Double, Double, Double)] {
+  match reel_words_drawn(t, q) {
+    Some((x, _, w, a)) => {
+      let s = w / w0
+      Some((x - (x0 - 720.0) * s, s, a * reel_layer_alpha(t)))
+    }
+    None => None
+  }
+}
+
+test "HomeReel interrupted motion: Next again 64ms into a step: the card still coming in leaves from where it is, never from the middle" {
+  let (_, t) = reel_step_open()
+  let d = reel_step_distance(reel_card_width(1440.0))
+  t.key(ui::key_code_right)
+  t.run_for(700.0)
+  let (bx, _, bw, _) = reel_words_must(t, reel_step_quotes[1])
+  t.key(ui::key_code_left)
+  t.run_for(700.0)
+  for second in [ui::key_code_right, ui::key_code_left] {
+    // (the second card comes in on Next; 64ms on, Next or Previous takes it on again)
+    t.key(ui::key_code_right)
+    t.run_for(64.0)
+    let mut last = match reel_card_pose(t, reel_step_quotes[1], bx, bw) {
+      Some(p) => p
+      None => (0.0, 1.0, 0.0)
+    }
+    debug_assert(last.0 > 720.0 + 0.1 * d, "+64ms: the second card still on its way in: x \{last.0}")
+    t.key(second)
+    let mut elapsed = 0.0
+    while elapsed < 320.0 {
+      t.run_for(16.0)
+      elapsed = elapsed + 16.0
+      // (Invar's `switch_by` keeps one card leaving the middle at a time: a second one let go while another still
+      // leaves is let go at once, so here the card is checked wherever it is still drawn)
+      let pose = reel_card_pose(t, reel_step_quotes[1], bx, bw)
+      match pose {
+        Some(p) => {
+          // (its first frame out no further than the drawer's first step, then no further than its fastest)
+          let most = if elapsed <= 16.0 { 0.2 * d } else { 0.3 * d }
+          debug_assert((p.0 - last.0).abs() <= most, "second \{second} +\{elapsed}ms: the card moves on, no jump: x \{last.0} -> \{p.0}")
+          debug_assert((p.1 - last.1).abs() <= 0.04, "second \{second} +\{elapsed}ms: no jump in scale: \{last.1} -> \{p.1}")
+          // (its first frames out: never brighter than it was coming in; later the other groups' layers end and the
+          // faintest one read is no longer its own)
+          debug_assert(elapsed > 48.0 || p.2 <= last.2 + 0.05 || p.2 < 0.05, "second \{second} +\{elapsed}ms: no flash: opacity \{last.2} -> \{p.2}")
+          last = p
+        }
+        None => ()
+      }
+    }
+    t.run_for(600.0)
+    // (back on the first card for the next round, in two steps at most)
+    let mut back = 0
+    while t.query(view::Role::Status, label="1 / 3") is None && back < 3 {
+      t.key(ui::key_code_left)
+      t.run_for(600.0)
+      back += 1
+    }
+    debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "back on 1 / 3 in \{back} steps")
+  }
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel interrupted motion: Undo 50ms after a dismiss lets the held glance go, the card waiting to fill never flashes, and its glance stays seen at its side" {
+  let (_, t) = reel_step_open()
+  let d = reel_step_distance(reel_card_width(1440.0))
+  t.key(ui::key_code_right)
+  t.run_for(700.0)
+  let (bx, _, bw, _) = reel_words_must(t, reel_step_quotes[1])
+  t.key(ui::key_code_left)
+  t.run_for(700.0)
+  t.key(1101) // 'e': the first card lifted, the second waits 100ms to fill
+  t.run_for(50.0)
+  // (pressed as a person does, the frames after it watched from the first)
+  let (ux, uy, uw, uh) = t.get(view::Role::Button, label=msg("home_review_undo")).rect
+  t.tap(ux + uw / 2.0, uy + uh / 2.0)
+  let mut elapsed = 0.0
+  while elapsed < 400.0 {
+    t.run_for(16.0)
+    elapsed = elapsed + 16.0
+    // (no copy of the second card's glance travelling to the middle against it: nothing between the middle and one
+    // place right but the second card's own way back)
+    if elapsed <= 140.0 {
+      let crossing = reel_glance_between(t, 720.0 + 0.2 * d, 720.0 + 0.9 * d)
+      debug_assert(crossing < 0.05, "+\{elapsed}ms after Undo: no held glance crossing: \{crossing}:" + reel_faces_said(t))
+    }
+    // (the second card, one place right before and after, seen there all the way)
+    let side = reel_glance_between(t, 720.0 + 0.95 * d, 720.0 + 1.05 * d)
+    debug_assert(side >= 0.3, "+\{elapsed}ms after Undo: the second card's glance stays seen at its side: \{side}:" + reel_faces_said(t))
+    match reel_card_pose(t, reel_step_quotes[1], bx, bw) {
+      Some((_, _, a)) => debug_assert(a < 0.05, "+\{elapsed}ms after Undo: the card that was waiting to fill stays unseen: \{a}")
+      None => ()
+    }
+  }
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "Undo put the first card back: 1 / 3")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel interrupted motion: two dismisses 50ms apart leave at most one held glance and no empty face" {
+  let (m, t) = reel_step_open()
+  t.key(1101)
+  t.run_for(50.0)
+  t.key(1101)
+  let mut elapsed = 0.0
+  while elapsed < 450.0 {
+    t.run_for(16.0)
+    elapsed = elapsed + 16.0
+    let mut glances = 0
+    for f in reel_faces(t) {
+      if f.2 > 0.05 && f.2 < 0.99 {
+        glances += 1
+      }
+    }
+    debug_assert(glances <= 1, "+\{elapsed}ms: at most one glance seen: \{glances}:" + reel_faces_said(t))
+  }
+  t.run_for(400.0)
+  debug_assert(deck_count(m) == 1, "two cards dismissed: \{deck_count(m)} left")
+  debug_assert(t.query(view::Role::Status, label="1 / 1") is Some(_), "the last card in the middle: 1 / 1")
+  let mut empty = 0
+  for f in reel_faces(t) {
+    if f.2 > 0.01 && f.2 < 0.99 {
+      empty += 1
+    }
+  }
+  debug_assert(empty == 0, "no glance face left with no card beside the last one: \{empty}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+// (how many whole copies of a card are drawn seen: its quote more than 0.05 opaque)
+fn reel_quote_count(t : ui::Tester, q : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words.contains(q) && d.alpha > 0.05 {
+      n += 1
+    }
+  }
+  n
+}
+
+// (Invar's `switch_by` keeps one card leaving the middle at a time: the first card's own copy still leaving from the
+// dismiss holds that place, so on Next its returned card is let go at once rather than seen leaving. What holds
+// throughout: never two whole copies of it, never words over words, and a clean end)
+test "HomeReel interrupted motion: Dismiss, Undo at 50ms, Next 70ms on, Previous 80ms on: the first card never twice, settling clean" {
+  let (_, t) = reel_step_open()
+  t.key(1101) // 'e'
+  t.run_for(50.0)
+  let (ux, uy, uw, uh) = t.get(view::Role::Button, label=msg("home_review_undo")).rect
+  t.tap(ux + uw / 2.0, uy + uh / 2.0)
+  let mut elapsed = 0.0
+  let check = fn(at : String) {
+    let n = reel_quote_count(t, reel_step_quotes[0])
+    debug_assert(n <= 1, "\{at}: the first card drawn at most once, seen: \{n}:" + reel_faces_said(t))
+  }
+  while elapsed < 70.0 {
+    t.run_for(10.0)
+    elapsed = elapsed + 10.0
+    check("undo +\{elapsed}ms")
+  }
+  t.key(ui::key_code_right)
+  elapsed = 0.0
+  while elapsed < 80.0 {
+    t.run_for(16.0)
+    elapsed = elapsed + 16.0
+    check("next +\{elapsed}ms")
+  }
+  t.key(ui::key_code_left)
+  elapsed = 0.0
+  while elapsed < 400.0 {
+    t.run_for(16.0)
+    elapsed = elapsed + 16.0
+    check("previous +\{elapsed}ms")
+  }
+  debug_assert(t.query(view::Role::Status, label="1 / 3") is Some(_), "back on the first card: 1 / 3")
+  debug_assert(reel_quote_count(t, reel_step_quotes[0]) == 1, "settled: the first card once in the middle")
+  debug_assert(reel_quote_count(t, reel_step_quotes[1]) == 0 && reel_quote_count(t, reel_step_quotes[2]) == 0, "settled: no other whole card left")
+  let mut glances = 0
+  for f in reel_faces(t) {
+    if f.2 > 0.05 && f.2 < 0.99 {
+      glances += 1
+    }
+  }
+  debug_assert(glances == 1, "settled: one glance, the second card's, at its side: \{glances}:" + reel_faces_said(t))
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "HomeReel emptied then refilled: new cards after the last is cleared come into the middle; Undo of the last still puts it back" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = reel_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("r-1", reel_step_titles[0], "Alice asked if the Q4 cut is ready.", reel_step_quotes[0], "https://example.com/q4"),
+    reel_test_row("r-2", reel_step_titles[1], "Finance needs sign-off.", reel_step_quotes[1], "https://example.com/gpu"),
+  ])))
+  t.run_for(400.0)
+  fr_press(t, greeting_subtitle(m))
+  t.run_for(600.0)
+  t.key(1101) // 'e': the first card
+  t.run_for(500.0)
+  t.key(1101) // 'e': the last card
+  t.run_for(800.0)
+  debug_assert(deck_count(m) == 0, "the deck emptied: \{deck_count(m)}")
+  // (new cards come while the emptied reel is open)
+  let later = "Can we move the launch review to Thursday?"
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("r-9", "Move the launch review", "Mia asked to move the review.", later, "https://example.com/review"),
+  ])))
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Status, label="1 / 1") is Some(_), "the new card counted: 1 / 1")
+  let shown = match reel_words_drawn(t, later) {
+    Some((_, _, _, a)) => a
+    None => 0.0
+  }
+  debug_assert(shown > 0.99, "the new card whole in the middle, not the emptied deck: \{shown}")
+  // (what is done acts on it)
+  t.key(1101)
+  t.run_for(800.0)
+  debug_assert(deck_count(m) == 0, "Leave it acts on the new card: \{deck_count(m)} left")
+  t.dispose()
+
+  // The last card cleared and put back by Undo lands on it again.
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  let t2 = reel_page(m2)
+  m2.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed([
+    reel_test_row("r-2", reel_step_titles[1], "Finance needs sign-off.", reel_step_quotes[1], "https://example.com/gpu"),
+  ])))
+  t2.run_for(400.0)
+  fr_press(t2, greeting_subtitle(m2))
+  t2.run_for(600.0)
+  t2.key(1101)
+  t2.run_for(800.0)
+  debug_assert(deck_count(m2) == 0, "the last card cleared")
+  fr_press(t2, msg("home_review_undo"))
+  t2.run_for(600.0)
+  debug_assert(t2.query(view::Role::Status, label="1 / 1") is Some(_), "Undo: 1 / 1")
+  let back = match reel_words_drawn(t2, reel_step_quotes[1]) {
+    Some((_, _, _, a)) => a
+    None => 0.0
+  }
+  debug_assert(back > 0.99, "Undo puts the last card back in the middle: \{back}")
+  t2.dispose()
+  ui::set_reduced_motion(None)
+}

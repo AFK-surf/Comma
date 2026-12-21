@@ -31,8 +31,6 @@ export async function installBrowserTestSession(
 ) {
   const apiBaseUrl = session.apiBaseUrl.replace(/\/+$/, "");
   const projection = createE2eSessionProjection(session);
-  registerBrowserSessionFixture(apiBaseUrl, session.token, projection);
-
   await page.addInitScript((baseUrl) => {
     localStorage.setItem("comma.apiBaseUrl", baseUrl);
     localStorage.removeItem("comma.sessionToken");
@@ -43,17 +41,7 @@ export async function installBrowserTestSession(
     await recordOnboardingCompleted(page, [projection.user.id]);
   }
 
-  await page.context().addCookies([
-    {
-      httpOnly: true,
-      name: "comma_session",
-      sameSite: "Lax",
-      secure: false,
-      url: apiBaseUrl,
-      value: session.token,
-    },
-  ]);
-
+  await bindBrowserAccount(page, session);
   await page.route(`${apiBaseUrl}/v1/comma/auth/session`, async (route) => {
     const request = route.request();
     const origin = request.headers().origin;
@@ -84,6 +72,24 @@ export async function installBrowserTestSession(
       status: 200,
     });
   });
+}
+
+/** Sets the account cookie and profile for a page whose server handles session probes. */
+export async function bindBrowserAccount(page: Page, session: BrowserTestSession) {
+  const apiBaseUrl = session.apiBaseUrl.replace(/\/+$/, "");
+  const projection = createE2eSessionProjection(session);
+  registerBrowserSessionFixture(apiBaseUrl, session.token, projection);
+
+  await page.context().addCookies([
+    {
+      httpOnly: true,
+      name: "comma_session",
+      sameSite: "Lax",
+      secure: false,
+      url: apiBaseUrl,
+      value: session.token,
+    },
+  ]);
 
   // The app language is an account setting on the profile. A test backend
   // that serves the profile still answers; one that cannot (or rejects the

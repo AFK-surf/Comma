@@ -139,7 +139,7 @@ function DocumentVersionRow({
         ) : null}
       </span>
       <span className="flex min-w-0 items-center gap-sm font-regular text-tertiary">
-        <span className="flex size-2xl shrink-0 items-center justify-center">
+        <span className="flex size-xl shrink-0 items-center justify-center">
           {version.avatar}
         </span>
         <span className="truncate">{version.author}</span>
@@ -152,7 +152,7 @@ function DocumentVersionRow({
 function DocumentVersionName({ version }: { version: DocumentVersionItem }) {
   return (
     <span className="flex min-w-0 items-center gap-sm" title={version.author}>
-      <span className="flex size-2xl shrink-0 items-center justify-center">
+      <span className="flex size-4 shrink-0 items-center justify-center">
         {version.avatar}
       </span>
       <span className="truncate font-medium text-primary">{version.title}</span>
@@ -253,7 +253,7 @@ function DocumentCompareBar({ versions }: { versions: DocumentVersions }) {
         data-testid="document-compare-done"
         hierarchy="secondary-gray"
         onPress={() => versions.onCompare(undefined)}
-        size="xs"
+        size="small"
       >
         {messages.file_preview_document_compare_done()}
       </Button>
@@ -454,7 +454,7 @@ function DocumentEarlierBar({ versions }: { versions: DocumentVersions }) {
         data-testid="document-earlier-restore"
         hierarchy="secondary-gray"
         onPress={() => onRestore(shown.id)}
-        size="xs"
+        size="small"
       >
         {messages.file_preview_document_restore()}
       </Button>
@@ -766,7 +766,7 @@ function DocumentOpenMenu({
         hierarchy="secondary-gray"
         iconTrailing={<ChevronDownSmallIcon aria-hidden />}
         isDisabled={pending}
-        size="xs"
+        size="small"
       >
         {messages.common_open()}
       </Button>

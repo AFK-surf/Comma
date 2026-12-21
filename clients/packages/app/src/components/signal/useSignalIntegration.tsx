@@ -222,7 +222,7 @@ export function useSignalIntegration(
                 disabled={busy}
                 hierarchy="secondary-gray"
                 onPress={() => cancelCode(claim.claim_id)}
-                size="sm"
+                size="medium"
               >
                 {m.settings_signal_cancel_code()}
               </Button>
@@ -256,7 +256,7 @@ export function useSignalIntegration(
                       name,
                     })
                   }
-                  size="sm"
+                  size="medium"
                 >
                   {m.settings_signal_disconnect()}
                 </Button>

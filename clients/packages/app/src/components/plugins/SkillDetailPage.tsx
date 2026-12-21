@@ -151,7 +151,7 @@ export function SkillDetailPage({
             iconLeading={<MoreHorizontalIcon />}
             iconOnly
             isDisabled={markdown === undefined}
-            size="sm"
+            size="medium"
           />
           <MenuPopover
             className="comma-native-surface-popover"

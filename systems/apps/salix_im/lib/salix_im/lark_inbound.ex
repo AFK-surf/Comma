@@ -375,7 +375,7 @@ defmodule SalixIM.LarkInbound do
         {:ignored, :thread_left}
 
       LarkSuiteAddressee.directed_elsewhere?(connect, message) ->
-        unless owned_thread?(connect, message, sender) do
+        if ambient_eligible?(connect, message, sender) do
           SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
         end
 
@@ -383,27 +383,20 @@ defmodule SalixIM.LarkInbound do
         LarkMessageAck.record_dropped(:lark, connect, envelope)
         {:ignored, :not_for_bot}
 
-      # A group message that is not for the Router may still be one the
-      # Group's triage watches (`SalixIM.GroupTriage`); the answer to Lark
-      # stays the same.
-      not for_bot?(connect, message, sender) ->
-        SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
-        LarkMessageAck.record_dropped(:lark, connect, envelope)
-        {:ignored, :not_for_bot}
-
       true ->
-        deliver = fn ->
-          with :ok <- observe_chat_and_sender(connect, message, sender) do
-            route(connect, envelope, message, sender, message_id, request_id)
-          end
-        end
+        case if(addressed?(connect, message),
+               do: :participating,
+               else: participation_outcome(connect, message, sender)
+             ) do
+          :participating ->
+            deliver_message(connect, envelope, message, sender, message_id, request_id)
 
-        if command?(connect, message, sender) do
-          at_most_once(connect, message_id, deliver)
-        else
-          # A request for the bot gets a receipt reaction from its progress card
-          # (`SalixIM.LarkSuiteProgressCardActor`), which removes it again.
-          until_received(connect, message_id, deliver)
+          outcome ->
+            if outcome == :none,
+              do: SalixIM.GroupTriage.LarkSuite.observe_ambient("lark", connect, message, sender)
+
+            LarkMessageAck.record_dropped(:lark, connect, envelope)
+            {:ignored, :not_for_bot}
         end
     end
   end
@@ -517,6 +510,22 @@ defmodule SalixIM.LarkInbound do
   end
 
   defp dispatch(_connect, _envelope, _request_id), do: {:ignored, :event_not_routed}
+
+  defp deliver_message(connect, envelope, message, sender, message_id, request_id) do
+    deliver = fn ->
+      with :ok <- observe_chat_and_sender(connect, message, sender) do
+        route(connect, envelope, message, sender, message_id, request_id)
+      end
+    end
+
+    if command?(connect, message, sender) do
+      at_most_once(connect, message_id, deliver)
+    else
+      # A request for the bot gets a receipt reaction from its progress card
+      # (`SalixIM.LarkSuiteProgressCardActor`), which removes it again.
+      until_received(connect, message_id, deliver)
+    end
+  end
 
   defp route_menu(connect, envelope, menu, request_id) do
     lifecycle =
@@ -658,94 +667,95 @@ defmodule SalixIM.LarkInbound do
       end
   end
 
-  # Only a message for the bot reaches the Router: one addressed to it, and a
-  # group message that goes on a conversation of the bot
-  # (`participating_message?/3`). A message of a thread the Router handed to a
-  # Task is for that Task. Explicit foreign-only mentions cannot be overridden
-  # by thread ownership.
-  defp for_bot?(connect, message, sender) do
-    not LarkSuiteAddressee.directed_elsewhere?(connect, message) and
-      (addressed?(connect, message) or participating_message?(connect, message, sender))
-  end
-
-  # A bot's message of a thread the Router left, or a quote reply to a
-  # message whose follow-up it left, does not reach the Router again.
+  # A bot's message of a thread the Router left, or a quote reply / child thread
+  # under a root whose follow-up it left, does not reach the Router again.
   defp left_thread_app_message?(connect, message, sender) do
     %{chat_id: chat_id, thread_id: thread_id, root_id: root_id} = address(message)
 
     text(message["chat_type"]) != "p2p" and
       text(sender["sender_type"]) in ["app", "bot"] and
-      ((thread_id != "" and LarkThreads.status(connect, chat_id, thread_id) == :left) or
-         (thread_id == "" and root_id != "" and
-            LarkThreads.status(connect, chat_id, root_id) == :left))
+      left_for_app?(connect, chat_id, thread_id, root_id)
   end
 
-  # A group message without a mention that goes on a conversation of the
-  # bot: a thread it is bound to or answered in, a thread opened under or a
-  # quote reply to a message it sent, or a person's message in a group it
-  # created. A thread the Router left stays left whatever its root is. A
-  # thread opened under the bot's message is joined here, so it is followed
-  # and left on its own. A hit extends the mark.
-  defp participating_message?(connect, message, sender) do
-    %{chat_id: chat_id, thread_id: thread_id} = address = address(message)
+  defp left_for_app?(connect, chat_id, "", root_id),
+    do: root_id != "" and LarkThreads.status(connect, chat_id, root_id) == :left
 
-    if thread_id != "" do
-      bound_task(connect, message) != :none or
-        case LarkThreads.status(connect, chat_id, thread_id) do
-          :joined ->
-            LarkThreads.joined?(connect, chat_id, thread_id)
-
-          :left ->
-            false
-
-          :none ->
-            derived_participation?(connect, address, sender, &LarkThreads.joined?/3) and
-              join_derived_thread(connect, chat_id, thread_id) == :ok
-        end
-    else
-      derived_participation?(connect, address, sender, &LarkThreads.joined?/3)
+  defp left_for_app?(connect, chat_id, thread_id, root_id) do
+    case LarkThreads.status(connect, chat_id, thread_id) do
+      :left -> true
+      :joined -> false
+      :none -> root_id != "" and LarkThreads.status(connect, chat_id, root_id) == :left
     end
   end
 
-  # What `observe_ambient` must not see: the same answer as
-  # `participating_message?/3`, read without extending a mark.
-  defp owned_thread?(connect, message, sender) do
+  defp participation_outcome(connect, message, sender) do
     %{chat_id: chat_id, thread_id: thread_id} = address = address(message)
-
-    if thread_id != "" do
-      bound_task(connect, message) != :none or
-        case LarkThreads.status(connect, chat_id, thread_id) do
-          :joined -> true
-          :left -> false
-          :none -> derived_participation?(connect, address, sender, &joined_now?/3)
-        end
-    else
-      derived_participation?(connect, address, sender, &joined_now?/3)
-    end
-  end
-
-  # The message's root or parent is a message of the bot's conversation, or
-  # a person writes in a group the bot created. A root the Router left
-  # admits nothing. Only a person's message counts in the created group, so
-  # two bots there do not answer each other forever.
-  defp derived_participation?(connect, address, sender, joined?) do
-    %{chat_id: chat_id, root_id: root_id, parent_id: parent_id} = address
 
     cond do
-      root_id != "" and LarkThreads.status(connect, chat_id, root_id) == :left ->
-        false
+      thread_id != "" and bound_task(connect, message) != :none ->
+        :participating
 
-      root_id != "" and joined?.(connect, chat_id, root_id) ->
-        true
-
-      parent_id != "" and parent_id != root_id and joined?.(connect, chat_id, parent_id) ->
-        true
-
-      text(sender["sender_type"]) == "user" and joined?.(connect, chat_id, chat_id) ->
-        true
+      thread_id == "" ->
+        derived_participation(connect, address, sender)
 
       true ->
-        false
+        case LarkThreads.status(connect, chat_id, thread_id) do
+          :joined ->
+            :participating
+
+          :left ->
+            :left
+
+          :none ->
+            with :participating <- derived_participation(connect, address, sender),
+                 :ok <- join_derived_thread(connect, chat_id, thread_id) do
+              :participating
+            else
+              {:error, :thread_left} -> :left
+              other -> other
+            end
+        end
+    end
+  end
+
+  # Read-only: a thread the bot owns, is bound to, or left never feeds ambient triage.
+  defp ambient_eligible?(connect, message, sender) do
+    %{chat_id: chat_id, thread_id: thread_id} = address = address(message)
+
+    if thread_id != "" do
+      bound_task(connect, message) == :none and
+        case LarkThreads.status(connect, chat_id, thread_id) do
+          :joined -> false
+          :left -> false
+          :none -> derived_participation(connect, address, sender) == :none
+        end
+    else
+      derived_participation(connect, address, sender) == :none
+    end
+  end
+
+  defp derived_participation(connect, address, sender) do
+    %{chat_id: chat_id, thread_id: thread_id, root_id: root_id, parent_id: parent_id} = address
+    root_status = if root_id != "", do: LarkThreads.status(connect, chat_id, root_id), else: :none
+
+    cond do
+      root_status == :left ->
+        :left
+
+      root_status == :joined ->
+        :participating
+
+      parent_id != "" and parent_id != root_id and joined_now?(connect, chat_id, parent_id) ->
+        :participating
+
+      true ->
+        user? = text(sender["sender_type"]) == "user"
+
+        case LarkThreads.status(connect, chat_id, chat_id) do
+          :joined when user? -> :participating
+          :left when thread_id == "" -> :left
+          _ -> :none
+        end
     end
   end
 
@@ -761,14 +771,19 @@ defmodule SalixIM.LarkInbound do
   end
 
   # Best effort: without the mark, the next message of the thread is matched
-  # by its root again.
+  # by its root again, unless the thread is already `:left`.
   defp join_derived_thread(connect, chat_id, thread_id) do
-    case LarkThreads.join(connect, chat_id, thread_id) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("lark_thread_join_failed", reason: inspect(reason))
-    end
+    case LarkThreads.join_if_not_left(connect, chat_id, thread_id) do
+      :ok ->
+        :ok
 
-    :ok
+      {:error, :thread_left} ->
+        {:error, :thread_left}
+
+      {:error, reason} ->
+        Logger.warning("lark_thread_join_failed", reason: inspect(reason))
+        :ok
+    end
   end
 
   defp bound_task(connect, message) do

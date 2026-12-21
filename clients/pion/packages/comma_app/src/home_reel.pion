@@ -13,6 +13,8 @@ import "view"
 // Motion tokens (`home-reel.css`, `homeDeckMotion.ts`)
 let reel_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
 let reel_ease_drawer : comma_tokens::Bezier = comma_tokens::ease_drawer
+// (CSS `linear`: the leaving card's fade and its glance's fade-in run on the clock, `homeDeckMotion.ts:185-198,349-351`)
+let reel_linear : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }
 let reel_scrim_color : Int64 = 0x08080ADBL // rgb(8 8 10 / 0.86) (`home-reel.css:17`)
 let reel_scrim_ms : Double = 160.0
 let reel_open_ms : Double = 220.0
@@ -70,6 +72,14 @@ pub fn reel_card_height(win_h : Double) -> Double {
 /// (`home-reel.css:511`, `homeDeckMotion.ts:88`: `card_w * (1 + 0.9) / 2 + 64`).
 pub fn reel_step_distance(card_w : Double) -> Double {
   card_w * (1.0 + reel_peer_scale) * 0.5 + reel_gap
+}
+
+///|
+/// How far a lifted card is on its way up (`homeDeckMotion.ts:201-206`), `g` of the leaving card's step: LIFT_MS on
+/// surface-smooth-out, then there.
+fn reel_lift_k(g : Double) -> Double {
+  let t = (g * reel_step_ms) / reel_lift_ms
+  if t >= 1.0 { 1.0 } else { comma_ui::curve(comma_tokens::ease_surface_smooth_out)(t) }
 }
 
 ///|
@@ -261,6 +271,10 @@ fn home_card_ask_node(
 ///|
 /// A side peer card in the reel (`HomeReel.tsx:240-283`, `home-reel.css:489-588`):
 /// same white card at 40% opacity (55% hover) and 0.9 scale, clipped by the stage edge.
+/// `mode` 1: the glance of the card that just left the middle, coming out of the middle with it and fading in as it
+/// fades out (`playDeckGlanceArrive`); 2: the glance of the card coming to the middle, held where it stood and moving
+/// with that card under it, fading out as the card fades in over it, `delay` after a lift (`holdDeckGlance`,
+/// `playHeldGlance`). `row_delay` is how long the row waits before following a change (`--reel-row-delay`).
 fn reel_peer_card_node(
   parent : view::View,
   item_fn : () -> Option[ReelItem],
@@ -270,6 +284,11 @@ fn reel_peer_card_node(
   opening_alpha : () -> Double,
   fan_progress : () -> Double,
   on_press : () -> Unit,
+  mode~ : Int = 0,
+  delay~ : Double = 0.0,
+  from~ : Option[(Double, Double, Double)] = None,
+  row_delay~ : () -> Double = fn() { 0.0 },
+  told~ : (Double, Double, Double) -> Unit = fn(_x, _s, _k) { () },
 ) -> view::View {
   let step_x = fn() { offset_fn().to_double() * reel_step_distance(card_w()) }
   let is_near = fn() { let o = offset_fn(); o == 1 || o == -1 }
@@ -277,12 +296,44 @@ fn reel_peer_card_node(
   let source_of = fn() { match item_fn() { Some(it) => it.source_name(); None => "" } }
   let summary_of = fn() { match item_fn() { Some(it) => it.summary(); None => "" } }
   parent.box(fn(p : view::View) -> Unit {
-    let x_eased : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(step_x)))
+    let moving = !signals::untracked(fn() { ui::reduced_motion() })
+    // (a held glance sets out from where the glance it stands for was drawn last, at its scale and opacity)
+    let (x_from, s_from, k_from) = match from {
+      Some(f) if mode == 2 => f
+      _ => (signals::untracked(step_x), reel_peer_scale, reel_peer_opacity)
+    }
+    let x_rest = signals::untracked(step_x)
+    let arrives = moving && mode == 1
+    let x_eased : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(if arrives { 0.0 } else { x_from }))
+    let s_eased = comma_ui::Eased::new(if arrives { 1.0 } else { s_from })
+    // (the arriving glance's own clock, 0 to 1 over the step: unseen for its first half, then in to its look)
+    let arrive_k = comma_ui::Eased::new(if arrives { 0.0 } else { 1.0 })
+    // (the held glance's share, 1 to 0 as the card coming to the middle fades in over it: from the opacity its glance
+    // was drawn at, hovered or not, its opening share as it was then)
+    let held_k = comma_ui::Eased::new(1.0)
+    let opening_from = signals::untracked(opening_alpha)
+    // (where it was drawn last: its way's x, scale and opacity, told to what may hold it)
+    let last_x : signals::Ref[Double] = signals::ref_new(x_from)
+    let last_s : signals::Ref[Double] = signals::ref_new(s_from)
+    let last_k : signals::Ref[Double] = signals::ref_new(0.0)
+    if arrives {
+      signals::untracked(fn() {
+        x_eased.v.go(p, x_rest, reel_step_ms, reel_ease_drawer)
+        s_eased.go(p, reel_peer_scale, reel_step_ms, reel_ease_drawer)
+        arrive_k.go(p, 1.0, reel_step_ms, reel_linear)
+      })
+    } else if moving && mode == 2 {
+      signals::untracked(fn() {
+        x_eased.v.go(p, 0.0, reel_step_ms, reel_ease_drawer, delay~)
+        s_eased.go(p, 1.0, reel_step_ms, reel_ease_drawer, delay~)
+        held_k.go(p, 0.0, reel_card_in_ms, comma_tokens::ease_surface_smooth_out, delay~)
+      })
+    }
     p.reacts(step_x, fn(target : Double) -> Unit {
       if ui::reduced_motion() {
         x_eased.v = comma_ui::Eased::new(target)
       } else {
-        x_eased.v.go(p, target, reel_step_ms, reel_ease_drawer)
+        x_eased.v.go(p, target, reel_step_ms, reel_ease_drawer, delay=row_delay())
       }
     }, at_start=false)
     let target_alpha = fn() -> Double {
@@ -295,24 +346,40 @@ fn reel_peer_card_node(
       }
     }
     let a_eased : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(signals::untracked(target_alpha)))
+    // (with motion reduced `Eased::go` is there at once and still redraws the glance, so one moved two places off is
+    // gone in that frame)
     p.reacts(target_alpha, fn(target : Double) -> Unit {
-      if ui::reduced_motion() {
-        a_eased.v = comma_ui::Eased::new(target)
-      } else {
-        a_eased.v.go(p, target, reel_peer_alpha_ms, reel_ease_out)
-      }
+      a_eased.v.go(p, target, reel_peer_alpha_ms, reel_ease_out, delay=row_delay())
     }, at_start=false)
     let _ = p
     .over(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
     .points(view::Live::Is(false))
-    // (`.comma-ig-reel-peer { opacity: 0.4 }`, 0.55 hovered: the whole card, its surface, words and shadow, at that
-    // opacity over the scrim, times its opening share; never the card's colors mixed toward the scrim's at full
-    // opacity, which leaves a solid dark card over Home while the scrim fades in or out)
-    let peer_k = fn() { if is_near() { a_eased.v.shown(p) * opening_alpha() } else { 0.0 } }
+    // (`.comma-ig-reel-peer { opacity: 0.4 }`, 0.55 hovered, 0 two places off: the whole card, its surface, words and
+    // shadow, at that opacity over the scrim, times its opening share; never the card's colors mixed toward the
+    // scrim's at full opacity, which leaves a solid dark card over Home while the scrim fades in or out. A glance moved
+    // two places off fades out on the row's opacity transition, never gone in one frame)
+    let peer_k = fn() {
+      if item_fn() is None {
+        // (no card behind it: never an empty face)
+        return 0.0
+      }
+      if mode == 2 && moving {
+        // (as the reel closes it goes with the scrim)
+        let o = opening_alpha()
+        let closing = if opening_from > 0.0 && o < opening_from { o / opening_from } else { 1.0 }
+        return k_from * held_k.shown(p) * closing
+      }
+      let k = arrive_k.shown(p)
+      let arrive = if k <= 0.5 { 0.0 } else { (k - 0.5) / 0.5 }
+      let k_now = a_eased.v.shown(p) * opening_alpha() * arrive * held_k.shown(p)
+      last_k.v = k_now
+      told(last_x.v, last_s.v, k_now)
+      k_now
+    }
     // (its words come once its ground is at least 0.3 over the scrim, whole by its resting 0.4: what is under it never
-    // seen through both, its words never over Home's)
+    // seen through both, its words never over Home's nor over the words of a card crossing it on a step)
     let peer_words = fn() {
       let k = peer_k()
       let r = (k - 0.3) / (reel_peer_opacity - 0.3)
@@ -332,9 +399,11 @@ fn reel_peer_card_node(
       .padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl, comma_tokens::space_2xl)))
       .gap(view::Live::Is(comma_tokens::space_md))
       .clips(view::Live::Is(true))
-      .points(view::Live::By(is_near))
+      .points(view::Live::By(fn() { mode != 2 && is_near() }))
       .offset(view::Live::By(fn() {
         let base_x = x_eased.v.shown(card)
+        last_x.v = base_x
+        told(base_x, last_s.v, last_k.v)
         if ui::reduced_motion() {
           (base_x, 0.0)
         } else {
@@ -348,7 +417,10 @@ fn reel_peer_card_node(
         if ui::reduced_motion() {
           reel_peer_scale
         } else {
-          reel_peer_enter_scale + (reel_peer_scale - reel_peer_enter_scale) * fan_progress()
+          let sc = s_eased.shown(card)
+          last_s.v = sc
+          told(last_x.v, sc, last_k.v)
+          sc - (reel_peer_scale - reel_peer_enter_scale) * (1.0 - fan_progress())
         }
       }))
       .alpha(view::Live::By(peer_k))
@@ -397,6 +469,104 @@ pub fn home_reel_node(
       let motion_kind : signals::Ref[Int] = signals::ref_new(0)
       let step_turn : signals::Signal[Int] = signals::signal(0)
       let wheel_at : signals::Ref[Double] = signals::ref_new(-1000.0)
+      // (the glance of the card coming to the middle, held where it stood and moving with that card under it:
+      // (id, side, delay, turn) (`holdDeckGlance`, `playHeldGlance`))
+      let held : signals::Signal[(String, Int, Double, Int, Option[(Double, Double, Double)])] = signals::signal(("", 0, 0.0, 0, None))
+      // (each glance's last drawn x, scale and opacity, by its card: where a held glance sets out from)
+      let peer_poses : signals::Ref[Array[(String, (Double, Double, Double))]] = signals::ref_new([])
+      let pose_put = fn(id : String, pose : (Double, Double, Double)) {
+        for i, e in peer_poses.v {
+          if e.0 == id {
+            peer_poses.v[i] = (id, pose)
+            return
+          }
+        }
+        peer_poses.v.push((id, pose))
+      }
+      let pose_of = fn(id : String) -> Option[(Double, Double, Double)] {
+        for e in peer_poses.v {
+          if e.0 == id {
+            return Some(e.1)
+          }
+        }
+        None
+      }
+      let held_gen : signals::Ref[Int] = signals::ref_new(0)
+      let hold_glance = fn(id : String, side : Int, delay : Double) {
+        if ui::reduced_motion() || id == "" {
+          return
+        }
+        held_gen.v += 1
+        let gen = held_gen.v
+        held.set((id, side, delay, gen, pose_of(id)))
+        let _ = ui::after(s, reel_step_ms + delay, fn() {
+          if held_gen.v == gen {
+            comma_ui::cause(fn() { held.set(("", 0, 0.0, gen, None)) })
+          }
+        })
+      }
+      // (the card leaving the middle: its glance comes out of the middle with it (`playDeckGlanceArrive`))
+      let arriving : signals::Ref[String] = signals::ref_new("")
+      // (how opaque the card in the middle is drawn as it comes in: one still waiting to fill is not yet there)
+      let middle_shown : signals::Ref[Double] = signals::ref_new(1.0)
+      // (which card made in the middle is the one there now: only it tells `middle_shown`)
+      let middle_turn : signals::Ref[Int] = signals::ref_new(0)
+      // (how long the row waits before it follows: FILL_DELAY_MS after a lift, `--reel-row-delay`, until the fill ends)
+      let row_delay : signals::Ref[Double] = signals::ref_new(0.0)
+      let row_delay_gen : signals::Ref[Int] = signals::ref_new(0)
+      // (a glance held for a step or a fill that another act overtakes is let go at once: it never crosses the card
+      // that act moves)
+      let clear_held = fn() {
+        held_gen.v += 1
+        if signals::untracked(fn() { held.get() }).0 != "" {
+          let gen = held_gen.v
+          comma_ui::cause(fn() { held.set(("", 0, 0.0, gen, None)) })
+        }
+      }
+      // (the cards on their way out of the middle, each with where it is drawn (x, scale, opacity) and whether a card
+      // coming back took its place: one stepped back to before it is gone comes in from where that copy is, which then
+      // goes at once, never two of the same card crossing)
+      let leaving_book : signals::Ref[Array[(String, view::View, signals::Ref[(Double, Double, Double, Double)], signals::Signal[Bool])]] = signals::ref_new([])
+      // (on every card made in the middle: the copies of the same card still leaving all go, the newest of them, if
+      // `takes`, given over as where it comes in from)
+      let take_leaving = fn(id : String, takes : Bool) -> Option[(Double, Double, Double)] {
+        let kept : Array[(String, view::View, signals::Ref[(Double, Double, Double, Double)], signals::Signal[Bool])] = []
+        let mut found : Option[(Double, Double, Double)] = None
+        for e in leaving_book.v {
+          let (eid, ev, pose, taken) = e
+          if !ev.alive() {
+            continue
+          }
+          kept.push(e)
+          if eid == id && !taken.untracked() {
+            if takes && ev.going() > 0.0 {
+              // (later in the book is newer: the last one found is kept)
+              let (x, sc, a, ga) = pose.v
+              found = Some((x, sc, a * ga))
+            }
+            taken.set(true)
+          }
+        }
+        leaving_book.v = kept
+        found
+      }
+      let set_motion = fn(kind : Int, dir : Int) {
+        clear_held()
+        step_dir.v = dir
+        motion_kind.v = kind
+        row_delay_gen.v += 1
+        if kind == 2 {
+          let gen = row_delay_gen.v
+          row_delay.v = reel_fill_delay_ms
+          let _ = ui::after(s, reel_fill_delay_ms + reel_step_ms, fn() {
+            if row_delay_gen.v == gen {
+              row_delay.v = 0.0
+            }
+          })
+        } else {
+          row_delay.v = 0.0
+        }
+      }
       let ask_field_ref : signals::Ref[Option[ui::Field]] = signals::ref_new(None)
       let ask_view_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
       let draft_view_ref : signals::Ref[Option[view::View]] = signals::ref_new(None)
@@ -458,16 +628,29 @@ pub fn home_reel_node(
           if old_ids.length() > 0 {
             let cur = signals::untracked(fn() { active_id.get() })
             last_removed_id.v = if cur != "" { cur } else { old_ids[0] }
-            step_dir.v = 1
-            motion_kind.v = 2
+            set_motion(2, 1)
           }
           return
         }
         let restored = last_removed_id.v
         if restored != "" && new_ids.contains(restored) && !old_ids.contains(restored) {
           last_removed_id.v = ""
-          step_dir.v = -1
-          motion_kind.v = 3
+          // (the card in the middle steps aside to where it stands from the one put back: right of it if after it,
+          // `HomeFirstPrinciples.tsx:993` `back < here ? "prev" : "next"`)
+          let cur = signals::untracked(fn() { active_id.get() })
+          let mut here = -1
+          let mut back = -1
+          for i, id in new_ids {
+            if id == cur {
+              here = i
+            }
+            if id == restored {
+              back = i
+            }
+          }
+          set_motion(3, if here >= 0 && back > here { 1 } else { -1 })
+          // (a card still waiting to fill was never in the middle: its glance stays where it stood, seen throughout)
+          arriving.v = if middle_shown.v < 0.05 { "" } else { cur }
           comma_ui::cause(fn() {
             active_id.set(restored)
             step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
@@ -488,30 +671,26 @@ pub fn home_reel_node(
             let after = removed_idx < new_ids.length()
             let next_id = if after { new_ids[removed_idx] } else { new_ids[new_ids.length() - 1] }
             last_removed_id.v = target_id
-            step_dir.v = if after { 1 } else { -1 }
-            motion_kind.v = 2
+            let side = if after { 1 } else { -1 }
+            set_motion(2, side)
             comma_ui::cause(fn() {
+              hold_glance(next_id, side, reel_fill_delay_ms)
               active_id.set(next_id)
+              step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
+            })
+          } else {
+            // (the card the reel stood on was no row before either (the deck emptied, then new cards came): the
+            // first of them comes in place, the emptied deck's Undo gone with it)
+            last_removed_id.v = ""
+            set_motion(0, 0)
+            let first = new_ids[0]
+            comma_ui::cause(fn() {
+              active_id.set(first)
               step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
             })
           }
         }
       }, at_start=false)
-      let peer_hold_id : signals::Signal[String] = signals::signal("")
-      let peer_hold_gen : signals::Ref[Int] = signals::ref_new(0)
-      let hold_departing_peer = fn(departing_id : String) {
-        if ui::reduced_motion() || departing_id == "" {
-          return
-        }
-        peer_hold_gen.v += 1
-        let gen = peer_hold_gen.v
-        peer_hold_id.set(departing_id)
-        let _ = ui::after(s, reel_step_ms * 0.80, fn() {
-          if peer_hold_gen.v == gen && signals::untracked(open) {
-            comma_ui::cause(fn() { peer_hold_id.set("") })
-          }
-        })
-      }
       let step_by = fn(by : Int) {
         let list = signals::untracked(items_memo)
         let cur = signals::untracked(pos_of)
@@ -519,12 +698,13 @@ pub fn home_reel_node(
         if next < 0 || next >= list.length() {
           return
         }
-        let departing = list[cur].id()
-        step_dir.v = if by > 0 { 1 } else { -1 }
-        motion_kind.v = 1
+        let side = if by > 0 { 1 } else { -1 }
+        let coming = list[next].id()
+        set_motion(1, side)
+        arriving.v = list[cur].id()
         comma_ui::cause(fn() {
-          hold_departing_peer(departing)
-          active_id.set(list[next].id())
+          hold_glance(coming, side, 0.0)
+          active_id.set(coming)
           step_turn.set(signals::untracked(fn() { step_turn.get() }) + 1)
         })
       }
@@ -548,6 +728,11 @@ pub fn home_reel_node(
           return false
         }
         if k.code == ui::key_escape {
+          // (Escape choosing among an input method's candidates in Tell Comma is the input method's)
+          match ask_field_ref.v {
+            Some(fld) if fld.composing() => return false
+            _ => ()
+          }
           shut()
           return true
         }
@@ -717,19 +902,18 @@ pub fn home_reel_node(
               }
               0
             }
-            let peer_vis_on = fn() { open() && peer_open_sig.get() && peer_hold_id.get() != pid }
-            let peer_vis = comma_ui::eased_by(slot, peer_vis_on, 120.0, reel_ease_out)
+            // (the card that just left the middle: its glance comes out of the middle with it)
+            let arrives = arriving.v == pid
+            if arrives {
+              arriving.v = ""
+            }
             let _ = reel_peer_card_node(
               slot,
               item_fn,
               card_w,
               card_h,
               off_fn,
-              fn() {
-                let b = peer_e.shown(slot)
-                let v = if ui::reduced_motion() { if peer_vis_on() { 1.0 } else { 0.0 } } else { peer_vis.shown(slot) }
-                if b < v { b } else { v }
-              },
+              fn() { peer_e.shown(slot) },
               fn() {
                 if !signals::untracked(open) {
                   1.0
@@ -743,9 +927,50 @@ pub fn home_reel_node(
                   step_by(if off > 0 { 1 } else { -1 })
                 }
               },
+              mode=if arrives { 1 } else { 0 },
+              row_delay=fn() { row_delay.v },
+              told=fn(x : Double, sc : Double, k : Double) { pose_put(pid, (x, sc, k)) },
             )
           },
         )
+
+        // The glance of the card coming to the middle, held where it stood and moving with that card under it, fading
+        // out as the card fades in over it (`holdDeckGlance`, `playHeldGlance`): never a gap where it was
+        stage.switch_by(fn() { held.get() }, fn(hv : view::View, h : (String, Int, Double, Int, Option[(Double, Double, Double)])) -> Unit {
+          let (hid, side, delay, _, from) = h
+          if hid == "" {
+            return
+          }
+          let _ = hv
+          .over(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .points(view::Live::Is(false))
+          let _ = reel_peer_card_node(
+            hv,
+            // (only while it is the card coming to the middle and still in the row)
+            fn() -> Option[ReelItem] {
+              if active_id.get() != hid {
+                return None
+              }
+              for cand in items_memo() {
+                if cand.id() == hid {
+                  return Some(cand)
+                }
+              }
+              None
+            },
+            card_w,
+            card_h,
+            fn() { side },
+            fn() { peer_e.shown(hv) },
+            fn() { 1.0 },
+            fn() { () },
+            mode=2,
+            delay~,
+            from~,
+          )
+        })
 
         // Center column: progress bars + active card + arrows + settled note
         let _ = stage.box(fn(col : view::View) -> Unit {
@@ -818,28 +1043,76 @@ pub fn home_reel_node(
           })
 
           // Card frame with continuous step motion (`homeDeckMotion.ts:365-392`)
-          // Keyed strictly on Card Identity `(workspace_gen, workspace_id, item_id, kind_tag)` so same-ID
+          // Keyed strictly on Card Identity `(workspace_gen, workspace_id, item_id, kind_tag, step_turn)` so same-ID
           // refreshes NEVER unmount `holder` or its inline `Tell Comma…` field; content inside reacts to full `ReelItem`.
-          let active_identity = col.memo_by(fn() -> (Int, String, String, Int) {
+          // (the turn tells apart a card brought back to the middle from its own copy still leaving it, so that copy
+          // keeps its way out)
+          // (while the card in the middle has just left the list and the reel has not yet said which comes in its
+          // place (`set_motion`, then `active_id`), the middle stays as it was: the card coming in is made once, told
+          // how it comes)
+          let last_identity : signals::Ref[(Int, String, String, Int, Int)] = signals::ref_new((-1, "", "", 0, 0))
+          let active_identity = col.memo_by(fn() -> (Int, String, String, Int, Int) {
             let wgen = m.ui.workspace_gen.get()
             let wid = m.ui.workspace_id.get()
-            match active_item_now() {
-              None => (wgen, wid, "", 0)
-              Some(ReelItem::ReelTask(t)) => (wgen, wid, "task:" + t.id, 1)
-              Some(ReelItem::ReelRoutine(_, it)) => (wgen, wid, it.id, 2)
+            let want = active_id.get()
+            let list = items_memo()
+            let mut missing = want != "" && list.length() > 0
+            for it in list {
+              if it.id() == want {
+                missing = false
+              }
             }
+            let (lgen, lwid, lid, lkind, _) = last_identity.v
+            let turn = step_turn.get()
+            // (only the card that was in the middle and has just left: an empty middle never holds itself)
+            let ident = if missing && lgen == wgen && lwid == wid && lkind != 0 && lid == want {
+              last_identity.v
+            } else {
+              match active_item_now() {
+                None => (wgen, wid, "", 0, turn)
+                Some(ReelItem::ReelTask(t)) => (wgen, wid, "task:" + t.id, 1, turn)
+                Some(ReelItem::ReelRoutine(_, it)) => (wgen, wid, it.id, 2, turn)
+              }
+            }
+            last_identity.v = ident
+            ident
           }, fn(a, b) { a == b })
           let _ = col.box(fn(frame : view::View) -> Unit {
             let _ = frame.fill()
             frame.switch_by(
               active_identity,
               leave=reel_step_ms,
-              fn(holder : view::View, ident : (Int, String, String, Int)) -> Unit {
-                let (_, _, ident_id, ident_kind) = ident
+              fn(holder : view::View, ident : (Int, String, String, Int, Int)) -> Unit {
+                let (_, _, ident_id, ident_kind, _) = ident
                 let has_item = ident_kind != 0
                 let enter_dir = step_dir.v
                 let enter_kind = motion_kind.v
+                // (how this card leaves the middle: the motion said as it begins to (`set_motion`), kept for the whole of
+                // its way whatever is said after)
+                let my_exit : signals::Ref[Option[(Int, Int)]] = signals::ref_new(None)
+                let exit_of = fn() -> (Int, Int) {
+                  match my_exit.v {
+                    Some(e) => e
+                    None => {
+                      let e = (motion_kind.v, step_dir.v)
+                      my_exit.v = Some(e)
+                      e
+                    }
+                  }
+                }
                 let red_now = signals::untracked(fn() { ui::reduced_motion() })
+                // (this card's own copy still leaving the middle, stepped back to: taken over from where it is)
+                let took = if has_item { signals::untracked(fn() { take_leaving(ident_id, !red_now && enter_kind == 1) }) } else { None }
+                middle_turn.v += 1
+                let my_turn = middle_turn.v
+                // (how opaque it is as it is made: the middle's own, before it is first drawn)
+                middle_shown.v = if red_now || enter_dir == 0 || !has_item || enter_kind == 3 { 1.0 } else if enter_kind == 2 { 0.0 } else { match took { Some((_, _, a)) => a; None => 0.0 } }
+                let leave_pose : signals::Ref[(Double, Double, Double, Double)] = signals::ref_new((0.0, 1.0, 1.0, 1.0))
+                // (a signal: the copy taken over is gone in the very frame the card coming back takes its place)
+                let taken : signals::Signal[Bool] = signals::signal(false)
+                if has_item {
+                  leaving_book.v.push((ident_id, holder, leave_pose, taken))
+                }
                 let enter_slide : signals::Ref[comma_ui::Eased] = signals::ref_new(
                   if red_now || enter_dir == 0 || !has_item {
                     comma_ui::Eased::new(1.0)
@@ -860,6 +1133,10 @@ pub fn home_reel_node(
                 let enter_fade : signals::Ref[comma_ui::Eased] = signals::ref_new(
                   if red_now || enter_dir == 0 || !has_item || enter_kind == 3 {
                     comma_ui::Eased::new(1.0)
+                  } else if took is Some(_) {
+                    let e = comma_ui::Eased::new(match took { Some((_, _, a)) => a; None => 0.0 })
+                    signals::untracked(fn() { e.go(holder, 1.0, reel_card_in_ms, comma_tokens::ease_surface_smooth_out) })
+                    e
                   } else if enter_kind == 2 {
                     let e = comma_ui::Eased::new(0.0)
                     let _ = ui::after(holder, reel_fill_delay_ms, fn() {
@@ -881,6 +1158,12 @@ pub fn home_reel_node(
                 let card_scroll = view::Scroll::new()
                 active_scroll_ref.v = Some(card_scroll)
                 let drag_x : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(0.0))
+                // (where, at what scale and how opaque it was last drawn while it stood: it leaves from there, never from
+                // the middle at full size and opacity, when an act overtakes its own coming in)
+                let shown_x : signals::Ref[Double] = signals::ref_new(0.0)
+                let shown_y : signals::Ref[Double] = signals::ref_new(0.0)
+                let shown_s : signals::Ref[Double] = signals::ref_new(1.0)
+                let shown_a : signals::Ref[Double] = signals::ref_new(1.0)
                 let drag_start : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
                 let dragging : signals::Ref[Bool] = signals::ref_new(false)
                 let drag_suppressed : signals::Ref[Bool] = signals::ref_new(false)
@@ -942,7 +1225,7 @@ pub fn home_reel_node(
                         drag_start.v = None
                         dragging.v = false
                         if dx.abs() >= thresh && can_go {
-                          drag_x.v = comma_ui::Eased::new(0.0)
+                          // (the card leaves from where it was let go, `homeDeckMotion.ts:566-570`)
                           step_by(dir)
                         } else {
                           drag_x.v.go(holder, 0.0, 220.0, reel_ease_out)
@@ -961,8 +1244,10 @@ pub fn home_reel_node(
                   if !has_item || ui::reduced_motion() {
                     1.0
                   } else if g > 0.0 {
-                    if motion_kind.v == 2 {
-                      // Dismiss/execute lift (`homeDeckMotion.ts:207-215`): opaque for LIFT_OPAQUE_SHARE of LIFT_FADE_MS, then fades to 0
+                    // (times how opaque it was as it began to leave: a card still waiting to come in stays unseen)
+                    let lift = if exit_of().0 == 2 {
+                      // Dismiss/execute lift (`homeDeckMotion.ts:207-215`): opaque for LIFT_OPAQUE_SHARE of LIFT_FADE_MS, then
+                      // to 0 on the sharp-in curve
                       let elapsed = g * reel_step_ms
                       let opaque_end = reel_lift_fade_ms * reel_lift_opaque_share
                       if elapsed <= opaque_end {
@@ -971,33 +1256,45 @@ pub fn home_reel_node(
                         0.0
                       } else {
                         let u = (elapsed - opaque_end) / (reel_lift_fade_ms - opaque_end)
-                        1.0 - u * u
+                        1.0 - comma_ui::curve(comma_tokens::ease_sharp_in)(u)
                       }
                     } else {
                       // (an ordinary step fades the card as one group: `group_alpha` below)
                       1.0
                     }
-                  } else if enter_kind == 3 {
-                    1.0
+                    let a = if taken.get() { 0.0 } else { shown_a.v * lift }
+                    let (lx, ls, _, lg) = leave_pose.v
+                    leave_pose.v = (lx, ls, a, lg)
+                    a
                   } else {
-                    enter_fade.v.shown(holder)
+                    let a = if enter_kind == 3 { 1.0 } else { enter_fade.v.shown(holder) }
+                    shown_a.v = a
+                    if middle_turn.v == my_turn {
+                      middle_shown.v = a
+                    }
+                    a
                   }
                 }))
-                // (Ordinary step (`homeDeckMotion.ts:191-197`): 1.0 -> 0.4 over [0, 0.5], 0.4 -> 0.0 over [0.5, 0.80],
-                // reaching 0.0 right as the left peer card fades in underneath (`peer_hold_id` releases at 0.80). The card
-                // slides over Home's words under the scrim, so it fades as one group, CSS `opacity` on the card: its words
-                // never thinner than its ground over Home's)
+                // (Ordinary step (`homeDeckMotion.ts:190-198`): on the clock, 1.0 -> 0.4 over [0, 0.5] and 0.4 -> 0.0 over
+                // [0.5, 1.0], as its glance fades in under it over [0.5, 1.0] (`playDeckGlanceArrive`): the side it goes to
+                // never empty. The card slides over Home's words under the scrim, so it fades as one group, CSS `opacity`
+                // on the card: its words never thinner than its ground over Home's)
                 .group_alpha(view::Live::By(fn() {
                   let g = holder.going()
-                  if !has_item || ui::reduced_motion() || !(g > 0.0) || motion_kind.v == 2 {
+                  let ga = if !has_item || ui::reduced_motion() || !(g > 0.0) || exit_of().0 == 2 {
                     1.0
                   } else if g < 0.5 {
                     1.0 - (1.0 - reel_peer_opacity) * (g / 0.5)
-                  } else if g < 0.80 {
-                    reel_peer_opacity * (1.0 - (g - 0.5) / 0.30)
+                  } else if g < 1.0 {
+                    reel_peer_opacity * (1.0 - (g - 0.5) / 0.5)
                   } else {
                     0.0
                   }
+                  if g > 0.0 {
+                    let (lx, ls, la, _) = leave_pose.v
+                    leave_pose.v = (lx, ls, la, ga)
+                  }
+                  ga
                 }))
                 .clips(view::Live::Is(true))
                 .offset(view::Live::By(fn() {
@@ -1006,27 +1303,43 @@ pub fn home_reel_node(
                   if !has_item || ui::reduced_motion() {
                     (dx_drag, 0.0)
                   } else if g > 0.0 {
-                    if motion_kind.v == 2 {
-                      // Dismiss/execute lift up in place (`homeDeckMotion.ts:201-206`: LIFT_PX over LIFT_MS)
-                      let t_raw = (g * reel_step_ms) / reel_lift_ms
-                      let t = if t_raw > 1.0 { 1.0 } else { t_raw }
-                      (dx_drag, -reel_lift_px * t)
-                    } else if step_dir.v != 0 {
-                      // Next/prev step slides to opposite peer slot (`homeDeckMotion.ts:182-199`)
-                      (-step_dir.v.to_double() * reel_step_distance(card_w()) * g + dx_drag, 0.0)
+                    let (exit_kind, exit_dir) = exit_of()
+                    let from_x = shown_x.v
+                    let from_y = shown_y.v
+                    let at = if exit_kind == 2 {
+                      // Dismiss/execute lift up in place (`homeDeckMotion.ts:201-206`: LIFT_PX over LIFT_MS on surface-smooth-out)
+                      let k = reel_lift_k(g)
+                      (from_x * (1.0 - k), from_y + (-reel_lift_px - from_y) * k)
+                    } else if exit_dir != 0 {
+                      // Next/prev step: from where it stands (let go of a drag, or still coming in) to the side place on
+                      // the drawer curve, the one the card coming in rides, so the two keep the row's gap
+                      // (`homeDeckMotion.ts:182-189`)
+                      let k = comma_ui::curve(reel_ease_drawer)(g)
+                      let to = -exit_dir.to_double() * reel_step_distance(card_w())
+                      (from_x + (to - from_x) * k, from_y * (1.0 - k))
                     } else {
-                      (dx_drag, 0.0)
+                      (from_x, from_y)
                     }
+                    let (_, ls, la, lg) = leave_pose.v
+                    leave_pose.v = (at.0, ls, la, lg)
+                    at
                   } else {
                     let k = 1.0 - enter_slide.v.shown(holder)
-                    if enter_kind == 3 {
+                    let at = if enter_kind == 3 {
                       // Undo returns down from above (`homeDeckMotion.ts:394-403`: -56px -> 0)
                       (dx_drag, -reel_lift_px * k)
                     } else if enter_dir != 0 {
-                      (enter_dir.to_double() * reel_step_distance(card_w()) * k + dx_drag, 0.0)
+                      let start = match took {
+                        Some((x, _, _)) => x
+                        None => enter_dir.to_double() * reel_step_distance(card_w())
+                      }
+                      (start * k + dx_drag, 0.0)
                     } else {
                       (dx_drag, 0.0)
                     }
+                    shown_x.v = at.0
+                    shown_y.v = at.1
+                    at
                   }
                 }))
                 .scale(view::Live::By(fn() {
@@ -1034,19 +1347,28 @@ pub fn home_reel_node(
                   if !has_item || ui::reduced_motion() {
                     1.0
                   } else if g > 0.0 {
-                    if motion_kind.v == 2 {
-                      let t_raw = (g * reel_step_ms) / reel_lift_ms
-                      let t = if t_raw > 1.0 { 1.0 } else { t_raw }
-                      1.0 - (1.0 - reel_lift_scale) * t
-                    } else if step_dir.v != 0 {
-                      1.0 - (1.0 - reel_peer_scale) * g
+                    let (exit_kind, exit_dir) = exit_of()
+                    let from_s = shown_s.v
+                    let sc = if exit_kind == 2 {
+                      from_s + (reel_lift_scale - from_s) * reel_lift_k(g)
+                    } else if exit_dir != 0 {
+                      from_s + (reel_peer_scale - from_s) * comma_ui::curve(reel_ease_drawer)(g)
                     } else {
-                      1.0
+                      from_s
                     }
+                    let (lx, _, la, lg) = leave_pose.v
+                    leave_pose.v = (lx, sc, la, lg)
+                    sc
                   } else if enter_dir != 0 {
-                    let start_s = if enter_kind == 3 { reel_lift_scale } else { reel_peer_scale }
-                    start_s + (1.0 - start_s) * enter_slide.v.shown(holder)
+                    let start_s = match took {
+                      Some((_, sc, _)) => sc
+                      None => if enter_kind == 3 { reel_lift_scale } else { reel_peer_scale }
+                    }
+                    let sc = start_s + (1.0 - start_s) * enter_slide.v.shown(holder)
+                    shown_s.v = sc
+                    sc
                   } else {
+                    shown_s.v = 1.0
                     1.0
                   }
                 }))

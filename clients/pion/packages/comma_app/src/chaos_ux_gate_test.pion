@@ -1,0 +1,225 @@
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+// Logical pixels, including desktop scaling. Hit the painted location rather than invoking an action.
+let s5_windows : Array[(Double, Double)] = [(760.0, 640.0), (900.0, 680.0), (853.0, 540.0), (1024.0, 640.0)]
+
+fn s5_tap(t : ui::Tester, r : (Double, Double, Double, Double), w : Double, h : Double, label : String) -> Unit {
+  let (x, y, bw, bh) = r
+  debug_assert(x >= 0.0 && y >= 0.0 && bw > 0.0 && bh > 0.0 && x + bw <= w + 0.5 && y + bh <= h + 0.5, "\{label} at \{x},\{y} size \{bw}x\{bh} outside \{w}x\{h}")
+  t.tap(x + bw * 0.5, y + bh * 0.5)
+}
+
+fn s5_press(t : ui::Tester, label : String, w : Double, h : Double) -> Unit {
+  s5_tap(t, t.get(view::Role::Button, label~).rect, w, h, label)
+}
+
+fn s5_word(t : ui::Tester, text : String) -> (Double, Double, Double, Double) {
+  match ux_word_rect(t, text) {
+    Some(r) => r
+    None => { debug_assert(false, "missing \{text}"); (0.0, 0.0, 0.0, 0.0) }
+  }
+}
+
+test "S5 compact Home and Chat keep the composer clear of attachment and open the sidebar" {
+  for size in s5_windows {
+    let (w, h) = size
+    for chat in [false, true] {
+      let m = comma_app_state::AppModel::new(w~, h~, chat=if chat { comma_app_state::fixture_home_chat() } else { [] })
+      let t = page(m, w~, h~)
+      t.run_shown(600.0)
+      let plus = t.get(view::Role::Button, label=msg("ui_ai_add_attachment")).rect
+      let input = t.get(view::Role::TextField, label=msg("chat_composer_placeholder")).rect
+      debug_assert(plus.0 >= 0.0 && plus.0 + plus.2 <= input.0 && input.0 + input.2 <= w, "composer at \{w}")
+      s5_press(t, msg("settings_toggle_right_sidebar"), w, h)
+      t.run_for(600.0)
+      debug_assert(rs_side(t).rect.2 > 0.0, "sidebar opened at \{w}")
+      t.dispose()
+    }
+  }
+}
+
+test "S5 Tasks views open New task with keyboard focus and dismiss it" {
+  for size in s5_windows {
+    let (w, h) = size
+    for mode in [comma_app_state::TasksView::Feed, comma_app_state::TasksView::List, comma_app_state::TasksView::Board] {
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(mode, None, None), w~, h~)
+      let t = page(m, w~, h~)
+      t.run_shown(600.0)
+      s5_press(t, msg("tasks_create_new"), w, h)
+      t.run_shown(600.0)
+      debug_assert(match t.focused() { Some(n) => n.label == msg("station_task_first_message"); None => false }, "draft at \{w}: " + t.focus_said())
+      s5_press(t, msg("station_task_create"), w, h)
+      debug_assert(m.new_task.get() is Some(_), "empty draft stays")
+      t.key(ui::key_escape)
+      t.run_for(400.0)
+      debug_assert(m.new_task.get() is None, "draft dismissed")
+      t.dispose()
+    }
+  }
+}
+
+test "S5 Drive and Inbox open the item under the pointer at scaled widths" {
+  for size in s5_windows {
+    let (w, h) = size
+    for nav in [comma_app_state::Nav::Drive, comma_app_state::Nav::Inbox] {
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(nav), w~, h~)
+      let t = page(m, w~, h~)
+      t.run_shown(600.0)
+      let name = if nav == comma_app_state::Nav::Drive { "greet.ts" } else { "冒烟任务" }
+      s5_tap(t, s5_word(t, name), w, h, name)
+      t.run_for(600.0)
+      if nav == comma_app_state::Nav::Drive {
+        debug_assert(shows(t, msg("drive_preview_meta_path")), "preview at \{w}")
+      } else {
+        debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("t-smoke") && !m.unread("t-smoke"), "read at \{w}")
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "S5 Theme Studio consumes a click on the Settings scrim and Escape steps out one layer at a time" {
+  for size in s5_windows {
+    let (w, h) = size
+    let m = comma_app_state::AppModel::new(w~, h~)
+    m.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 180.0, chroma: 0.08, lightness: 0.43, scheme: comma_app_state::Scheme::Light }))
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Appearance))
+    let t = page(m, w~, h~)
+    t.run_shown(600.0)
+    let row = s5_word(t, msg("settings_models_title"))
+    let up = fn() { t.query(view::Role::Group, label=msg("settings_theme_custom_canvas")) is Some(_) }
+    for esc in [false, true] {
+      let b = t.get(view::Role::Button, label=spg_trigger()).rect
+      // Hit the leading icon inside the scroll viewport even where part of the label is clipped.
+      s5_tap(t, (b.0, b.1, 32.0, b.3), w, h, spg_trigger())
+      t.run_for(600.0)
+      debug_assert(up(), "studio at \{w}")
+      if esc { t.key(ui::key_escape) } else { t.tap(4.0, h * 0.5) }
+      t.run_for(500.0)
+      debug_assert(!up() && m.settings.get() == Some(comma_app_state::SettingsTab::Appearance), "only studio dismissed")
+    }
+    s5_tap(t, row, w, h, "Models")
+    t.run_for(500.0)
+    debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models), "category reachable again")
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+    debug_assert(m.settings.get() is None, "Settings closed")
+    t.dispose()
+  }
+}
+
+fn s5_repeat(s : String, n : Int) -> String {
+  let mut out = ""
+  for _ in 0..<n { out = out + s }
+  out
+}
+
+test "S5 Drive and board bound unbroken names without losing the following row" {
+  let long = s5_repeat("abcdefgh", 32)
+  let cjk = s5_repeat("发布审查🚀", 30)
+  let (_, _, t) = dg_drive([dg_file("private-id", "Archive" + long + ".pdf"), dg_file("other-id", "Release.md")], w=760.0, h=640.0)
+  let file = s5_word(t, "Archive")
+  debug_assert(file.0 >= 0.0 && file.0 + file.2 <= 760.5 && !shows(t, "private-id"), "filename ends at \{file.0 + file.2}")
+  s5_tap(t, s5_word(t, "Release.md"), 760.0, 640.0, "second file")
+  t.run_for(500.0)
+  debug_assert(shows(t, msg("drive_preview_meta_path")), "second preview opens")
+  t.dispose()
+  let now = comma_app_state::fixture_now_ms
+  let m = tbg_board([
+    tbg_task("private-a", "Plan" + long, comma_app_state::TaskState::InProgress, now),
+    tbg_task("private-b", "Review" + cjk, comma_app_state::TaskState::InProgress, now - 1L),
+  ])
+  let b = page(m, w=853.0, h=540.0)
+  b.run_shown(500.0)
+  let a = s5_word(b, "Plan")
+  let r = s5_word(b, "Review")
+  debug_assert(a.1 + a.3 <= r.1 && a.0 + a.2 <= 853.5 && r.0 + r.2 <= 853.5, "titles \{a.0},\{a.1} \{a.2}x\{a.3} and \{r.0},\{r.1} \{r.2}x\{r.3}")
+  s5_tap(b, r, 853.0, 540.0, "second task")
+  b.run_for(500.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("private-b")), "long title opens its own task")
+  b.dispose()
+}
+
+test "S5 Proactive preview keeps the runtime picker actionable below a long URL and a 32 column table" {
+  set_locale(comma_i18n::Locale::En)
+  let table = "|" + s5_repeat(" Project |", 32) + "\n|" + s5_repeat(" --- |", 32) + "\n|" + s5_repeat(" 1024 |", 32)
+  let draft = ProactivePreviewDraftModel::{ ..sample_preview_draft(ProactivePreviewKind::Prd),
+    title: "Launch" + s5_repeat("发布报告🚀", 32),
+    body_markdown: table + "\n\nhttps://example.com/" + s5_repeat("segment", 40), sources: [], snapshot_time_label: "",
+  }
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(draft), local_run=sample_local_run())
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m, cb=ProactivePreviewWindowCallbacks::noop()) }, w=853.0, h=540.0)
+  t.run_for(200.0)
+  debug_assert(preview_has_word(t, "Launch") && !preview_has_word(t, draft.draft_id), "title without internal ID")
+  for word in t.words() {
+    debug_assert(word.1 >= -1.0 && word.1 + word.3 <= 854.0, "preview text x=\{word.1} w=\{word.3}")
+  }
+  t.wheel_with(400.0, 272.0, 0.0, 270.0, 0)
+  t.run_for(300.0)
+  s5_press(t, msg("ui_proactive_draft_this_mac", args=[("runtime", "Claude Code")]), 853.0, 540.0)
+  t.run_for(200.0)
+  debug_assert(m.local_panel_open.get(), "panel opened")
+  s5_press(t, "Codex", 853.0, 540.0)
+  t.run_for(100.0)
+  debug_assert(m.picked_runtime.get() == "codex", "runtime switched")
+  let panel = t.get(view::Role::Region, label="proactive-local-panel").rect
+  t.wheel_with(panel.0 + 100.0, panel.1 + panel.3 * 0.5, 0.0, 250.0, 0)
+  t.run_for(400.0)
+  let cancel = t.get(view::Role::Button, label=msg("ui_local_cli_consent_cancel")).rect
+  debug_assert(cancel.1 >= panel.1 && cancel.1 + cancel.3 <= panel.1 + panel.3 + 0.5, "cancel " + tbg_r(cancel) + " in " + tbg_r(panel))
+  s5_press(t, msg("ui_local_cli_consent_cancel"), 853.0, 540.0)
+  t.run_for(200.0)
+  debug_assert(!m.local_panel_open.get(), "closed")
+  t.dispose()
+}
+
+test "S5 Native chart axis labels survive repeated collapse and expansion" {
+  for kind in ["bar", "line"] {
+    let payload = "{\"version\":4,\"summary\":\"Trend\",\"view\":{\"type\":\"stack\",\"children\":[{\"type\":\"collapse\",\"title\":\"Trend details\",\"bind\":\"visible\",\"body\":[{\"type\":\"chart\",\"chart\":\"\{kind}\",\"labels\":[\"First\",\"Second\",\"Third\",\"Fourth\",\"Fifth\",\"Last\"],\"values\":[25,22,10,11,205,72]}]}]}}"
+    let (_, t, seen, _) = du_open(true, widget=comma_app_state::UiWidget::{ ..du_widget, payload_json: payload, summary: "Trend" })
+    for open in [true, false, true] {
+      debug_assert(du_press(t, "Trend details"), "chart toggle")
+      t.run_for(500.0)
+      debug_assert(seen.length() == 0 && (ux_word_rect(t, "Fourth") is Some(_)) == open, "native chart follows toggle")
+      if open {
+        let labels = if kind == "line" { ["Second", "Fourth", "Last"] } else { ["First", "Second", "Third", "Fourth", "Fifth", "Last"] }
+        let mut edge = 0.0
+        for label in labels {
+          let r = s5_word(t, label)
+          debug_assert(r.0 >= edge - 0.5, "\{kind} \{label} at \{r.0} overlaps \{edge}")
+          edge = r.0 + r.2
+        }
+      }
+    }
+    t.dispose()
+    set_web_views(None)
+  }
+}
+
+test "S5 Router thread menu dismisses independently and future pane status stays private" {
+  let m = rtu_model()
+  let t = page(m, w=1024.0, h=640.0)
+  t.run_shown(500.0)
+  s5_press(t, thread_bar_label(Some(rtu_bar()), false, m.clock.get()), 1024.0, 640.0)
+  t.run_for(600.0)
+  let pane = comma_app_state::ThreadPane::{ root_id: "u-q4", status: "future_internal_phase", root: None, replies: [], sending: [], streaming: None, has_older: false, loading_older: false, draft: "", bar: None }
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(pane))))
+  t.run_for(300.0)
+  debug_assert(m.rt_open_root() == "u-q4" && !joined(drawn_words(t)).contains(pane.status), "unknown state stays private")
+  m.act(comma_app_state::AppAction::RouterThreads(comma_app_state::RtAct::Pane(Some(comma_app_state::ThreadPane::{ ..pane, status: "ready", root: Some(rtu_chat()[0]), bar: Some(rtu_bar()) }))))
+  t.run_for(300.0)
+  s5_press(t, msg("router_thread_more"), 1024.0, 640.0)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("router_thread_mute")), "mute visible")
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("router_thread_mute")) && m.rt_open_root() == "u-q4", "only menu closed")
+  s5_press(t, msg("router_thread_close"), 1024.0, 640.0)
+  t.run_for(700.0)
+  debug_assert(m.rt_open_root() == "", "returned to chat")
+  t.dispose()
+}

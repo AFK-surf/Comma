@@ -49,7 +49,7 @@ function SegmentedButtonGroupFixture() {
         { id: "req", label: "Requests" },
       ]}
       onChange={setValue}
-      size="sm"
+      size="medium"
       value={value}
       variant="segmented"
     />
@@ -262,7 +262,7 @@ describe("SegmentedIndicator browser behavior", () => {
           { id: "collab", label: "Collaborations" },
           { id: "req", label: "Requests" },
         ]}
-        size="sm"
+        size="medium"
         variant="segmented"
       />
     );
@@ -276,7 +276,7 @@ describe("SegmentedIndicator browser behavior", () => {
           { id: "collab", label: "Collaborations" },
           { id: "req", label: "Requests" },
         ]}
-        size="sm"
+        size="medium"
         variant="segmented"
       />
     );

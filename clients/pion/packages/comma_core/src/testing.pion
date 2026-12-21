@@ -106,9 +106,9 @@ pub fn test_host_info() -> HostInfo {
   }
 }
 
-pub fn FakeHost::new(info : HostInfo) -> FakeHost {
+pub fn FakeHost::new(info : HostInfo, direct_media~ : Bool = false) -> FakeHost {
   let h = FakeHost::{
-    core: Core::new(info),
+    core: Core::new(info, direct_media~),
     now: 1700000000000L,
     store_fails: false,
     store_keep_held: false,
@@ -277,6 +277,11 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
       self.send(id, req, false)
     }
     // (a web picture: asked of its own origin with no credential, answered by its address as a request's path)
+    Effect::MediaGet(id, url, range, _) => {
+      let s = SentRequest::{ id, req: HttpRequest::{ method: "GET", path: url, headers: [("range", range)], body: None, lease: None, credential: None }, authorization: None, admitted: true }
+      self.sent.push(s)
+      self.inbox.push(s)
+    }
     Effect::WebGet(id, url, _max) => {
       let s = SentRequest::{ id, req: HttpRequest::{ method: "GET", path: url, headers: [], body: None, lease: None, credential: None }, authorization: None, admitted: true }
       self.sent.push(s)

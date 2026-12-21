@@ -1,5 +1,5 @@
 defmodule SalixLlm.CacheBreakpoints do
-  @moduledoc "Lean places the frozen-prefix and durable-tail cache breakpoints."
+  @moduledoc "The verified kernel places the frozen-prefix and durable-tail cache breakpoints."
 
   def place(system, tools, messages, enabled? \\ true, trailing_context \\ 0),
     do:

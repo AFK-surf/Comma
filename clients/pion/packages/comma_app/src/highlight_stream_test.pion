@@ -79,3 +79,26 @@ test "a chunk at the foot of a 70 KB code block lexes its last line alone; lines
   debug_assert(hst_said(first) == kept, "what a view holds is not written to")
   debug_assert(h.lines(code, Lang::Ts) == highlight(code, Lang::Ts), "the same in the end")
 }
+
+test "CH2 templates preserve every byte past the nesting limit" {
+  let code = StringBuilder()
+  for _ in 0..<16000 {
+    code.write_string("`${")
+  }
+  let out = StringBuilder()
+  for r in highlight(code.to_string(), Lang::Ts)[0] {
+    out.write_string(r.0)
+  }
+  debug_assert(out.to_string() == code.to_string(), "all bytes")
+}
+
+test "CH2 punctuation and UTF-8 stay one run each" {
+  for unit in [".", "中文"] {
+    let code = StringBuilder()
+    for _ in 0..<(102400 / unit.length()) {
+      code.write_string(unit)
+    }
+    let line = highlight(code.to_string(), Lang::Ts)[0]
+    debug_assert(line.length() == 1 && line[0].0 == code.to_string(), "one run")
+  }
+}

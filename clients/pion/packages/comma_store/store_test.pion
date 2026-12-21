@@ -4,7 +4,7 @@ extern "C" fn comma_store_test_unlink(path : Ptr) -> Int
 extern "C" fn comma_store_test_rmdir(path : Ptr) -> Int
 
 fn cleanup_sqlite(path : String) -> Unit {
-  for p in [path, path + "-wal", path + "-shm"] {
+  for p in [path, path + "-wal", path + "-shm", path + "-journal", path + "-pion-lock", path + "-pion-readers"] {
     let _ = comma_store_test_unlink(p.as_cstr())
     let _ = p.length()
   }
@@ -54,15 +54,15 @@ test "store: memory store applies the core's writes in order" {
   exercise(MemoryStore::new())
 }
 
-test "store: SQLite store applies the same writes and survives reopening" {
+test "store: SQLite store applies the same writes and survives reopening" (world : World) {
   let dir = scratch_dir("comma_store_test")
   let path = dir + "/store.sqlite"
-  match SqliteStore::open(path) {
+  match SqliteStore::open(world, path) {
     Ok(s) => {
       exercise(s)
       let _ = s.put("acct:u_3:profile", "{\"id\":\"u_3\"}")
       s.close()
-      match SqliteStore::open(path) {
+      match SqliteStore::open(world, path) {
         Ok(s2) => {
           debug_assert(s2.get("acct:u_3:profile") == Some("{\"id\":\"u_3\"}"), "cold start reads what was written")
           debug_assert(all_of(s2).length() == 2, "two entries kept")
@@ -90,6 +90,10 @@ impl KvStore for FailingStore {
   fn on_device(self : FailingStore) -> Bool {
     let _ = self
     true
+  }
+
+  fn close(self : FailingStore) -> Unit {
+    let _ = self
   }
 
   fn get(self : FailingStore, _key : String) -> Option[String] {
@@ -142,7 +146,7 @@ test "store: apply_writes counts failures and continues remaining writes" {
   debug_assert(failed == 3, "exact failure count: \{failed}")
 }
 
-test "store: batch commits atomically and PutIfExists never resurrects absent keys" {
+test "store: batch commits atomically and PutIfExists never resurrects absent keys" (world : World) {
   let check_batch = fn(s : dyn KvStore) {
     debug_assert(s.put("acct:u_1:home_sends:ws_1", "[[\"cr_1\",\"a\"],[\"cr_2\",\"b\"]]").is_ok(), "seed")
     debug_assert(
@@ -169,11 +173,11 @@ test "store: batch commits atomically and PutIfExists never resurrects absent ke
   check_batch(MemoryStore::new())
   let dir = scratch_dir("comma_store_batch")
   let path = dir + "/batch.sqlite"
-  match SqliteStore::open(path) {
+  match SqliteStore::open(world, path) {
     Ok(s) => {
       check_batch(s)
       s.close()
-      match SqliteStore::open(path) {
+      match SqliteStore::open(world, path) {
         Ok(s2) => {
           debug_assert(s2.get("acct:u_1:home_sends:ws_1").is_none(), "reopened source absent")
           debug_assert(s2.get("acct:u_1:sends:r_1") == Some("[[\"cr_1\",\"a\"]]"), "reopened sends present")
@@ -190,7 +194,7 @@ test "store: batch commits atomically and PutIfExists never resurrects absent ke
   let _ = remove_scratch_dir(dir)
 }
 
-test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQLite and Memory" {
+test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQLite and Memory" (world : World) {
   let check_edges = fn(s : dyn KvStore) {
     let sb = StringBuilder::new()
     for _i in 0..<80000 {
@@ -228,7 +232,7 @@ test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQ
   check_edges(MemoryStore::new())
   let dir = scratch_dir("comma_store_edges")
   let path = dir + "/edges.sqlite"
-  match SqliteStore::open(path) {
+  match SqliteStore::open(world, path) {
     Ok(s) => {
       check_edges(s)
       s.close()
@@ -239,16 +243,16 @@ test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQ
   let _ = remove_scratch_dir(dir)
 }
 
-test "store: SQLite slot reuse bumps generation so stale handle never touches new DB" {
+test "store: SQLite slot reuse bumps generation so stale handle never touches new DB" (world : World) {
   let dir = scratch_dir("comma_store_gen")
   let p1 = dir + "/gen1.sqlite"
   let p2 = dir + "/gen2.sqlite"
-  match SqliteStore::open(p1) {
+  match SqliteStore::open(world, p1) {
     Ok(s1) => {
       debug_assert(s1.put("k", "v1").is_ok(), "put s1")
       s1.close()
       // Opening p2 reuses the freed slot with a higher generation.
-      match SqliteStore::open(p2) {
+      match SqliteStore::open(world, p2) {
         Ok(s2) => {
           debug_assert(s2.put("k", "v2").is_ok(), "put s2")
           // Stale handle s1 must be refused for every operation and never mutate s2.
@@ -299,32 +303,32 @@ test "store: decode_dump_entries rejects 32-bit Int overflow lengths (0x7FFFFFFC
   debug_assert(decode_dump_entries(mixed.slice(0, 10)) is Ok(_), "the whole first entry alone reads")
 }
 
-test "store: SQLite refuses unwritable path cleanly" {
+test "store: SQLite refuses unwritable path cleanly" (world : World) {
   let dir = scratch_dir("comma_store_unwritable")
   let bad_path = dir + "/sub/cache.sqlite"
-  debug_assert(SqliteStore::open(bad_path).is_err(), "unwritable path returns Err")
+  debug_assert(SqliteStore::open(world, bad_path).is_err(), "unwritable path returns Err")
   let _ = remove_scratch_dir(dir)
 }
 
 // Old: a cache whose file did not open was replaced by a plain memory store, whose cold read and writes all answered
 // Ok, so an empty memory was taken for the cache and its writes for kept ones. New: it says neither.
-test "store: a cache that does not open says its read is not whole and keeps nothing, launch after launch" {
+test "store: a cache that does not open says its read is not whole and keeps nothing, launch after launch" (world : World) {
   let dir = scratch_dir("comma_store_unkept")
   let bad = dir + "/missing/cache.sqlite"
   for _i in 0..<2 {
-    let s = open_cache(bad)
+    let s = open_cache(world, bad)
     debug_assert(s.entries().is_err(), "its cold read is not the cache's whole")
     debug_assert(s.batch([StoreWrite::Put("review", "1")]).is_err(), "a batch is not kept on the device")
     debug_assert(s.put("review", "2").is_err() && s.get("review") == Some("2"), "kept in memory for this run only")
   }
   let good = dir + "/kept.sqlite"
-  let first = open_cache(good)
+  let first = open_cache(world, good)
   debug_assert(first.get("review").is_none(), "starts empty")
   debug_assert(first.entries() is Ok(_) && first.batch([StoreWrite::Put("review", "1")]) is Ok(_), "a cache that opens keeps the batch")
-  let second = open_cache(good)
+  first.close()
+  let second = open_cache(world, good)
   debug_assert(all_of(second).contains(("review", "1")), "and has it at the next launch")
-  // Best-effort cleanup: on POSIX this removes the file and scratch dir immediately; on Windows open_cache's dyn
-  // KvStore handles close at process exit, and dir's exclusive allocation prevents collisions with other runs.
+  second.close()
   cleanup_sqlite(good)
   let _ = remove_scratch_dir(dir)
 }
@@ -339,16 +343,16 @@ fn all_of(s : dyn KvStore) -> Array[(String, String)] {
 // (the reviewer's) Old: every SQLite handle said it was on the device, so a batch written to an in-memory (`:memory:`)
 // or temporary (empty name) database was answered kept though it was gone on reopening. New: as SQLite says of the
 // database it opened; a file is on the device, the others are not.
-test "store: a SQLite store says it is on the device only for a file, as reopening shows" {
+test "store: a SQLite store says it is on the device only for a file, as reopening shows" (world : World) {
   let dir = scratch_dir("comma_store_on_device")
   let file = dir + "/on_device.sqlite"
   for path in [file, ":memory:", ""] {
-    match SqliteStore::open(path) {
+    match SqliteStore::open(world, path) {
       Ok(s) => {
         let wrote = s.batch([StoreWrite::Put("review", "1")]) is Ok(_)
         let on = s.on_device()
         s.close()
-        let kept = match SqliteStore::open(path) {
+        let kept = match SqliteStore::open(world, path) {
           Ok(s2) => {
             let v = s2.get("review") == Some("1")
             s2.close()
@@ -362,5 +366,357 @@ test "store: a SQLite store says it is on the device only for a file, as reopeni
     }
   }
   cleanup_sqlite(file)
+  let _ = remove_scratch_dir(dir)
+}
+
+fn push_u32_le(buf : Array[Byte], v : Int) -> Unit {
+  buf.push((v & 0xFF).to_byte())
+  buf.push(((v >> 8) & 0xFF).to_byte())
+  buf.push(((v >> 16) & 0xFF).to_byte())
+  buf.push(((v >> 24) & 0xFF).to_byte())
+}
+
+fn push_bytes(buf : Array[Byte], s : String) -> Unit {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    buf.push(b[i])
+  }
+}
+
+fn append_ckv1_rec(buf : Array[Byte], op : Int, k : Bytes, v : Bytes) -> Unit {
+  let start = buf.length()
+  buf.push((op & 0xFF).to_byte())
+  push_u32_le(buf, k.length())
+  push_u32_le(buf, v.length())
+  for i in 0..<k.length() {
+    buf.push(k[i])
+  }
+  for i in 0..<v.length() {
+    buf.push(v[i])
+  }
+  let body_len = buf.length() - start
+  let tmp = Bytes::new(body_len)
+  for i in 0..<body_len {
+    tmp[i] = buf[start + i]
+  }
+  let crc = ckv1_crc32(tmp, 0, body_len)
+  push_u32_le(buf, crc)
+}
+
+fn build_ckv1_fixture() -> Bytes {
+  let buf : Array[Byte] = []
+  push_bytes(buf, "CKV1")
+  append_ckv1_rec(buf, 1, "legacy:keep".to_bytes(), "v1".to_bytes())
+  append_ckv1_rec(buf, 1, "legacy:drop".to_bytes(), "gone".to_bytes())
+  append_ckv1_rec(buf, 2, "legacy:drop".to_bytes(), Bytes::new(0))
+  append_ckv1_rec(buf, 1, "tmp:a".to_bytes(), "1".to_bytes())
+  append_ckv1_rec(buf, 1, "tmp:b".to_bytes(), "2".to_bytes())
+  append_ckv1_rec(buf, 3, "tmp:".to_bytes(), Bytes::new(0))
+  // op=5 atomic batch containing Put + PutIfExists
+  let sub : Array[Byte] = []
+  sub.push((1).to_byte())
+  push_u32_le(sub, "batch:k".to_bytes().length())
+  push_u32_le(sub, "batch:v".to_bytes().length())
+  push_bytes(sub, "batch:k")
+  push_bytes(sub, "batch:v")
+  sub.push((4).to_byte())
+  push_u32_le(sub, "legacy:keep".to_bytes().length())
+  push_u32_le(sub, "v2".to_bytes().length())
+  push_bytes(sub, "legacy:keep")
+  push_bytes(sub, "v2")
+  let sub_bytes = Bytes::new(sub.length())
+  for i in 0..<sub.length() {
+    sub_bytes[i] = sub[i]
+  }
+  append_ckv1_rec(buf, 5, Bytes::new(0), sub_bytes)
+  let out = Bytes::new(buf.length())
+  for i in 0..<buf.length() {
+    out[i] = buf[i]
+  }
+  out
+}
+
+test "store: legacy Android CKV1 cache file migrates to SQLite and persists across launches" (world : World) {
+  let dir = scratch_dir("comma_store_ckv1_upgrade")
+  let path = dir + "/cache.sqlite"
+  let raw = build_ckv1_fixture()
+  debug_assert(fs_write_bytes(world, path, raw) is Ok(_), "write legacy CKV1 fixture")
+
+  let first = open_cache(world, path)
+  debug_assert(first.on_device(), "upgraded CKV1 cache must be on_device")
+  debug_assert(first.entries() is Ok(_), "upgraded CKV1 cache reads whole")
+  debug_assert(first.get("legacy:keep") == Some("v2"), "CKV1 Put + batch PutIfExists migrated")
+  debug_assert(first.get("batch:k") == Some("batch:v"), "CKV1 batch Put migrated")
+  debug_assert(first.get("legacy:drop").is_none(), "CKV1 Delete respected")
+  debug_assert(first.get("tmp:a").is_none() && first.get("tmp:b").is_none(), "CKV1 DeletePrefix respected")
+  debug_assert(!fs_exists(world, path + ".migrating.tmp"), "temp migration file removed after atomic rename")
+  debug_assert(first.batch([StoreWrite::Put("after:upgrade", "ok")]) is Ok(_), "writes succeed after upgrade")
+  first.close()
+
+  let second = open_cache(world, path)
+  debug_assert(second.on_device(), "second launch stays on_device")
+  debug_assert(second.get("legacy:keep") == Some("v2"), "migrated key survives second launch")
+  debug_assert(second.get("after:upgrade") == Some("ok"), "new write survives second launch")
+  second.close()
+
+  cleanup_sqlite(path)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: non-CKV1 corrupt cache file is never deleted or overwritten" (world : World) {
+  let dir = scratch_dir("comma_store_corrupt_kept")
+  let path = dir + "/cache.sqlite"
+  let garbage = "NOT_A_SQLITE_OR_CKV1_FILE_0123456789".to_bytes()
+  debug_assert(fs_write_bytes(world, path, garbage) is Ok(_), "write corrupt file")
+
+  let s = open_cache(world, path)
+  debug_assert(!s.on_device(), "corrupt non-CKV1 file falls back to UnkeptStore")
+  debug_assert(s.entries().is_err(), "corrupt non-CKV1 file does not read whole")
+  s.close()
+
+  match fs_read_bytes(world, path) {
+    Ok(after) => debug_assert(after == garbage, "corrupt non-CKV1 file left untouched on disk")
+    Err(_) => debug_assert(false, "corrupt non-CKV1 file must not be deleted")
+  }
+  cleanup_sqlite(path)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: dyn KvStore close flushes cleanly and failed batch leaves no partial writes" (world : World) {
+  let dir = scratch_dir("comma_store_close_reopen")
+  let path = dir + "/cache.sqlite"
+  let s1 = open_cache(world, path)
+  debug_assert(s1.on_device(), "initial open is on_device")
+  debug_assert(s1.batch([StoreWrite::Put("k1", "v1"), StoreWrite::Put("k2", "v2")]) is Ok(_), "initial batch succeeds")
+  s1.close()
+  debug_assert(!s1.on_device(), "closed store reports !on_device")
+  debug_assert(s1.batch([StoreWrite::Put("k1", "mutated"), StoreWrite::Put("k3", "partial")]).is_err(), "batch after close fails")
+
+  // Verify real mid-batch failure rolls back prior writes in the same batch and leaves no partial writes on disk.
+  match SqliteStore::open(world, path) {
+    Ok(raw) => {
+      let trig = raw.db.exec("CREATE TRIGGER fail_sentinel BEFORE INSERT ON kv WHEN NEW.k = 'abort_me' BEGIN SELECT RAISE(ABORT, 'injected'); END")
+      debug_assert(trig is Ok(_), "install mid-batch failure trigger")
+      let failed = raw.batch([StoreWrite::Put("k_partial", "should_rollback"), StoreWrite::Put("abort_me", "boom")])
+      debug_assert(failed.is_err(), "mid-batch failure returns Err")
+      debug_assert(raw.get("k_partial").is_none(), "rolled back in memory/db immediately")
+      let _ = raw.db.exec("DROP TRIGGER fail_sentinel")
+      raw.close()
+    }
+    Err(e) => debug_assert(false, "reopen for rollback check: " + e)
+  }
+
+  let s2 = open_cache(world, path)
+  debug_assert(s2.on_device(), "reopened store is on_device")
+  debug_assert(s2.get("k1") == Some("v1") && s2.get("k2") == Some("v2") && s2.get("k3").is_none() && s2.get("k_partial").is_none(), "failed batches left no partial writes and prior batch survived close")
+  s2.close()
+
+  cleanup_sqlite(path)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: interrupted CKV1 migration recovers cleanly from stale temp file and rejects invalid batch sub-ops" (world : World) {
+  let dir = scratch_dir("comma_store_ckv1_crash_recovery")
+  let path = dir + "/cache.sqlite"
+  let tmp = path + ".migrating.tmp"
+
+  // Build CKV1 with a valid record followed by an op=5 batch containing an invalid sub-op (9).
+  let buf : Array[Byte] = []
+  push_bytes(buf, "CKV1")
+  append_ckv1_rec(buf, 1, "valid:k".to_bytes(), "valid:v".to_bytes())
+  let bad_sub : Array[Byte] = []
+  bad_sub.push((1).to_byte())
+  push_u32_le(bad_sub, "should_not_apply".to_bytes().length())
+  push_u32_le(bad_sub, "nope".to_bytes().length())
+  push_bytes(bad_sub, "should_not_apply")
+  push_bytes(bad_sub, "nope")
+  bad_sub.push((9).to_byte())
+  push_u32_le(bad_sub, 1)
+  push_u32_le(bad_sub, 1)
+  push_bytes(bad_sub, "x")
+  push_bytes(bad_sub, "y")
+  let bad_sub_bytes = Bytes::new(bad_sub.length())
+  for i in 0..<bad_sub.length() {
+    bad_sub_bytes[i] = bad_sub[i]
+  }
+  append_ckv1_rec(buf, 5, Bytes::new(0), bad_sub_bytes)
+  let raw = Bytes::new(buf.length())
+  for i in 0..<buf.length() {
+    raw[i] = buf[i]
+  }
+
+  // Crash point 1: stale partial temp file left behind while original CKV1 file is still intact.
+  debug_assert(fs_write_bytes(world, path, raw) is Ok(_), "write original CKV1")
+  debug_assert(fs_write_bytes(world, tmp, "PARTIAL_MIGRATION_CRASH".to_bytes()) is Ok(_), "write stale temp file")
+
+  let s1 = open_cache(world, path)
+  debug_assert(s1.on_device(), "recovery from stale temp file succeeds on_device")
+  debug_assert(!fs_exists(world, tmp), "stale temp file cleaned up after atomic replace")
+  debug_assert(s1.get("valid:k") == Some("valid:v"), "valid CKV1 entry migrated")
+  debug_assert(s1.get("should_not_apply").is_none(), "entire op=5 frame with invalid sub-op rejected")
+  debug_assert(s1.batch([StoreWrite::Put("post:1", "kept")]) is Ok(_), "post-migration write succeeds")
+  s1.close()
+
+  // Crash point 2: reopened after atomic rename + post-migration write keeps all data without re-migrating.
+  let s2 = open_cache(world, path)
+  debug_assert(s2.on_device(), "post-rename reopen stays on_device")
+  debug_assert(!fs_exists(world, tmp), "no temp file created on normal SQLite reopen")
+  debug_assert(s2.get("valid:k") == Some("valid:v") && s2.get("post:1") == Some("kept"), "both migrated and new writes survive reopen")
+  s2.close()
+
+  cleanup_sqlite(path)
+  let _ = fs_remove(world, tmp)
+  let _ = remove_scratch_dir(dir)
+}
+
+// Caches written by the C SQLite the released Windows app (.3, .4) runs on (winsqlite3), made with SQLite 3.54.0 on
+// comma_store's schema (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; CREATE TABLE kv ... WITHOUT ROWID`), page
+// size 4096, by `python3 sqlite3`: CLEAN closed (checkpointed); KILLED by `os._exit` after `wal_checkpoint(TRUNCATE)`,
+// `wal_autocheckpoint=0` and a second committed batch, so that batch is only in KILLED_WAL's one frame and no `-shm`
+// is left. Hex, `z<4 hex digits>` a run of that many zero bytes.
+let C_SQLITE_WAL_CLEAN : String =
+  "53514c69746520666f726d61742033001000020200402020z000302z000302z000b01z000304z000b01z002302002e99b00dz0003010fa" +
+  "1000fa1z0f335d01071711110181257461626c656b766b7602435245415445205441424c45206b7620286b2054455854205052494d4152" +
+  "59204b4559204e4f54204e554c4c2c20762054455854204e4f54204e554c4c2920574954484f555420524f5749440az0003050e9d000ed" +
+  "f0e9d0f730f310f0fz0e8b41033363616363743a755f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f3122" +
+  "2c226e616d65223a22e8aebee8aea1e7bb84227d5d7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5" +
+  "bdefbc8ce4b896e7958c20f09f8c8f21034115636f6d6d612e6c65676163792d73657474696e67732d646f6e65747275654103375f636f" +
+  "6d6d612e636c69656e742d73657474696e67737b226c6f63616c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08f" +
+  "e99ba8227d810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c226461726b225d2c5b22757361676541" +
+  "6e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f727463757473222c22676f2d7461736b733d2d225d" +
+  "2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
+
+let C_SQLITE_WAL_KILLED : String =
+  "53514c69746520666f726d61742033001000020200402020z000302z000302z000b01z000304z000b01z002302002e99b00dz0003010fa" +
+  "1000fa1z0f335d01071711110181257461626c656b766b7602435245415445205441424c45206b7620286b2054455854205052494d4152" +
+  "59204b4559204e4f54204e554c4c2c20762054455854204e4f54204e554c4c2920574954484f555420524f5749440az0003050e9d000ed" +
+  "f0e9d0f730f310f0fz0e8b41033363616363743a755f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f3122" +
+  "2c226e616d65223a22e8aebee8aea1e7bb84227d5d7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5" +
+  "bdefbc8ce4b896e7958c20f09f8c8f21034115636f6d6d612e6c65676163792d73657474696e67732d646f6e65747275654103375f636f" +
+  "6d6d612e636c69656e742d73657474696e67737b226c6f63616c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08f" +
+  "e99ba8227d810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c226461726b225d2c5b22757361676541" +
+  "6e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f727463757473222c22676f2d7461736b733d2d225d" +
+  "2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
+
+let C_SQLITE_WAL_KILLED_WAL : String =
+  "377f0682002de218000010z0004019f94a1210cbd9bacf78897b25d0c2c63z000302z0003029f94a1210cbd9bacf9673429290054950a0" +
+  "f3100070e19000e6d0edf0e9d0f730e190f0f0f4bz0e035304378101636f6d6d612e636c69656e742d73657474696e67737b226c6f6361" +
+  "6c65223a227a68222c22646973706c61794e616d65223a22e69e97e5b08fe99ba8222c22666f6e7453697a65223a22e5a4a7227d2f032f" +
+  "43616363743a755f313a636861743a635f315b22e58faae59ca82057414c20e9878ce79a84e6b688e681af225d41033363616363743a75" +
+  "5f313a776f726b7370616365737b2264617461223a5b7b226964223a2277735f31222c226e616d65223a22e8aebee8aea1e7bb84227d5d" +
+  "7d2f033d35616363743a755f313a64726166743a686f6d653a77735f31e4bda0e5a5bdefbc8ce4b896e7958c20f09f8c8f21034115636f" +
+  "6d6d612e6c65676163792d73657474696e67732d646f6e6574727565z00031az00162703313177616c3a6f6e6c793ae4b8ade69687e994" +
+  "aee5bcbae69d80e5898de5b7b2e68f90e4baa4810b04318177636f6d6d612e636c69656e742d70726566735b5b227468656d65222c2264" +
+  "61726b225d2c5b227573616765416e616c7974696373456e61626c6564222c2266616c7365225d2c5b2261707053686f72746375747322" +
+  "2c22676f2d7461736b733d2d225d2c5b227261696c4f72646572222c226e61765f7461736b732c6e61765f686f6d65225d5d"
+
+fn c_sqlite_clean_rows() -> Array[(String, String)] {
+  [
+    ("acct:u_1:draft:home:ws_1", "你好，世界 🌏"),
+    ("acct:u_1:workspaces", "{\"data\":[{\"id\":\"ws_1\",\"name\":\"设计组\"}]}"),
+    ("comma.client-prefs", "[[\"theme\",\"dark\"],[\"usageAnalyticsEnabled\",\"false\"],[\"appShortcuts\",\"go-tasks=-\"],[\"railOrder\",\"nav_tasks,nav_home\"]]"),
+    ("comma.client-settings", "{\"locale\":\"zh\",\"displayName\":\"林小雨\"}"),
+    ("comma.legacy-settings-done", "true"),
+  ]
+}
+
+fn c_sqlite_killed_rows() -> Array[(String, String)] {
+  [
+    ("acct:u_1:chat:c_1", "[\"只在 WAL 里的消息\"]"),
+    ("acct:u_1:draft:home:ws_1", "你好，世界 🌏"),
+    ("acct:u_1:workspaces", "{\"data\":[{\"id\":\"ws_1\",\"name\":\"设计组\"}]}"),
+    ("comma.client-prefs", "[[\"theme\",\"dark\"],[\"usageAnalyticsEnabled\",\"false\"],[\"appShortcuts\",\"go-tasks=-\"],[\"railOrder\",\"nav_tasks,nav_home\"]]"),
+    ("comma.client-settings", "{\"locale\":\"zh\",\"displayName\":\"林小雨\",\"fontSize\":\"大\"}"),
+    ("comma.legacy-settings-done", "true"),
+    ("wal:only:中文键", "强杀前已提交"),
+  ]
+}
+
+fn c_sqlite_hex(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else {
+    abort("not a fixture hex digit: " + c.to_string())
+  }
+}
+
+fn c_sqlite_fixture(text : String) -> Bytes {
+  let s = text.to_bytes()
+  let out : Array[Byte] = []
+  let mut i = 0
+  while i < s.length() {
+    let need = if s[i].to_int() == 122 { 5 } else { 2 }
+    if i + need > s.length() {
+      abort("a fixture cut short at offset " + i.to_string())
+    }
+    if s[i].to_int() == 122 {
+      let n = (c_sqlite_hex(s[i + 1].to_int()) << 12) | (c_sqlite_hex(s[i + 2].to_int()) << 8) | (c_sqlite_hex(s[i + 3].to_int()) << 4) | c_sqlite_hex(s[i + 4].to_int())
+      for _j in 0..<n {
+        out.push((0).to_byte())
+      }
+      i = i + 5
+    } else {
+      out.push(((c_sqlite_hex(s[i].to_int()) << 4) | c_sqlite_hex(s[i + 1].to_int())).to_byte())
+      i = i + 2
+    }
+  }
+  let b = Bytes::new(out.length())
+  for j in 0..<out.length() {
+    b[j] = out[j]
+  }
+  b
+}
+
+// Opens the cache at `path` as the app does, finds exactly `want` in it, writes one more key, and finds all of it on
+// the next launch.
+fn c_sqlite_upgrade_holds(world : World, path : String, want : Array[(String, String)], what : String) -> Unit {
+  let first = open_cache(world, path)
+  debug_assert(first.on_device(), what + ": opens on the device, not as an UnkeptStore")
+  match first.entries() {
+    Ok(es) => debug_assert(es == want, what + ": reads every key C SQLite committed, as it wrote them (\{es.length()} of \{want.length()})")
+    Err(e) => debug_assert(false, what + ": does not read: " + e)
+  }
+  for kv in want {
+    debug_assert(first.get(kv.0) == Some(kv.1), what + ": get " + kv.0)
+  }
+  debug_assert(first.batch([StoreWrite::Put("after:upgrade", "升级后写入")]) is Ok(_), what + ": keeps a write")
+  first.close()
+  let second = open_cache(world, path)
+  debug_assert(second.on_device(), what + ": the next launch opens on the device")
+  let all : Array[(String, String)] = [("after:upgrade", "升级后写入")]
+  for kv in want {
+    all.push(kv)
+  }
+  match second.entries() {
+    Ok(es) => {
+      debug_assert(es.length() == all.length(), what + ": the next launch has \{es.length()} keys, want \{all.length()}")
+      for kv in all {
+        debug_assert(es.contains(kv), what + ": the next launch has " + kv.0)
+      }
+    }
+    Err(e) => debug_assert(false, what + ": the next launch does not read: " + e)
+  }
+  second.close()
+}
+
+test "store: a WAL cache C SQLite closed cleanly opens, reads whole and keeps writing across launches" (world : World) {
+  let dir = scratch_dir("comma_store_c_wal_clean")
+  let path = dir + "/cache.sqlite"
+  debug_assert(fs_write_bytes(world, path, c_sqlite_fixture(C_SQLITE_WAL_CLEAN)) is Ok(_), "write the C SQLite cache")
+  c_sqlite_upgrade_holds(world, path, c_sqlite_clean_rows(), "clean C SQLite WAL cache")
+  cleanup_sqlite(path)
+  let _ = remove_scratch_dir(dir)
+}
+
+test "store: a WAL cache C SQLite was killed over (commits only in -wal, no -shm) opens with every commit" (world : World) {
+  let dir = scratch_dir("comma_store_c_wal_killed")
+  let path = dir + "/cache.sqlite"
+  debug_assert(fs_write_bytes(world, path, c_sqlite_fixture(C_SQLITE_WAL_KILLED)) is Ok(_), "write the C SQLite cache")
+  debug_assert(fs_write_bytes(world, path + "-wal", c_sqlite_fixture(C_SQLITE_WAL_KILLED_WAL)) is Ok(_), "write its -wal")
+  debug_assert(!fs_exists(world, path + "-shm"), "no -shm, as after the old app was killed and its machine restarted")
+  c_sqlite_upgrade_holds(world, path, c_sqlite_killed_rows(), "killed C SQLite WAL cache")
+  cleanup_sqlite(path)
   let _ = remove_scratch_dir(dir)
 }

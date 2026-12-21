@@ -82,7 +82,7 @@ export const MediaAttachmentTile = ({
           ) : null}
           <LoadingCircleIcon
             className={cx(
-              "relative size-5 animate-spin",
+              "relative size-4 animate-spin",
               picture ? "text-white" : null
             )}
           />
@@ -97,7 +97,7 @@ export const MediaAttachmentTile = ({
           data-state="error"
           onPress={() => attachment.onRetry?.()}
         >
-          <ReloadIcon className="size-5" />
+          <ReloadIcon className="size-4" />
           <span className={aiInputImageAttachmentErrorLabel}>
             {messages.ui_ai_upload_retry()}
           </span>
@@ -134,7 +134,7 @@ export const ImageAttachment = ({
       attachment={attachment}
       glyph={
         <span className="flex" data-slot="image-attachment-glyph">
-          <ImageIcon className="size-5" />
+          <ImageIcon className="size-4" />
         </span>
       }
       onPreview={onPreview}

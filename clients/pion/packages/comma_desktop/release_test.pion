@@ -63,7 +63,11 @@ test "release: --check-feed says what a build would download, or why the feed is
 
 test "release: build.json says the version, the code, the channel and the feed base" {
   match parse_build_info("{\"version\":\"0.1.57\",\"versionCode\":57,\"channel\":\"prod\",\"feedBase\":\"https://dl.example.com/\"}") {
-    Ok(b) => debug_assert(b.version == "0.1.57" && b.version_code == 57 && b.channel.name() == "prod" && b.feed_base == "https://dl.example.com/", "read")
+    Ok(b) => debug_assert(b.commit == "" && b.version == "0.1.57" && b.version_code == 57 && b.channel.name() == "prod" && b.feed_base == "https://dl.example.com/", "read")
+    Err(e) => debug_assert(false, e)
+  }
+  match parse_build_info("{\"version\":\"0.1.57\",\"versionCode\":57,\"channel\":\"prod\",\"buildSha\":\"0123456789abcdef0123456789abcdef01234567\"}") {
+    Ok(b) => debug_assert(b.commit == "0123456789abcdef0123456789abcdef01234567", "packaged revision")
     Err(e) => debug_assert(false, e)
   }
   debug_assert(parse_build_info("{\"version\":\"0.1.57\",\"versionCode\":0,\"channel\":\"staging\"}").is_err(), "a zero code")
@@ -72,7 +76,7 @@ test "release: build.json says the version, the code, the channel and the feed b
 }
 
 test "release: each channel and platform has its own feed, apart from Electron's" {
-  let staging = BuildInfo::{ version: "0.1.57", version_code: 57, channel: comma_protocol::CommaChannel::Staging, feed_base: "https://dl.example.com/", identity: AppIdentity::Own }
+  let staging = BuildInfo::{ commit: "", version: "0.1.57", version_code: 57, channel: comma_protocol::CommaChannel::Staging, feed_base: "https://dl.example.com/", identity: AppIdentity::Own }
   let prod = BuildInfo::{ ..staging, channel: comma_protocol::CommaChannel::Prod, feed_base: "https://dl.example.com" }
   debug_assert(default_feed(staging, DesktopOs::MacOS) == "https://dl.example.com/comma/pion/staging/mac-arm64/release.json", default_feed(staging, DesktopOs::MacOS))
   debug_assert(default_feed(staging, DesktopOs::Linux) == "https://dl.example.com/comma/pion/staging/linux-x64/release.json", "linux")

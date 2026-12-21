@@ -10,11 +10,28 @@ defmodule CommaWeb.ProactiveLocalDocs do
   @take_script "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
   @release_flight_script "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 
-  def stage(%{"root_key" => rk, "evidence_rev" => rev} = args, %{"local_docs" => [_ | _] = d})
-      when is_binary(rk) and is_binary(rev),
-      do: put_entry(args, :docs, rk, rev, d)
+  def ttl_ms, do: @ttl
 
-  def stage(args, _), do: args
+  def stage(args, read, opts \\ [])
+
+  def stage(
+        %{"root_key" => rk, "evidence_rev" => rev} = args,
+        %{"local_docs" => [_ | _] = d},
+        opts
+      )
+      when is_binary(rk) and is_binary(rev),
+      do:
+        put_entry(
+          args,
+          :docs,
+          rk,
+          rev,
+          d,
+          Keyword.get(opts, :ttl_ms, @ttl),
+          Keyword.get(opts, :now_ms)
+        )
+
+  def stage(args, _, _opts), do: args
 
   def stage_writing(args, read, opts \\ [])
 
@@ -24,7 +41,16 @@ defmodule CommaWeb.ProactiveLocalDocs do
         opts
       )
       when is_binary(rk) and is_binary(rev),
-      do: put_entry(args, :writing, rk, rev, r, Keyword.get(opts, :ttl_ms, @ttl))
+      do:
+        put_entry(
+          args,
+          :writing,
+          rk,
+          rev,
+          r,
+          Keyword.get(opts, :ttl_ms, @ttl),
+          Keyword.get(opts, :now_ms)
+        )
 
   def stage_writing(
         %{"root_key" => rk, "evidence_rev" => rev} = args,
@@ -32,26 +58,60 @@ defmodule CommaWeb.ProactiveLocalDocs do
         opts
       )
       when is_binary(rk) and is_binary(rev) and t in ["notion", "drive"],
-      do: put_entry(args, :writing, rk, rev, r, Keyword.get(opts, :ttl_ms, @ttl))
+      do:
+        put_entry(
+          args,
+          :writing,
+          rk,
+          rev,
+          r,
+          Keyword.get(opts, :ttl_ms, @ttl),
+          Keyword.get(opts, :now_ms)
+        )
 
   def stage_writing(args, _, _opts), do: args
 
-  def take(%{"root_key" => rk, "evidence_rev" => rev} = read, %{"context_token" => t})
+  def take(read, args, opts \\ [])
+
+  def take(%{"root_key" => rk, "evidence_rev" => rev} = read, %{"context_token" => t}, opts)
       when is_binary(rk) and is_binary(rev) and is_binary(t) do
-    with {:ok, docs} <- pop_entry(:docs, rk, rev, t),
+    with {:ok, docs} <- pop_entry(:docs, rk, rev, t, Keyword.get(opts, :now_ms)),
          do: Map.put(read, "local_docs", docs),
          else: (_ -> read)
   end
 
-  def take(read, _), do: read
+  def take(read, _, _opts), do: read
 
-  def pop_writing(args), do: take_writing(args)
+  def pop_writing(args, opts \\ []), do: take_writing(args, opts)
 
-  def take_writing(%{"root_key" => rk, "evidence_rev" => rev, "context_token" => t})
+  def take_writing(args, opts \\ [])
+
+  def take_writing(%{"root_key" => rk, "evidence_rev" => rev, "context_token" => t}, opts)
       when is_binary(rk) and is_binary(rev) and is_binary(t),
-      do: pop_entry(:writing, rk, rev, t)
+      do: pop_entry(:writing, rk, rev, t, Keyword.get(opts, :now_ms))
 
-  def take_writing(_), do: :error
+  def take_writing(_, _opts), do: :error
+
+  @doc "Deletes a staged Redis `:writing` or `:docs` entry without requiring decryption."
+  def delete_staged(kind, %{"root_key" => rk, "evidence_rev" => rev, "context_token" => t})
+      when kind in [:writing, :docs] and is_binary(rk) and is_binary(rev) and is_binary(t) do
+    {redis_key, _aad} = key_and_aad(kind, rk, rev, t)
+
+    case redis_conn() do
+      nil ->
+        :ok
+
+      conn ->
+        _ = Redix.command(conn, ["DEL", redis_key], timeout: @redis_timeout)
+        :ok
+    end
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def delete_staged(_kind, _args), do: :ok
 
   @doc """
   Seals on-demand intent metadata in AEAD-encrypted shared Redis with AAD bound to
@@ -115,6 +175,20 @@ defmodule CommaWeb.ProactiveLocalDocs do
     _, _ -> :not_found
   end
 
+  @doc "Deletes an on-demand intent metadata key and its linked Redis writing key (even if expired)."
+  def delete_intent_and_writing(owner_id, workspace_id, draft_id)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) do
+    case get_intent(owner_id, workspace_id, draft_id, 0) do
+      {:ok, %{"root_key" => rk, "evidence_rev" => rev, "context_token" => tok}} ->
+        delete_staged(:writing, %{"root_key" => rk, "evidence_rev" => rev, "context_token" => tok})
+
+      _ ->
+        :ok
+    end
+
+    delete_intent(owner_id, workspace_id, draft_id)
+  end
+
   @doc "Deletes an on-demand intent metadata key from shared Redis."
   def delete_intent(owner_id, workspace_id, draft_id)
       when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) do
@@ -141,8 +215,89 @@ defmodule CommaWeb.ProactiveLocalDocs do
   def acquire_intent_flight(draft_id, owner_id, workspace_id, ttl_ms \\ @default_flight_ttl)
       when is_binary(draft_id) and is_binary(owner_id) and is_binary(workspace_id) and
              is_integer(ttl_ms) and ttl_ms > 0 do
+    acquire_nx_flight(flight_redis_key(draft_id, owner_id, workspace_id), ttl_ms)
+  end
+
+  @doc "Atomically releases a cross-pod intent flight lock if owned by `token`."
+  def release_intent_flight(draft_id, owner_id, workspace_id, token)
+      when is_binary(draft_id) and is_binary(owner_id) and is_binary(workspace_id) and
+             is_binary(token) do
+    release_nx_flight(flight_redis_key(draft_id, owner_id, workspace_id), token)
+  end
+
+  @doc """
+  Acquires a cross-pod Redis NX single-flight lock for generating a draft for
+  `(owner_id, workspace_id, root_key, evidence_rev)` (kind-agnostic so background
+  generation, on-demand staging, and on-demand click materialization serialize).
+  Returns `{:ok, token}`, `:busy`, or `{:error, :unavailable}`.
+  """
+  def acquire_root_gen_flight(
+        owner_id,
+        workspace_id,
+        root_key,
+        evidence_rev,
+        ttl_ms \\ @default_flight_ttl
+      )
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(root_key) and
+             is_binary(evidence_rev) and is_integer(ttl_ms) and ttl_ms > 0 do
+    acquire_nx_flight(
+      root_gen_flight_redis_key(owner_id, workspace_id, root_key, evidence_rev),
+      ttl_ms
+    )
+  end
+
+  @doc "Atomically releases a cross-pod root generation flight lock if owned by `token`."
+  def release_root_gen_flight(owner_id, workspace_id, root_key, evidence_rev, token)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(root_key) and
+             is_binary(evidence_rev) and is_binary(token) do
+    release_nx_flight(
+      root_gen_flight_redis_key(owner_id, workspace_id, root_key, evidence_rev),
+      token
+    )
+  end
+
+  @doc "Checks whether a cross-pod root generation flight lock is currently active."
+  def root_gen_flight_active?(owner_id, workspace_id, root_key, evidence_rev)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(root_key) and
+             is_binary(evidence_rev) do
+    redis_key = root_gen_flight_redis_key(owner_id, workspace_id, root_key, evidence_rev)
+
+    case redis_conn() do
+      nil ->
+        {:error, :unavailable}
+
+      conn ->
+        case Redix.command(conn, ["EXISTS", redis_key], timeout: @redis_timeout) do
+          {:ok, 1} -> true
+          {:ok, 0} -> false
+          _ -> {:error, :unavailable}
+        end
+    end
+  rescue
+    _ -> {:error, :unavailable}
+  catch
+    _, _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Acquires a short cross-pod Redis NX single-flight lock for steering a specific
+  `(owner_id, workspace_id, draft_id, draft_rev)` to prevent concurrent double LLM billing.
+  """
+  def acquire_steer_flight(owner_id, workspace_id, draft_id, draft_rev, ttl_ms \\ 65_000)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) and
+             is_integer(draft_rev) and is_integer(ttl_ms) and ttl_ms > 0 do
+    acquire_nx_flight(steer_flight_redis_key(owner_id, workspace_id, draft_id, draft_rev), ttl_ms)
+  end
+
+  @doc "Atomically releases a cross-pod steer flight lock if owned by `token`."
+  def release_steer_flight(owner_id, workspace_id, draft_id, draft_rev, token)
+      when is_binary(owner_id) and is_binary(workspace_id) and is_binary(draft_id) and
+             is_integer(draft_rev) and is_binary(token) do
+    release_nx_flight(steer_flight_redis_key(owner_id, workspace_id, draft_id, draft_rev), token)
+  end
+
+  defp acquire_nx_flight(redis_key, ttl_ms) do
     token = SystemsRuntime.Proc.uuid()
-    redis_key = flight_redis_key(draft_id, owner_id, workspace_id)
 
     case redis_conn() do
       nil ->
@@ -165,12 +320,7 @@ defmodule CommaWeb.ProactiveLocalDocs do
     _, _ -> {:error, :unavailable}
   end
 
-  @doc "Atomically releases a cross-pod intent flight lock if owned by `token`."
-  def release_intent_flight(draft_id, owner_id, workspace_id, token)
-      when is_binary(draft_id) and is_binary(owner_id) and is_binary(workspace_id) and
-             is_binary(token) do
-    redis_key = flight_redis_key(draft_id, owner_id, workspace_id)
-
+  defp release_nx_flight(redis_key, token) do
     case redis_conn() do
       nil ->
         :ok
@@ -191,12 +341,12 @@ defmodule CommaWeb.ProactiveLocalDocs do
     _, _ -> :ok
   end
 
-  defp put_entry(args, kind, root_key, evidence_rev, value, ttl_ms \\ @ttl) do
+  defp put_entry(args, kind, root_key, evidence_rev, value, ttl_ms, now_ms) do
     token = SystemsRuntime.Proc.uuid()
     {redis_key, aad} = key_and_aad(kind, root_key, evidence_rev, token)
 
     with conn when not is_nil(conn) <- redis_conn(),
-         {:ok, sealed} <- seal(value, aad, ttl_ms),
+         {:ok, sealed} <- seal(value, aad, ttl_ms, now_ms),
          {:ok, "OK"} <-
            Redix.command(
              conn,
@@ -213,7 +363,7 @@ defmodule CommaWeb.ProactiveLocalDocs do
     _, _ -> args
   end
 
-  defp pop_entry(kind, root_key, evidence_rev, token) do
+  defp pop_entry(kind, root_key, evidence_rev, token, now_ms) do
     {redis_key, aad} = key_and_aad(kind, root_key, evidence_rev, token)
 
     case redis_conn() do
@@ -223,7 +373,7 @@ defmodule CommaWeb.ProactiveLocalDocs do
       conn ->
         case Redix.command(conn, ["EVAL", @take_script, "1", redis_key], timeout: @redis_timeout) do
           {:ok, sealed} when is_binary(sealed) ->
-            unseal(sealed, aad)
+            unseal(sealed, aad, now_ms)
 
           {:ok, nil} ->
             :error
@@ -265,6 +415,16 @@ defmodule CommaWeb.ProactiveLocalDocs do
     "comma:proactive:intent_flight:v1:" <> SalixStore.Crypto.hex(binding)
   end
 
+  defp steer_flight_redis_key(owner_id, workspace_id, draft_id, draft_rev) do
+    binding = Jason.encode!(["steer_flight", owner_id, workspace_id, draft_id, draft_rev])
+    "comma:proactive:steer_flight:v1:" <> SalixStore.Crypto.hex(binding)
+  end
+
+  defp root_gen_flight_redis_key(owner_id, workspace_id, root_key, evidence_rev) do
+    binding = Jason.encode!(["root_gen_flight", owner_id, workspace_id, root_key, evidence_rev])
+    "comma:proactive:root_gen_flight:v1:" <> SalixStore.Crypto.hex(binding)
+  end
+
   defp handoff_key do
     case SalixStore.Crypto.derived_key(@crypto_purpose) do
       {:ok, key} ->
@@ -281,7 +441,7 @@ defmodule CommaWeb.ProactiveLocalDocs do
     end
   end
 
-  defp seal(value, aad, ttl_ms, now_ms \\ nil) do
+  defp seal(value, aad, ttl_ms, now_ms) do
     with {:ok, key} <- handoff_key() do
       now = if is_integer(now_ms), do: now_ms, else: SystemsClock.system_time(:millisecond)
 
@@ -301,8 +461,8 @@ defmodule CommaWeb.ProactiveLocalDocs do
     end
   end
 
-  defp unseal(encoded, aad) do
-    case unseal_with_status(encoded, aad, nil) do
+  defp unseal(encoded, aad, now_ms) do
+    case unseal_with_status(encoded, aad, now_ms) do
       {:ok, data} -> {:ok, data}
       _ -> :error
     end

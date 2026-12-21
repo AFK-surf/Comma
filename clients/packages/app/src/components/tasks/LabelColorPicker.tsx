@@ -108,7 +108,7 @@ export function LabelColorPicker({
         iconLeading={<LabelDot className="size-2.5" color={color} />}
         iconOnly
         isDisabled={disabled}
-        size="sm"
+        size="medium"
       />
       <MenuPopover
         className={`${menuSurfaceClasses} comma-label-picker`}

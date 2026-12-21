@@ -29,6 +29,7 @@ pub enum AppIdentity {
 }
 
 pub struct BuildInfo {
+  pub commit : String
   pub version : String
   pub version_code : Int
   pub channel : comma_protocol::CommaChannel
@@ -39,12 +40,24 @@ pub struct BuildInfo {
 ///|
 /// A program with no `build.json`: run where it was built.
 pub fn dev_build() -> BuildInfo {
-  BuildInfo::{ version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "", identity: AppIdentity::Own }
+  BuildInfo::{ commit: "", version: "0.1.0", version_code: 0, channel: comma_protocol::CommaChannel::Staging, feed_base: "", identity: AppIdentity::Own }
+}
+
+fn build_commit(v : json::Json, fallback : String) -> String {
+  let sha = v.get_str("buildSha").unwrap_or("")
+  let mut hex = sha.length() == 40
+  for i in 0..<sha.length() {
+    let c = sha.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66)) {
+      hex = false
+    }
+  }
+  if hex { sha } else { fallback }
 }
 
 ///|
 /// The fields of `build.json` (as the packaging scripts write it) this reads: `"version"`, `"versionCode"`, `"channel"`,
-/// `"feedBase"` and `"identity"` (none: `own`); the others are left to their readers.
+/// `"buildSha"`, `"feedBase"` and `"identity"` (none: `own`); the others are left to their readers.
 pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
   let v = match json::parse(text) {
     Ok(v) => v
@@ -72,7 +85,7 @@ pub fn parse_build_info(text : String) -> Result[BuildInfo, String] {
     Some("inherit") => AppIdentity::Inherit
     _ => return Err("build.json's identity is neither own nor inherit")
   }
-  Ok(BuildInfo::{ version, version_code, channel, feed_base, identity })
+  Ok(BuildInfo::{ commit: build_commit(v, ""), version, version_code, channel, feed_base, identity })
 }
 
 ///|

@@ -86,7 +86,10 @@ const readLegacyAppearance = () => {
         ? parsed.customScheme
         : "system",
     fontSize:
-      parsed.fontSize === "small" || parsed.fontSize === "large"
+      parsed.fontSize === "smaller" ||
+      parsed.fontSize === "small" ||
+      parsed.fontSize === "large" ||
+      parsed.fontSize === "larger"
         ? parsed.fontSize
         : "default",
     pointerCursors:

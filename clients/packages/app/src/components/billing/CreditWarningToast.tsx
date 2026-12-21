@@ -45,7 +45,7 @@ export function TeamCreditsNotice({
         className="h-7 shrink-0 px-lg"
         hierarchy="secondary-gray"
         onPress={() => openUsageBillingSettings("credit_warning")}
-        size="sm"
+        size="medium"
       >
         {copy.actionLabel}
       </Button>

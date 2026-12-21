@@ -410,7 +410,7 @@ fn compute_problem_message(problem : String, s : ComputeNodeState) -> String {
       let gb = (s.disk_required_bytes + gib - 1L) / gib
       msg("compute_problem_insufficient_disk", args=[("gb", if gb > 0L { gb.to_string() } else { "?" })])
     }
-    _ => msg("compute_problem_" + problem)
+    _ => msg_or("compute_problem_" + problem, msg("compute_setup_unknown"))
   }
 }
 
@@ -597,9 +597,9 @@ pub fn format_compute_bytes(raw : String) -> String {
 // (ComputeSettingsView `act`: a sm button; `destructive` drawn secondary-gray in the error text (`compute-danger`))
 fn compute_act(parent : view::View, label : String, press : () -> Unit, disabled~ : Bool = false, hierarchy~ : comma_ui::Hierarchy = comma_ui::Hierarchy::SecondaryGray, danger~ : Bool = false) -> Unit {
   if danger {
-    let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { disabled }, compact=(comma_tokens::space_lg, comma_tokens::space_xs), rest_ink=fn() { comma_ui::colors().text_error_primary })
+    let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { disabled }, compact=(comma_tokens::space_lg, comma_tokens::space_xs), rest_ink=fn() { comma_ui::colors().text_error_primary })
   } else {
-    let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy~, size=comma_ui::Size::Sm, disabled=fn() { disabled }, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+    let _ = comma_ui::button_node(parent, fn() { label }, press, hierarchy~, size=comma_ui::Size::Medium, disabled=fn() { disabled }, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
   }
 }
 
@@ -976,7 +976,7 @@ pub fn compute_settings_panel(parent : view::View, port : ComputePort, settings~
           let _ = comma_ui::button_node(b, fn() { msg("compute_back") }, fn() {
             compute_recovery_forget()
             comma_ui::cause(fn() { screen.set(false) })
-          }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+          }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
         })
       }
       let _ = words_node(head, fn() { if recovering { msg("compute_recovery_title") } else if k.0 { msg("compute_sandbox_settings_title") } else { msg("settings_compute_node") } }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)

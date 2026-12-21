@@ -58,10 +58,24 @@ defmodule SalixAgent.Tools.Preview do
     {events, backup_version} =
       case source do
         {:document, html} ->
-          plan_document_publish(ctx, vfs, site_root, entrypoint_path, live_entries, html)
+          plan_document_publish(
+            ctx,
+            vfs,
+            site_root,
+            entrypoint_path,
+            live_entries,
+            html
+          )
 
-        {:directory, source_entries} ->
-          plan_directory_publish(ctx, vfs, site_root, live_entries, source_entries)
+        {:directory, source_root, source_entries} ->
+          plan_directory_publish(
+            ctx,
+            vfs,
+            site_root,
+            live_entries,
+            source_root,
+            source_entries
+          )
       end
 
     output =
@@ -102,14 +116,16 @@ defmodule SalixAgent.Tools.Preview do
     end
   end
 
-  defp plan_directory_publish(ctx, vfs, site_root, live_entries, source_entries) do
+  defp plan_directory_publish(ctx, vfs, site_root, live_entries, source_root, source_entries) do
     if same_tree?(live_entries, source_entries) do
       {[], nil}
     else
       {backup_events, backup_version, retention_events} =
         prepare_backup(vfs, site_root, live_entries)
 
-      publish_events = directory_publish_events(site_root, live_entries, source_entries)
+      publish_events =
+        directory_publish_events(site_root, live_entries, source_root, source_entries)
+
       events = backup_events ++ publish_events ++ retention_events
       authorize_events!(ctx, events)
       {events, backup_version}
@@ -127,14 +143,33 @@ defmodule SalixAgent.Tools.Preview do
 
     backup_events =
       live_entries
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map(fn {relative, entry} -> copy_entry!(version_root <> "/" <> relative, entry) end)
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.map(fn relative ->
+        AgentWorkspace.prepare_copy(
+          site_root <> "/" <> relative,
+          version_root <> "/" <> relative,
+          from_snapshot: true
+        )
+      end)
 
     retention_events = retention_events(vfs, site_root, version_numbers ++ [version_number])
     {backup_events, version, retention_events}
   end
 
-  defp directory_publish_events(site_root, live_entries, source_entries) do
+  defp directory_publish_events(site_root, live_entries, source_root, source_entries) do
+    write_events =
+      source_entries
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.map(fn relative ->
+        AgentWorkspace.prepare_copy(
+          source_root <> "/" <> relative,
+          site_root <> "/" <> relative,
+          from_snapshot: true
+        )
+      end)
+
     delete_events =
       live_entries
       |> Map.keys()
@@ -142,12 +177,7 @@ defmodule SalixAgent.Tools.Preview do
       |> Enum.sort()
       |> Enum.map(fn relative -> AgentWorkspace.prepare_delete(site_root <> "/" <> relative) end)
 
-    write_events =
-      source_entries
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map(fn {relative, entry} -> copy_entry!(site_root <> "/" <> relative, entry) end)
-
-    delete_events ++ write_events
+    write_events ++ delete_events
   end
 
   defp retention_events(vfs, site_root, version_numbers) do
@@ -213,7 +243,8 @@ defmodule SalixAgent.Tools.Preview do
         {:document, read_source_html!(source_path, ctx)}
 
       source_root != "" ->
-        {:directory, source_tree!(source_root, vfs)}
+        {root, entries} = source_tree!(source_root, vfs)
+        {:directory, root, entries}
 
       true ->
         raise "html, an absolute source_path, or an absolute source_root is required"
@@ -264,7 +295,7 @@ defmodule SalixAgent.Tools.Preview do
     entries = public_tree_entries(vfs, root)
 
     case Map.get(entries, "index.html") do
-      %{"size" => size} when is_integer(size) and size > 0 -> entries
+      %{"size" => size} when is_integer(size) and size > 0 -> {root, entries}
       _ -> raise "source_root does not contain index.html: #{root}"
     end
   end
@@ -334,11 +365,6 @@ defmodule SalixAgent.Tools.Preview do
   defp same_entry?(left, right) do
     (left["size"] || left[:size]) == (right["size"] || right[:size]) and
       (left["hash"] || left[:hash]) == (right["hash"] || right[:hash])
-  end
-
-  defp copy_entry!(path, entry) do
-    {:ok, event} = AgentWorkspace.prepare_copy_entry(path, entry)
-    event
   end
 
   defp authorize_events!(ctx, events) do

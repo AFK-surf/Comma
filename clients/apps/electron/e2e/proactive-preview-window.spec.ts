@@ -1,4 +1,5 @@
-import type { Frame } from "@playwright/test";
+import type { ElectronE2eGlobals } from "../src/main/e2e-hooks";
+import type { ElectronApplication, Frame } from "@playwright/test";
 import { appendFileSync } from "node:fs";
 import { electron, expect, test } from "./electron-test";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -55,44 +56,6 @@ const preview = {
     contributingSources: [],
   },
 };
-
-test("opens a draft's preview as a window of its own, showing the draft and none of the app", async () => {
-  const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env;
-  const userDataDir = await mkdtemp(join(tmpdir(), "comma-proactive-preview-e2e-"));
-  const app = await electron.launch({
-    args: [
-      electronMain,
-      "--lang=en-US",
-      `--user-data-dir=${userDataDir}`,
-      "--use-mock-keychain",
-    ],
-    cwd: electronAppDir,
-    env: {
-      ...hostEnv,
-      COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW: JSON.stringify(preview),
-      NODE_ENV: "test",
-    },
-  });
-  try {
-    const window = await findElectronWindowByNativeRole(
-      app,
-      "proactive-preview-window",
-      30_000
-    );
-    await expect(
-      window.locator('[data-slot="proactive-draft-preview"][data-state="open"]')
-    ).toBeVisible();
-    await expect(window.getByText("Ship one PDF before 15:00.")).toBeVisible();
-    // Not the app: no shell, no sidebar.
-    await expect(window.locator(".comma-app-shell")).toHaveCount(0);
-  } finally {
-    try {
-      await closeElectronTestApp(app);
-    } finally {
-      await rm(userDataDir, { force: true, recursive: true });
-    }
-  }
-});
 
 test("draws the preview in the theme, language and motion the app saved, from its first state", async () => {
   const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env;
@@ -190,9 +153,64 @@ test("draws the preview in the theme, language and motion the app saved, from it
   }
 });
 
-test("renders an in-memory image draft preview with save/discard controls and zero disk persistence", async () => {
+// A reset closes the previous preview and starts the services with the
+// next draft. Only the saved-preferences case needs its own launch.
+let sharedApp: ElectronApplication | undefined;
+let userDataDir: string;
+
+test.afterAll(async () => {
+  try {
+    if (sharedApp) await closeElectronTestApp(sharedApp);
+  } finally {
+    if (userDataDir) await rm(userDataDir, { force: true, recursive: true });
+  }
+});
+
+async function openDraft(draft: object, evidence?: string) {
+  const hooks = { COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW: JSON.stringify(draft) };
+  if (sharedApp) {
+    if (evidence) await sharedApp.evaluate(recordPreviewWindows, evidence);
+    await sharedApp.evaluate(
+      (_, env) => (globalThis as ElectronE2eGlobals).commaE2eCore!.reset(env),
+      hooks
+    );
+    return sharedApp;
+  }
   const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env;
-  const userDataDir = await mkdtemp(join(tmpdir(), "comma-proactive-preview-img-e2e-"));
+  userDataDir = await mkdtemp(join(tmpdir(), "comma-proactive-preview-e2e-"));
+  sharedApp = await electron.launch(
+    {
+      args: [
+        electronMain,
+        "--lang=en-US",
+        `--user-data-dir=${userDataDir}`,
+        "--use-mock-keychain",
+      ],
+      cwd: electronAppDir,
+      env: { ...hostEnv, ...hooks, NODE_ENV: "test" },
+      main: evidence ? { arg: evidence, beforeApp: recordPreviewWindows } : undefined,
+    },
+    { shared: true }
+  );
+  return sharedApp;
+}
+
+test("opens a draft's preview as a window of its own, showing the draft and none of the app", async () => {
+  const app = await openDraft(preview);
+  const window = await findElectronWindowByNativeRole(
+    app,
+    "proactive-preview-window",
+    30_000
+  );
+  await expect(
+    window.locator('[data-slot="proactive-draft-preview"][data-state="open"]')
+  ).toBeVisible();
+  await expect(window.getByText("Ship one PDF before 15:00.")).toBeVisible();
+  // Not the app: no shell, no sidebar.
+  await expect(window.locator(".comma-app-shell")).toHaveCount(0);
+});
+
+test("renders an in-memory image draft preview with save/discard controls and zero disk persistence", async () => {
   const imagePreview = {
     status: "open",
     workspaceId: "ws_e2e",
@@ -219,77 +237,90 @@ test("renders an in-memory image draft preview with save/discard controls and ze
       contributingSources: [],
     },
   };
-  const app = await electron.launch({
-    args: [
-      electronMain,
-      "--lang=en-US",
-      `--user-data-dir=${userDataDir}`,
-      "--use-mock-keychain",
-    ],
-    cwd: electronAppDir,
-    env: {
-      ...hostEnv,
-      COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW: JSON.stringify(imagePreview),
-      NODE_ENV: "test",
-    },
+  const app = await openDraft(imagePreview);
+  const window = await findElectronWindowByNativeRole(
+    app,
+    "proactive-preview-window",
+    30_000
+  );
+  await expect(
+    window.locator('[data-slot="proactive-draft-preview"][data-state="open"]')
+  ).toBeVisible();
+  await expect(window.locator(".comma-app-shell")).toHaveCount(0);
+
+  const img = window.getByRole("img", { name: "Launch Hero Banner" });
+  await expect(img).toBeVisible();
+  const imageState = await img.evaluate(async (el: HTMLImageElement) => {
+    await el.decode();
+    return {
+      complete: el.complete,
+      naturalWidth: el.naturalWidth,
+      naturalHeight: el.naturalHeight,
+      isDataUrl: el.src.startsWith("data:image/png;base64,"),
+    };
   });
-  try {
-    const window = await findElectronWindowByNativeRole(
-      app,
-      "proactive-preview-window",
-      30_000
-    );
-    await expect(
-      window.locator('[data-slot="proactive-draft-preview"][data-state="open"]')
-    ).toBeVisible();
-    await expect(window.locator(".comma-app-shell")).toHaveCount(0);
+  expect(imageState).toEqual({
+    complete: true,
+    naturalWidth: 1,
+    naturalHeight: 1,
+    isDataUrl: true,
+  });
 
-    const img = window.getByRole("img", { name: "Launch Hero Banner" });
-    await expect(img).toBeVisible();
-    const imageState = await img.evaluate(async (el: HTMLImageElement) => {
-      await el.decode();
-      return {
-        complete: el.complete,
-        naturalWidth: el.naturalWidth,
-        naturalHeight: el.naturalHeight,
-        isDataUrl: el.src.startsWith("data:image/png;base64,"),
-      };
-    });
-    expect(imageState).toEqual({
-      complete: true,
-      naturalWidth: 1,
-      naturalHeight: 1,
-      isDataUrl: true,
-    });
+  await expect(window.getByRole("button", { name: "Save" })).toBeVisible();
+  await expect(window.getByRole("button", { name: "Discard" })).toBeVisible();
 
-    await expect(window.getByRole("button", { name: "Save" })).toBeVisible();
-    await expect(window.getByRole("button", { name: "Discard" })).toBeVisible();
-
-    // The preview window uses an in-memory partition and never writes the draft image to disk.
-    const writtenFiles = (await listFilesRecursive(userDataDir)).map((filePath) =>
-      relative(userDataDir, filePath)
-    );
-    const leakedFiles = writtenFiles.filter(
-      (relPath) =>
-        relPath.endsWith(".png") ||
-        relPath.includes("draft_img_e2e") ||
-        relPath.includes("proactive-preview-")
-    );
-    expect(leakedFiles).toEqual([]);
-  } finally {
-    try {
-      await closeElectronTestApp(app);
-    } finally {
-      await rm(userDataDir, { force: true, recursive: true });
-    }
-  }
+  // The preview window uses an in-memory partition and never writes the draft image to disk.
+  const writtenFiles = (await listFilesRecursive(userDataDir)).map((filePath) =>
+    relative(userDataDir, filePath)
+  );
+  const leakedFiles = writtenFiles.filter(
+    (relPath) =>
+      relPath.endsWith(".png") ||
+      relPath.includes("draft_img_e2e") ||
+      relPath.includes("proactive-preview-")
+  );
+  expect(leakedFiles).toEqual([]);
 });
 
+const recordPreviewWindows = (
+  { app: main }: typeof import("electron"),
+  path: string
+) => {
+  const fs = process.getBuiltinModule("node:fs");
+  main.on("browser-window-created", (_event, win) => {
+    const snapshot = (type: string) => {
+      if (win.isDestroyed()) return;
+      const url = win.webContents.getURL();
+      const role =
+        !url || url === "about:blank"
+          ? "pending"
+          : url.endsWith("#/proactive-preview")
+            ? "preview"
+            : "main";
+      fs.appendFileSync(
+        path,
+        JSON.stringify({
+          type,
+          id: win.id,
+          role,
+          focused: win.isFocused(),
+          visible: win.isVisible(),
+          bounds: win.getBounds(),
+        }) + "\n"
+      );
+    };
+    snapshot("created");
+    win.on("focus", () => snapshot("focus"));
+    win.on("blur", () => snapshot("blur"));
+    win.on("show", () => snapshot("show"));
+    win.on("hide", () => snapshot("hide"));
+    win.on("move", () => snapshot("move"));
+    win.on("resize", () => snapshot("resize"));
+    win.webContents.on("did-finish-load", () => snapshot("loaded"));
+  });
+};
+
 test("renders an interactive HTML demo inside comma-preview://runtime/ with local JS enabled and egress blocked", async () => {
-  const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env;
-  const userDataDir = await mkdtemp(
-    join(tmpdir(), "comma-proactive-preview-demo-e2e-")
-  );
   const demoHtml = `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Demo</title></head>
@@ -365,57 +396,7 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
   const evidence = test.info().outputPath("preview-input.jsonl");
   const record = (event: object) =>
     appendFileSync(evidence, JSON.stringify(event) + "\n");
-  const app = await electron.launch({
-    main: {
-      arg: evidence,
-      beforeApp: ({ app: main }, path) => {
-        const fs = process.getBuiltinModule("node:fs");
-        main.on("browser-window-created", (_event, win) => {
-          const snapshot = (type: string) => {
-            if (win.isDestroyed()) return;
-            const url = win.webContents.getURL();
-            const role =
-              !url || url === "about:blank"
-                ? "pending"
-                : url.endsWith("#/proactive-preview")
-                  ? "preview"
-                  : "main";
-            fs.appendFileSync(
-              path,
-              JSON.stringify({
-                type,
-                id: win.id,
-                role,
-                focused: win.isFocused(),
-                visible: win.isVisible(),
-                bounds: win.getBounds(),
-              }) + "\n"
-            );
-          };
-          snapshot("created");
-          win.on("focus", () => snapshot("focus"));
-          win.on("blur", () => snapshot("blur"));
-          win.on("show", () => snapshot("show"));
-          win.on("hide", () => snapshot("hide"));
-          win.on("move", () => snapshot("move"));
-          win.on("resize", () => snapshot("resize"));
-          win.webContents.on("did-finish-load", () => snapshot("loaded"));
-        });
-      },
-    },
-    args: [
-      electronMain,
-      "--lang=en-US",
-      `--user-data-dir=${userDataDir}`,
-      "--use-mock-keychain",
-    ],
-    cwd: electronAppDir,
-    env: {
-      ...hostEnv,
-      COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW: JSON.stringify(demoPreview),
-      NODE_ENV: "test",
-    },
-  });
+  const app = await openDraft(demoPreview, evidence);
   try {
     // Only the fixture's fixed event names and numeric fields may leave the frame.
     app.context().on("console", (message) => {
@@ -497,10 +478,8 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
     record({ type: "click-end" });
     await expect(incButton).toHaveText("Count: 1");
   } finally {
-    try {
-      await closeElectronTestApp(app);
-    } finally {
-      await rm(userDataDir, { force: true, recursive: true });
-    }
+    // End this test's window and console listeners with the app.
+    sharedApp = undefined;
+    await closeElectronTestApp(app);
   }
 });

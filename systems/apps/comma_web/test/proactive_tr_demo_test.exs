@@ -1005,7 +1005,7 @@ defmodule CommaWeb.ProactiveTrDemoTest do
     assert {:error, :demo_invalid_format} = ProactiveTr.draft(job1.changes.args)
     assert Repo.all(EphemeralProactiveDraft) == []
 
-    # 80 emoji = 160 UTF-16 code units -> accepted and persisted cleanly.
+    # 80 emoji = 160 UTF-16 code units -> accepted, clipped to <= 160 valid UTF-8 bytes, and persisted cleanly.
     key2 = "slack:acme/C0DEMO0001/1796900012.000100"
     Fake.put(:msg_text, "UTF-16 80 emoji discussion")
     Fake.put(:now, @t0 + 400_000)
@@ -1030,8 +1030,11 @@ defmodule CommaWeb.ProactiveTrDemoTest do
       )
 
     [_, job2] = Fake.calls(:enqueue)
+    expected_title = Comma.ProactiveText.clip_utf8_bytes(title_80, 160)
+    assert byte_size(expected_title) <= 160
+    assert String.valid?(expected_title)
 
-    assert {:ok, %EphemeralProactiveDraft{title: ^title_80}} =
+    assert {:ok, %EphemeralProactiveDraft{title: ^expected_title}} =
              ProactiveTr.draft(job2.changes.args)
   end
 
@@ -1282,6 +1285,70 @@ defmodule CommaWeb.ProactiveTrDemoTest do
       end,
       worker_anchors: fn _group -> [] end
     }
+  end
+
+  test "P1-1: background demo drafts retain usage reservation (2/day cap + same-evidence dedup)",
+       ctx do
+    # 1st demo draft succeeds and consumes 1 of 2 daily demo slots
+    {200, %{"lane" => "R"}} =
+      post_json(
+        ctx,
+        "/v1/comma/proactive/anchor-trigger",
+        trigger_body(ctx, "tab_switch"),
+        ["proactive-demo"]
+      )
+
+    job1 = List.last(Fake.calls(:enqueue))
+    assert job1.changes.args["artifact_kind"] == "demo"
+    assert :ok = ProactiveDraftWorker.perform(%Oban.Job{args: job1.changes.args, attempt: 1})
+
+    # Same evidence_rev must be deduped in ProactiveTrUsage (:already_dispatched)
+    now_dt = DateTime.from_unix!(@t0 * 1000, :microsecond)
+
+    assert {:error, :already_dispatched} =
+             Comma.ProactiveTrUsage.reserve_draft(
+               ctx.user["id"],
+               ctx.workspace.id,
+               "demo",
+               job1.changes.args["root_key"],
+               job1.changes.args["evidence_rev"],
+               now_dt
+             )
+
+    # 2nd demo draft on a different root succeeds and consumes 2 of 2 daily demo slots
+    Fake.put(:now, @t0 + 200_000)
+    root2 = "slack:acme/C0DEMO0001/1796900000.000200"
+
+    {200, %{"lane" => "R"}} =
+      post_json(
+        ctx,
+        "/v1/comma/proactive/anchor-trigger",
+        %{trigger_body(ctx, "tab_switch") | "anchor_key" => root2},
+        ["proactive-demo"]
+      )
+
+    job2 = List.last(Fake.calls(:enqueue))
+    assert job2.changes.args["artifact_kind"] == "demo"
+    assert :ok = ProactiveDraftWorker.perform(%Oban.Job{args: job2.changes.args, attempt: 1})
+
+    # 3rd demo draft hits 2/day demo cap (snoozed, 0 demo calls!)
+    Fake.put(:now, @t0 + 400_000)
+    root3 = "slack:acme/C0DEMO0001/1796900000.000300"
+
+    {200, %{"lane" => "R"}} =
+      post_json(
+        ctx,
+        "/v1/comma/proactive/anchor-trigger",
+        %{trigger_body(ctx, "tab_switch") | "anchor_key" => root3},
+        ["proactive-demo"]
+      )
+
+    job3 = List.last(Fake.calls(:enqueue))
+    assert job3.changes.args["artifact_kind"] == "demo"
+    demo_before_3 = length(Fake.calls(:demo))
+    assert {:snooze, secs} = ProactiveTr.draft(job3.changes.args)
+    assert secs > 60
+    assert length(Fake.calls(:demo)) == demo_before_3
   end
 
   defp auth_headers(ctx, caps) do

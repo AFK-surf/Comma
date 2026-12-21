@@ -11,7 +11,7 @@ export const TASK_BOARD_COLUMN_WIDTH = 345;
 export const taskCardSurface =
   "rounded-xl bg-todo-kanban-bg-card-primary inset-shadow-[0_0_0_var(--border-width-0-5)_var(--color-border-primary)] shadow-xs";
 
-export const taskCardRoot = `box-border flex w-full min-w-0 max-w-full shrink-0 flex-col gap-md overflow-hidden px-lg py-md text-left outline-none transition-[box-shadow,background-color] ${taskCardSurface}`;
+export const taskCardRoot = `box-border flex w-full min-w-0 max-w-full shrink-0 flex-col gap-sm overflow-hidden px-md py-sm text-left outline-none transition-[box-shadow,background-color] ${taskCardSurface}`;
 
 export const taskCardInteractive =
   "cursor-pointer hover:bg-quaternary-hover active:bg-quaternary-hover group-active/task-card:bg-quaternary-hover focus-visible:shadow-focus-gray";
@@ -31,16 +31,16 @@ export const taskCardDisabled = "cursor-not-allowed opacity-60";
 /** Content block wrapping the title row and the optional meta row. */
 export const taskCardBody = "flex w-full min-w-0 flex-col gap-xs";
 
-export const taskCardRow = "flex w-full min-w-0 items-start gap-md";
+export const taskCardRow = "flex w-full min-w-0 items-start gap-sm";
 
 /** 18px status-icon slot, nudged down to sit on the first text line. */
 export const taskCardIconSlot = "flex shrink-0 pt-xxs";
 
 export const taskCardIcon =
-  "comma-icon-slot inline-flex size-[18px] items-center justify-center [&_svg]:size-full";
+  "comma-icon-slot inline-flex size-4 items-center justify-center [&_svg]:size-full";
 
 /** Mirrors the icon slot width so meta content aligns under the title text. */
-export const taskCardMetaSpacer = "size-[18px] shrink-0 pt-xxs";
+export const taskCardMetaSpacer = "size-4 shrink-0 pt-xxs";
 
 export const taskCardTitle =
   "min-w-0 flex-1 text-sm font-medium leading-5 tracking-[-0.14px] text-primary [word-break:break-word] [overflow-wrap:anywhere]";
@@ -57,7 +57,7 @@ export const taskCardFooter =
 
 /* Drag-to-reorder inside one column. The slot keeps the column's own card gap,
    so lifting a card out of it leaves a well the exact size of the card. */
-export const taskCardReorderList = "relative flex w-full min-w-0 flex-col gap-lg";
+export const taskCardReorderList = "relative flex w-full min-w-0 flex-col gap-sm";
 
 export const taskCardReorderSlot = "relative min-w-0";
 
@@ -90,10 +90,10 @@ export const taskBoardColumnRoot =
   "box-border flex h-full max-w-full min-h-0 min-w-0 shrink-0 flex-col overflow-hidden rounded-md bg-todo-kanban-bg-column-primary";
 
 export const taskBoardColumnHeader =
-  "box-border flex w-full min-w-0 shrink-0 items-center gap-md px-lg pt-lg pb-2xl";
+  "box-border flex w-full min-w-0 shrink-0 items-center gap-sm px-md pt-md pb-md";
 
 export const taskBoardColumnHeaderIcon =
-  "comma-icon-slot inline-flex size-[18px] shrink-0 items-center justify-center [&_svg]:size-full";
+  "comma-icon-slot inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-full";
 
 export const taskBoardColumnHeaderLabel =
   "truncate text-sm font-medium leading-5 tracking-[-0.14px] text-primary";
@@ -109,7 +109,7 @@ export const taskBoardColumnScroll =
    `auto` and turn the body into a clip box exactly as tall as its cards, cutting
    off a card that is dragged below the last slot. */
 export const taskBoardColumnBody =
-  "box-border flex w-full min-w-0 max-w-full flex-col gap-lg overflow-x-clip px-lg pb-lg";
+  "box-border flex w-full min-w-0 max-w-full flex-col gap-sm overflow-x-clip px-md pb-md";
 
 /* Leave overscroll-behavior to ScrollArea: the outer board keeps `contain` so
    edge swipes never trigger history navigation, while nested column viewports

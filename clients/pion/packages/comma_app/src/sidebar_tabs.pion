@@ -38,7 +38,7 @@ fn link_logo(parent : view::View, kind : String, href : String, side : Double) -
 
 // (a tab's 20 icon: a Task's status glyph, a link's provider at 16 in it)
 fn side_tab_icon(g : view::View, m : comma_app_state::AppModel, t : comma_app_state::SideTab, ink : () -> Int64) -> Unit {
-  let side = comma_tokens::space_2xl
+  let side = comma_tokens::space_xl
   match t {
     comma_app_state::SideTab::Task(x) =>
       g.switch_by(fn() { match comma_app_state::find_task(m.tasks.get(), x.task) { Some(i) => Some(i.state); None => None } }, fn(v : view::View, st : Option[comma_app_state::TaskState]) -> Unit {
@@ -602,7 +602,7 @@ fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab, 
             let _ = words_node(v, fn() { detail }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
           }
           if !none {
-            let _ = comma_ui::button_node(v, fn() { msg("remote_screen_retry") }, fn() { match screen_port.v { Some(port) => (port.retry)(s.device); None => () } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            let _ = comma_ui::button_node(v, fn() { msg("remote_screen_retry") }, fn() { match screen_port.v { Some(port) => (port.retry)(s.device); None => () } }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
           }
         }
         _ => { let _ = words_node(v, fn() { msg("remote_screen_connecting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }) }
@@ -682,7 +682,7 @@ fn screen_segments(h : view::View, control : () -> Bool, can : () -> Bool, choos
     let seg = comma_ui::segmented_indicator_node(g, fn() { if control() { "control" } else { "watch" } }, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().sidebar_bg_item })
     for one in [("watch", false), ("control", true)] {
       let (key, on) = one
-      let b = comma_ui::button_node(g, fn() { if on { msg("remote_screen_control") } else { msg("remote_screen_watch") } }, fn() { choose(on) }, disabled=fn() { on && !can() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_sm, 0.0), height=screen_bar_button, words=comma_tokens::type_mini, corner=comma_tokens::radius_sm, hover_ground=fn() { comma_ui::colors().sidebar_bg_item })
+      let b = comma_ui::button_node(g, fn() { if on { msg("remote_screen_control") } else { msg("remote_screen_watch") } }, fn() { choose(on) }, disabled=fn() { on && !can() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, compact=(comma_tokens::space_sm, 0.0), height=screen_bar_button, words=comma_tokens::type_mini, corner=comma_tokens::radius_sm, hover_ground=fn() { comma_ui::colors().sidebar_bg_item })
       seg.register(key, b)
     }
   })
@@ -732,7 +732,7 @@ fn link_notice(parent : view::View, words : String, out? : (String, () -> Unit))
       Some((label, go)) => {
         let _ = n.box(fn(r : view::View) -> Unit {
           let _ = r.row(view::Live::Is(true))
-          let _ = comma_ui::button_node(r, fn() { label }, go, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, trailing=ic("ArrowUpRightIcon"))
+          let _ = comma_ui::button_node(r, fn() { label }, go, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, trailing=ic("ArrowUpRightIcon"))
         })
       }
       None => ()

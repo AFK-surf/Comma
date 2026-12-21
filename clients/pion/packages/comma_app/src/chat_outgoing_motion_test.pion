@@ -1,0 +1,219 @@
+// A send made here flies in from the composer (outgoingBubbleMotion.ts): it rises from the conversation's foot, its
+// width springs from the column's to its own and its material fades in, at rest after the flight; its row given way to
+// the server's message stands still; two quick sends each fly once, never two bubbles of one; with motion reduced it is
+// in place at once.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn com_send(m : comma_app_state::AppModel, base : Array[comma_app_state::Message], id : String, crid : String, n : Int, words : String) -> Array[comma_app_state::Message] {
+  let row = comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms + n.to_int64() * 1000L, parts: [comma_app_state::Part::Said(words)] }
+  m.act(comma_app_state::AppAction::SentRows("home", [(id, crid, n)]))
+  let rows = cas_join(base, [row])
+  m.act(comma_app_state::AppAction::ChatLoaded("home", rows))
+  rows
+}
+
+// (the drawn words `words` and the box drawn round them on the brand's ground)
+fn com_bubble(t : ui::Tester, words : String) -> Option[(view::Drawn, Option[view::Drawn])] {
+  let w = match cas_drawn(t, words) { Some(d) => d; None => return None }
+  let brand = comma_ui_brand()
+  let mut box : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if (d.ground & 0xFFFFFF00L) == (brand & 0xFFFFFF00L) && d.x <= w.x && d.x + d.w >= w.x + w.w && d.y <= w.y && d.y + d.h >= w.y + w.h {
+      box = Some(d)
+    }
+  }
+  Some((w, box))
+}
+
+// (how far under the reply above it the bubble's words are: the column's own moves taken out)
+fn com_under(t : ui::Tester, words : String) -> Double {
+  match (cas_drawn(t, words), ctc_words(t, "Answer 1:")) {
+    (Some(w), Some(a)) => w.y - a.y
+    _ => -1.0
+  }
+}
+
+fn com_count(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.01 {
+      n += 1
+    }
+  }
+  n
+}
+
+fn comma_ui_brand() -> Int64 {
+  comma_ui::colors().bg_brand_solid
+}
+
+test "Outgoing bubble: the springs' arithmetic: material over 150ms, width from the column's to its own, rise to its place, at rest after the flight" {
+  debug_assert(outgoing_material(0.0) == 0.0 && (outgoing_material(75.0) - 0.5).abs() < 0.001 && outgoing_material(150.0) == 1.0, "material linear over 150ms")
+  debug_assert(outgoing_width(480.0, 120.0, 0.0) == 480.0 && outgoing_width(480.0, 120.0, 5000.0) == 120.0, "the width from the column's to its own")
+  let mid = outgoing_width(480.0, 120.0, 100.0)
+  debug_assert(mid < 480.0 && mid >= 120.0, "on its way, never past its own: \{mid}")
+  debug_assert(outgoing_rise(200.0, 0.0) == 200.0 && outgoing_rise(200.0, 10.0) == 200.0, "held 20ms before it rises")
+  debug_assert(outgoing_rise(200.0, 5000.0) == 0.0, "in its place at the end")
+  let mut last = 201.0
+  let mut t = 0.0
+  while t < 700.0 {
+    let r = outgoing_rise(200.0, t)
+    debug_assert(r >= -8.0, "overshoot 8px at most: \{r} at \{t}")
+    if t <= 200.0 {
+      debug_assert(r <= last + 0.001, "rising, never sinking, at first: \{r} at \{t}")
+    }
+    last = r
+    t = t + 16.0
+  }
+  debug_assert(!outgoing_at_rest(chat_send_duration_ms - 1.0) && outgoing_at_rest(chat_send_duration_ms), "at rest after the flight: \{chat_send_duration_ms}")
+}
+
+test "Outgoing bubble: a send made here rises from the foot, its material fading in, to its place; the server's message standing in for it does not fly again" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let words = "Ship it today"
+  let _ = com_send(m, base, "cr-1", "cr-1", 1, words)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let early_under = com_under(t, words)
+  let early = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn as it sets off"); return } }
+  debug_assert(com_count(t, words) == 1, "one bubble of it")
+  match early.1 {
+    Some(b) => debug_assert((b.ground & 0xFFL) < 0xFFL && b.w > early.0.w + 26.0, "its material fading in (\{b.ground & 0xFFL}), wider than the words: \{b.w} vs \{early.0.w}")
+    None => debug_assert(false, "its material drawn round the words as it sets off")
+  }
+  t.run_for(1200.0)
+  let rest = match com_bubble(t, words) { Some(x) => x; None => { debug_assert(false, "drawn at rest"); return } }
+  let rest_under = com_under(t, words)
+  debug_assert(early_under > rest_under + 8.0 && rest_under > 0.0, "it rose from under its place: \{early_under} -> \{rest_under}")
+  match rest.1 {
+    Some(b) => debug_assert((b.ground & 0xFFL) == (comma_ui_brand() & 0xFFL), "its material whole at rest")
+    None => debug_assert(false, "its bubble drawn at rest")
+  }
+  // (the server's message for the same send: in place at once)
+  let sent = [comma_app_state::Message::{ id: "sent-1", from: "", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Said(words)] }]
+  m.act(comma_app_state::AppAction::SentRows("home", [("sent-1", "cr-1", 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, sent)))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(com_bubble(t, words) is Some(_), "the server's row drawn")
+  debug_assert((com_under(t, words) - rest_under).abs() <= 1.0, "the server's row stands where it was: \{com_under(t, words)} vs \{rest_under}")
+  ui::set_reduced_motion(None)
+  cas_done(t)
+}
+
+test "Outgoing bubble: two quick sends each fly once and one bubble each; with motion reduced a send is in its place at once" {
+  let base = cas_messages(2)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, _) = cas_tester(m)
+  ui::set_reduced_motion(Some(false))
+  t.run_for(100.0)
+  let rows = com_send(m, base, "cr-a", "cr-a", 1, "First quick one")
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let _ = com_send(m, rows, "cr-b", "cr-b", 2, "Second quick one")
+  let mut second_first = -1.0
+  for i in 0..<40 {
+    t.frame(ms=16.0)
+    debug_assert(com_count(t, "First quick one") == 1 && com_count(t, "Second quick one") == 1, "each send one bubble, shown, every frame (\{i}): \{com_count(t, "First quick one")} / \{com_count(t, "Second quick one")}")
+    if i == 1 {
+      second_first = com_under(t, "Second quick one")
+    }
+  }
+  t.run_for(1200.0)
+  let a = match cas_drawn(t, "First quick one") { Some(d) => d; None => { debug_assert(false, "first at rest"); return } }
+  let b = match cas_drawn(t, "Second quick one") { Some(d) => d; None => { debug_assert(false, "second at rest"); return } }
+  debug_assert(b.y > a.y + a.h, "in their order: \{a.y} then \{b.y}")
+  debug_assert(second_first > com_under(t, "Second quick one") + 8.0, "the second flew too: \{second_first} -> \{com_under(t, "Second quick one")}")
+  cas_done(t)
+  // (motion reduced: in its place on its first frame)
+  let m2 = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t2, _) = cas_tester(m2)
+  ui::set_reduced_motion(Some(true))
+  t2.run_for(100.0)
+  let _ = com_send(m2, base, "cr-r", "cr-r", 1, "Calm send")
+  t2.frame(ms=16.0)
+  t2.frame(ms=16.0)
+  let first = match com_bubble(t2, "Calm send") { Some(x) => x; None => { debug_assert(false, "drawn"); return } }
+  let first_under = com_under(t2, "Calm send")
+  t2.run_for(1200.0)
+  let settled_under = com_under(t2, "Calm send")
+  debug_assert(first_under > 0.0 && (first_under - settled_under).abs() <= 1.0, "in place under the reply at once: \{first_under} vs \{settled_under}")
+  match first.1 {
+    Some(bx) => debug_assert((bx.ground & 0xFFL) == (comma_ui_brand() & 0xFFL), "its material whole at once")
+    None => debug_assert(false, "its bubble drawn at once")
+  }
+  ui::set_reduced_motion(None)
+  cas_done(t2)
+}
+
+test "Outgoing bubble: a thread's own table: after 70 sends the first send's row made again never flies, and one after them still does; a thread made anew flies its first send" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[])
+  let rows : Array[(String, String, Int)] = []
+  for n in 1..<71 {
+    rows.push(("cr-\{n}", "cr-\{n}", n))
+  }
+  m.act(comma_app_state::AppAction::SentRows("home", rows))
+  let flown = FlownOrders::new(0)
+  for n in 1..<71 {
+    debug_assert(outgoing_takes_off(m, "home", "cr-\{n}", flown) == Some("cr-\{n}"), "send \{n} flies once")
+  }
+  for n in [1, 2, 64, 70] {
+    debug_assert(outgoing_takes_off(m, "home", "cr-\{n}", flown) is None, "send \{n}'s row made again: no flight")
+  }
+  debug_assert(flown.floor == 70 && flown.seen.length() == 0, "the floor at 70: \{flown.floor} / \{flown.seen.length()}")
+  // (the server's message for the first send under its own id: one send, flown)
+  m.act(comma_app_state::AppAction::SentRows("home", [("m-1", "cr-1", 1), ("cr-71", "cr-71", 71)]))
+  debug_assert(outgoing_takes_off(m, "home", "m-1", flown) is None, "the first send's server row: no flight")
+  debug_assert(outgoing_takes_off(m, "home", "cr-71", flown) == Some("cr-71"), "the 71st flies")
+  // (a thread made anew, after those sends: its first send flies; one made before it never)
+  let fresh = FlownOrders::new(71)
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-71", "cr-71", 71), ("cr-72", "cr-72", 72)]))
+  debug_assert(outgoing_takes_off(m, "home", "cr-71", fresh) is None, "sent before the thread was made: no flight")
+  debug_assert(outgoing_takes_off(m, "home", "cr-72", fresh) == Some("cr-72"), "the new thread's first send flies")
+}
+
+test "Outgoing bubble: orders out of order: 2 come before 1, each flies once; one not yet come holds the floor however many come after it" {
+  let f = FlownOrders::new(0)
+  debug_assert(f.take(2), "2 first: flies")
+  debug_assert(f.floor == 0, "1 not come: the floor holds: \{f.floor}")
+  debug_assert(f.take(1), "then 1: flies, never lost")
+  debug_assert(f.floor == 2 && f.seen.length() == 0, "the floor over both: \{f.floor}")
+  debug_assert(!f.take(1) && !f.take(2), "never again")
+  // (3 never comes here (another thread's): 4..200 fly, the floor held under 3, nothing flies twice)
+  for n in 4..<201 {
+    debug_assert(f.take(n), "order \{n} flies")
+  }
+  debug_assert(f.floor == 2 && f.seen.length() == 197, "held under 3: \{f.floor} / \{f.seen.length()}")
+  debug_assert(f.take(3) && f.floor == 200 && f.seen.length() == 0, "3 comes after all: flies, the floor over all: \{f.floor}")
+  for n in [1, 3, 4, 100, 200] {
+    debug_assert(!f.take(n), "order \{n} never again")
+  }
+  // (past 256 above the floor the lowest is let go to it: none flies twice still)
+  let g = FlownOrders::new(0)
+  for n in 2..<260 {
+    debug_assert(g.take(n), "order \{n} flies")
+  }
+  debug_assert(g.seen.length() <= FLOWN_SEEN_MOST, "bounded: \{g.seen.length()}")
+  for n in 2..<260 {
+    debug_assert(!g.take(n), "order \{n} never again")
+  }
+}
+
+test "Outgoing bubble: rows told in two steps, 2 alone then 1 and 2: the second step's 1 flies, neither twice" {
+  let m = comma_app_state::AppModel::new(tasks=[], chat=[])
+  let flown = FlownOrders::new(0)
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-2", "cr-2", 2)]))
+  debug_assert(outgoing_takes_off(m, "home", "cr-2", flown) == Some("cr-2"), "2 flies as it comes alone")
+  debug_assert(flown.floor == 0, "the floor waits for 1")
+  m.act(comma_app_state::AppAction::SentRows("home", [("cr-1", "cr-1", 1), ("cr-2", "cr-2", 2)]))
+  debug_assert(outgoing_takes_off(m, "home", "cr-1", flown) == Some("cr-1"), "1 flies as it comes after")
+  debug_assert(outgoing_takes_off(m, "home", "cr-2", flown) is None && outgoing_takes_off(m, "home", "cr-1", flown) is None, "neither again")
+}

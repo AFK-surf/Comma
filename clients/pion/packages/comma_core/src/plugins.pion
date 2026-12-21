@@ -174,7 +174,6 @@ fn Core::forget_plugins(self : Core, ws : String) -> Unit {
     sign_in: old.sign_in,
     notices: old.notices,
     credentials: old.credentials,
-    personal_im: old.personal_im,
   }
 }
 

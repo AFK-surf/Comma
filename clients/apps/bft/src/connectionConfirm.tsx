@@ -470,7 +470,7 @@ function SecretFields({
                   onPress={() =>
                     onChange(fields.filter((other) => other.id !== field.id))
                   }
-                  size="xs"
+                  size="small"
                 >
                   {t.removeField}
                 </Button>
@@ -480,7 +480,7 @@ function SecretFields({
         </ul>
       ) : null}
       {fields.length < maxFields ? (
-        <Button hierarchy="tertiary-gray" isDisabled={busy} onPress={add} size="xs">
+        <Button hierarchy="tertiary-gray" isDisabled={busy} onPress={add} size="small">
           {t.addField}
         </Button>
       ) : (

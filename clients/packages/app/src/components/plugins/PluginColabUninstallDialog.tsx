@@ -48,7 +48,7 @@ export function PluginColabUninstallDialog({
             className="w-fit"
             hierarchy="link-color"
             onPress={() => void openNativePlatformExternalUrl(GOOGLE_PERMISSIONS_URL)}
-            size="sm"
+            size="medium"
           >
             {messages.plugins_colab_uninstall_revoke_link()}
           </Button>

@@ -990,11 +990,19 @@ defmodule SalixAgent.InternalSessionStore do
   def fetch_result(agent_id, session_id, lookup_ref)
       when is_binary(agent_id) and is_binary(session_id) and is_binary(lookup_ref) do
     with {:ok, session} <- read(agent_id, session_id) do
-      case InternalSession.lookup_async_call(session, lookup_ref) do
-        {:ok, record} -> {:ok, record}
-        {:archived, seq} -> fetch_archived_record(agent_id, session_id, session, seq)
-        :not_found -> {:error, :not_found}
-      end
+      fetch_result_from_session(agent_id, session_id, session, lookup_ref)
+    end
+  end
+
+  @doc false
+  @spec fetch_result_from_session(String.t(), String.t(), InternalSession.t(), String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def fetch_result_from_session(agent_id, session_id, session, lookup_ref)
+      when is_binary(agent_id) and is_binary(session_id) and is_binary(lookup_ref) do
+    case InternalSession.lookup_async_call(session, lookup_ref) do
+      {:ok, record} -> {:ok, record}
+      {:archived, seq} -> fetch_archived_record(agent_id, session_id, session, seq)
+      :not_found -> {:error, :not_found}
     end
   end
 

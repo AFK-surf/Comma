@@ -167,7 +167,7 @@ test "sensors: CompanionHistory, bounded_docs and authorized local docs security
   debug_assert(!docs[0].excerpt.contains("lin@example.com"), "email redacted")
 }
 
-test "sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown and 6/day cap" {
+test "proactivity sensors: #7498 desktop_note exclusion, refusal, 2s debounce, 5m cooldown and 6/day cap" {
   debug_assert(is_excluded_writing_bundle("com.tinyspeck.slackmacgap"), "chat app excluded")
   debug_assert(is_excluded_writing_bundle("com.microsoft.VSCode"), "VSCode excluded")
   debug_assert(is_excluded_writing_bundle("com.jetbrains.intellij"), "JetBrains excluded")
@@ -445,7 +445,7 @@ test "wiring E2E 1: ProactivityHost clipboard_screenshot -> ocrImage -> ocrResul
   debug_assert(host.ocr.pending_count() == 0, "dispose clears ocr")
 }
 
-test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger -> T/R proposal chain + auth reset" {
+test "proactivity wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger -> T/R proposal chain + auth reset" {
   let mut now = 1797160000000L
   let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, home_directory="/Users/lin")
   let cfg = ProactivityConfig::{
@@ -529,10 +529,11 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
     None => {
       debug_assert(false, "expected DesktopNoteFire at 2s")
       DesktopNoteFire::{
+        content_hash: "",
         anchor: StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: "", document_edge: false },
         anchor_key: "",
         breakpoint_kind: BreakpointKind::IdlePause,
-        payload: LocalWritingPayload::{ app_name: "", title: None, text: "", selection_mode: false, intent_hint: None },
+        payload: LocalWritingPayload::{ app_name: "", title: None, text: "", selection_mode: false, intent_hint: None, page_origin: None },
       }
     }
   }
@@ -547,7 +548,7 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
   debug_assert(b.contains("\"anchor_type\":\"desktop_note\"") && b.contains("\"local_writing\""), "local_writing encoded")
   let resp_json = "{\"ok\":true,\"lane\":\"R\",\"root_key\":\"" + fired.anchor_key + "\",\"proposal\":{\"key\":\"mk-dn-1\",\"lane\":\"R\",\"root_key\":\"" + fired.anchor_key + "\",\"intent_epoch\":\"ie-1\",\"draft_id\":\"dr-1\",\"draft_rev\":1,\"title\":\"Draft Q4 Spec\",\"source_kind\":\"desktop_note\",\"expires_at_ms\":" + (now + 60000L).to_string() + ",\"require_at_anchor\":true}}"
   match interpret_proactivity_api_response(dn_cmd, 200, resp_json) {
-    Some(ProactivityApiEv::TriggerResult(anchor, bp_kind, ep, ans)) => {
+    Some(ProactivityApiEv::TriggerResult(anchor, bp_kind, ep, ans, _)) => {
       let fx = host.service.on_trigger_answer(anchor, bp_kind, ep, ans, now + 2000L)
       host.apply_service_effects(fx)
       debug_assert(host.service.shown_proposal_items().length() == 1, "desktop_note proposal shown via T/R chain")

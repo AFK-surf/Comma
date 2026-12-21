@@ -24,7 +24,7 @@ export function OverviewView({ model }: { model: OverviewModel }) {
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -45,7 +45,7 @@ export function OverviewView({ model }: { model: OverviewModel }) {
               <Button
                 hierarchy="link-gray"
                 onPress={() => run(model.open("users"))}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_overview_open_users()}
               </Button>
@@ -62,7 +62,7 @@ export function OverviewView({ model }: { model: OverviewModel }) {
               <Button
                 hierarchy="link-gray"
                 onPress={() => run(model.open("guest"))}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_overview_open_guest()}
               </Button>
@@ -95,7 +95,7 @@ export function OverviewView({ model }: { model: OverviewModel }) {
               <Button
                 hierarchy="link-gray"
                 onPress={() => run(model.open("audit"))}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_overview_open_audit()}
               </Button>
@@ -236,7 +236,7 @@ function RecentEvent({
           <Button
             hierarchy="link-gray"
             onPress={() => onOpenUser(event.target.id)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_overview_open_account()}
           </Button>

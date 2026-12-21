@@ -929,9 +929,9 @@ export const FloatingRouterChatHost = memo(function FloatingRouterChatHost({
           >
             <span className="comma-router-fab-glyph" aria-hidden="true">
               {replying && !isOpen ? (
-                <CommaLogoAnimation size={20} />
+                <CommaLogoAnimation size={16} />
               ) : (
-                <CommaProductMark className="size-5" />
+                <CommaProductMark className="size-4" />
               )}
             </span>
           </AriaButton>

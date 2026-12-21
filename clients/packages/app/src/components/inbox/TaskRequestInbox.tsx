@@ -616,7 +616,7 @@ export function InboxRequestLoadMore() {
             setPending(false);
           }
         }}
-        size="sm"
+        size="medium"
         hierarchy="secondary-gray"
       >
         {messages.inbox_load_more_requests()}
@@ -1047,7 +1047,7 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
               iconLeading={<MoreHorizontalIcon />}
               iconOnly
               isDisabled={busy}
-              size="xs"
+              size="small"
             />
             <MenuPopover placement="bottom start">
               <Menu

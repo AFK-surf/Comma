@@ -200,21 +200,22 @@ defmodule CommaWeb.ProactiveCheck do
   @doc "See `CommaWeb.ProactiveCheck.QuietHours.reserve_eligible?/2`."
   defdelegate reserve_eligible?(item, now \\ SystemsClock.utc_now()), to: QuietHours
 
-  @doc "See `CommaWeb.ProactiveCheck.QuietHours.quiet_hours_until_ms/4`."
-  defdelegate quiet_hours_until_ms(timezone, item, pool, now_ms), to: QuietHours
+  @doc "See `CommaWeb.ProactiveCheck.QuietHours.quiet_hours_until_ms/5`."
+  defdelegate quiet_hours_until_ms(timezone, item, pool, now_ms, opts \\ []), to: QuietHours
 
-  @doc "See `CommaWeb.ProactiveCheck.QuietHours.owner_quiet_hours_until_ms/5`."
+  @doc "See `CommaWeb.ProactiveCheck.QuietHours.owner_quiet_hours_until_ms/6`."
   defdelegate owner_quiet_hours_until_ms(
                 workspace_id,
                 owner_id,
                 item \\ %{},
                 pool \\ "ordinary",
-                now_ms \\ SystemsClock.system_time(:millisecond)
+                now_ms \\ SystemsClock.system_time(:millisecond),
+                opts \\ []
               ),
               to: QuietHours
 
-  @doc "See `CommaWeb.ProactiveCheck.QuietHours.quiet_hours_from_ms/2`."
-  defdelegate quiet_hours_from_ms(timezone, now_ms), to: QuietHours
+  @doc "See `CommaWeb.ProactiveCheck.QuietHours.quiet_hours_from_ms/3`."
+  defdelegate quiet_hours_from_ms(timezone, now_ms, opts \\ []), to: QuietHours
 
   @doc false
   defdelegate due_wake_for(matter, assessment, now_ms, timezone \\ nil), to: QuietHours
@@ -666,6 +667,17 @@ defmodule CommaWeb.ProactiveCheck do
         opts \\ []
       )
       when is_binary(profile_id) and is_integer(now_ms) and is_list(opts) do
+    strict? = Keyword.get(opts, :strict?, false) == true
+
+    try do
+      do_schedule_wakeup(profile_id, now_ms, opts, strict?)
+    rescue
+      e ->
+        if strict?, do: {:error, {:wakeup_schedule_failed, e}}, else: :ok
+    end
+  end
+
+  defp do_schedule_wakeup(profile_id, now_ms, opts, strict?) do
     bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
     now = DateTime.from_unix!(now_ms, :millisecond)
 
@@ -678,42 +690,48 @@ defmodule CommaWeb.ProactiveCheck do
           scheduled_at = DateTime.from_unix!(scheduled_ms, :millisecond)
           args = %{"profile_id" => profile_id, "wakeup" => true}
 
-          args
-          |> new(
-            scheduled_at: scheduled_at,
-            unique: [
-              period: :infinity,
-              fields: [:worker, :args],
-              states: [:available, :scheduled]
-            ]
-          )
-          |> then(&Oban.insert(Comma.Oban, &1))
+          insert_result =
+            args
+            |> new(
+              scheduled_at: scheduled_at,
+              unique: [
+                period: :infinity,
+                fields: [:worker, :args],
+                states: [:available, :scheduled]
+              ]
+            )
+            |> then(&Oban.insert(Comma.Oban, &1))
 
-          # Only pull an existing scheduled wakeup earlier; never push an earlier
-          # (e.g. contention-snoozed or already-due meeting-prep) wakeup later.
-          from(j in Oban.Job,
-            where:
-              j.queue == "comma_external" and
-                j.worker == "CommaWeb.ProactiveCheck" and
-                j.state == "scheduled" and
-                j.args == ^args and
-                j.scheduled_at > ^scheduled_at,
-            update: [set: [scheduled_at: ^scheduled_at]]
-          )
-          |> Repo.update_all([])
+          case insert_result do
+            {:error, reason} when strict? ->
+              {:error, reason}
 
-          :ok
+            _ ->
+              # Only pull an existing scheduled wakeup earlier; never push an earlier
+              # (e.g. contention-snoozed or already-due meeting-prep) wakeup later.
+              from(j in Oban.Job,
+                where:
+                  j.queue == "comma_external" and
+                    j.worker == "CommaWeb.ProactiveCheck" and
+                    j.state == "scheduled" and
+                    j.args == ^args and
+                    j.scheduled_at > ^scheduled_at,
+                update: [set: [scheduled_at: ^scheduled_at]]
+              )
+              |> Repo.update_all([])
+
+              :ok
+          end
 
         nil ->
           :ok
       end
     end
-  rescue
-    _ -> :ok
   end
 
   @doc false
   def maybe_enqueue_followup(profile_id, opts \\ []) when is_binary(profile_id) do
+    strict? = Keyword.get(opts, :strict?, false) == true
     check_prep? = Keyword.get(opts, :check_prep?, false)
     bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
     bypass_provider? = Keyword.get(opts, :bypass_provider_cooldown, false) == true
@@ -740,12 +758,20 @@ defmodule CommaWeb.ProactiveCheck do
             ]
           )
           |> then(&Oban.insert(Comma.Oban, &1))
+          |> case do
+            {:ok, _} -> :ok
+            {:error, reason} when strict? -> {:error, reason}
+            {:error, _} -> :ok
+          end
       end
+    else
+      :ok
     end
-
-    :ok
   rescue
-    _ -> :ok
+    e ->
+      if Keyword.get(opts, :strict?, false) == true,
+        do: {:error, {:followup_enqueue_failed, e}},
+        else: :ok
   end
 
   @doc """
@@ -818,7 +844,14 @@ defmodule CommaWeb.ProactiveCheck do
 
         true ->
           {recovered_pending, failed_recoveries, remaining_views, conversation} =
-            recover_pending_direct_home(workspace, ctx, home, owner, conversation, pending_views)
+            recover_pending_direct_home(
+              workspace,
+              ctx,
+              home,
+              owner,
+              conversation,
+              pending_views
+            )
 
           routed = MailInteraction.entries(conversation)
 
@@ -860,7 +893,14 @@ defmodule CommaWeb.ProactiveCheck do
           end
 
           {recovered_prep, failed_prep_recoveries, prep_items, conversation} =
-            recover_pending_direct_home(workspace, ctx, home, owner, conversation, prep_items)
+            recover_pending_direct_home(
+              workspace,
+              ctx,
+              home,
+              owner,
+              conversation,
+              prep_items
+            )
 
           routed_after_prep = MailInteraction.entries(conversation)
 

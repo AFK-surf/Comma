@@ -87,7 +87,7 @@ const DropdownTriggerContent = ({
   return (
     <SelectRowContent
       className="w-full"
-      indicator={<ChevronDownIcon className="size-5 text-quaternary" />}
+      indicator={<ChevronDownIcon className="size-4 text-quaternary" />}
       isLabelFluid={isLabelFluid}
       {...definedProps({ leading: selectedLeading })}
       label={

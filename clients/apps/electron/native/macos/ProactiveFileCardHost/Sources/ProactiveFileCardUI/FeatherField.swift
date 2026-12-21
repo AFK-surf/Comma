@@ -42,6 +42,13 @@ enum BackdropPrivate {
     @MainActor
     @discardableResult
     static func maskOutScrollWheel(_ window: NSWindow) -> Bool {
+        setScrollWheel(window, masked: true)
+    }
+
+    /// Puts `scrollWheel` back into the window's event mask (or takes it out), and says
+    /// whether the window server now has it so.
+    @MainActor
+    static func setScrollWheel(_ window: NSWindow, masked: Bool) -> Bool {
         guard window.windowNumber > 0, let skyLight,
               let mainConnSym = dlsym(skyLight, "SLSMainConnectionID"),
               let getMaskSym = dlsym(skyLight, "SLSGetWindowEventMask"),
@@ -54,11 +61,11 @@ enum BackdropPrivate {
         let wid = UInt32(window.windowNumber)
         var mask: UInt32 = 0
         guard getMask(cid, wid, &mask) == 0 else { return false }
-        let next = mask & ~scrollWheelEventBit
+        let next = masked ? mask & ~scrollWheelEventBit : mask | scrollWheelEventBit
         guard setMask(cid, wid, next) == 0 else { return false }
         var verified: UInt32 = 0
         guard getMask(cid, wid, &verified) == 0 else { return false }
-        return (verified & scrollWheelEventBit) == 0
+        return masked ? (verified & scrollWheelEventBit) == 0 : (verified & scrollWheelEventBit) != 0
     }
 
     /// A layer showing the window server's content behind it, through its filters.

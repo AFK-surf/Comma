@@ -186,7 +186,7 @@ export function WorkspaceRuntimePanel({
             iconOnly
             isDisabled={state?.loading ?? false}
             onPress={() => run(model.loadWorkspaces(project.project_id))}
-            size="sm"
+            size="medium"
           />
         </div>
 
@@ -262,7 +262,7 @@ export function WorkspaceRuntimePanel({
                     )
                   )
                 }
-                size="sm"
+                size="medium"
               />
             </div>
             <p className="cmft-step-hint">{messages.admin_cmft_ws_connect_steps()}</p>
@@ -283,7 +283,7 @@ export function WorkspaceRuntimePanel({
                     })
                   )
                 }
-                size="sm"
+                size="medium"
               >
                 {messages.admin_cmft_ws_generate_command()}
               </Button>
@@ -321,7 +321,7 @@ function BoundWorkspaceCard({
           <strong title={name}>{name}</strong>
           {station ? <span className="cmft-ws-station">{station}</span> : null}
         </div>
-        <Button hierarchy="secondary-gray" onPress={onUnbind} size="sm">
+        <Button hierarchy="secondary-gray" onPress={onUnbind} size="medium">
           {messages.admin_cmft_ws_unbind()}
         </Button>
       </div>
@@ -373,7 +373,7 @@ function WorkspaceRow({
           </div>
         </div>
         <div className="cmft-machine-row-controls">
-          <Button hierarchy="secondary-gray" onPress={onBind} size="sm">
+          <Button hierarchy="secondary-gray" onPress={onBind} size="medium">
             {messages.admin_cmft_ws_bind()}
           </Button>
         </div>

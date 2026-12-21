@@ -199,7 +199,7 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
       c.kind = conv.kind
       match conv.messages {
         Some(ms) => {
-          self.merge_canonical(c, ms)
+          self.merge_canonical(c, ms, question_answers=conv.question_answers)
           self.note_awaiting(c)
           self.keep_chat(c)
         }

@@ -26,15 +26,16 @@
 
 | 动作 | 参数 | 执行方 |
 | --- | --- | --- |
-| `click`、`double_click`、`right_click` | `x`、`y` | Daemon（`click` 统一走 SkyLight 坐标点击 + ±12pt 无歧义 AX 吸附） |
+| `click`、`double_click`、`right_click` | `x`、`y` | Daemon（`click` 默认走 SkyLight 坐标点击 + ±12pt 无歧义 AX 吸附；后台非 Electron 窗口或 SkyLight 不可用时允许先经 `AXPress`/`AXShowMenu` 互补执行，不支持时回退 SkyLight；macOS 微信 `com.tencent.xinWeChat` 例外，见第 6.2 节） |
 | `drag` | `x`、`y`、`x2`、`y2` | Daemon |
 | `scroll` | `x`、`y`、`dx`、`dy` | Daemon，增量以屏幕点计，向右、向下为正 |
 | `type` | `text`、`submit`，可选 `x`、`y` 成对提供 | Daemon，限目标窗口的输入焦点 |
-| `key` | `key` 组合键字符串 | Daemon，限目标窗口 |
+| `key` | `key` 组合键字符串，可选整数 `repeat`（`1..20`，默认 `1`） | Daemon，限目标窗口；逐次按键前检查安全前提 |
 | `open_app` | `name` | Daemon，按本机授权打开应用 |
 | `open_url` | `url` | Daemon，按本机策略校验后打开 |
 | `system` | `action`，仅 `set_volume` 必填整数 `value`（`0..100`） | Daemon，设备级音量/静音/亮度/媒体控制，不依赖焦点窗口 |
-| `wait` | `ms` | Session，可中断等待 |
+| `wait` | 互斥：`ms`（`0..2000`）或 `until`（`screen_changed`/`ax_contains`/`ax_absent`，可选 `timeout_ms` `100..2000` 默认 `1500`，`ax_*` 必填非空 `text` ≤128B） | 纯 `ms` 由 Session 本地等待；`until` 走 `act` 由 Mac Daemon 本地轮询（`screen_changed` 在 `batch` 内以上一步执行前基线帧为参照、单独调用时以等待开始首帧为参照；`ax_contains`/`ax_absent` 匹配非输入交互控件标题及 `AXStaticText` 文本，且 `ax_absent` 仅在未截断完整扫描确认缺失时满足），超时返 `wait_timeout` |
+| `batch` | `steps`（1–6 步线性微计划，仅允许设备动作，禁嵌套 `batch` 及 `done`/`handoff`/`zoom` 与子步 `done`/`say`；`open_app`/`open_url` 仅允许作为末步） | Daemon，逐步骤前置校验、后续步骤放宽帧序号但强制要求同 `pid`（异 `pid` 返 `stale_target` 中止），失败即停不重放 |
 | `zoom` | `zoom_rect` | Session，下一次取帧使用该区域 |
 | `done` | `say` | Session，结束命令 |
 | `handoff` | `reason`、`summary` | Session，显式委托 |
@@ -51,17 +52,20 @@
 {"type":"scroll","x":500,"y":500,"dx":0,"dy":-400}
 {"type":"type","x":500,"y":300,"text":"...","submit":true}
 {"type":"key","key":"cmd+k"}
+{"type":"key","key":"down","repeat":3}
 {"type":"open_app","name":"Spotify"}
 {"type":"open_url","url":"https://..."}
 {"type":"system","action":"volume_down","done":true,"say":"已调低音量"}
 {"type":"wait","ms":500}
+{"type":"wait","until":"ax_contains","text":"Saved","timeout_ms":1500}
+{"type":"batch","steps":[{"type":"click","x":500,"y":300},{"type":"wait","until":"screen_changed","timeout_ms":800},{"type":"key","key":"return"}]}
 ```
 
-若提交一次设备输入即可完成指令，模型可在该 Daemon 动作上附加 `"done":true`，并可用 `say` 指定确认语（默认 `Done`）。
-Session 从设备请求和 `step.action` 中移除这两个字段。终结动作不请求后帧。
+若提交一次设备输入即可完成指令，模型可在该 Daemon 动作（含顶层 `batch`）上附加 `"done":true`，并可用 `say` 指定确认语（默认 `Done`）。
+Session 从设备请求和 `step.action` 中移除这两个字段（并对 `batch` 的 `steps` 递归剥离 `text`/`name`/`url`/`key` 防止 PII 泄漏）。确定性终结动作（`open_app`/`open_url`/`system`/`key`/`scroll`/`type`）不请求后帧；坐标指针终结动作（`click`/`double_click`/`right_click`/`drag`）及顶层 `batch`（无论 `done` 真假）均附带 `return_frame_after_ms: 80`：单动作或 `batch` 尾步为指针动作且回执明确返回 `effect_changed: false` 时不结束命令而是继续下一轮；`batch` 部分完成（`completed_steps < total_steps`）时强制禁止触发 `done`，带后帧与 `completed_steps`/`total_steps`/`reason` 继续循环且绝不重放已落地步骤。
 收到带提交时间的 `posted` 回执，且指令仍有效时，Session 发出 `say` 和 `done`，计入本步。仅当单步动作确定完成整条指令时附带 `done`；多步指令、需选结果的搜索/筛选或不确定命中时必须省略 `done`。
 
-`wait` 和 `zoom` 不发 `act`。`done` 和 `handoff` 各自产生同名终态事件。
+纯 `ms` 的 `wait` 和 `zoom` 不发 `act`；带 `until` 的条件 `wait` 与 `batch` 走 `act`（Station `batch` 超时 15s、Salix RPC 超时 16s）。`done` 和 `handoff` 各自产生同名终态事件。
 
 ### 1.2 System 2 负责持久工作
 
@@ -161,7 +165,7 @@ Session 在接纳指令时登记 `command_id`，包括等待上一条回执的�
 客户端可在 `session.start` 传入 `"audio": {"format": "pcm16_16k"}` 复用同一条 `comma.cua.v1` WebSocket 传输 16 kHz mono s16le PCM 二进制帧，向后兼容省略 `audio` 的纯文本模式。启用音频必须同时满足：语音 Key 由成员签发（`created_by` 为非空 `comma_user:<uid>`）、节点配置了可用实时 ASR provider，且该成员在同节点并发音频连接数不超过 2 路（`SalixWeb.LiveControl.AudioRegistry`）；不满足时服务端不打开设备会话，直接返回 `error`（`audio_unavailable` 或 `audio_limit`）并保持连接，便于客户端回退纯文本模式。单连接音频硬限：每帧二进制须为偶数长度且 ≤ 16,384 B（线上传输超过 WebSock `max_frame_size` 由 Bandit 以 `1009` 拒绝，未开音频或奇数字节/非法帧由 `Socket` 以 `1003` 关闭，开启音频但未处 `audio.begin` 期间的有效 PCM 帧安静丢弃防竞态），单会话累计音频 ≤ 10 分钟（19,200,000 B，超限推 `transcript.error`/`error` `audio_limit` 并以 `4009` 关闭）。`Socket` 直接持有 `SalixMeetNative.ASR.Segment`（零 `Segmenter` 固定 180 振幅门，预建 1 个 standby 并每 10 s 空闲轮换、最多轮换 2 次即累计空闲 30 s 后释放 standby，下次 `audio.begin` 自动冷启，`terminate/2` 清理全部 `Segment` 与注册项）。仅在显式收到 `audio.end(command_id)` 且 `final` 非空、≤ 4096 B 时才执行 `Session.command`（超过 4096 B 的 `interim` 忽略、`final` 报 `asr_failed` 不执行；被新 `audio.end` 挤掉的旧未落定 `sealed` 句报 `superseded`）；ASR 失败、超时、空转写、`user.cancel` 或 `audio.cancel` 绝不把之前的 `partial` 当作 `final` 执行，并在发送 `transcript.error` 后保持会话存活。服务端任何日志严禁记录转写文本或原始 PCM。
 Salix 把去首尾空白后的草稿文本、规范化文本、帧、有效期和预测结果绑定在一起。规范化时转为小写，仅去除首尾空白及常用中英文标点，将句中空白折叠为单空格并去掉相邻汉字周边空白，保留句中标点。空结果不触发预推理。
 对 `type`、`open_url` 和 `handoff`，草稿和最终命令各自去除首尾空白后必须逐字节相同。对 `open_app`、`done` 和 `system`，忽略首尾空白、末尾 `[.。!！]+` 标点与大小写差异后须相同（仍严禁剥离 `?`/`？`）。
-点击、拖拽、滚动、快捷键、等待和缩放可以按规范化文本匹配。
+点击、拖拽、滚动、快捷键、纯 `ms` 等待和缩放可以按规范化文本匹配；条件 `wait`（`until`）与 `batch` 须去除首尾空白后逐字节匹配。
 收到 `user.command` 前，预推理只选择首步动作，禁止触发任何真实 OS 输入事件或发送步骤、答复和委托；仅允许在用户仍在说话且预推理命中带坐标动作（`click`/`double_click`/`right_click`/`drag`/`scroll`/`type`）时，按同点去重、非链接异步发送无副作用的虚拟光标预瞄 `point(x, y)`（不占 `acting` 锁、不入历史、不重试；命令到达、取消、停止或清理预拉时中止 Salix 侧等待进程，已下发的 `point` 由 Daemon 按 FIFO 执行完且无 OS 输入、不置 `_acting`）。
 每个会话最多保留一个预拉帧和一个到期计时器。预拉帧按取帧完成时间（`captured_at`）起初始有效 8 秒；基于热帧启动预推理时，有效期顺延至 `min(captured_at + 10s, max(deadline, now + 2.5s))`，等待在途推理不能超过此期限。
 只有文本匹配且执行前帧仍有效时，才能复用预测动作并标记 `speculated: true`。
@@ -307,7 +311,7 @@ Daemon 只返回同时满足两个下限的帧。到期仍无合格帧则返回 
 ```
 
 `rect_pt` 使用全局屏幕点。`label` 最多 48 个 UTF-8 字节。文本框和搜索框省略标签。
-`role` 只允许 `button`、`text_field`、`search_field`、`link`、`tab`、`menu_item`、`checkbox`、`radio`、`popup`、`row`、`cell`。
+`role` 只允许 `button`、`text_field`、`search_field`、`link`、`tab`、`menu_item`、`checkbox`、`radio`、`popup`、`row`、`cell`、`text`。
 任一节点的 `role` 不在白名单内或节点结构非法时，Salix 丢弃整包 AX 更新并清空基线。
 
 `truncated` 表示本次控件列表不完整。Salix 在单条命令内维护一份基线，最多保留 50 个控件。
@@ -351,7 +355,8 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 | `cursor_pt` | 实际光标点，无位置时为 `null` |
 | `post_action_ts_ms` | 最后一个事件提交后的本机时间。未提交或无法确定时为 `null` |
 | `elapsed_ms` | Daemon 处理本次动作的毫秒数 |
-| `effect_changed` | 可选布尔值（未计算时省略）。指针动作（`click`/`double_click`/`right_click`/`drag`/`scroll`）成功带回执后帧且具备观察灰度块时，按局部灰度 MAD ≥ 6.0 或可比对的后帧 AX 摘要变化（`delta`/`clear` 或同构 `full` 差异；前帧非 `full`/`clear` 时的 `full` 回退仅依局部像素判断）报告是否发生局部效果变化 |
+| `effect_changed` | 可选布尔值（未计算时省略）。单动作或 1 步 `batch` 指针动作（`click`/`double_click`/`right_click`/`drag`/`scroll`）成功带回执后帧且具备观察灰度块时，按局部灰度 MAD ≥ 6.0 或可比对的后帧 AX 摘要变化报告是否发生局部效果变化（多步 `batch` 尾步省略旧观察块比对） |
+| `completed_steps`、`total_steps` | 可选整数（仅 `batch` 填充）。`completed_steps == 0` 失败返 `rejected`（不确定时返 `unknown`）；`completed_steps > 0` 遇致命阻塞或不确定/传输错误一律返 `unknown`（清理 OCR 缓存，绝不重放）；遇 `wait_timeout`/`stale_target` 等确定性非致命拒绝返 `posted` + `reason` + `next_frame` 且绝不执行剩余步骤 |
 | `next_frame` | 可选。第 4.1 节的帧载荷或 `null` |
 
 只有请求了后帧且 `outcome == "posted"` 时，Daemon 才随回执返回后帧。macOS 收到首个符合序号和时间下限的 `.complete` 帧即取用。
@@ -375,7 +380,7 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 ```
 
 `posted` 只确认已提交输入。应用是否完成操作要看后续帧。
-`rejected` 表示本次请求未提交输入。若动作只完成一部分，必须返回 `unknown`。
+`rejected` 表示本次请求未提交任何输入。单动作或 `batch` 中途遇致命阻塞（`user_takeover`/`lease_lost`/`screen_locked`/`secure_input`/`permission_denied`）或不确定/传输错误一律返回 `unknown`；`batch` 中途遇确定性非致命拒绝（如 `wait_timeout`/`stale_target`）按上表返回 `posted` + `completed_steps`/`total_steps`/`reason` + `next_frame` 且绝不重放已执行步骤。
 `unknown` 表示无法确定副作用。不得重放。
 
 ### 4.3 标准拒绝与错误码
@@ -394,6 +399,7 @@ Daemon 对照最近交付的观察帧校验序号，并重验窗口身份、进�
 | `outcome_unknown` | 致命错误。无法确认动作是否已执行，立即停止控制，禁止重放 |
 | `transport_error` | 通道中断或超时。在途动作按 `unknown` 处理 |
 | `capture_failed` | 无法产生符合要求的帧。不得用旧图继续 |
+| `wait_timeout` | 本地条件 `wait`（`screen_changed`/`ax_contains`/`ax_absent`）在 `timeout_ms`（上限 2000ms）内未满足条件；`batch` 中途超时返 `posted` 并带后帧续跑，不重放已执行步骤 |
 
 ## 5. 模型与坐标
 
@@ -437,14 +443,16 @@ LiveControl 不调用记忆整合器，不写回偏好、截图或 AX 内容，�
 使用了偏好、`device_context`、`active_app` 或 AX 控件提示的命令交接时，保留用户目标和已确认动作，使用固定理由 `complex` 和摘要 `Handed off to Worker`。Session 在 `private_ui` 改写前仅放行白名单理由（`complex`/`multi_file`/`history`/`background`/`approval`/`unsafe`）；任何白名单外理由（含 `uncertain`、`ambiguous`、`unclear` 等）均直接拦截并转为固定安全提示的 `done`，不透传模型 `summary`，也不发起 Worker 委托。
 `done.say` 是模型给用户的口语回复。Salix 将原文传给 `say` 和 `done` 事件，不按偏好、控件标签或应用名替换。
 
-模型应只返回一个 JSON 动作对象。Salix 先解析完整输出。若有解释前缀，只接受其后唯一完整的动作对象。
-多个对象、重复键、未知字段或无效参数均使该次 `Protocol.action/1` 校验失败（Adapter B 返回 `:model_response`）；后续 `Session` 帧坐标投影越界（`:bounds`）与零面积/反向 `zoom` 几何校验失败在 `Session` 侧处理，不归入 `:model_response`。
+模型应只返回一个 JSON 动作对象。Adapter B 在流式接收阶段通过增量 JSON 扫描器监测首个顶层 `{...}` 闭合并通过 `Protocol.action/1` 校验后即刻提前派发动作，同时后台继续收尾当前流（上限 2s 排空）以完成完整 token 计费结算（超时则断开并按 `usage_reported: false` 结算）。若未触发早停则解析完整输出；若有解释前缀，只接受其后唯一完整的动作对象。
+未触发早停时，多个对象、重复键、未知字段或无效参数均使该次 `Protocol.action/1` 校验失败（Adapter B 返回 `:model_response`）；后续 `Session` 帧坐标投影越界（`:bounds`）与零面积/反向 `zoom` 几何校验失败在 `Session` 侧处理，不归入 `:model_response`。
+Session 对非 `system` 已提交动作按 `{脱敏动作签名, 图像哈希与 AX 摘要}` 执行 1–12 步确定性周期环路检测（默认 `max_period=12`、`repeats=2`、`min_loop=6`：在 `step: 12` 单命令硬上限内，周期 1–5 分别在第 6/6/6/8/10 步提前熔断；周期 6–12 完整重复 2 次需 ≥ 12 步，由 12 步硬上限终止），命中时记录 `live_control.loop_detected` 并以既有错误码 `max_steps` 提前熔断（画面持续推进或连续 `system` 调节不误触发）。
 
 ### 5.1 Phase 0 实测与配置选择
 
 Adapter B 默认使用 `claude-haiku-5-5`，关闭 thinking，使用 AX Diff 和 `:pixel` 原生像素坐标，记录 `fallback: false`。
 显式指定 `model_override: "claude-haiku-5-5"` 时使用相同路由。
 当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`（含 `Protocol.action/1` 动作语法/基础字段校验失败）、当前帧经完整非截断 AX 扫描确认零交互控件（`ax_empty?: true`，即 `ax_mode != "off"`、`ax_state.nodes` 为空且本帧非截断 `mode in ["full", "unchanged"]` 或保留空基线；严格排除扫描超时/`ax == nil` 无空基线及 `truncated: true`，且 `model_override != "claude-haiku-5-5"`）、上一非滚动指针动作（`click`/`double_click`/`right_click`/`drag`）回执明确返回 `effect_changed: false`（`no_effect?: true` 且 `model_override != "claude-haiku-5-5"`）、当前命令出现 `stuck >= 1`（像素哈希未变）或 `rejected >= 1`，或显式指定 `model_override: "gpt-6.1-terra"` 时，路由至 `gpt-6.1-terra`（`:normalized_1000`）。
+在完整非截断 AX 扫描返回零交互控件的非隐私、非安全输入窗口上，Mac Daemon 本地运行 Apple Vision OCR 兜底生成无状态 `text` 节点（受 450 ms 预算、3,000 B 载荷上限、同 PID 连续 2 次超时 5 s 冷却及 32×32 灰度画面内容指纹 + 3 s TTL 缓存保护，动作或本地指针输入后清除缓存），绝不写入 AX 增量基线，也不参与 OCR 侧 `effect_changed` 判定；服务端不向纯 `text` 基线发送 `ax_base_seq`、不跨步保留且遇 `unchanged` 清空。含 OCR `text` 节点时 `ax_empty?` 为 `false` 并保持快模型 Haiku，仅纯空屏升级 Terra；数据暴露面与截图可见文字完全一致。
 仅当 Haiku 路由不可用（`:unavailable`）、Adapter B 返回 `:model_response`，或 Haiku 在首步零动作（`step == 1`、`history == []`、`model_override != "claude-haiku-5-5"`）直接返回 `done` 时，当步立即用 `gpt-6.1-terra` 重试或复核一次（诚实累加首轮与复核耗时到 `model_ms`；首步 `done` 复核若 Terra 不可用或失败则 fail-open 保留 Haiku 的 `done` 响应，并将失败复核耗时一并计入 `model_ms`；流式预推理阶段 Haiku 首步返回 `done` 时跳过 Terra 复核并标记 `recheck_pending: true`，正式命令命中同文本时不复用该 `done`，复用热帧重跑正式首步并执行 Terra 复核）；计费拒绝、后续 `Session` 帧坐标投影越界（`:bounds`）或零面积/反向 `zoom` 几何校验失败不触发当步自动重试。
 仅当 Haiku 自身路由不可用（`:unavailable`）或返回 `:model_response` 触发回退时，该命令的后续步骤粘性沿用 Terra（`sticky_fallback: true`）；因 `ax_empty?`、`no_effect?`、`stuck`、`rejected` 或首步 `done` 复核触发的单步 Terra 路由仅作用于当步（仍记录 `fallback: true`），条件解除后后续步骤恢复 Haiku。
 Session 在纯内存状态维护同会话最近 3 条有动作命令的脱敏结构化摘要 `recent_commands`（每条仅保留最近 3 条已脱敏动作的 `action`/`target`/`key`/`name`/`system`/`dx`/`dy`/`submit`/`typed_len`/安全 origin `url`/`outcome` 与命令 `outcome`，空动作命令不入队；绝不存原指令文本、`typed_inputs`/原文 `text`、完整 URL 或控件 `label`），仅在非空时作为不可信上下文放入用户消息，随会话进程销毁；严禁写入日志、`session.started`、`step`、`receipt`、`history` 或 `handoff` 交接载荷，且一旦非空即维持 `private_ui` 隔离。
@@ -496,9 +504,9 @@ Salix 从美区直连 Anthropic 的 TTFT 估计为 500 至 600ms，尚待实测�
 
 1. 在提交前原子检查并登记 `action_id`。Daemon 每会话维护 64 槽幂等环。
 2. 对环内重复 ID 返回 `duplicate_action_id`。环外也禁止调用方复用旧 ID。
-3. `click` 统一使用 `x`、`y` 走 SkyLight 坐标点击路径；通过单点 `AXUIElementCopyElementAtPosition` 查找目标，仅当同一窗口内存在唯一可信目标时允许在 ±12pt 内吸附。
+3. `click` 默认使用 `x`、`y` 走 SkyLight 坐标点击路径（点击在后台非 Electron 窗口或 SkyLight 不可用时允许先经 `AXPress`/`AXShowMenu` 互补执行，滚动仅在 SkyLight 不可用时允许先经 `AXScrollArea` 互补执行，不支持时回退 SkyLight；macOS 微信例外见第 5 条）；通过单点 `AXUIElementCopyElementAtPosition` 查找目标，仅当同一窗口内存在唯一可信目标时允许在 ±12pt 内吸附。
 4. 严格排除相邻兄弟控件。存在歧义时禁止吸附到兄弟项。
-5. 坐标输入通过窗口级 `RemoteWindowInput` / `BackgroundInputDispatcher` 提交。严禁 display HID。
+5. 坐标输入默认通过窗口级 `RemoteWindowInput` / `BackgroundInputDispatcher` 提交，严禁 display HID；唯一窄范围例外为 macOS 微信（`com.tencent.xinWeChat`）防 per-PID 后台合成事件触发强制踢号：仅在前台且目标点未遮挡时走前台 HID 投递（文本输入经剪贴板无损保存恢复 + `⌘V` 粘贴），并在操作后恢复指针与原前台应用（若用户未接管且目标仍在前景）。
 6. 并行驱动 `DaemonCursor`，静态整屏也保持 120fps 滑行（#7914）。不得等待动画结束才回执。
 7. 在 SCK 帧源的同一单调时基记录 `post_action_ts_ms`。禁止比较不同主机的时钟。
 8. 下一帧请求的 `min_frame_seq` 取最近交付的观察帧和动作提交时帧源已收到的最新帧两者的最大序号加 1。`min_capture_ts_ms` 取 `post_action_ts_ms`。

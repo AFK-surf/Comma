@@ -1,21 +1,65 @@
 """Exercise CI file ownership and empty-shard handling through the planner CLI."""
 
-from concurrent.futures import ThreadPoolExecutor
+import atexit
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
-# Each planner call is a cold single-scheduler BEAM. Tests and independent
-# calls run concurrently so the gate takes the longest test, not their sum.
-WORKERS = os.cpu_count() or 4
+PLANNER = Path(__file__).with_name("beam_test_shard.exs").resolve()
+ENV = os.environ | {"ELIXIR_ERL_OPTIONS": "+S 1:1"}
+ENV.pop("BEAM_TEST_SHARD_SYSTEMS_DIR", None)
+ENV.pop("BEAM_TEST_SHARD_NO_MAIN", None)
+
+# Compile once. Requests are serial because cwd and stderr are VM-wide.
+WORKER = """
+ExUnit.start(autorun: false)
+for line <- IO.stream(:stdio, :line) do
+  %{"cwd" => cwd, "args" => args} = JSON.decode!(line)
+  System.put_env("BEAM_TEST_SHARD_SYSTEMS_DIR", cwd)
+  {{status, stdout}, stderr} =
+    ExUnit.CaptureIO.with_io(:stderr, fn ->
+      ExUnit.CaptureIO.with_io(fn ->
+        try do
+          File.cd!(cwd, fn -> BeamTestShard.main(args) end)
+          0
+        catch
+          kind, reason ->
+            IO.puts(:stderr, Exception.format(kind, reason, __STACKTRACE__))
+            1
+        end
+      end)
+    end)
+  IO.puts(JSON.encode!([status, stdout, stderr]))
+end
+"""
 
 
 class BeamTestShardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.worker = subprocess.Popen(
+            ["elixir", "-r", str(PLANNER), "-e", WORKER],
+            env=ENV | {"BEAM_TEST_SHARD_NO_MAIN": "1"},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        atexit.register(cls.close_worker)
+        cls.addClassCleanup(cls.close_worker)
+
+    @classmethod
+    def close_worker(cls):
+        atexit.unregister(cls.close_worker)
+        try:
+            cls.worker.stdin.close()
+        finally:
+            cls.worker.stdout.close()
+            status = cls.worker.wait()
+        if status:
+            raise RuntimeError(f"planner worker exited with status {status}")
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
@@ -23,15 +67,21 @@ class BeamTestShardTest(unittest.TestCase):
         self.systems = self.root / "systems"
         scripts = self.systems / "scripts/ci"
         scripts.mkdir(parents=True)
-        shutil.copyfile(Path(__file__).with_name("beam_test_shard.exs"), scripts / "beam_test_shard.exs")
+        shutil.copyfile(PLANNER, scripts / "beam_test_shard.exs")
         (scripts / "beam_test_timings.json").write_text("{}")
         self.tests = self.systems / "apps/billing_core/test"
         self.tests.mkdir(parents=True)
 
     def run_planner(self, *args):
+        request = {"cwd": str(self.systems), "args": args}
+        print(json.dumps(request), file=self.worker.stdin, flush=True)
+        status, stdout, stderr = json.loads(self.worker.stdout.readline())
+        return subprocess.CompletedProcess(args, status, stdout, stderr)
+
+    def run_cli(self, *args):
         return subprocess.run(
             ["elixir", "scripts/ci/beam_test_shard.exs", *args],
-            cwd=self.systems, env=os.environ | {"ELIXIR_ERL_OPTIONS": "+S 1:1"},
+            cwd=self.systems, env=ENV,
             capture_output=True, text=True,
         )
 
@@ -62,9 +112,10 @@ class BeamTestShardTest(unittest.TestCase):
         self.assertNotEqual(empty.returncode, 0)
         self.assertEqual(empty.stdout, "")
 
-    def batch_files(self, shards):
+    def batch_files(self, shards, *, cold=False):
         with tempfile.TemporaryDirectory() as temp:
-            batch = self.run_planner("--batch", temp, shards)
+            run = self.run_cli if cold else self.run_planner
+            batch = run("--batch", temp, shards)
             self.assertEqual(batch.returncode, 0, batch.stderr)
             lists = []
             for p, shard in enumerate(shards.split(";"), 1):
@@ -74,8 +125,7 @@ class BeamTestShardTest(unittest.TestCase):
 
     def check_batch(self, shards):
         shards = shards.split(";")
-        with ThreadPoolExecutor(WORKERS) as pool:
-            singles = list(pool.map(lambda shard: self.run_planner(*shard.split()), shards))
+        singles = [self.run_planner(*shard.split()) for shard in shards]
         for files, single in zip(self.batch_files(";".join(shards)), singles, strict=True):
             self.assertEqual(single.returncode, 0, single.stderr)
             self.assertEqual(files, single.stdout.encode())
@@ -98,6 +148,9 @@ class BeamTestShardTest(unittest.TestCase):
 
     def test_bad_batch_publishes_no_lists(self):
         self.write_test("one", "")
+        invalid = self.run_cli("--bad")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("usage:", invalid.stderr)
         first = "1 1 apps/billing_core/test"
         for shards in ["", first + ";2 2 apps/billing_core/test", first + ";bad"]:
             with tempfile.TemporaryDirectory() as temp:
@@ -278,6 +331,45 @@ class BeamTestShardTest(unittest.TestCase):
         jobs = json.loads(result.stdout)["include"]
         self.assertEqual([job["runner"] for job in jobs], ["blacksmith-8vcpu-ubuntu-2404"] * 2)
 
+    def test_seventeen_possible_shards_fit_sixteen_cpus(self):
+        # 1380 seconds across five groups permit 4 + 4 + 2 + 5 + 2 shards.
+        timings = {}
+        for app, count in [("salix_store", 49), ("salix_im", 52), ("salix_web", 28),
+                           ("comma_web", 75), ("bridge_for_teams_core", 26)]:
+            self.write_app_tests(app, "case", count, 6.0, timings)
+        self.planned_jobs(timings)  # Checks exact file ownership through --batch.
+        result = self.run_cli("--plan", "--full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        jobs = json.loads(result.stdout)["include"]
+        self.assertEqual([job["runner"] for job in jobs], ["blacksmith-8vcpu-ubuntu-2404"] * 2)
+        self.assertEqual([job["partitions"] for job in jobs], [8, 8])
+
+    def test_app_startup_cost_breaks_a_close_tie_for_the_last_shard(self):
+        # At four and three shards, files cost 100.375s and 100.8s per shard.
+        # Starting two apps makes the first group slower than the second.
+        timings = {}
+        self.write_app_tests("billing_core", "a", 3, 80.0, timings)
+        self.write_app_tests("comma_web", "b", 2, 80.0, timings)
+        self.write_app_tests("salix_web", "c", 4, 75.3, timings)
+        [(_, groups, _)] = self.planned_jobs(timings)
+        self.assertEqual(groups["apps/billing_core/test apps/comma_web/test"], 5)
+        self.assertEqual(groups["apps/salix_web/test"], 3)
+
+    def test_consecutive_shards_alternate_between_jobs(self):
+        timings = {}
+        self.write_app_tests("billing_core", "heavy", 5, 110.0, timings)
+        self.write_app_tests("salix_web", "light", 6, 80.0, timings)
+        (self.systems / "scripts/ci/beam_test_timings.json").write_text(json.dumps(timings))
+        result = self.run_planner("--plan", "--full")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = json.loads(result.stdout)["include"]
+        for job, indices in [(first, [1, 3, 5]), (second, [2, 4])]:
+            self.assertEqual(
+                [s for s in job["shards"].split(";") if "apps/billing_core/test" in s],
+                [f"{i} 5 apps/billing_core/test" for i in indices],
+            )
+        self.assertEqual(self.batch_files(first["shards"], cold=True), self.batch_files(first["shards"]))
+
     def test_auth_chain_client_inputs_select_only_the_existing_web_owner(self):
         web = self.systems / "apps/comma_web/test"
         web.mkdir(parents=True)
@@ -302,29 +394,5 @@ class BeamTestShardTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {"include": []})
 
 
-def main():
-    names = unittest.TestLoader().getTestCaseNames(BeamTestShardTest)
-
-    def run(name):
-        result = unittest.TestResult()
-        BeamTestShardTest(name).run(result)
-        return result
-
-    with ThreadPoolExecutor(min(WORKERS, len(names))) as pool:
-        results = list(pool.map(run, names))
-    ran = sum(result.testsRun for result in results)
-    problems = [(kind, test, trace) for result in results
-                for kind, items in (("ERROR", result.errors), ("FAIL", result.failures))
-                for test, trace in items]
-    for kind, test, trace in problems:
-        print(f"{'=' * 70}\n{kind}: {test}\n{'-' * 70}\n{trace}", file=sys.stderr)
-    print(f"Ran {ran} tests", file=sys.stderr)
-    ok = ran == len(names) and all(result.wasSuccessful() for result in results)
-    failures = sum(kind == "FAIL" for kind, _, _ in problems)
-    errors = len(problems) - failures
-    print("OK" if ok else f"FAILED (failures={failures}, errors={errors})", file=sys.stderr)
-    return 0 if ok else 1
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    unittest.main()

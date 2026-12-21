@@ -3,7 +3,7 @@ defmodule SalixAgent.SessionKernelNumberTest do
   alias SalixAgent.InternalSession.State
   alias SalixVerifiedKernel.Session
 
-  test "Lean string conversion matches finite IEEE values across the exponent range" do
+  test "kernel string conversion matches finite IEEE values across the exponent range" do
     values =
       for n <- 1..256 do
         bits = rem(n * 6_364_136_223_846_793_005, 18_446_744_073_709_551_616)

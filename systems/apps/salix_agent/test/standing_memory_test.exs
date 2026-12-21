@@ -431,7 +431,7 @@ defmodule SalixAgent.StandingMemoryTest do
   end
 
   describe "G3 replay and Fork isolation" do
-    test "Fork.lean strips private_standing_memory; history.search/list/get and miniskill_inputs exclude it",
+    test "Fork strips private_standing_memory; history.search/list/get and miniskill_inputs exclude it",
          %{agent_id: agent_id, group_id: group_id} do
       session =
         agent_id
@@ -465,7 +465,7 @@ defmodule SalixAgent.StandingMemoryTest do
           }
         ])
 
-      # 1. Lean Fork strips private_standing_memory completely.
+      # 1. Fork strips private_standing_memory completely.
       {:ok, forked} =
         InternalSession.fork(session, "ses1_fork_g3_001", %{"created_at" => 10})
 
@@ -2902,7 +2902,9 @@ defmodule SalixAgent.StandingMemoryTest do
       credentials = [
         ~s(Use {"password": "hunter2pass"} for deploy),
         "Auth JWT #{jwt}",
-        "AWS key AKIAIOSFODNN7EXAMPLE"
+        "AWS key AKIAIOSFODNN7EXAMPLE",
+        "db_password=hunter2pass",
+        "slack_token=x12345678"
       ]
 
       for bad <- credentials do

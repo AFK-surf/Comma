@@ -60,7 +60,7 @@ export function SelectionBar({
         onClick={onClear}
         type="button"
       >
-        <XIcon aria-hidden className="size-6" />
+        <XIcon aria-hidden className="size-4" />
       </button>
     </div>
   );

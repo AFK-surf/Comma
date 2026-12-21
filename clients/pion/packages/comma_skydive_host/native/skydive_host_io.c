@@ -559,5 +559,5 @@ void sd_os_screen_geometry(int32_t *p) {
 #if defined(__APPLE__) || defined(_WIN32)
 int32_t sd_os_test_pane(const char *expected) { (void)expected; return -1; }
 void sd_os_test_focus(int display) { (void)display; }
-int32_t sd_os_test_display(int connected, int scale) { return -1; }
+int32_t sd_os_test_display(int connected, int scale) { (void)connected; (void)scale; return -1; }
 #endif

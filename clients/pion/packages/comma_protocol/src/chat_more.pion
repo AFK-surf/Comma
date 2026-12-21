@@ -391,7 +391,7 @@ pub fn range_header(offset : Int64, length : Int64) -> String {
 }
 
 fn digits_of(s : String) -> Option[Int64] {
-  if s == "" || s.length() > 15 {
+  if s == "" {
     return None
   }
   let mut n = 0L
@@ -401,38 +401,43 @@ fn digits_of(s : String) -> Option[Int64] {
       return None
     }
     n = n * 10L + (c - 0x30).to_int64()
+    if n > 9007199254740991L {
+      return None
+    }
   }
   Some(n)
 }
 
 // The whole size a `Content-Range` names (`/^bytes (?:\d+-\d+|\*)\/(\d+)$/`).
-pub fn content_range_total(h : String) -> Option[Int64] {
+fn parsed_range(h : String) -> Option[(Int64, Int64, Int64)] {
   if !h.starts_with("bytes ") {
     return None
   }
-  let rest = h.slice(6, h.length())
-  let mut slash = -1
-  for i in 0..<rest.length() {
-    if rest.code_unit_at(i) == 0x2F {
-      slash = i
-    }
-  }
-  if slash < 0 {
+  let parts = h.slice(6, h.length()).split("/")
+  if parts.length() != 2 {
     return None
   }
-  let span = rest.slice(0, slash)
-  if span != "*" {
-    let mut dash = -1
-    for i in 0..<span.length() {
-      if span.code_unit_at(i) == 0x2D && dash < 0 {
-        dash = i
-      }
-    }
-    if dash < 0 || digits_of(span.slice(0, dash)).is_none() || digits_of(span.slice(dash + 1, span.length())).is_none() {
-      return None
-    }
+  let total = digits_of(parts[1]).unwrap_or(-1L)
+  if total < 0L {
+    return None
   }
-  digits_of(rest.slice(slash + 1, rest.length()))
+  if parts[0] == "*" {
+    return Some((-1L, -1L, total))
+  }
+  let span = parts[0].split("-")
+  if span.length() != 2 {
+    return None
+  }
+  let start = digits_of(span[0]).unwrap_or(-1L)
+  let end = digits_of(span[1]).unwrap_or(-1L)
+  if start < 0L || end < start || end >= total { None } else { Some((start, end, total)) }
+}
+
+pub fn content_range_total(h : String) -> Option[Int64] {
+  match parsed_range(h) {
+    Some((_, _, total)) => Some(total)
+    None => None
+  }
 }
 
 // A span of a file (`FileRange`): its bytes, its type, and the file's whole size.
@@ -450,14 +455,14 @@ pub fn span_of(status : Int, headers : Array[(String, String)], body : Bytes, of
   }
   let media_type = header_value(headers, "content-type").unwrap_or("")
   if status == 206 {
-    match header_value(headers, "content-range") {
-      Some(cr) =>
-        match content_range_total(cr) {
-          Some(total) => return Ok(FileSpan::{ bytes: body, media_type, size: total })
-          None => ()
-        }
-      None => ()
+    match parsed_range(header_value(headers, "content-range").unwrap_or("")) {
+      Some((start, end, total)) if start >= 0L && start == offset && body.length().to_int64() == end - start + 1L && body.length().to_int64() <= length =>
+        return Ok(FileSpan::{ bytes: body, media_type, size: total })
+      _ => return Err("invalid_response")
     }
+  }
+  if status != 200 {
+    return Err("invalid_response")
   }
   if body.length() > FILE_READ_MAX {
     return Err("too_large")

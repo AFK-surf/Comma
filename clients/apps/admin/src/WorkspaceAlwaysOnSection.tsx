@@ -53,7 +53,7 @@ export function WorkspaceAlwaysOnSection({ model }: { model: WorkspaceAlwaysOnMo
               aria-label={messages.admin_org_sandboxes_change_seats()}
               hierarchy="secondary-gray"
               onPress={() => run(model.edit)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_change()}
             </Button>
@@ -116,11 +116,11 @@ export function WorkspaceAlwaysOnSection({ model }: { model: WorkspaceAlwaysOnMo
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={() => run(model.cancelEdit)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cancel()}
             </Button>
-            <Button isDisabled={!form.canReview} size="sm" type="submit">
+            <Button isDisabled={!form.canReview} size="medium" type="submit">
               {messages.admin_org_sandboxes_review()}
             </Button>
           </div>
@@ -164,7 +164,7 @@ export function WorkspaceAlwaysOnSection({ model }: { model: WorkspaceAlwaysOnMo
                     })}
                     hierarchy="secondary-gray"
                     onPress={() => run(model.reviewRelease(sandbox.workload_id))}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_org_sandboxes_release()}
                   </Button>

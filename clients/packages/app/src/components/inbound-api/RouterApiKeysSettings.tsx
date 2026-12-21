@@ -157,7 +157,7 @@ function KeyRow({
             iconLeading={<MoreHorizontalIcon />}
             iconOnly
             isDisabled={busy}
-            size="sm"
+            size="medium"
           />
           <MenuPopover placement="bottom end">
             <Menu
@@ -266,7 +266,7 @@ export function RouterApiKeysPage({
             iconLeading={<PlusIcon />}
             isDisabled={busy !== undefined || creating || !keys || !workspaceId}
             onPress={() => setDraftName("")}
-            size="sm"
+            size="medium"
           >
             {messages.settings_inbound_api_new()}
           </Button>
@@ -363,7 +363,7 @@ export function RouterApiKeysPage({
                       className="h-7 px-lg"
                       hierarchy="secondary-gray"
                       onPress={onRetry}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.common_retry()}
                     </Button>

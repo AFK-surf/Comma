@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  allowsFullscreenFocus,
   anchorVetoed,
   ContextTracker,
+  decodeAndValidateDocPath,
   hardVeto,
   hasHardRefusal,
   hasResidualSecret,
@@ -13,6 +15,7 @@ import {
   redactOutboundTextSafe,
   redactSensitiveTextSafe,
   scopeKey,
+  siteMuteCovers,
   stableTextDelayMs,
   windowExcluded,
 } from "../scope-and-veto";
@@ -603,5 +606,99 @@ describe("window exclusions", () => {
       "user_blocked_window"
     );
     expect(windowExcluded("payroll", "Grace Hopper (DM) - Slack")).toBe(false);
+  });
+});
+
+function fullscreenWin(pageOrigin: string | null, anchorUrl: string | null) {
+  return {
+    windowId: 1,
+    title: "Doc",
+    frame: { x: 0, y: 0, width: 1200, height: 800 },
+    documentPath: null,
+    pageOrigin,
+    anchorUrl,
+    fullscreen: true,
+  };
+}
+
+describe("staging parity: doc path decoding, fullscreen doc allowlist, and site mute coverage", () => {
+  it("decodeAndValidateDocPath blocks traversal, encoded slashes, backslashes, NUL, and bad escapes", () => {
+    expect(decodeAndValidateDocPath("/docx/doxcn123")).toBe("/docx/doxcn123");
+    expect(decodeAndValidateDocPath("/document/d/abc-123/edit")).toBe(
+      "/document/d/abc-123/edit"
+    );
+    for (const bad of [
+      "/docx/../secret",
+      "/docx/%2e%2e/secret",
+      "/docx/%2fsecret",
+      "/docx/%5csecret",
+      "/docx/%00secret",
+      "/docx/%zz",
+      "/docx/a\\b",
+    ]) {
+      expect(decodeAndValidateDocPath(bad), bad).toBeNull();
+    }
+  });
+
+  it("allowsFullscreenFocus admits Notion, Feishu, and Google Docs/Sheets/Slides but rejects view-only or unrelated hosts", () => {
+    const fsWin = fullscreenWin;
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin(
+          "https://www.notion.so",
+          "https://www.notion.so/Q3-Spec-0123456789abcdef0123456789abcdef"
+        )
+      )
+    ).toBe(true);
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin("https://acme.feishu.cn", "https://acme.feishu.cn/docx/doxcn123")
+      )
+    ).toBe(true);
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin("https://docs.google.com", "https://docs.google.com/document/d/123/edit")
+      )
+    ).toBe(true);
+    // Reject Google Forms, presentation viewer, and non-doc hosts in fullscreen
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin("https://docs.google.com", "https://docs.google.com/forms/d/123/viewform")
+      )
+    ).toBe(false);
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin(
+          "https://docs.google.com",
+          "https://docs.google.com/presentation/d/123/present"
+        )
+      )
+    ).toBe(false);
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin("https://acme.feishu.cn", "https://acme.feishu.cn/docx/../admin")
+      )
+    ).toBe(false);
+    expect(
+      allowsFullscreenFocus(
+        "com.google.Chrome",
+        fsWin("https://video.example.test", "https://video.example.test/watch")
+      )
+    ).toBe(false);
+  });
+
+  it("siteMuteCovers matches exact host and platform subdomains only", () => {
+    expect(siteMuteCovers("acme.feishu.cn", "acme.feishu.cn")).toBe(true);
+    expect(siteMuteCovers("acme.feishu.cn", "beta.feishu.cn")).toBe(false);
+    expect(siteMuteCovers("feishu.cn", "acme.feishu.cn")).toBe(true);
+    expect(siteMuteCovers("larksuite.com", "team.larksuite.com")).toBe(true);
+    expect(siteMuteCovers("notion.so", "www.notion.so")).toBe(true);
+    expect(siteMuteCovers("example.test", "sub.example.test")).toBe(false);
   });
 });

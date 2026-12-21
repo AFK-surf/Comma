@@ -45,7 +45,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		return runVMMCertificates(ctx, args[1:], stdin, stdout)
 	}
 	if len(args) == 0 || len(args) > 3 {
-		return &exitError{exitUsage, errors.New("usage: comma-release <plan|status|observe|reconcile|legacy-upgrade|prepare|migrate|sync-provider|finish-agent-configuration|apply|verify|recover|repair> [--resume-forward] [--retry-failed]")}
+		return &exitError{exitUsage, errors.New("usage: comma-release <plan|status|observe|reconcile|prepare|migrate|sync-provider|finish-agent-configuration|apply|verify|recover|repair> [--resume-forward] [--retry-failed]")}
 	}
 	command := args[0]
 	replaceRelease := ""
@@ -204,7 +204,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		}
 	}
 	switch command {
-	case "prepare", "reconcile", "legacy-upgrade", "repair":
+	case "prepare", "reconcile", "repair":
 		releaseID, image := os.Getenv("COMMA_RELEASE_ID"), os.Getenv("COMMA_IMAGE")
 		if releaseID == "" || image == "" {
 			return &exitError{exitUsage, errors.New("COMMA_RELEASE_ID and COMMA_IMAGE are required")}
@@ -219,12 +219,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 		}
 		if command == "repair" {
 			state, err = engine.PrepareRepair(ctx, spec.Environment, releaseID, image, bundle, replaceRelease)
-		} else if command == "legacy-upgrade" {
-			state, err = engine.PrepareLegacyUpgrade(ctx, spec.Environment, releaseID, image, bundle)
 		} else {
 			state, err = engine.Prepare(ctx, spec.Environment, releaseID, image, bundle)
 		}
-		if err == nil && (command == "reconcile" || command == "legacy-upgrade" || command == "repair") {
+		if err == nil && (command == "reconcile" || command == "repair") {
 			state, err = engine.Reconcile(ctx)
 			if err == nil {
 				err = platform.FinishAgentConfiguration(ctx, state)

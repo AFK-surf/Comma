@@ -34,7 +34,7 @@ export const AiInputDropOverlay = ({
           key={Icon.displayName ?? index}
           style={{ zIndex: index }}
         >
-          <Icon className="size-5" />
+          <Icon className="size-4" />
         </span>
       ))}
     </div>

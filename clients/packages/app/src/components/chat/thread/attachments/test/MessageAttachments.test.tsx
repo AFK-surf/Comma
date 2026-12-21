@@ -495,4 +495,324 @@ describe("MessageAttachments", () => {
       undefined
     );
   });
+
+  it("reveals ready images progressively while slow images stay in loading placeholder slots", async () => {
+    const core = createScriptedCore();
+    const attachments = makeImageAttachments(2);
+    let resolveSecond!: (value: { url: string; release: () => void }) => void;
+    const secondPromise = new Promise<{ url: string; release: () => void }>(
+      (resolve) => {
+        resolveSecond = resolve;
+      }
+    );
+    const preview = vi.fn((ref: unknown) =>
+      ref === attachments[0]!.localFileRef
+        ? Promise.resolve({ url: previewUrl, release: vi.fn() })
+        : secondPromise
+    );
+
+    const { container } = render(
+      core.wrap(
+        <MessageAttachments
+          attachments={attachments}
+          messageId="msg_progressive_group"
+          onPreviewLocalFile={preview}
+          section="all"
+        />
+      )
+    );
+
+    // First image appears immediately without waiting for the slow second image or settle timeout.
+    const firstImg = await screen.findByRole("img", { name: "gen-1.png" });
+    expect(firstImg).toHaveAttribute("src", previewUrl);
+    expect(container.querySelector("[data-comma-image-group-placeholder]")).toBeNull();
+    const slots = container.querySelectorAll(".chat-panel-image-group-card");
+    expect(slots).toHaveLength(2);
+    expect(slots[1]?.tagName).toBe("DIV");
+    expect(slots[1]).toHaveAttribute("data-loading", "true");
+
+    // Once the slow image finishes, it replaces its placeholder slot in place.
+    resolveSecond({ url: `${previewUrl}#second`, release: vi.fn() });
+    const secondImg = await screen.findByRole("img", { name: "gen-2.png" });
+    expect(secondImg).toHaveAttribute("src", `${previewUrl}#second`);
+    expect(container.querySelector('[data-loading="true"]')).toBeNull();
+  });
+
+  it("upgrades remote image viewer to full original bytes via files.read when opened", async () => {
+    const user = userEvent.setup();
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:station-full-original");
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const core = createScriptedCore({
+      calls: (name) =>
+        name === "files.read"
+          ? { bytes: Uint8Array.from([137, 80, 78, 71, 13, 10]), type: "image/png" }
+          : null,
+    });
+    const preview = vi.fn(async () => ({
+      isThumbnail: true,
+      release: vi.fn(),
+      url: previewUrl,
+    }));
+    try {
+      const { container } = render(
+        core.wrap(
+          <ThreadFileSourceContext.Provider
+            value={{ conversationId: "cnv1_station", groupId: "grp_station" }}
+          >
+            <MessageAttachments
+              attachments={[
+                {
+                  attachmentIndex: 0,
+                  blockType: "image",
+                  fileName: "hi-res.png",
+                  mimeType: "image/png",
+                  size: 1024,
+                },
+              ]}
+              messageId="msg_station_viewer"
+              onPreviewLocalFile={preview}
+              section="all"
+            />
+          </ThreadFileSourceContext.Provider>
+        )
+      );
+
+      const thumbImg = await screen.findByRole("img", { name: "hi-res.png" });
+      expect(thumbImg).toHaveAttribute("src", previewUrl);
+      expect(core.sentTo("files.read")).toHaveLength(0);
+
+      const cardButton = container.querySelector<HTMLButtonElement>(
+        "button.chat-panel-image-group-card"
+      );
+      await user.click(cardButton!);
+      const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+      await vi.waitFor(() =>
+        expect(within(dialog).getByRole("img", { name: "hi-res.png" })).toHaveAttribute(
+          "src",
+          "blob:station-full-original"
+        )
+      );
+      expect(core.sentTo("files.read")).toEqual([
+        {
+          conversation: "cnv1_station",
+          group: "grp_station",
+          index: 0,
+          message: "msg_station_viewer",
+          source: "attachment",
+        },
+      ]);
+      expect(thumbImg).toHaveAttribute("src", previewUrl);
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it("renders a ready before/after comparison immediately without waiting for unrelated slow images", async () => {
+    const core = createScriptedCore();
+    const attachments = makeImageAttachments(3);
+    const neverResolving = new Promise<{ url: string; release: () => void }>(
+      () => undefined
+    );
+    const preview = vi.fn((ref: unknown) =>
+      ref === attachments[2]!.localFileRef
+        ? neverResolving
+        : Promise.resolve({ url: previewUrl, release: vi.fn() })
+    );
+
+    render(
+      core.wrap(
+        <MessageAttachments
+          attachments={attachments}
+          imagePairs={[{ before: 0, after: 1 }]}
+          messageId="msg_compare_progressive"
+          onPreviewLocalFile={preview}
+          section="all"
+        />
+      )
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Compare before and after: gen-1.png, gen-2.png",
+      })
+    ).toBeInTheDocument();
+  });
+
+  it("skips files.read when preview is not marked as a thumbnail, and upgrades when isThumbnail is true", async () => {
+    const user = userEvent.setup();
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:upgraded-station-full");
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const core = createScriptedCore({
+      calls: (name) =>
+        name === "files.read"
+          ? { bytes: Uint8Array.from([137, 80, 78, 71, 13, 10]), type: "image/png" }
+          : null,
+    });
+    try {
+      // Case 1: non-thumbnail preview (cloud attachment / Composer handoff) -> no files.read on open even without size match.
+      const originalPreview = vi.fn(async () => ({
+        release: vi.fn(),
+        url: previewUrl,
+      }));
+      const firstRender = render(
+        core.wrap(
+          <ThreadFileSourceContext.Provider
+            value={{ conversationId: "cnv1_cloud", groupId: "grp_cloud" }}
+          >
+            <MessageAttachments
+              attachments={[
+                {
+                  attachmentIndex: 0,
+                  blockType: "image",
+                  fileName: "already-original.png",
+                  mimeType: "image/png",
+                  size: 2048,
+                },
+              ]}
+              messageId="msg_already_original"
+              onPreviewLocalFile={originalPreview}
+              section="all"
+            />
+          </ThreadFileSourceContext.Provider>
+        )
+      );
+
+      await screen.findByRole("img", { name: "already-original.png" });
+      await user.click(
+        firstRender.container.querySelector<HTMLButtonElement>(
+          "button.chat-panel-image-group-card"
+        )!
+      );
+      const firstDialog = await screen.findByRole("dialog", { name: "Preview image" });
+      expect(
+        within(firstDialog).getByRole("img", { name: "already-original.png" })
+      ).toHaveAttribute("src", previewUrl);
+      await Promise.resolve();
+      expect(core.sentTo("files.read")).toHaveLength(0);
+      firstRender.unmount();
+
+      // Case 2: explicit station thumbnail (isThumbnail: true) -> upgrades via files.read.
+      const thumbPreview = vi.fn(async () => ({
+        isThumbnail: true,
+        release: vi.fn(),
+        url: `${previewUrl}#thumb`,
+      }));
+      const secondRender = render(
+        core.wrap(
+          <ThreadFileSourceContext.Provider
+            value={{ conversationId: "cnv1_station", groupId: "grp_station" }}
+          >
+            <MessageAttachments
+              attachments={[
+                {
+                  attachmentIndex: 0,
+                  blockType: "image",
+                  fileName: "station-thumb.png",
+                  mimeType: "image/png",
+                  size: 4096,
+                },
+              ]}
+              messageId="msg_station_thumb"
+              onPreviewLocalFile={thumbPreview}
+              section="all"
+            />
+          </ThreadFileSourceContext.Provider>
+        )
+      );
+
+      await screen.findByRole("img", { name: "station-thumb.png" });
+      await user.click(
+        secondRender.container.querySelector<HTMLButtonElement>(
+          "button.chat-panel-image-group-card"
+        )!
+      );
+      const secondDialog = await screen.findByRole("dialog", { name: "Preview image" });
+      await vi.waitFor(() =>
+        expect(
+          within(secondDialog).getByRole("img", { name: "station-thumb.png" })
+        ).toHaveAttribute("src", "blob:upgraded-station-full")
+      );
+      expect(core.sentTo("files.read")).toHaveLength(1);
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it("skips files.read in compare modal and Difference mode when previews are not thumbnails", async () => {
+    const user = userEvent.setup();
+    const core = createScriptedCore({
+      calls: (name) =>
+        name === "files.read"
+          ? { bytes: Uint8Array.from([137, 80, 78, 71, 13, 10]), type: "image/png" }
+          : null,
+    });
+    const preview = vi.fn(async (ref: unknown) => {
+      const index =
+        typeof ref === "object" && ref !== null && "index" in ref
+          ? (ref as { index: number }).index
+          : 0;
+      return {
+        release: vi.fn(),
+        url: `${previewUrl}#compare-${index}`,
+      };
+    });
+
+    render(
+      core.wrap(
+        <ThreadFileSourceContext.Provider
+          value={{ conversationId: "cnv1_cloud", groupId: "grp_cloud" }}
+        >
+          <MessageAttachments
+            attachments={[
+              {
+                attachmentIndex: 0,
+                blockType: "image",
+                fileName: "screen-before.png",
+                mimeType: "image/png",
+                size: 2048,
+              },
+              {
+                attachmentIndex: 1,
+                blockType: "image",
+                fileName: "screen-after.png",
+                mimeType: "image/png",
+                size: 3072,
+              },
+            ]}
+            imagePairs={[{ before: 0, after: 1 }]}
+            messageId="msg_compare_already_original"
+            onPreviewLocalFile={preview}
+            section="all"
+          />
+        </ThreadFileSourceContext.Provider>
+      )
+    );
+
+    const compareButton = await screen.findByRole("button", {
+      name: "Compare before and after: screen-before.png, screen-after.png",
+    });
+    await user.click(compareButton);
+    const dialog = await screen.findByRole("dialog");
+    const viewer = within(dialog);
+    await user.click(viewer.getByRole("button", { name: "Difference" }));
+    await vi.waitFor(() =>
+      expect(viewer.getByRole("button", { name: "Difference" })).toHaveAttribute(
+        "aria-pressed",
+        "true"
+      )
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(core.sentTo("files.read")).toHaveLength(0);
+  });
 });

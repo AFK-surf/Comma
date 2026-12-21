@@ -86,7 +86,7 @@ function CommaMark({ className }: { className: string }) {
 
 /** The brand mark for an origin, coloured where the provider's artwork is. */
 export function TaskOriginIcon({
-  className = "size-5",
+  className = "size-4",
   origin,
 }: {
   className?: string;

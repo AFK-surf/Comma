@@ -256,7 +256,7 @@ export function DocumentPassageWindow({
           rows={1}
           value={note}
         />
-        <Button hierarchy="tertiary-gray" size="xs" type="submit">
+        <Button hierarchy="tertiary-gray" size="small" type="submit">
           {messages.file_preview_document_edit_add()}
           <kbd className="comma-document-edit-keys" aria-hidden="true">
             ⌘L

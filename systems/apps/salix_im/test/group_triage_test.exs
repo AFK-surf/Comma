@@ -2600,7 +2600,7 @@ defmodule SalixIM.GroupTriageTest do
 
       assert_received :evaluator_called
 
-      # 4. :router silenced only by ambient_chatter -> router_handoff never called
+      # 4. :router silenced by ambient_chatter -> router_handoff never called
       deliver("lark", connect, envelope("om_gate_r1", thread: "omt_gate_r1", at: at, text: "ok"))
 
       assert [{_id, "applied"}] =
@@ -2615,14 +2615,14 @@ defmodule SalixIM.GroupTriageTest do
       assert_received {:gated, _, _}
       refute_received {:router_handoff, _, _, _, _, _}
 
-      # 4b. :router gate returns no_useful_addition -> proceeds to router_handoff
+      # 4b. :router gate returns no_useful_addition -> settles silently without waking router_handoff
       deliver(
         "lark",
         connect,
         envelope("om_gate_r1b", thread: "omt_gate_r1b", at: at, text: "peer update")
       )
 
-      assert [{_id, "applied"}] =
+      assert [{r1b_id, "applied"}] =
                run(
                  voice_port: RouterVoice,
                  provider_call:
@@ -2632,7 +2632,8 @@ defmodule SalixIM.GroupTriageTest do
                )
 
       assert_received {:gated_peer, _, _}
-      assert_received {:router_handoff, _, _, _, _, _}
+      refute_received {:router_handoff, _, _, _, _, _}
+      assert row(r1b_id) == ["applied", "silence", "no_useful_addition"]
 
       # 5. :router gate returns :investigate -> proceeds to router_handoff
       deliver("lark", connect, envelope("om_gate_r2", thread: "omt_gate_r2", at: at, text: "警报"))

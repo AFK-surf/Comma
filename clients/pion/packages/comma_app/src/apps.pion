@@ -74,7 +74,7 @@ fn entry_actions(wrap : view::View, layer : comma_ui::Layer, m : comma_app_state
     } else {
       let _ = o.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_sm), Some(comma_tokens::space_sm), None))
     }
-    let more = comma_ui::button_node(o, fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=if list { comma_ui::Hierarchy::TertiaryGray } else { comma_ui::Hierarchy::SecondaryGray }, size=comma_ui::Size::Xs, leading=ic("MoreHorizontalIcon"), icon_only=true)
+    let more = comma_ui::button_node(o, fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=if list { comma_ui::Hierarchy::TertiaryGray } else { comma_ui::Hierarchy::SecondaryGray }, size=comma_ui::Size::Small, leading=ic("MoreHorizontalIcon"), icon_only=true)
     comma_ui::menu_node(layer, more, open, fn() {
       let rows = [comma_ui::menu_item(msg("mini_app_open"), fn() { m.act(comma_app_state::AppAction::RunApp(Some(id))) }, disabled=!a.runnable)]
       if app_windows() {
@@ -241,7 +241,7 @@ fn apps_empty(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       centered_words(t, msg("mini_apps_empty_title"), comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
       centered_words(t, msg("mini_apps_empty"), comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, balance=true)
     })
-    let _ = comma_ui::button_node(e, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+    let _ = comma_ui::button_node(e, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
   })
 }
 
@@ -285,7 +285,7 @@ fn gallery(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::Ap
           let _ = comma_ui::input_node(sb, field, placeholder=msg("mini_apps_search_placeholder"), label=msg("mini_apps_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) })
         })
         // (New app: Router Chat with "Build a Comma app that " in its composer, as AppsRoute's `onNewApp`)
-        let _ = comma_ui::button_node(top, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("PlusIcon"))
+        let _ = comma_ui::button_node(top, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("PlusIcon"))
       })
       // (the gallery / list switch, only once there are apps)
       h.show(has_apps, fn(sw : view::View) -> Unit {
@@ -310,7 +310,7 @@ fn gallery(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::Ap
             let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("mini_apps_load_failed")))))
             let _ = words_node(w, fn() { msg("mini_apps_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary })
           })
-          let _ = comma_ui::button_node(f, fn() { msg("mini_apps_retry") }, fn() { refresh_apps() }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(f, fn() { msg("mini_apps_retry") }, fn() { refresh_apps() }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         })
       } else if kind == 2 {
         apps_empty(body, m)
@@ -394,7 +394,7 @@ pub fn app_container(parent : view::View, m : comma_app_state::AppModel, a : com
           new_tab.set(true)
           on_new.set(true)
         })
-      }, size=comma_ui::Size::Xs)
+      }, size=comma_ui::Size::Small)
     })
     p.switch_by(fn() { on_new.get() }, fn(body : view::View, blank : Bool) -> Unit {
       let _ = body.fill()
@@ -457,7 +457,7 @@ fn strip_tab(parent : view::View, words : () -> String, glyph : comma_icons::Ico
     let _ = words_node(tab, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
     // (its × under the pointer, as a sidebar tab's)
     tab.show(fn() { tab.pointed_in() || ui::pointing() == ui::Pointing::Finger }, fn(x : view::View) -> Unit {
-      let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("common_close_named", args=[("name", words())]) }, close, size=comma_ui::Size::Xs)
+      let _ = comma_ui::icon_button_node(x, ic("XIcon"), fn() { msg("common_close_named", args=[("name", words())]) }, close, size=comma_ui::Size::Small)
     })
   })
 }
@@ -476,15 +476,15 @@ fn app_body(p : view::View, m : comma_app_state::AppModel, a : comma_app_state::
     bar.show(fn() { app_joins(a.id) }, fn(j : view::View) -> Unit {
       let _ = j.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::Is(Some(view::said(view::Role::Group, label="mini-app-link-actions:" + a.id))))
       let busy = fn() { app_joining(a.id) != "" }
-      let _ = comma_ui::button_node(j, fn() { msg("mini_app_remix") }, fn() { join_app(a.id, false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=busy)
-      let _ = comma_ui::button_node(j, fn() { msg("mini_app_add") }, fn() { join_app(a.id, true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=busy)
+      let _ = comma_ui::button_node(j, fn() { msg("mini_app_remix") }, fn() { join_app(a.id, false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=busy)
+      let _ = comma_ui::button_node(j, fn() { msg("mini_app_add") }, fn() { join_app(a.id, true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=busy)
     })
-    let _ = comma_ui::icon_button_node(bar, ic("ReloadIcon"), fn() { msg("mini_app_reload") }, fn() { reload_app(m, a.id) }, size=comma_ui::Size::Xs)
-    let _ = comma_ui::icon_button_node(bar, ic("WindowAppIcon"), fn() { msg("mini_app_open_in_window") }, fn() { open_app_window(a.id) }, size=comma_ui::Size::Xs, disabled=fn() { !app_windows() })
-    let _ = comma_ui::icon_button_node(bar, ic("CircleInfoIcon"), fn() { msg("mini_app_settings") }, fn() { comma_ui::cause(fn() { details_open.set(!details_open.untracked()) }) }, size=comma_ui::Size::Xs)
+    let _ = comma_ui::icon_button_node(bar, ic("ReloadIcon"), fn() { msg("mini_app_reload") }, fn() { reload_app(m, a.id) }, size=comma_ui::Size::Small)
+    let _ = comma_ui::icon_button_node(bar, ic("WindowAppIcon"), fn() { msg("mini_app_open_in_window") }, fn() { open_app_window(a.id) }, size=comma_ui::Size::Small, disabled=fn() { !app_windows() })
+    let _ = comma_ui::icon_button_node(bar, ic("CircleInfoIcon"), fn() { msg("mini_app_settings") }, fn() { comma_ui::cause(fn() { details_open.set(!details_open.untracked()) }) }, size=comma_ui::Size::Small)
     match layer {
       Some(l) => app_actions(bar, l, a, settings, report)
-      None => { let _ = comma_ui::icon_button_node(bar, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { details_open.set(!details_open.untracked()) }) }, size=comma_ui::Size::Sm) }
+      None => { let _ = comma_ui::icon_button_node(bar, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { details_open.set(!details_open.untracked()) }) }, size=comma_ui::Size::Medium) }
     }
   })
   prompt_bar(p, a)
@@ -527,7 +527,7 @@ fn app_body(p : view::View, m : comma_app_state::AppModel, a : comma_app_state::
 fn app_actions(bar : view::View, layer : comma_ui::Layer, a : comma_app_state::MiniApp, settings : Option[(String) -> Unit], report : Option[(String, String) -> Unit]) -> Unit {
   let open = signals::signal(false)
   let id = a.id
-  let more = comma_ui::icon_button_node(bar, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, size=comma_ui::Size::Xs)
+  let more = comma_ui::icon_button_node(bar, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, size=comma_ui::Size::Small)
   let author = fn() { app_author(id) }
   comma_ui::menu_node(layer, more, open, fn() {
     let rows : Array[comma_ui::MenuRow] = []
@@ -803,8 +803,8 @@ fn prompt_bar(parent : view::View, a : comma_app_state::MiniApp) -> Unit {
             }
             let _ = card.box(fn(row : view::View) -> Unit {
               let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
-              let _ = comma_ui::button_node(row, fn() { if detail is Some(_) { msg("mini_app_cancel") } else { msg("mini_app_grant_deny") } }, fn() { answer_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-              let _ = comma_ui::button_node(row, fn() { allow }, fn() { answer_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+              let _ = comma_ui::button_node(row, fn() { if detail is Some(_) { msg("mini_app_cancel") } else { msg("mini_app_grant_deny") } }, fn() { answer_prompt(false) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+              let _ = comma_ui::button_node(row, fn() { allow }, fn() { answer_prompt(true) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
             })
           })
         }
@@ -921,7 +921,7 @@ fn details_card(v : view::View, m : comma_app_state::AppModel, id : String, rows
           let _ = spring_node(vr)
           if !live && st == "ready" {
             // (off while a change of the app is on its way; refused, the live Version stays and the toast says so)
-            let _ = comma_ui::button_node(vr, fn() { msg("mini_app_rollback") }, fn() { rollback_app(m, id, num) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=own(vr, fn() { app_busy(id) }))
+            let _ = comma_ui::button_node(vr, fn() { msg("mini_app_rollback") }, fn() { rollback_app(m, id, num) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=own(vr, fn() { app_busy(id) }))
           }
         })
       }
@@ -1305,7 +1305,7 @@ fn app_notice(parent : view::View, m : comma_app_state::AppModel, id : String, r
   }
   let _ = parent.box(fn(n : view::View) -> Unit {
     let _ = n.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label="mini-app-notice:" + id))))
-    let _ = comma_ui::icon_node(n, ic(if run == AppRun::Paused { "PauseIcon" } else { "CircleInfoIcon" }), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_quaternary })
+    let _ = comma_ui::icon_node(n, ic(if run == AppRun::Paused { "PauseIcon" } else { "CircleInfoIcon" }), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
     centered_words(n, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold)
     if detail != "" {
       let _ = n.box(fn(d : view::View) -> Unit {
@@ -1316,8 +1316,8 @@ fn app_notice(parent : view::View, m : comma_app_state::AppModel, id : String, r
     match run {
       AppRun::Unavailable(_) | AppRun::Disabled => ()
       // (Resume: it runs again, another stopped where too many run)
-      AppRun::Stopped => { let _ = comma_ui::button_node(n, fn() { msg("mini_app_resume") }, fn() { restore_app(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm) }
-      _ => { let _ = comma_ui::button_node(n, fn() { msg("mini_app_reload") }, fn() { reload_app(m, id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm) }
+      AppRun::Stopped => { let _ = comma_ui::button_node(n, fn() { msg("mini_app_resume") }, fn() { restore_app(id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium) }
+      _ => { let _ = comma_ui::button_node(n, fn() { msg("mini_app_reload") }, fn() { reload_app(m, id) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium) }
     }
   })
 }
@@ -1540,7 +1540,7 @@ fn app_settings_sections(v : view::View, layer : comma_ui::Layer, m : comma_app_
                 let _ = comma_ui::badge_node(c, fn() { msg("mini_app_version_uploading") }, tone=comma_ui::Tone::Gray)
               }
               if ver.state == "ready" && !ver.live {
-                let _ = comma_ui::button_node(c, fn() { msg("mini_app_rollback") }, fn() { rollback_app(m, app, num) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=own(c, busy))
+                let _ = comma_ui::button_node(c, fn() { msg("mini_app_rollback") }, fn() { rollback_app(m, app, num) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=own(c, busy))
               }
             }, last=i == shown.versions.length() - 1)
           }
@@ -1551,7 +1551,7 @@ fn app_settings_sections(v : view::View, layer : comma_ui::Layer, m : comma_app_
           for i, name in shown.secrets {
             row(card, name, "", fn(c : view::View) {
               let open = signals::signal(false)
-              let b = comma_ui::button_node(c, fn() { msg("mini_app_secret_set") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, trailing=ic("ChevronDownSmallIcon"), disabled=own(c, busy))
+              let b = comma_ui::button_node(c, fn() { msg("mini_app_secret_set") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, trailing=ic("ChevronDownSmallIcon"), disabled=own(c, busy))
               comma_ui::menu_node(layer, b, open, fn() {
                 [
                   comma_ui::menu_item(msg("mini_app_secret_set"), fn() { ask_secret(name) }),
@@ -1570,14 +1570,14 @@ fn app_settings_sections(v : view::View, layer : comma_ui::Layer, m : comma_app_
           if off {
             let _ = comma_ui::badge_node(c, fn() { msg("mini_apps_disabled_badge") }, tone=comma_ui::Tone::Warning)
           }
-          let _ = comma_ui::button_node(c, fn() { if off { msg("mini_app_enable") } else { msg("mini_app_disable") } }, fn() { change_app(app, if off { AppChange::Enable } else { AppChange::Disable }, failed) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=own(c, busy))
+          let _ = comma_ui::button_node(c, fn() { if off { msg("mini_app_enable") } else { msg("mini_app_disable") } }, fn() { change_app(app, if off { AppChange::Enable } else { AppChange::Disable }, failed) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=own(c, busy))
         })
         row(card, msg("mini_app_delete"), msg("mini_app_delete_description"), fn(c : view::View) {
-          let _ = comma_ui::button_node(c, fn() { msg("mini_app_delete") }, ask_delete, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Xs, disabled=own(c, busy))
+          let _ = comma_ui::button_node(c, fn() { msg("mini_app_delete") }, ask_delete, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Small, disabled=own(c, busy))
         }, last=true)
       } else {
         row(card, msg("mini_app_remove"), "", fn(c : view::View) {
-          let _ = comma_ui::button_node(c, fn() { msg("mini_app_remove") }, fn() { change_app(app, AppChange::Remove, fn(ok : Bool) { if ok { removed(app) } else { say_failed(m, "mini_app_change_failed") } }) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Xs, disabled=own(c, busy))
+          let _ = comma_ui::button_node(c, fn() { msg("mini_app_remove") }, fn() { change_app(app, AppChange::Remove, fn(ok : Bool) { if ok { removed(app) } else { say_failed(m, "mini_app_change_failed") } }) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Small, disabled=own(c, busy))
         }, last=true)
       }
     })
@@ -1608,7 +1608,7 @@ fn link_row(card : view::View, layer : comma_ui::Layer, m : comma_app_state::App
             let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(w, fn() { msg("mini_app_share_unshared") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
           })
-          let _ = comma_ui::button_node(field, fn() { msg("mini_app_share_create") }, fn() { change_app(app, AppChange::LinkCreate, failed) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=own(field, busy))
+          let _ = comma_ui::button_node(field, fn() { msg("mini_app_share_create") }, fn() { change_app(app, AppChange::LinkCreate, failed) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=own(field, busy))
         }
         Some(url) => {
           let _ = field.gap(view::Live::Is(comma_tokens::space_sm))
@@ -1625,9 +1625,9 @@ fn link_row(card : view::View, layer : comma_ui::Layer, m : comma_app_state::App
           let _ = comma_ui::button_node(field, fn() { msg("mini_app_share_copy") }, fn() {
             ui::clipboard_set(url)
             m.say("", said="mini_app_share_copied", tone=comma_app_state::NoticeTone::NoticeDone)
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, disabled=own(field, busy))
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, disabled=own(field, busy))
           let open = signals::signal(false)
-          let more = comma_ui::icon_button_node(field, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, size=comma_ui::Size::Xs, disabled=own(field, busy))
+          let more = comma_ui::icon_button_node(field, ic("MoreHorizontalIcon"), fn() { msg("mini_app_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, size=comma_ui::Size::Small, disabled=own(field, busy))
           comma_ui::menu_node(layer, more, open, fn() {
             [
               comma_ui::menu_item(msg("mini_app_share_reset"), fn() { change_app(app, AppChange::LinkReset, failed) }),

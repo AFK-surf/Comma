@@ -1,19 +1,14 @@
 import { type Locator } from "@playwright/test";
-import { electron, expect, test } from "./electron-test";
+import { expect, test } from "./electron-test";
 import { setElectronWindowBounds } from "./electron-operations";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
-import { electronVideoOptions } from "../../../e2e/helpers/electron-video";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
-import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
-import { closeElectronTestApp } from "./close-electron-test-app";
 import { waitForFileCondition } from "./e2e-wait-helpers";
 
 const picture = (element: Element) => {
@@ -140,14 +135,14 @@ test(
 // Real AppKit clipboard + original attachment transport + composer attachments by reference.
 // The old menus had no video actions; the assertion compares the copied frame
 // with the paused picture and with a different later picture, not only its MIME.
-test(
+const mediaTest = test.extend({ sharedElectronVideo: "media-context-menu.webm" });
+mediaTest(
   "media menus attach originals, copy images and video files, freeze frames, and save originals",
-  { tag: "@mac" },
-  async ({ browserName: _browserName }, testInfo) => {
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }, testInfo) => {
     test.skip(process.platform !== "darwin", "File clipboard integration uses AppKit.");
-    const root = await mkdtemp(join(tmpdir(), "comma-media-menu-"));
-    const downloads = join(root, "Downloads");
-    await mkdir(downloads);
+    const { app, mainWindow: page, downloadsDir: downloads } = sharedElectron;
+    const existing = new Set(await readdir(downloads));
     const png = await readFile(
       resolve(
         "packages/ui/src/components/chat-panel/assets/generated-image-preview.png"
@@ -234,31 +229,11 @@ test(
         })),
       ],
     });
-    recordElectronOnboardingCompleted(`${root}/profile`, [stub.userId]);
-    const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = process.env;
-    const appDir = resolve("apps/electron");
-    const app = await electron.launch({
-      args: [join(appDir, ".vite/build/main.js"), `--user-data-dir=${root}/profile`],
-      cwd: appDir,
-      env: {
-        ...env,
-        NODE_ENV: "test",
-        COMMA_API_BASE_URL: stub.baseUrl,
-        COMMA_ELECTRON_STARTUP_SESSION_TOKEN: "comma_sess_media",
-        COMMA_ELECTRON_STARTUP_SESSION_EMAIL: "media@comma.local",
-      },
-      ...electronVideoOptions(testInfo),
-      // The app's Downloads folder is the test's from its start.
-      main: {
-        arg: downloads,
-        beforeApp: ({ app: nativeApp }, path) => nativeApp.setPath("downloads", path),
-      },
-    });
-    const page = await findElectronWindowByNativeRole(app, "main-window");
-    const videoRecording = page.video();
     const hold = () =>
       page.waitForTimeout(process.env.COMMA_PLAYWRIGHT_RECORD_ALL === "1" ? 700 : 0);
     try {
+      sharedElectron.useApi(stub.server);
+      await sharedElectron.signIn({ email: "media@comma.local", userId: stub.userId });
       await page.waitForLoadState("domcontentloaded");
       await setElectronWindowBounds(app, page, { width: 1280, height: 800 });
       // Each action raises a Toast; the stack stays above menus, so a lingering
@@ -723,11 +698,10 @@ test(
           ).mediaClipboardProbe?.restore()
         )
         .catch(() => {});
-      await closeElectronTestApp(app);
-      if (videoRecording)
-        await videoRecording.saveAs(testInfo.outputPath("media-context-menu.webm"));
       await stub.close();
-      await rm(root, { recursive: true, force: true });
+      for (const file of await readdir(downloads)) {
+        if (!existing.has(file)) await rm(join(downloads, file), { force: true });
+      }
     }
   }
 );

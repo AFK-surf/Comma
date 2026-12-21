@@ -102,9 +102,14 @@ pub fn said_args_words(args : Array[(String, String)]) -> Array[(String, String)
 /// Comma's message `name` (packages/i18n messages) in the locale now, `args` filled in; the name itself where the
 /// catalogs have none (a page's own words a test would catch).
 pub fn msg(name : String, args~ : Array[(String, String)] = []) -> String {
+  msg_or(name, name, args~)
+}
+
+///| A server may send a value newer than the local catalogs.
+pub fn msg_or(name : String, fallback : String, args~ : Array[(String, String)] = []) -> String {
   match comma_i18n::key_named(name) {
     Some(k) => comma_i18n::format(locale(), k, args)
-    None => name
+    None => fallback
   }
 }
 

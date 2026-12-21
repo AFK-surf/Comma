@@ -158,7 +158,37 @@ defmodule CommaWeb.ProactiveExecutionTest do
       end
     end
 
-    test "marks pre-meeting brief signal and cross-source draft conflict signal as actionable" do
+    test "returns nil for all signal items (including PR #8409 reference+cost+PR, meeting prep, and act+cost) and non-act roles" do
+      pr_8409_signal = %{
+        "decision" => "signal",
+        "role" => "reference",
+        "toolkit" => "github",
+        "title" => "Customer deletion PR #8409 updated",
+        "url" => "https://github.com/AFK-surf/Cue/pull/8409",
+        "assessment" => %{
+          "role" => "reference",
+          "signal" => true,
+          "code" => false,
+          "cost" => "Blocks customer deletion deadline"
+        }
+      }
+
+      open_pr_evidence = %{
+        "linked" => [
+          %{
+            "kind" => "github_pull_request",
+            "url" => "https://github.com/AFK-surf/Cue/pull/8409",
+            "state" => "open",
+            "merged" => false
+          }
+        ]
+      }
+
+      refute ProactiveExecution.actionable?(pr_8409_signal)
+
+      assert ProactiveExecution.build(pr_8409_signal, open_pr_evidence, %{stations: @stations}) ==
+               nil
+
       meeting = %{
         "decision" => "signal",
         "role" => "calendar",
@@ -168,12 +198,8 @@ defmodule CommaWeb.ProactiveExecutionTest do
         "assessment" => %{"role" => "calendar", "signal" => true, "code" => false, "cost" => ""}
       }
 
-      exec_meeting = ProactiveExecution.build(meeting, %{}, %{stations: []})
-
-      assert exec_meeting["actionable"] == true
-
-      assert [%{"kind" => "draft_task", "tool" => "proactive.act", "action" => "draft"}] =
-               exec_meeting["suggested_actions"]
+      refute ProactiveExecution.actionable?(meeting)
+      assert ProactiveExecution.build(meeting, %{}, %{stations: @stations}) == nil
 
       conflict = %{
         "decision" => "signal",
@@ -188,10 +214,22 @@ defmodule CommaWeb.ProactiveExecutionTest do
         }
       }
 
-      exec_conflict = ProactiveExecution.build(conflict, %{}, %{stations: []})
+      refute ProactiveExecution.actionable?(conflict)
+      assert ProactiveExecution.build(conflict, %{}, %{stations: @stations}) == nil
 
-      assert exec_conflict["actionable"] == true
-      assert [%{"kind" => "draft_task"}] = exec_conflict["suggested_actions"]
+      for role <- ~w(reference someday calendar waiting),
+          decision <- ~w(interrupt ask) do
+        non_act = %{
+          "decision" => decision,
+          "role" => role,
+          "toolkit" => "github",
+          "url" => "https://github.com/AFK-surf/Cue/pull/8409",
+          "assessment" => %{"role" => role, "code" => false, "cost" => "Some cost"}
+        }
+
+        refute ProactiveExecution.actionable?(non_act)
+        assert ProactiveExecution.build(non_act, open_pr_evidence, %{stations: @stations}) == nil
+      end
     end
 
     test "returns nil for verification codes" do
@@ -270,16 +308,15 @@ defmodule CommaWeb.ProactiveExecutionTest do
     end
 
     test "skips closed and merged GitHub PRs in linked evidence and watched excerpts instead of offering sandbox_pr" do
-      meeting_item = %{
-        "decision" => "signal",
-        "role" => "calendar",
-        "relationship" => "upcoming_meeting_prep",
-        "toolkit" => "googlecalendar",
-        "title" => "Cue Team's Stand-up Meeting",
-        "url" => "https://www.google.com/calendar/event?eid=standup",
+      pr_item = %{
+        "decision" => "interrupt",
+        "role" => "act",
+        "toolkit" => "slack",
+        "title" => "Follow up on merged PRs",
+        "url" => "https://example.slack.com/archives/C1/p123",
         "excerpt" =>
           "Agenda links: https://github.com/AFK-surf/synchronicity/pull/156 and https://github.com/AFK-surf/Cue/pull/1717",
-        "assessment" => %{"role" => "calendar", "signal" => true, "code" => false, "cost" => ""}
+        "assessment" => %{"role" => "act", "code" => false, "cost" => "Blocked on status"}
       }
 
       closed_evidence = %{
@@ -303,13 +340,13 @@ defmodule CommaWeb.ProactiveExecutionTest do
         ]
       }
 
-      assert ProactiveExecution.extract_github_target(meeting_item, closed_evidence, [
+      assert ProactiveExecution.extract_github_target(pr_item, closed_evidence, [
                "AFK-surf/Cue",
                "AFK-surf/synchronicity"
              ]) == nil
 
       exec =
-        ProactiveExecution.build(meeting_item, closed_evidence, %{
+        ProactiveExecution.build(pr_item, closed_evidence, %{
           stations: @stations,
           station_rows: [],
           owner_email: "kai@example.com",
@@ -335,7 +372,7 @@ defmodule CommaWeb.ProactiveExecutionTest do
             ]
       }
 
-      assert ProactiveExecution.extract_github_target(meeting_item, mixed_evidence, [
+      assert ProactiveExecution.extract_github_target(pr_item, mixed_evidence, [
                "AFK-surf/Cue"
              ]) == %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 6114}
     end

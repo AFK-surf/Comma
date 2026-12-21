@@ -266,7 +266,7 @@ pub fn onboarding_node(f : Frame) -> Unit {
           // (each tip's action in one cell beside the primary (`grid justify-items-end`): the footer keeps its widest
           // action's width; an action trades places as the primary's label does, a cross-fade through the blur
           // without travel)
-          let row_h = comma_ui::Size::Xs.height()
+          let row_h = comma_ui::Size::Small.height()
           let _ = foot.box(fn(cell : view::View) -> Unit {
             let _ = cell.height(view::Live::Is(Some(row_h))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
             let mut k = 0
@@ -284,12 +284,12 @@ pub fn onboarding_node(f : Frame) -> Unit {
                 if action == "plugins" {
                   let _ = comma_ui::button_node(a, fn() { msg("web_intro_apps_action") }, fn() {
                     m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
-                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                 } else {
                   let _ = comma_ui::button_node(a, fn() { msg("desktop_app_get") }, fn() {
                     // (commaDesktopDownloadUrl: the website's download page, its macOS download begun on a Mac)
                     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(if m.platform == comma_app_state::Platform::MacOS { "https://comma.surf/download?start=mac" } else { "https://comma.surf/download" })))
-                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                  }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
                 }
               })
             }
@@ -306,13 +306,13 @@ pub fn onboarding_node(f : Frame) -> Unit {
               } else {
                 comma_ui::cause(fn() { index.set(signals::untracked(fn() { index.get() }) + 1) })
               }
-            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, full_width=true)
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, full_width=true)
             let labels = ["web_intro_next", "web_intro_done"]
             for j, key in labels {
               let below = j + 1
               let _ = cell.box(fn(g : view::View) -> Unit {
                 // (the button's `px-md` and its label's `px-0.5`)
-                let pad = comma_ui::Size::Xs.pad() + comma_ui::tw(0.5)
+                let pad = comma_ui::Size::Small.pad() + comma_ui::tw(0.5)
                 let _ = g
                 .height(view::Live::Is(Some(row_h)))
                 .row(view::Live::Is(true))
@@ -322,7 +322,7 @@ pub fn onboarding_node(f : Frame) -> Unit {
                 .alpha(view::Live::Is(0.0))
                 .points(view::Live::Is(false))
                 .hides(view::Live::Is(true))
-                let _ = words_node(g, fn() { msg(key) }, comma_ui::Size::Xs.type_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+                let _ = words_node(g, fn() { msg(key) }, comma_ui::Size::Small.type_role(), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
               })
             }
           })
@@ -1209,7 +1209,7 @@ fn onboarding_pill_button(
   headless::button(parent, label, fn(_v : view::View) { press() }, disabled~, fn(b : view::View, _h : headless::Button) -> Unit {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, live) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b
-    .height(view::Live::Is(Some(comma_ui::Size::Lg.height())))
+    .height(view::Live::Is(Some(comma_ui::Size::Large.height())))
     .padding(view::Live::Is((comma_tokens::space_3xl, 0.0, comma_tokens::space_3xl, 0.0)))
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -3825,14 +3825,14 @@ fn desktop_card_apps(
                         fn() { msg("plugins_personal_source_cancel") },
                         fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::CancelPluginInstallIn(m.ui.workspace_id.get(), pid)))) },
                         hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                        size=comma_ui::Size::Xs,
+                        size=comma_ui::Size::Small,
                       )
                       let _ = comma_ui::button_node(
                         act,
                         fn() { msg("onboarding_apps_connecting") },
                         fn() { () },
                         hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                        size=comma_ui::Size::Xs,
+                        size=comma_ui::Size::Small,
                         disabled=fn() { true },
                       )
                     } else {
@@ -3841,7 +3841,7 @@ fn desktop_card_apps(
                         fn() { msg("onboarding_apps_connect") },
                         fn() { m.act(comma_app_state::AppAction::InstallPlugin(pid, "onboarding", m.ui.workspace_id.get())) },
                         hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                        size=comma_ui::Size::Xs,
+                        size=comma_ui::Size::Small,
                       )
                     }
                   })
@@ -3883,7 +3883,7 @@ fn desktop_card_apps(
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(res)))
           },
           hierarchy=if done { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
         )
       })
     })
@@ -4063,7 +4063,7 @@ fn desktop_card_name(
       .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md)))
       let has_name = fn() { draft.get().trim().to_string() != "" }
       foot.show(has_name, fn(sk : view::View) -> Unit {
-        let _ = comma_ui::button_node(sk, fn() { msg("onboarding_name_skip") }, skip_name, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(sk, fn() { msg("onboarding_name_skip") }, skip_name, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
       })
       foot.switch_by(has_name, fn(btn : view::View, done : Bool) -> Unit {
         let _ = comma_ui::button_node(
@@ -4071,7 +4071,7 @@ fn desktop_card_name(
           fn() { if done { msg("onboarding_continue") } else { msg("onboarding_skip_for_now") } },
           submit_name,
           hierarchy=if done { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
           disabled=saving,
         )
       })
@@ -4162,7 +4162,7 @@ fn desktop_card_permissions(
                   fn() { msg("onboarding_permissions_open_settings") },
                   fn() { m.act(comma_app_state::AppAction::RequestHostPermission(id)) },
                   hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                  size=comma_ui::Size::Xs,
+                  size=comma_ui::Size::Small,
                 )
               }
               comma_app_state::PermStatus::PermUnknown => {
@@ -4171,7 +4171,7 @@ fn desktop_card_permissions(
                   fn() { msg("onboarding_permissions_allow") },
                   fn() { m.act(comma_app_state::AppAction::RequestHostPermission(id)) },
                   hierarchy=comma_ui::Hierarchy::SecondaryGray,
-                  size=comma_ui::Size::Xs,
+                  size=comma_ui::Size::Small,
                 )
               }
               comma_app_state::PermStatus::PermUnreadable => ()
@@ -4215,7 +4215,7 @@ fn desktop_card_permissions(
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(res)))
           },
           hierarchy=if done { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
         )
       })
     })

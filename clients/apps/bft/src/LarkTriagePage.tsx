@@ -703,7 +703,7 @@ function Timeline({
               setEarlier(items);
               setCursor(page.data.next_cursor);
             }}
-            size="sm"
+            size="medium"
           >
             {t.more}
           </Button>

@@ -1,12 +1,8 @@
 defmodule SalixWeb.OAuthAppsHealthAndEgressCapabilityTest do
   use ExUnit.Case, async: false
-  import Plug.Test
-  import Plug.Conn
 
   alias Salix.Control.{Groups, OAuthApps, OAuthBindings}
-  alias SalixStore.OAuth.EgressProxyToken
-  alias SalixStore.OAuth.LarkSuite.{AppScopes, ScopeCatalog}
-  alias SalixWeb.OAuthEgressProxy
+  alias SalixStore.OAuth.LarkSuite.{AppScopes, OrgPolicy, ScopeCatalog}
 
   defmodule FakeWorkspaces do
     def get_by_group(group_id) do
@@ -36,14 +32,12 @@ defmodule SalixWeb.OAuthAppsHealthAndEgressCapabilityTest do
     prev_ws = SystemsRuntime.get_env(:salix_agent, :workspaces_mod)
     prev_cft = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
     prev_scopes_fn = SystemsRuntime.get_env(:salix_store, :lark_app_scopes_fn)
-    prev_http = SystemsRuntime.get_env(:salix_web, :oauth_egress_proxy_http_client)
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     start_supervised!(SalixStore.S3.Fake)
     :ok = SalixStore.S3.Fake.reset()
     AppScopes.create_cache()
     AppScopes.reset_cache()
-    OAuthEgressProxy.reset_inflight_for_test()
 
     SystemsRuntime.put_env(:salix_agent, :workspaces_mod, FakeWorkspaces)
     SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, CountingCftBridge)
@@ -71,8 +65,7 @@ defmodule SalixWeb.OAuthAppsHealthAndEgressCapabilityTest do
             {:salix_store, :s3_backend, prev_s3},
             {:salix_agent, :workspaces_mod, prev_ws},
             {:comma_core, :cft_bridge_mod, prev_cft},
-            {:salix_store, :lark_app_scopes_fn, prev_scopes_fn},
-            {:salix_web, :oauth_egress_proxy_http_client, prev_http}
+            {:salix_store, :lark_app_scopes_fn, prev_scopes_fn}
           ] do
         if is_nil(prev),
           do: SystemsRuntime.delete_env(app, key),
@@ -144,181 +137,14 @@ defmodule SalixWeb.OAuthAppsHealthAndEgressCapabilityTest do
     refute Jason.encode!(err_report) =~ secret_val
   end
 
-  test "OAuthEgressProxy enforces disabled capabilities with a single member_im_policy RPC per request",
-       %{
-         counter: counter
-       } do
-    {:ok, %{"tenant_id" => tenant_id}} = Salix.Control.Tenants.create(%{"name" => "Test Tenant"})
-    {:ok, group} = Groups.create(%{"name" => "Team Group"}, tenant_id)
-    group_id = group["group_id"]
-    :persistent_term.put({FakeWorkspaces, :team_group_id}, group_id)
+  test "OrgPolicy.path_capability/2 classifies :core user_info, doc_wiki/docs-api reads, and unknown paths" do
+    assert OrgPolicy.path_capability("GET", "/open-apis/authen/v1/user_info") == :core
 
-    conn_id = "conn-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
-    owner = "comma_user|u-1"
-
-    :ok =
-      SalixStore.OAuth.put(conn_id, %{
-        "connection_id" => conn_id,
-        "tenant" => tenant_id,
-        "provider" => "feishu",
-        "access_token" => "u-real-token",
-        "owner" => owner,
-        "status" => "active",
-        "verification_method" => "device_directory_email",
-        "scopes" => ["im:message", "docx:document:readonly", "docx:document"]
-      })
-
-    {:ok, _binding, _prev} =
-      OAuthBindings.put(tenant_id, group_id, "feishu", "feishu-member", conn_id)
-
-    {:ok, token} =
-      EgressProxyToken.mint(%{
-        "tenant_id" => tenant_id,
-        "group_id" => group_id,
-        "provider" => "feishu",
-        "alias" => "feishu-member",
-        "connection_id" => conn_id,
-        "owner" => owner
-      })
-
-    SystemsRuntime.put_env(:salix_web, :oauth_egress_proxy_http_client, fn _req ->
-      {:ok, %{status: 200, headers: [{"content-type", "application/json"}], body: ~s({"code":0})}}
-    end)
-
-    :persistent_term.put(
-      {CountingCftBridge, :mode},
-      {:ok,
-       %{
-         require_directory_email_match: true,
-         personal_im_attribution_suffix: false,
-         disabled_personal_im_capabilities: ["docs_write"]
-       }}
-    )
-
-    # POST /open-apis/docx/... -> docs_write (disabled) -> 403, exactly 1 RPC!
-    c1 =
-      conn(:post, "/v1/oauth/egress-proxy/feishu/open-apis/docx/v1/documents/d1/blocks", "{}")
-      |> put_req_header("authorization", "Bearer " <> token)
-      |> OAuthEgressProxy.serve("feishu")
-
-    assert c1.status == 403
-    assert Jason.decode!(c1.resp_body)["error"] == "capability_disabled_by_org_policy"
-    assert :atomics.get(counter, 1) == 1
-
-    # GET /open-apis/docx/... -> docs_read (enabled) -> 200, 1 more RPC (total 2)
-    c2 =
-      conn(:get, "/v1/oauth/egress-proxy/feishu/open-apis/docx/v1/documents/d1")
-      |> put_req_header("authorization", "Bearer " <> token)
-      |> OAuthEgressProxy.serve("feishu")
-
-    assert c2.status == 200
-    assert :atomics.get(counter, 1) == 2
-
-    # Org policy RPC failure -> fail closed 403
-    :persistent_term.put({CountingCftBridge, :mode}, :unavailable)
-
-    c3 =
-      conn(:get, "/v1/oauth/egress-proxy/feishu/open-apis/docx/v1/documents/d1")
-      |> put_req_header("authorization", "Bearer " <> token)
-      |> OAuthEgressProxy.serve("feishu")
-
-    assert c3.status == 403
-    assert Jason.decode!(c3.resp_body)["error"] == "org_policy_unavailable"
-  end
-
-  test "OAuthEgressProxy allows :core user_info and doc_wiki/docs-api reads but fails closed on unclassified paths when any capability is disabled" do
-    alias SalixStore.OAuth.EgressPolicy
-
-    assert EgressPolicy.path_capability("GET", "/open-apis/authen/v1/user_info") == :core
-
-    assert EgressPolicy.path_capability("POST", "/open-apis/search/v2/doc_wiki/search") ==
+    assert OrgPolicy.path_capability("POST", "/open-apis/search/v2/doc_wiki/search") ==
              "docs_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/suite/docs-api/meta") == "docs_read"
-    assert EgressPolicy.path_capability("GET", "/open-apis/unknown/v1/secret") == nil
-
-    {:ok, %{"tenant_id" => tenant_id}} =
-      Salix.Control.Tenants.create(%{"name" => "Test Tenant 2"})
-
-    {:ok, group} = Groups.create(%{"name" => "Team Group 2"}, tenant_id)
-    group_id = group["group_id"]
-    :persistent_term.put({FakeWorkspaces, :team_group_id}, group_id)
-
-    SystemsRuntime.put_env(:salix_web, :oauth_egress_proxy_http_client, fn _req ->
-      {:ok, %{status: 200, headers: [{"content-type", "application/json"}], body: ~s({"code":0})}}
-    end)
-
-    :persistent_term.put(
-      {CountingCftBridge, :mode},
-      {:ok,
-       %{
-         require_directory_email_match: false,
-         personal_im_attribution_suffix: false,
-         disabled_personal_im_capabilities: ["docs_write"]
-       }}
-    )
-
-    for provider <- ["feishu", "lark"] do
-      conn_id =
-        "conn-#{provider}-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
-
-      owner = "comma_user|u-2"
-
-      :ok =
-        SalixStore.OAuth.put(conn_id, %{
-          "connection_id" => conn_id,
-          "tenant" => tenant_id,
-          "provider" => provider,
-          "access_token" => "u-real-token",
-          "owner" => owner,
-          "status" => "active",
-          "scopes" => ["docx:document:readonly"]
-        })
-
-      {:ok, _binding, _prev} =
-        OAuthBindings.put(tenant_id, group_id, provider, "#{provider}-member", conn_id)
-
-      {:ok, token} =
-        EgressProxyToken.mint(%{
-          "tenant_id" => tenant_id,
-          "group_id" => group_id,
-          "provider" => provider,
-          "alias" => "#{provider}-member",
-          "connection_id" => conn_id,
-          "owner" => owner
-        })
-
-      # :core identity self-check is allowed
-      c_core =
-        conn(:get, "/v1/oauth/egress-proxy/#{provider}/open-apis/authen/v1/user_info")
-        |> put_req_header("authorization", "Bearer " <> token)
-        |> OAuthEgressProxy.serve(provider)
-
-      assert c_core.status == 200
-
-      # Newly classified docs_read path is allowed while only docs_write is disabled
-      c_search =
-        conn(
-          :post,
-          "/v1/oauth/egress-proxy/#{provider}/open-apis/search/v2/doc_wiki/search",
-          "{}"
-        )
-        |> put_req_header("authorization", "Bearer " <> token)
-        |> OAuthEgressProxy.serve(provider)
-
-      assert c_search.status == 200
-
-      # Unclassified path fails closed when any capability is disabled
-      c_unclassified =
-        conn(:get, "/v1/oauth/egress-proxy/#{provider}/open-apis/unknown/v1/resource")
-        |> put_req_header("authorization", "Bearer " <> token)
-        |> OAuthEgressProxy.serve(provider)
-
-      assert c_unclassified.status == 403
-
-      assert Jason.decode!(c_unclassified.resp_body)["error"] ==
-               "capability_disabled_by_org_policy"
-    end
+    assert OrgPolicy.path_capability("GET", "/open-apis/suite/docs-api/meta") == "docs_read"
+    assert OrgPolicy.path_capability("GET", "/open-apis/unknown/v1/secret") == nil
   end
 
   test "MCPCredentials.resolve/1 fails closed for <provider>-member when org disables any capability or policy is unavailable" do
@@ -382,9 +208,130 @@ defmodule SalixWeb.OAuthAppsHealthAndEgressCapabilityTest do
     end
   end
 
-  test "OAuthCredentials.resolve_for_call/3 enforces live require_directory_email_match: true (refuses browser_oauth, allows device_directory_email)" do
-    alias SalixStore.OAuth.LarkSuite.OrgPolicy
+  test "MCPCredentials.resolve/1 refuses IM-send-scoped tokens in team WS except official Slack MCP" do
+    alias Salix.Bindings.MCPCredentials
 
+    {:ok, %{"tenant_id" => tenant_id}} =
+      Salix.Control.Tenants.create(%{"name" => "MCP Team Send"})
+
+    {:ok, group} = Groups.create(%{"name" => "MCP Team Send Group"}, tenant_id)
+    group_id = group["group_id"]
+    :persistent_term.put({FakeWorkspaces, :team_group_id}, group_id)
+
+    :persistent_term.put(
+      {CountingCftBridge, :mode},
+      {:ok,
+       %{
+         require_directory_email_match: false,
+         personal_im_attribution_suffix: false,
+         disabled_personal_im_capabilities: []
+       }}
+    )
+
+    for {provider, alias_name, scopes, raw_token} <- [
+          {"feishu", "feishu-member", ["im:message.send_as_user"], "u-team-send-f"},
+          {"lark", "lark-member", ["im:message"], "u-team-send-l"},
+          {"slack", "slack", ["channels:read", "chat:write"], "xoxp-team-send-s"}
+        ] do
+      conn_id =
+        "conn-team-mcp-send-#{provider}-" <>
+          Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+      :ok =
+        SalixStore.OAuth.put(conn_id, %{
+          "connection_id" => conn_id,
+          "tenant" => tenant_id,
+          "provider" => provider,
+          "access_token" => raw_token,
+          "slack_user_token" => raw_token,
+          "status" => "active",
+          "scopes" => scopes,
+          "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
+        })
+
+      {:ok, binding, _prev} =
+        OAuthBindings.put(tenant_id, group_id, provider, alias_name, conn_id)
+
+      custom_binding = %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "mcp_id" => "mcp1_custom_server",
+        "target_ref" => "remote:custom",
+        "placement" => "server",
+        "oauth_binding_refs" => %{
+          "TOKEN" => %{
+            "binding_id" => binding["binding_id"],
+            "provider" => provider,
+            "credential" => "access_token"
+          }
+        }
+      }
+
+      assert {:error, {:missing_oauth, msg}} = MCPCredentials.resolve(custom_binding)
+      assert msg =~ "cannot be injected into"
+      assert {:ok, %{"TOKEN" => ^raw_token}} = MCPCredentials.resolve_internal(custom_binding)
+
+      if provider == "slack" do
+        official_slack_binding =
+          Map.merge(custom_binding, %{
+            "mcp_id" => "mcp1_0000000000000000008",
+            "target_ref" => "remote:slack",
+            "placement" => "server"
+          })
+
+        assert {:ok, %{"TOKEN" => ^raw_token}} = MCPCredentials.resolve(official_slack_binding)
+      end
+    end
+
+    # require_directory_email_match: true is also enforced for feishu-member MCP injection.
+    :persistent_term.put(
+      {CountingCftBridge, :mode},
+      {:ok,
+       %{
+         require_directory_email_match: true,
+         personal_im_attribution_suffix: false,
+         disabled_personal_im_capabilities: []
+       }}
+    )
+
+    unverified_id =
+      "conn-mcp-unver-" <> Integer.to_string(SystemsRuntime.Proc.unique_integer([:positive]))
+
+    :ok =
+      SalixStore.OAuth.put(unverified_id, %{
+        "connection_id" => unverified_id,
+        "tenant" => tenant_id,
+        "provider" => "feishu",
+        "access_token" => "u-unver",
+        "status" => "active",
+        "verification_method" => "browser_oauth",
+        "scopes" => ["docx:document:readonly"],
+        "expires_at" => SystemsClock.system_time(:millisecond) + 3_600_000
+      })
+
+    {:ok, unver_binding, _prev} =
+      OAuthBindings.put(tenant_id, group_id, "feishu", "feishu-member", unverified_id)
+
+    assert {:error, {:missing_oauth, dir_msg}} =
+             MCPCredentials.resolve(%{
+               "tenant_id" => tenant_id,
+               "group_id" => group_id,
+               "mcp_id" => "mcp1_custom_server",
+               "target_ref" => "remote:custom",
+               "placement" => "server",
+               "oauth_binding_refs" => %{
+                 "TOKEN" => %{
+                   "binding_id" => unver_binding["binding_id"],
+                   "provider" => "feishu",
+                   "credential" => "access_token"
+                 }
+               }
+             })
+
+    assert dir_msg =~ "directory-email-verified"
+  end
+
+  test "OAuthCredentials.resolve_for_call/3 enforces live require_directory_email_match: true (refuses browser_oauth, allows device_directory_email)" do
     {:ok, %{"tenant_id" => tenant_id}} =
       Salix.Control.Tenants.create(%{"name" => "Test Tenant DirMatch"})
 

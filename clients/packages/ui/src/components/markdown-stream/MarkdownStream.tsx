@@ -3352,15 +3352,15 @@ function CommaCopyStateIcon({ copied }: { copied: boolean }) {
   return (
     <span
       aria-hidden="true"
-      className="t-icon-swap size-2xl"
+      className="t-icon-swap size-3.5"
       data-state={copied ? "b" : "a"}
       data-swap-blur="none"
     >
-      <span className="t-icon inline-flex size-2xl" data-icon="a">
-        <CopyIcon className="size-2xl" />
+      <span className="t-icon inline-flex size-3.5" data-icon="a">
+        <CopyIcon className="size-3.5" />
       </span>
-      <span className="t-icon inline-flex size-2xl" data-icon="b">
-        <CheckIcon className="size-2xl text-fg-success-primary" />
+      <span className="t-icon inline-flex size-3.5" data-icon="b">
+        <CheckIcon className="size-3.5 text-fg-success-primary" />
       </span>
     </span>
   );
@@ -3525,7 +3525,7 @@ const CommaStandardCodeBlock = memo(
                   )
                 }
                 onPress={() => setExpanded((current) => !current)}
-                size="sm"
+                size="medium"
               >
                 {expanded
                   ? messages.markdown_collapse_code()

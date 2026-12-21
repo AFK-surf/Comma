@@ -391,7 +391,7 @@ export const SettingsAddButton = ({
     iconLeading={<PlusSmallIcon className="size-4" />}
     isDisabled={disabled}
     onPress={onPress}
-    size="sm"
+    size="medium"
   >
     {label}
   </Button>
@@ -464,7 +464,7 @@ export const SettingsControlView = ({
             hierarchy="tertiary-gray"
             iconLeading={control.icon}
             iconOnly
-            size="xs"
+            size="small"
             style={settingsIconMenuButtonStyle}
             {...definedProps({ disabled: control.disabled })}
           />
@@ -472,7 +472,7 @@ export const SettingsControlView = ({
           <Button
             className={buttonClassName}
             hierarchy="secondary-gray"
-            size="sm"
+            size="medium"
             {...definedProps({ disabled: control.disabled })}
           >
             {control.label}
@@ -582,7 +582,7 @@ export const SettingsControlView = ({
           data-slot="model-menu-trigger"
           hierarchy="secondary-gray"
           iconTrailing={<ChevronDownIcon className="size-4" />}
-          size="sm"
+          size="medium"
           {...definedProps({ disabled: control.disabled })}
         >
           <span className="flex min-w-0 items-center gap-sm">
@@ -704,7 +704,7 @@ export const SettingsControlView = ({
               ? "link-gray"
               : "secondary-gray"
         }
-        size="sm"
+        size="medium"
         {...definedProps({
           "aria-label": control.ariaLabel,
           "aria-expanded": control.expanded,
@@ -945,7 +945,7 @@ const SettingsRowView = ({
                       hierarchy="link-gray"
                       iconTrailing={<ArrowUpRightIcon className="text-quaternary" />}
                       onPress={detail.onPress}
-                      size="sm"
+                      size="medium"
                     >
                       {detail.value}
                     </Button>
@@ -1030,7 +1030,7 @@ const SettingsRowView = ({
           className={
             listRow
               ? settingsListIconClassName
-              : "inline-flex size-2xl shrink-0 items-center justify-center [&_svg]:size-full"
+              : "inline-flex size-xl shrink-0 items-center justify-center [&_svg]:size-full"
           }
         >
           {item.icon}
@@ -1165,7 +1165,7 @@ const SettingsRowView = ({
               }
               hierarchy="secondary-gray"
               onPress={item.action.onPress}
-              size="sm"
+              size="medium"
             >
               {item.action.label}
             </Button>
@@ -1428,7 +1428,7 @@ function SettingsSegmentedControl({
             hierarchy="tertiary-gray"
             key={item.id}
             onPress={() => control.onChange?.(item.id)}
-            size="sm"
+            size="medium"
             {...definedProps({ disabled: item.disabled })}
           >
             {item.label}

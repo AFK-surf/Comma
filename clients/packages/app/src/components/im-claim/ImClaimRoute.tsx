@@ -362,7 +362,7 @@ export function ImClaimRoute({
           <Button
             hierarchy="tertiary-gray"
             onPress={() => setShowLogin(false)}
-            size="sm"
+            size="medium"
           >
             {messages.im_claim_back_to_preview()}
           </Button>

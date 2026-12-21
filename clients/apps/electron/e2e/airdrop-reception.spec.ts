@@ -1,19 +1,19 @@
-import { electron, expect, test } from "./electron-test";
+import {
+  electronTestDirectory,
+  expect,
+  test,
+  type SharedElectronApp,
+} from "./electron-test";
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { copyFile, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
-import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
 import { openFloatingRouter } from "../../../e2e/helpers/floating-router";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
-import { closeElectronTestApp } from "./close-electron-test-app";
 import { waitForImageDimensions } from "./e2e-wait-helpers";
 
 const electronAppDir = resolve(process.cwd(), "apps/electron");
-const electronMain = resolve(electronAppDir, ".vite/build/main.js");
 const helper = resolve(
   electronAppDir,
   "dist/native/darwin",
@@ -56,29 +56,14 @@ test.skip(
   "AirDrop reception needs macOS and the fetched helper (build:native:airdrop)."
 );
 
-async function launchReceivingComma() {
+async function startReceiver(shared: SharedElectronApp) {
   const api = await startChatSmokeStub();
-  const userDataDir = await mkdtemp(join(tmpdir(), "comma-airdrop-e2e-"));
-  recordElectronOnboardingCompleted(userDataDir, [api.userId]);
-  const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...hostEnv } = process.env;
-  const app = await electron.launch({
-    args: [electronMain, `--user-data-dir=${userDataDir}`],
-    cwd: electronAppDir,
-    env: {
-      ...hostEnv,
-      COMMA_API_BASE_URL: api.baseUrl,
-      COMMA_ELECTRON_STARTUP_SESSION_EMAIL: "airdrop@comma.local",
-      COMMA_ELECTRON_STARTUP_SESSION_TOKEN: "airdrop-session-token",
-      NODE_ENV: "test",
-    },
-  });
-  const close = async () => {
-    await closeElectronTestApp(app);
-    await api.close();
-    await rm(userDataDir, { force: true, recursive: true });
-  };
+  const { mainWindow: main, userDataDir } = shared;
+  const close = api.close;
   try {
-    const main = await findElectronWindowByNativeRole(app, "main-window");
+    shared.useApi(api.server);
+    await shared.signIn({ email: "smoke@comma.local", userId: api.userId });
+    const identity = await electronTestDirectory("comma-airdrop-sender-");
     const content = await openFloatingRouter(main);
     const composer = content.locator(".comma-chat-composer");
     await composer.getByRole("textbox", { name: "AI prompt" }).waitFor();
@@ -98,7 +83,7 @@ async function launchReceivingComma() {
         port!,
         ...files.flatMap((file) => ["--file", file]),
         "--identity-directory",
-        join(userDataDir, "sender-identity"),
+        identity,
       ]);
     return { close, composer, main, send, userDataDir };
   } catch (error) {
@@ -109,9 +94,10 @@ async function launchReceivingComma() {
 
 test(
   "an offer asks in a toast, previews what arrived, and Settings renames and hides Comma",
-  { tag: "@mac" },
-  async () => {
-    const { close, composer, main, send, userDataDir } = await launchReceivingComma();
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }) => {
+    const { close, composer, main, send, userDataDir } =
+      await startReceiver(sharedElectron);
     let sender: ReturnType<typeof spawn> | undefined;
     try {
       sender = send([photo]);
@@ -226,14 +212,13 @@ test(
 
 test(
   "several files ride one sideways strip, each showing its own preview",
-  { tag: "@mac" },
-  async () => {
-    const { close, composer, main, send, userDataDir } = await launchReceivingComma();
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }) => {
+    const { close, composer, main, send } = await startReceiver(sharedElectron);
     let sender: ReturnType<typeof spawn> | undefined;
     try {
       // Distinct paths: a batch never repeats a file.
-      const outgoing = join(userDataDir, "outgoing");
-      await mkdir(outgoing);
+      const outgoing = await electronTestDirectory("comma-airdrop-outgoing-");
       const photos = await Promise.all(
         Array.from({ length: 8 }, async (_, index) => {
           const path = join(outgoing, `photo-${index + 1}.png`);

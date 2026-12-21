@@ -670,7 +670,7 @@ function InboxFilterFooter({
         className="h-3xl! pl-sm [--comma-button-hover-bg:var(--color-bg-quaternary)]"
         iconTrailing={<XIcon />}
         onPress={onClear}
-        size="xs"
+        size="small"
       >
         {messages.inbox_clear_filters()}
       </Button>

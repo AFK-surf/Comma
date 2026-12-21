@@ -202,3 +202,15 @@ test "chat markdown: an e-mail domain is read in one pass, a long token after `@
   debug_assert(email_at("lin@x.org.-y", 0, 12) == Some(12), "a group may hold `-` before its last letter")
   debug_assert(email_at("lin@.org", 0, 8) is None, "an empty first label")
 }
+
+test "CH2 autolink drops punctuation and terminal references" {
+  let src = StringBuilder()
+  src.write_string("http://-a")
+  for _ in 0..<24000 {
+    src.write_string("!")
+  }
+  debug_assert(cm_dump(src.to_string()) == "L:http://-a=http://-a", "long suffix")
+  for tail in ["(a))!!", "(a)&amp;!", "(a)&gt;&lt;...", "(a)(open"] {
+    debug_assert(cm_dump("http://-a" + tail) == "L:http://-a(a)=http://-a(a)", tail)
+  }
+}

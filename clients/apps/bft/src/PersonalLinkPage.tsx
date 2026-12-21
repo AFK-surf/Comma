@@ -91,7 +91,7 @@ export function PersonalLinkPage() {
                       }
                     )
                   }
-                  size="sm"
+                  size="medium"
                 >
                   {t.approve}
                 </Button>

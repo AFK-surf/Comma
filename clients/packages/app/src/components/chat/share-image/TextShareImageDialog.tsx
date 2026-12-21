@@ -285,7 +285,7 @@ export function TextShareImageDialog({
                       </span>
                     }
                     onPress={() => void handleCopyImage()}
-                    size="sm"
+                    size="medium"
                   >
                     {/* Both labels share one cell so they cross-fade in place. */}
                     <span className="comma-text-share-label-stack">
@@ -312,7 +312,7 @@ export function TextShareImageDialog({
                     iconLeading={<DownloadIcon />}
                     isDisabled={saving}
                     onPress={() => void handleSave()}
-                    size="sm"
+                    size="medium"
                   >
                     {saving
                       ? messages.chat_share_image_saving()

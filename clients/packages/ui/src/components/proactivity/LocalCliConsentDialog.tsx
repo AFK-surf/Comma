@@ -228,7 +228,7 @@ export function LocalCliConsentDialog({
             {onChangeDirectory ? (
               <Button
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 className="comma-local-cli-consent__change"
                 disabled={waiting}
                 onPress={onChangeDirectory}

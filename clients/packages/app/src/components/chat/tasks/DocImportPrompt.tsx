@@ -50,7 +50,7 @@ export function DocImportPrompt({
           data-testid="doc-import-prompt-import"
           hierarchy="secondary-gray"
           onPress={() => setConfirming(true)}
-          size="xs"
+          size="small"
         >
           {m.doc_import_action()}
         </Button>

@@ -58,7 +58,7 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
         actions={
           <Button
             hierarchy="secondary-gray"
-            size="sm"
+            size="medium"
             isDisabled={busy}
             onPress={() => run(model.reload)}
           >
@@ -99,7 +99,7 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
                   hierarchy="secondary-gray"
                   isDisabled={busy}
                   onPress={() => run(model.reviewTenant)}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.admin_guest_create_tenant()}
                 </Button>
@@ -117,7 +117,7 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
                       hierarchy="tertiary-gray"
                       iconLeading={<CopyIcon />}
                       onPress={() => run(model.copyTenantId)}
-                      size="sm"
+                      size="medium"
                     >
                       {copiedTenantId === tenantId
                         ? messages.admin_copied()
@@ -233,7 +233,7 @@ export function GuestModeView({ model }: { model: GuestModeModel }) {
                 <Button
                   hierarchy="secondary-gray"
                   onPress={() => run(model.openFreeRouterModels)}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.admin_open_free_models()}
                 </Button>

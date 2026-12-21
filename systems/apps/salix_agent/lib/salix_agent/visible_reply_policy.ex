@@ -2,7 +2,7 @@ defmodule SalixAgent.VisibleReplyPolicy do
   @moduledoc """
   Adapter for kernel presentation plans and external tool-schema validation.
 
-  Lean owns diagnostic disclosure, repair transitions, and scheduled Task
+  The kernel owns diagnostic disclosure, repair transitions, and scheduled Task
   containment. ToolDisclosure and Tools retain authority over callable tools
   and provider parameter schemas.
   """

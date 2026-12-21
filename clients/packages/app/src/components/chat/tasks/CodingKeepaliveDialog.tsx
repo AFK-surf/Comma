@@ -295,7 +295,7 @@ export function CodingKeepaliveDialog({
             hierarchy="secondary-gray"
             isDisabled={busy}
             onPress={onClose}
-            size="xs"
+            size="small"
           >
             {messages.sandbox_keepalive_cancel()}
           </Button>
@@ -304,7 +304,7 @@ export function CodingKeepaliveDialog({
             hierarchy="primary"
             isDisabled={busy}
             onPress={() => onConfirm(days)}
-            size="xs"
+            size="small"
           >
             {isRenewal
               ? messages.sandbox_keepalive_confirm_renew()

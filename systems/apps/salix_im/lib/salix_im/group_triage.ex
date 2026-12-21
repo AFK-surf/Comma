@@ -66,25 +66,21 @@ defmodule SalixIM.GroupTriage do
   `:group_triage_intake_gate`, entrypoint `group_triage_gate`,
   `settlement: "record"`, fail-open, without passing `team_context` or
   `team_knowledge`):
-  * Full-CMFT `:operator` (`operator?: true`) and human-triggered `:operator`
+  * Full-CMFT `:operator` (`operator?: true`) and non-operator `:router`
     batches settle directly as silence on any gate silence verdict
-    (`ambient_chatter` or `no_useful_addition`). Verified bot-only cloud
-    `:operator` batches (already bounded by the bot-wake sliding-window rate
-    limit) skip Jev and go straight to `evaluate_wake` so legitimate workspace
-    bot alerts are evaluated with the colleague's role context.
+    (`ambient_chatter` or `no_useful_addition`) and hand off actionable or
+    fail-open verdicts as `"cmft_router"` (subject to the bot-only
+    sliding-window wake rate limit, with `assigned: false` so Feishu and Lark
+    add no receipt reaction or progress card). Human-triggered `:operator`
+    batches likewise settle directly as silence on any gate silence verdict,
+    while verified bot-only cloud `:operator` batches (already bounded by the
+    bot-wake sliding-window rate limit) skip Jev and go straight to
+    `evaluate_wake` so legitimate workspace bot alerts are evaluated with the
+    colleague's role context.
   * `:triage` batches only short-circuit directly on
     `{:silence, "ambient_chatter"}` (`triage_intake_gate/4`); other verdicts
     continue to the evaluator so shared team knowledge (`context_candidates`)
     is preserved.
-  * Non-operator `:router` batches run `router_intake_gate/4`:
-    `{:silence, "ambient_chatter"}` short-circuits directly, while
-    `{:silence, _other}` (`no_useful_addition`) hands off as `:low_signal`
-    (`reason_code: "cmft_router_low_signal"`) and actionable verdicts hand off
-    as `:actionable` (`reason_code: "cmft_router"`), each with its own
-    bot-only sliding-window wake rate limit bucket so low-signal bot digests
-    cannot starve actionable alerts. All `hand_to_router` deliveries pass
-    `assigned: false` so Feishu and Lark add no receipt reaction or progress
-    card.
   * `:paused` and failed audience checks always settle before the gate runs.
 
   An AI colleague's Group (`operator` on the Group record; `SalixIM.Ports.CmftVoice`
@@ -880,17 +876,11 @@ defmodule SalixIM.GroupTriage do
              do: adapter.recent_context(batch, connect, opts),
              else: []
            ),
-         {:ok, router_signal} <-
-           hand_to_router_gate(operator?, batch, connect, recent_context, opts),
+         :ok <- hand_to_router_gate(batch, connect, recent_context, opts),
          :ok <-
            if(operator?,
              do: :ok,
-             else:
-               check_operator_bot_wake_rate_limit(
-                 batch,
-                 opts,
-                 router_rate_limit_opts(router_signal)
-               )
+             else: check_operator_bot_wake_rate_limit(batch, opts)
            ),
          # After the slow reads, one locked statement grants the hand-off:
          # the claim is still this node's and the source still answers.
@@ -932,12 +922,9 @@ defmodule SalixIM.GroupTriage do
         messages_json: batch.messages_json
       }
 
-      reason_code =
-        if router_signal == :low_signal, do: "cmft_router_low_signal", else: "cmft_router"
-
       case result do
         {:ok, _queued} ->
-          Map.merge(base, %{state: "applied", reason_code: reason_code})
+          Map.merge(base, %{state: "applied", reason_code: "cmft_router"})
 
         {:error, {:ignored, :swarm_paused}} ->
           %{state: "stale", decision_kind: "delegate", reason_code: "paused"}
@@ -1410,35 +1397,13 @@ defmodule SalixIM.GroupTriage do
     end
   end
 
-  defp hand_to_router_gate(true, batch, connect, recent_context, opts) do
+  defp hand_to_router_gate(batch, connect, recent_context, opts) do
     if intake_gate_configured?(opts) do
-      case intake_gate(batch, connect, recent_context, opts) do
-        :ok -> {:ok, :actionable}
-        {:silence, _reason} = silence -> silence
-      end
+      intake_gate(batch, connect, recent_context, opts)
     else
-      {:ok, :actionable}
+      :ok
     end
   end
-
-  defp hand_to_router_gate(false, batch, connect, recent_context, opts) do
-    if intake_gate_configured?(opts) do
-      router_intake_gate(batch, connect, recent_context, opts)
-    else
-      {:ok, :actionable}
-    end
-  end
-
-  defp router_intake_gate(batch, connect, recent_context, opts) do
-    case intake_gate(batch, connect, recent_context, opts) do
-      {:silence, "ambient_chatter"} = silence -> silence
-      {:silence, _other} -> {:ok, :low_signal}
-      :ok -> {:ok, :actionable}
-    end
-  end
-
-  defp router_rate_limit_opts(:low_signal), do: [reason_codes: ["cmft_router_low_signal"]]
-  defp router_rate_limit_opts(:actionable), do: [reason_codes: ["operator_wake", "cmft_router"]]
 
   # `:triage` batches can extract shared `context_candidates` even on
   # peer-coordination silence, so the Stage-1 gate only short-circuits pure

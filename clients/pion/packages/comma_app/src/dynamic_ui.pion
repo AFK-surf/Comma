@@ -131,7 +131,7 @@ pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : co
         // (Reload as wide as its words, not the column)
         let _ = slot_box.lines_up(view::Live::Is(Some(view::Along::Start)))
         summary(slot_box)
-        let _ = comma_ui::button_node(slot_box, fn() { msg("chat_ui_reload") }, fn() { set_phase(0, "") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = comma_ui::button_node(slot_box, fn() { msg("chat_ui_reload") }, fn() { set_phase(0, "") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         return
       }
       if p == 2 {
@@ -209,7 +209,7 @@ pub fn ui_widget_node(parent : view::View, m : comma_app_state::AppModel, w : co
       let _ = comma_ui::button_node(pv, fn() { msg("chat_ui_add_to_chat") }, fn() {
         let _ = m.act(comma_app_state::AppAction::Ui(comma_app_state::UiAct::UiAddToChat(w, words)))
         proposal.set("")
-      }, size=comma_ui::Size::Xs)
+      }, size=comma_ui::Size::Small)
     })
   })
 }

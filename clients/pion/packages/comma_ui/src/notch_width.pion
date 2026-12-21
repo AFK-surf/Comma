@@ -120,7 +120,7 @@ pub fn notch_width_setting_node(
         Some(preview) =>
           Some(fn(row : view::View) {
             // (`<Button hierarchy="secondary-gray" size="sm">`: the real Notch shows the width the reader sees here)
-            let _ = button_node(row, preview_label, fn() { preview(signals::untracked(fn() { shown.get() }).round()) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, disabled=disabled)
+            let _ = button_node(row, preview_label, fn() { preview(signals::untracked(fn() { shown.get() }).round()) }, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, disabled=disabled)
           })
         None => None
       },

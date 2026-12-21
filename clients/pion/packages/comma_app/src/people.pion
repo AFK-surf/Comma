@@ -326,15 +326,15 @@ fn add_buttons(parent : view::View, m : comma_app_state::AppModel, add : AddPeop
     let _ = col.box(fn(row : view::View) -> Unit {
       let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
       row.show(fn() { nearby_available(m) }, at_once=true, fn(n : view::View) -> Unit {
-        let _ = comma_ui::button_node(n, fn() { msg("nearby_dialog_title") }, fn() { add.nearby.show(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        let _ = comma_ui::button_node(n, fn() { msg("nearby_dialog_title") }, fn() { add.nearby.show(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
       })
-      let _ = comma_ui::button_node(row, fn() { msg("people_add_link") }, fn() { add.create_invite(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { people_ws(m) == "" })
-      let _ = comma_ui::button_node(row, fn() { msg("people_add_enter") }, fn() { comma_ui::cause(fn() { add.entering.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(row, fn() { msg("people_add_link") }, fn() { add.create_invite(m) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { people_ws(m) == "" })
+      let _ = comma_ui::button_node(row, fn() { msg("people_add_enter") }, fn() { comma_ui::cause(fn() { add.entering.set(true) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
     })
     let _ = col.box(fn(p : view::View) -> Unit {
       let _ = p.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = words_node(p, fn() { msg("people_start_by_email_before") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
-      let _ = comma_ui::button_node(p, fn() { msg("people_start_by_email_link") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen([], true))) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm, disabled=fn() { people_ws(m) == "" })
+      let _ = comma_ui::button_node(p, fn() { msg("people_start_by_email_link") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen([], true))) }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium, disabled=fn() { people_ws(m) == "" })
       let _ = words_node(p, fn() { msg("people_start_by_email_after") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
     })
   })
@@ -376,7 +376,7 @@ fn person_rail(parent : view::View, f : Frame, add : AddPeople) -> Unit {
               let _ = e.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_sm, comma_tokens::space_xl, comma_tokens::space_sm))).gap(view::Live::Is(comma_tokens::space_lg)).lines_up(view::Live::Is(Some(view::Along::Middle)))
               if failed != "" {
                 let _ = words_node(e, fn() { msg("people_load_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
-                let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("people")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+                let _ = comma_ui::button_node(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::OpenArea("people")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
               } else if reading {
                 let w = words_node(e, fn() { msg("people_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
                 let _ = w.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("people_loading"))) }))
@@ -477,7 +477,7 @@ fn mono_count(parent : view::View, n : Int, role : comma_tokens::TypeRole) -> vi
 
 // (a request's mark (InviteIcon): orange while the account must answer it, quiet while the other person must)
 fn invite_mark(slot : view::View, waiting : Bool) -> Unit {
-  let _ = comma_ui::icon_node(slot, ic("NoteTextIcon"), comma_tokens::space_2xl, fn() { let c = comma_ui::colors(); if waiting { c.fg_warning_primary } else { c.text_quaternary } })
+  let _ = comma_ui::icon_node(slot, ic("NoteTextIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if waiting { c.fg_warning_primary } else { c.text_quaternary } })
 }
 
 // (AvatarStack: faces side by side, each overlapping the one before by xxs and cut out of it by a ring of the surface
@@ -728,7 +728,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
         let _ = list_box.box(fn(gb : view::View) -> Unit {
         let _ = person_task_row(gb, fn() { label }, fn(slot : view::View) {
           match bucket {
-            Some(st) => { let _ = status_glyph_node(slot, st, 18.0) }
+            Some(st) => { let _ = status_glyph_node(slot, st, comma_tokens::space_xl) }
             None => invite_mark(slot, true)
           }
         }, fn(w : view::View) {
@@ -738,7 +738,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
         }, fn(_b : view::View, _ring : () -> Int64) { () }, fn(t : view::View) {
           let _ = t.box(fn(c : view::View) -> Unit {
             let _ = c.shrink(view::Live::Is(0.0)).turn(view::Live::Is(if is_open { 0.0 } else { 3.141592653589793 }))
-            let _ = comma_ui::icon_node(c, ic("ChevronTriangleDownSmallIcon"), 18.0, fn() { comma_ui::colors().text_quaternary })
+            let _ = comma_ui::icon_node(c, ic("ChevronTriangleDownSmallIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_quaternary })
           })
         }, fn() {
           let now = signals::untracked(fn() { folds.get() })
@@ -758,7 +758,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                 if row.waiting || row.asked {
                   invite_mark(slot, row.waiting)
                 } else {
-                  let _ = status_glyph_node(slot, row.bucket.unwrap_or(comma_app_state::TaskState::InProgress), comma_tokens::space_2xl, spins=row.bucket is Some(_))
+                  let _ = status_glyph_node(slot, row.bucket.unwrap_or(comma_app_state::TaskState::InProgress), comma_tokens::space_xl, spins=row.bucket is Some(_))
                 }
               }, fn(w : view::View) {
                 let n = words_node(w, fn() { row.title }, role, fn() { comma_ui::colors().text_primary }, max_lines=1)
@@ -835,7 +835,7 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                 }, label=msg("inbox_item_actions"), ground_first=true)
                 // (its menu: a quiet `⋯` (tertiary-gray xs) at its end)
                 let mopen = signals::signal(false)
-                let more = comma_ui::icon_button_node(line, ic("MoreHorizontalIcon"), fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Xs)
+                let more = comma_ui::icon_button_node(line, ic("MoreHorizontalIcon"), fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Small)
                 let _ = more.shrink(view::Live::Is(0.0))
                 comma_ui::menu_node(f.layer, more, mopen, build_items, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
               } else {
@@ -924,10 +924,10 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
           let grant = p.receives
           let together = comma_ui::button_node(acts, fn() { msg("people_task_together") }, fn() {
             m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherOpen([id], false)))
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { p.blocked })
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { p.blocked })
           comma_ui::tooltip_node(f.layer, together, fn() { msg("people_task_together_hint", args=[("name", name)]) }, side=view::Side::Bottom)
           if grant != "" {
-            let request = comma_ui::button_node(acts, fn() { msg("people_send_request") }, fn() { request_their_comma(m, grant, name) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { p.blocked || people_ws(m) == "" })
+            let request = comma_ui::button_node(acts, fn() { msg("people_send_request") }, fn() { request_their_comma(m, grant, name) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { p.blocked || people_ws(m) == "" })
             comma_ui::tooltip_node(f.layer, request, fn() { msg("people_send_request_hint", args=[("name", name)]) }, side=view::Side::Bottom)
             // (one width, the wider one's: `grid auto-cols-fr`)
             let wide = fn() {
@@ -941,7 +941,7 @@ fn person_detail(parent : view::View, f : Frame, id : String) -> Unit {
           // (PersonMenu shows where it has something past their tasks: they send requests, or a Team workspace)
           if p.sends is Some(_) || signals::untracked(fn() { m.settings_feed.get().team }) {
             let open = signals::signal(false)
-            let more = comma_ui::icon_button_node(acts, ic("MoreHorizontalIcon"), fn() { msg("people_actions", args=[("name", name)]) }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+            let more = comma_ui::icon_button_node(acts, ic("MoreHorizontalIcon"), fn() { msg("people_actions", args=[("name", name)]) }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
             comma_ui::menu_node(f.layer, more, open, fn() { person_menu_items(m, p) }, label=msg("people_actions", args=[("name", name)]), width=comma_ui::tw(56.0), ground_first=true)
           }
         })
@@ -1178,15 +1178,15 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
             let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
             people_picker(row, f, everyone, faces, pictures)
             if !team {
-              let inv = comma_ui::icon_button_node(row, ic("EmailPlusIcon"), fn() { msg("people_invite_email") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherInviting(true))) }, size=comma_ui::Size::Xs)
+              let inv = comma_ui::icon_button_node(row, ic("EmailPlusIcon"), fn() { msg("people_invite_email") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherInviting(true))) }, size=comma_ui::Size::Small)
               comma_ui::tooltip_node(f.layer, inv, fn() { msg("people_invite_email") })
             }
             let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
-            let _ = comma_ui::button_node(row, fn() { msg("people_cancel") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherCancel)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { starting })
+            let _ = comma_ui::button_node(row, fn() { msg("people_cancel") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherCancel)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { starting })
             let go = if starting {
-              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("LoadingCircleIcon"), spins=true, disabled=fn() { true })
+              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, leading=ic("LoadingCircleIcon"), spins=true, disabled=fn() { true })
             } else {
-              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { typed.get().trim(" \t\r\n").to_string() == "" || people_ws(m) == "" || nobody })
+              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Small, disabled=fn() { typed.get().trim(" \t\r\n").to_string() == "" || people_ws(m) == "" || nobody })
             }
             let _ = go
           })

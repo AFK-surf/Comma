@@ -145,3 +145,50 @@ test "router threads (#8135/#8183): routes, keyset sort, draft thread_root_messa
   let sorted = sort_thread_summaries([a, b, c])
   debug_assert(sorted[0].root_message_id == "r_c" && sorted[1].root_message_id == "r_b" && sorted[2].root_message_id == "r_a", "PG keyset sort order")
 }
+
+// #8327 `question_answers` / `open_question_ids` wire (api-schemas.ts, chat/http.ts `listMessages`/`openEvents`).
+test "routerThreads #8327: open_question_ids is said only when there are some, joined and encoded once" {
+  let pre = "/v1/comma/groups/g_1/conversations/cnv_1"
+  debug_assert(messages_path("g_1", "cnv_1", 50, None, Some(4L), thread_scope=Some("main"), open_question_ids=["q_1", "q/2"]) == pre + "/messages?limit=50&after=4&scope=main&open_question_ids=q_1%2Cq%2F2", "messages_path with ids")
+  debug_assert(messages_path("g_1", "cnv_1", 50, None, Some(4L), thread_scope=Some("main")) == pre + "/messages?limit=50&after=4&scope=main", "messages_path without ids")
+  debug_assert(conversation_events_path("g_1", "cnv_1", Some(4L), thread_scope=Some("main"), open_question_ids=["q_1"]) == pre + "/events?message_limit=24&after_seq=4&scope=main&open_question_ids=q_1", "events_path with ids")
+  debug_assert(conversation_events_path("g_1", "cnv_1", Some(4L), thread_scope=Some("main"), open_question_ids=[]) == pre + "/events?message_limit=24&after_seq=4&scope=main", "events_path empty ids")
+}
+
+test "routerThreads #8327: question_answers decode on all four shapes, absent or null as none, else an error" {
+  let qa = "[{\"message_id\":\"a_1\",\"seq\":9,\"kind\":\"message\",\"actor_type\":\"user\",\"thread_root_message_id\":\"r\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"q_1\",\"choice_ids\":[\"c1\"]}]}]"
+  let msg = "{\"message_id\":\"r\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"content\":[]}"
+  match decode_conversation(rt_parse("{\"group_id\":\"g\",\"id\":\"c\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"user_chat\",\"question_answers\":" + qa + "}"), "$") {
+    Ok(c) => debug_assert(c.question_answers.length() == 1 && c.question_answers[0].message_id == "a_1", "conversation")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_conversation(rt_parse("{\"group_id\":\"g\",\"id\":\"c\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "$") {
+    Ok(c) => debug_assert(c.question_answers.length() == 0, "conversation absent")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_message_page(rt_parse("{\"data\":[],\"question_answers\":" + qa + "}"), "$") {
+    Ok(p) => debug_assert(p.question_answers.length() == 1 && p.question_answers[0].seq == Some(9L), "page")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_message_page(rt_parse("{\"data\":[],\"question_answers\":null}"), "$") {
+    Ok(p) => debug_assert(p.question_answers.length() == 0, "page null")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_conversation_event(rt_parse("{\"type\":\"snapshot\",\"messages\":[],\"question_answers\":" + qa + "}"), "$") {
+    Ok(e) => debug_assert(e.question_answers.length() == 1, "event")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_conversation_event(rt_parse("{\"type\":\"snapshot\",\"messages\":[]}"), "$") {
+    Ok(e) => debug_assert(e.question_answers.length() == 0, "event absent")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_thread_messages_page(rt_parse("{\"root\":" + msg + ",\"data\":[],\"question_answers\":" + qa + "}"), "$") {
+    Ok(p) => debug_assert(p.question_answers.length() == 1, "thread page")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_thread_messages_page(rt_parse("{\"root\":" + msg + ",\"data\":[]}"), "$") {
+    Ok(p) => debug_assert(p.question_answers.length() == 0, "thread page absent")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_message_page(rt_parse("{\"data\":[],\"question_answers\":{}}"), "$").is_err(), "not an array")
+}

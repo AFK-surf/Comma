@@ -3,6 +3,7 @@ import AudioToolbox
 import Carbon.HIToolbox
 import CoreAudio
 import CoreGraphics
+import ImageIO
 import IOKit.hidsystem
 @testable import CUShared
 import Darwin
@@ -106,12 +107,16 @@ private final class MockAXSnapper: LiveControlAXSnapper, @unchecked Sendable {
 private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
     private let lock = NSLock()
     var log: [String] = []
+    var typePoints: [CGPoint?] = []
     var throwOnClick: Error?
     var onClickBeforePress: (() -> Void)?
     var onClickAfterFirstPress: (() -> Void)?
     var onClick: (() -> Void)?
     var onTypeAfterClick: (() -> Void)?
     var onTypeStep: ((Int) -> Void)?
+    var onPressKey: ((Int) -> Void)?
+    var throwOnPressKey: Error?
+    private var pressKeyCalls = 0
 
     func click(window: LiveControlWindowInfo, point: CGPoint, button: MouseButton, clicks: Int, shouldContinue: @escaping () -> String?) throws {
         if let err = lock.withLock({ throwOnClick }) { throw err }
@@ -141,6 +146,7 @@ private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
         window: LiveControlWindowInfo, point: CGPoint?, text: String, submit: Bool,
         shouldContinue: @escaping () -> String?, verifyFocus: (() -> String?)?
     ) throws {
+        lock.withLock { typePoints.append(point) }
         var posted = false
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
         if let point {
@@ -159,8 +165,14 @@ private final class MockInputSink: LiveControlInputSink, @unchecked Sendable {
         }
     }
     func pressKey(window: LiveControlWindowInfo, combo: String, shouldContinue: @escaping () -> String?) throws {
+        if let err = lock.withLock({ throwOnPressKey }) { throw err }
         if let r = shouldContinue() { throw LiveControlRejectedError(r) }
-        lock.withLock { log.append("key:\(window.windowID):\(combo)") }
+        let idx = lock.withLock { () -> Int in
+            log.append("key:\(window.windowID):\(combo)")
+            pressKeyCalls += 1
+            return pressKeyCalls
+        }
+        lock.withLock { onPressKey }?(idx)
     }
     func openApp(_ nameOrBundle: String) throws { lock.withLock { log.append("open_app:\(nameOrBundle)") } }
     func openURL(_ url: URL) throws { lock.withLock { log.append("open_url:\(url.absoluteString)") } }
@@ -194,13 +206,17 @@ private final class MockCursorSink: LiveControlCursorSink, @unchecked Sendable {
 private final class MockClock: LiveControlClock, @unchecked Sendable {
     private let lock = NSLock(); var currentMs: Int64 = 10_000; var sleptMs: [Int] = []
     private var nextRead: (() -> Void)?
+    var onSleep: ((Int) -> Void)?
     func onNextRead(_ callback: @escaping () -> Void) { lock.withLock { nextRead = callback } }
     func nowMs() -> Int64 {
         let callback = lock.withLock { let callback = nextRead; nextRead = nil; return callback }
         callback?()
         return lock.withLock { currentMs }
     }
-    func sleep(ms: Int) async { lock.withLock { sleptMs.append(ms); currentMs += Int64(ms) } }
+    func sleep(ms: Int) async {
+        let cb = lock.withLock { sleptMs.append(ms); currentMs += Int64(ms); return onSleep }
+        cb?(ms)
+    }
 }
 
 @MainActor
@@ -3793,5 +3809,1136 @@ final class LiveControlExecutorTests: XCTestCase {
         XCTAssertEqual(click.outcome, .posted)
         XCTAssertFalse(exec.isUserTakenOver)
         XCTAssertEqual(input.log.count, 1)
+    }
+
+    private final class MockOCRRecognizer: LiveControlOCRRecognizing, @unchecked Sendable {
+        private let lock = NSLock()
+        var recognizeCount = 0
+        var cachedNodesCount = 0
+        var clearCacheCount = 0
+        var prewarmCount = 0
+        var onRecognize: (@Sendable (Data, CGPoint, CGSize, Int64, LiveControlClock, Int, Int) async -> LiveControlOCRResult)?
+        var cachedResult: LiveControlOCRResult?
+
+        func recognize(
+            jpegData: Data, cropOriginPt: CGPoint, cropSizePt: CGSize,
+            deadlineMs: Int64, clock: LiveControlClock,
+            isCancelled _: @escaping @Sendable () -> Bool, windowID: Int, geomGen: Int
+        ) async -> LiveControlOCRResult {
+            let cb = lock.withLock { recognizeCount += 1; return onRecognize }
+            return await cb?(jpegData, cropOriginPt, cropSizePt, deadlineMs, clock, windowID, geomGen) ?? .empty
+        }
+
+        func cachedNodes(
+            jpegData _: Data, windowID _: Int, geomGen _: Int,
+            cropOriginPt _: CGPoint, cropSizePt _: CGSize, nowMs _: Int64
+        ) -> LiveControlOCRResult? {
+            lock.withLock { cachedNodesCount += 1; return cachedResult }
+        }
+
+        func clearCache() { lock.withLock { clearCacheCount += 1 } }
+        func prewarm() { lock.withLock { prewarmCount += 1 } }
+    }
+
+    private final class DeferredWorkBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var closures: [@Sendable () -> Void] = []
+        func hold(_ work: @escaping @Sendable () -> Void) { lock.withLock { closures.append(work) } }
+        func count() -> Int { lock.withLock { closures.count } }
+    }
+
+    private func renderTextJPEG(
+        width: Int = 640, height: Int = 320,
+        background: NSColor = .white,
+        lines: [(text: String, x: CGFloat, y: CGFloat, fontSize: CGFloat, color: NSColor)],
+        quality: Double = 0.85
+    ) throws -> (CGImage, Data) {
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        let ctx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+        NSGraphicsContext.current = ctx
+        background.setFill()
+        NSRect(x: 0, y: 0, width: width, height: height).fill()
+        for item in lines {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: item.fontSize, weight: .medium),
+                .foregroundColor: item.color,
+            ]
+            // NSGraphicsContext for bitmap is bottom-left origin; flip y from top-left for readability.
+            let drawY = CGFloat(height) - item.y - item.fontSize * 1.4
+            NSAttributedString(string: item.text, attributes: attrs).draw(at: NSPoint(x: item.x, y: drawY))
+        }
+        ctx.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        let cgImage = try XCTUnwrap(rep.cgImage)
+        let data = NSMutableData()
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return (cgImage, data as Data)
+    }
+
+    func testAppleVisionOCRRecognizesBilingualTextAndContentFingerprintCache() async throws {
+        let (imgA, jpegA) = try renderTextJPEG(lines: [
+            (text: "Settings", x: 40, y: 40, fontSize: 36, color: .black),
+            (text: "发送消息", x: 40, y: 160, fontSize: 36, color: .black),
+        ], quality: 0.75)
+        let (imgA2, jpegA2) = try renderTextJPEG(lines: [
+            (text: "Settings", x: 40, y: 40, fontSize: 36, color: .black),
+            (text: "发送消息", x: 40, y: 160, fontSize: 36, color: .black),
+        ], quality: 0.60)
+        // Sparse white-background list scrolled down by 8px (4pt) + JPEG 0.75 re-encode.
+        let listLines: [(text: String, x: CGFloat, y: CGFloat, fontSize: CGFloat, color: NSColor)] = [
+            (text: "Alice  10:01  Meeting notes", x: 24, y: 24, fontSize: 18, color: .black),
+            (text: "Bob    10:05  Build passed", x: 24, y: 74, fontSize: 18, color: .black),
+            (text: "Carol  10:12  Review ready", x: 24, y: 124, fontSize: 18, color: .black),
+            (text: "Dave   10:20  Ship it now", x: 24, y: 174, fontSize: 18, color: .black),
+            (text: "Eve    10:30  All green", x: 24, y: 224, fontSize: 18, color: .black),
+        ]
+        let (imgList, jpegList) = try renderTextJPEG(lines: listLines, quality: 0.75)
+        let (imgListReenc, _) = try renderTextJPEG(lines: listLines, quality: 0.60)
+        let scrolledLines = listLines.map { (text: $0.text, x: $0.x, y: $0.y + 8, fontSize: $0.fontSize, color: $0.color) }
+        let (imgScrolled, jpegScrolled) = try renderTextJPEG(lines: scrolledLines, quality: 0.75)
+
+        let thumbA = try XCTUnwrap(LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: imgA))
+        let thumbA2 = try XCTUnwrap(LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: imgA2))
+        let thumbList = try XCTUnwrap(LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: imgList))
+        let thumbListReenc = try XCTUnwrap(LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: imgListReenc))
+        let thumbScrolled = try XCTUnwrap(LiveControlAppleVisionOCR.computeThumbnail32x32(cgImage: imgScrolled))
+        XCTAssertEqual(thumbA.count, 1024)
+        XCTAssertEqual(try XCTUnwrap(LiveControlAppleVisionOCR.thumbnailMAD(thumbA, thumbA)), 0.0, accuracy: 0.001)
+        XCTAssertTrue(LiveControlAppleVisionOCR.thumbnailMatches(thumbA, thumbA2))
+        XCTAssertTrue(LiveControlAppleVisionOCR.thumbnailMatches(thumbList, thumbListReenc))
+        // Subtle 8px scroll on sparse white list MUST miss due to |d| > 32 changed-cell gate.
+        XCTAssertFalse(LiveControlAppleVisionOCR.thumbnailMatches(thumbList, thumbScrolled))
+
+        let ocr = LiveControlAppleVisionOCR()
+        let realClock = LiveControlMonotonicClock()
+        let origin = CGPoint(x: 100, y: 50)
+        let size = CGSize(width: 640, height: 320)
+        let result = await ocr.recognize(
+            jpegData: jpegA, cropOriginPt: origin, cropSizePt: size,
+            deadlineMs: realClock.nowMs() + 30_000, clock: realClock,
+            isCancelled: { false }, windowID: 501, geomGen: 1
+        )
+        let nodes = result.nodes
+        XCTAssertFalse(nodes.isEmpty, "Expected Vision OCR to recognize bilingual text")
+        XCTAssertFalse(result.truncated)
+        XCTAssertTrue(nodes.allSatisfy { $0.role == "text" && $0.enabled && !$0.focused })
+        let enNode = try XCTUnwrap(nodes.first(where: { ($0.label ?? "").contains("Settings") }))
+        let zhNode = try XCTUnwrap(nodes.first(where: { ($0.label ?? "").contains("发送") }))
+        // Coordinate conversion: top-left origin + cropOriginPt offset (100, 50).
+        XCTAssertGreaterThanOrEqual(enNode.rectPt.x, 100)
+        XCTAssertLessThan(enNode.rectPt.y, zhNode.rectPt.y)
+        XCTAssertGreaterThanOrEqual(enNode.rectPt.y, 50)
+        XCTAssertGreaterThan(enNode.rectPt.width, 0)
+        XCTAssertGreaterThan(enNode.rectPt.height, 0)
+
+        let storedNow = realClock.nowMs()
+        // Exact-byte & re-encoded cache hit within 3s TTL.
+        XCTAssertEqual(ocr.cachedNodes(jpegData: jpegA, windowID: 501, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: storedNow), result)
+        XCTAssertEqual(ocr.cachedNodes(jpegData: jpegA2, windowID: 501, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: storedNow), result)
+        // Expired 3s TTL MUST miss cache.
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegA, windowID: 501, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: storedNow + 3_001))
+        // Mismatched windowID / geomGen / origin / windowID == 0 MUST NOT hit cache.
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegA, windowID: 502, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: storedNow))
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegA, windowID: 501, geomGen: 2, cropOriginPt: origin, cropSizePt: size, nowMs: storedNow))
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegA, windowID: 501, geomGen: 1, cropOriginPt: CGPoint(x: 120, y: 50), cropSizePt: size, nowMs: storedNow))
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegA, windowID: 0, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: storedNow))
+
+        // Populate cache with sparse white list, then verify 8px scrolled list misses cachedNodes.
+        _ = await ocr.recognize(
+            jpegData: jpegList, cropOriginPt: origin, cropSizePt: size,
+            deadlineMs: realClock.nowMs() + 30_000, clock: realClock,
+            isCancelled: { false }, windowID: 501, geomGen: 1
+        )
+        let listNow = realClock.nowMs()
+        XCTAssertNotNil(ocr.cachedNodes(jpegData: jpegList, windowID: 501, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: listNow))
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegScrolled, windowID: 501, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: listNow))
+
+        // clearCache invalidates.
+        ocr.clearCache()
+        XCTAssertNil(ocr.cachedNodes(jpegData: jpegList, windowID: 501, geomGen: 1, cropOriginPt: origin, cropSizePt: size, nowMs: listNow))
+
+        // Payload byte-cap enforcement (3000B) with long UTF-8 Chinese labels.
+        let longNodes = (1 ... 50).map { i in
+            LiveControlAXNode(
+                id: i, role: "text",
+                rectPt: .init(x: 100 + i, y: 200 + i * 10, width: 220, height: 24),
+                enabled: true, focused: false,
+                label: "超长中文标签内容测试项目名称编号\(i)"
+            )
+        }
+        let bounded = LiveControlAppleVisionOCR.boundedFallbackPayload(from: LiveControlOCRResult(nodes: longNodes, truncated: false))
+        XCTAssertLessThanOrEqual(bounded.encodedUTF8Size(), LiveControlAXDiff.maxJSONBytes)
+        XCTAssertTrue(bounded.truncated)
+        XCTAssertLessThan(bounded.upsert.count, longNodes.count)
+        XCTAssertGreaterThan(bounded.upsert.count, 0)
+        XCTAssertTrue(bounded.isOCRFallback)
+    }
+
+    func testOCRFallbackRunsOnlyOnCleanEmptyAXAndRespectsWireCompatibility() async throws {
+        let ocrNode = LiveControlAXNode(
+            id: 1, role: "text", rectPt: .init(x: 150, y: 120, width: 80, height: 20),
+            enabled: true, focused: false, label: "Send"
+        )
+        let provider = MockAXProvider()
+        let frames = MockFrameSource()
+        let windows = MockWindowResolver()
+        let clock = MockClock()
+        let secureBox = LockedBox(false)
+        let ocr = MockOCRRecognizer()
+        let ocrResultBox = LockedBox(LiveControlOCRResult(nodes: [ocrNode], truncated: false))
+        ocr.onRecognize = { _, _, _, _, _, _, _ in ocrResultBox.get() }
+        frames.frames = [dummyFrame]
+        windows.active = slackWin
+        windows.windowsByID[slackWin.windowID] = slackWin
+
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: MockInputSink(), cursorSink: MockCursorSink(), clock: clock,
+            isSecureInput: { secureBox.get() }, isScreenLocked: { false },
+            axMode: .delta, axDiff: diff, ocrRecognizer: ocr
+        )
+
+        // 1) Non-empty AX -> OCR does NOT run.
+        provider.handler = { _, _, _, _, _ in
+            .elements([.init(key: .token("b"), role: "AXButton", frame: CGRect(x: 120, y: 100, width: 60, height: 24))], truncated: false)
+        }
+        guard case let .frame(nonEmpty) = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 0)
+        XCTAssertEqual(nonEmpty.ax?.isOCRFallback, false)
+
+        // 2) Truncated empty AX -> OCR does NOT run.
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: true) }
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 0)
+
+        // 3) Privacy-excluded window -> OCR does NOT run.
+        let vaultWin = LiveControlWindowInfo(windowID: 202, pid: 5001, appName: "1Password", bundleID: "com.1password.1password", bounds: slackWin.bounds)
+        windows.active = vaultWin
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: false) }
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 0)
+
+        // 4) Secure input -> rejected, OCR does NOT run.
+        windows.active = slackWin
+        secureBox.set(true)
+        guard case .rejected("secure_input") = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 0)
+        secureBox.set(false)
+
+        // 5) Clean empty AX -> OCR runs and produces stateless full payload without wire leak.
+        guard case let .frame(ocrFrame) = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 1)
+        XCTAssertEqual(ocrFrame.ax?.isOCRFallback, true)
+        XCTAssertEqual(ocrFrame.ax?.mode, .full)
+        XCTAssertNil(ocrFrame.ax?.baseSeq)
+        XCTAssertEqual(ocrFrame.ax?.upsert, [ocrNode])
+        XCTAssertNil(ocrFrame.ax?.jsonObject()["isOCRFallback"])
+
+        // 6) Step 2 requestFrame(axBaseSeq: nil) with empty OCR result -> explicit .full empty snapshot (never .unchanged with baseSeq: nil).
+        ocrResultBox.set(.empty)
+        guard case let .frame(emptyOCRFrame) = await exec.requestFrame(.init(axBaseSeq: nil)) else { return XCTFail() }
+        XCTAssertEqual(emptyOCRFrame.ax?.mode, .full)
+        XCTAssertNil(emptyOCRFrame.ax?.baseSeq)
+        XCTAssertTrue(emptyOCRFrame.ax?.upsert.isEmpty ?? false)
+        XCTAssertEqual(emptyOCRFrame.ax?.isOCRFallback, false)
+
+        // 7) Non-takeover local pointer input (scroll) clears OCR cache.
+        let clearsBefore = ocr.clearCacheCount
+        exec.handleLocalPointerInput(isScroll: true)
+        XCTAssertEqual(ocr.clearCacheCount, clearsBefore + 1)
+
+        // 8) Timed-out AX (deterministic DeferredWorkBox + MockClock, zero asyncAfter) -> OCR does NOT run.
+        let deferred = DeferredWorkBox()
+        let timeoutDiff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { deferred.hold($0) })
+        let timeoutFrames = MockFrameSource(); timeoutFrames.frames = [dummyFrame]
+        timeoutFrames.onCapture = { clock.currentMs += 100 }
+        let timeoutOCR = MockOCRRecognizer()
+        timeoutOCR.onRecognize = { _, _, _, _, _, _, _ in LiveControlOCRResult(nodes: [ocrNode]) }
+        let timeoutExec = LiveControlExecutor(
+            frameSource: timeoutFrames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: MockInputSink(), cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: timeoutDiff, ocrRecognizer: timeoutOCR
+        )
+        guard case let .frame(timedOutFrame) = await timeoutExec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(deferred.count(), 1)
+        XCTAssertNil(timedOutFrame.ax)
+        XCTAssertEqual(timeoutOCR.recognizeCount, 0)
+    }
+
+    func testOCRFallbackReceiptFrameIsolationAndEffectChanged() async throws {
+        let ocrNode1 = LiveControlAXNode(
+            id: 1, role: "text", rectPt: .init(x: 150, y: 120, width: 80, height: 20),
+            enabled: true, focused: false, label: "Chat A"
+        )
+        let ocrNode2 = LiveControlAXNode(
+            id: 1, role: "text", rectPt: .init(x: 160, y: 140, width: 90, height: 22),
+            enabled: true, focused: false, label: "Chat B"
+        )
+        let axElements = LockedBox<[LiveControlAXRawElement]>([])
+        let provider = MockAXProvider()
+        provider.handler = { _, _, _, _, _ in .elements(axElements.get(), truncated: false) }
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let ocr = MockOCRRecognizer()
+        let nextOCRNodes = LockedBox<LiveControlOCRResult>(LiveControlOCRResult(nodes: [ocrNode1]))
+        ocr.onRecognize = { _, _, _, _, _, _, _ in nextOCRNodes.get() }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: MockInputSink(), cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff, ocrRecognizer: ocr
+        )
+        let f1 = LiveControlFrame(jpegData: Data([0xFF, 0xD8, 0x01]), imageWidth: 1280, imageHeight: 800, captureTsMs: 1000, frameSeq: 1, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        let f2 = LiveControlFrame(jpegData: Data([0xFF, 0xD8, 0x02]), imageWidth: 1280, imageHeight: 800, captureTsMs: 2000, frameSeq: 2, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        let f3 = LiveControlFrame(jpegData: Data([0xFF, 0xD8, 0x03]), imageWidth: 1280, imageHeight: 800, captureTsMs: 3000, frameSeq: 3, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        let f4 = LiveControlFrame(jpegData: Data([0xFF, 0xD8, 0x04]), imageWidth: 1280, imageHeight: 800, captureTsMs: 4000, frameSeq: 4, displayID: 1, cropOriginPt: .zero, cropSizePt: .zero)
+        frames.frames = [f1, f2, f3, f4]
+        // Unchanged pixels (MAD == 0).
+        frames.observedPatchHandler = { _, _ in [UInt8](repeating: 90, count: 256) }
+
+        // Step 1: clean empty AX -> OCR fallback populates frame 1.
+        guard case let .frame(obs1) = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(obs1.ax?.isOCRFallback, true)
+        XCTAssertEqual(obs1.ax?.upsert, [ocrNode1])
+
+        // Subcase 1: ineffective click where receipt frame OCR returns empty ->
+        // axDiff was NEVER polluted, receipt nextFrame.ax is explicit .full empty (not delete-all delta), and effect_changed == false!
+        frames.captureClockMs = 1500
+        nextOCRNodes.set(.empty)
+        let receiptEmpty = await exec.execute(act: .init(
+            actionID: "ocr-noop-empty", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 1, expectedGeomGen: 1, returnFrameAfterMs: 50, axBaseSeq: 1
+        ))
+        XCTAssertEqual(receiptEmpty.outcome, .posted)
+        XCTAssertEqual(ocr.clearCacheCount, 1)
+        let nfEmpty = try XCTUnwrap(receiptEmpty.nextFrame)
+        XCTAssertEqual(nfEmpty.ax?.mode, .full)
+        XCTAssertNil(nfEmpty.ax?.baseSeq)
+        XCTAssertTrue(nfEmpty.ax?.upsert.isEmpty ?? false)
+        XCTAssertTrue(nfEmpty.ax?.remove.isEmpty ?? true)
+        XCTAssertEqual(receiptEmpty.effectChanged, false)
+
+        // Subcase 2: ineffective click where receipt frame OCR returns NEW nodes (pixels still unchanged) ->
+        // clearCache was called before receipt frame, nextFrame gets new OCR nodes, and effect_changed == false!
+        frames.captureClockMs = 2500
+        nextOCRNodes.set(LiveControlOCRResult(nodes: [ocrNode2]))
+        let receiptNewOCR = await exec.execute(act: .init(
+            actionID: "ocr-noop-new-nodes", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 2, expectedGeomGen: 1, returnFrameAfterMs: 50, axBaseSeq: 2
+        ))
+        XCTAssertEqual(receiptNewOCR.outcome, .posted)
+        XCTAssertEqual(ocr.clearCacheCount, 2)
+        let nfNew = try XCTUnwrap(receiptNewOCR.nextFrame)
+        XCTAssertEqual(nfNew.ax?.isOCRFallback, true)
+        XCTAssertEqual(nfNew.ax?.upsert, [ocrNode2])
+        XCTAssertEqual(receiptNewOCR.effectChanged, false)
+
+        // Subcase 3: click on OCR window opens a real AX dialog (pixels unchanged, real AX appears) -> effect_changed == true!
+        frames.captureClockMs = 3500
+        frames.onCapture = {
+            axElements.set([.init(key: .token("dlg-ok"), role: "AXButton", frame: CGRect(x: 240, y: 220, width: 60, height: 24), label: "OK")])
+        }
+        let receiptRealAX = await exec.execute(act: .init(
+            actionID: "ocr-to-real-ax", action: .click(x: 200, y: 200, button: .left, clicks: 1),
+            expectedFrameSeq: 3, expectedGeomGen: 1, returnFrameAfterMs: 50
+        ))
+        XCTAssertEqual(receiptRealAX.outcome, .posted)
+        XCTAssertEqual(receiptRealAX.nextFrame?.ax?.isOCRFallback, false)
+        XCTAssertEqual(receiptRealAX.nextFrame?.ax?.upsert.map(\.role), ["button"])
+        XCTAssertEqual(receiptRealAX.effectChanged, true)
+    }
+
+    func testOCRTimeoutCooldownPerPIDAndRecovery() async throws {
+        let provider = MockAXProvider()
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: false) }
+        let clock = MockClock()
+        let frames = MockFrameSource(); frames.frames = [dummyFrame]
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let ocr = MockOCRRecognizer()
+        let shouldTimeout = LockedBox(true)
+        let recoveredNode = LiveControlAXNode(
+            id: 1, role: "text", rectPt: .init(x: 140, y: 110, width: 70, height: 20),
+            enabled: true, focused: false, label: "Recovered"
+        )
+        ocr.onRecognize = { _, _, _, _, clk, _, _ in
+            if shouldTimeout.get() {
+                await clk.sleep(ms: 500)
+                return .empty
+            }
+            return LiveControlOCRResult(nodes: [recoveredNode])
+        }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: MockInputSink(), cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff, ocrRecognizer: ocr
+        )
+
+        // Two consecutive timeouts for PID 4001 trigger 5s cooldown.
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 2)
+        XCTAssertEqual(ocr.cachedNodesCount, 0)
+
+        // Third frame during cooldown: recognize is NOT called, only cachedNodes is checked.
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 2)
+        XCTAssertEqual(ocr.cachedNodesCount, 1)
+
+        // Advance past 5,000ms cooldown -> recognize is called again and recovers.
+        clock.currentMs += 5_001
+        shouldTimeout.set(false)
+        guard case let .frame(recovered) = await exec.requestFrame(.init()) else { return XCTFail() }
+        XCTAssertEqual(ocr.recognizeCount, 3)
+        XCTAssertEqual(recovered.ax?.isOCRFallback, true)
+        XCTAssertEqual(recovered.ax?.upsert, [recoveredNode])
+    }
+
+    func testParseActionKeyRepeatWaitConditionsAndBatchValidation() {
+        // key.repeat valid / omitted / invalid (bool, float, out-of-range)
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "key", "key": "down"]), .key("down", repeatCount: 1))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "key", "key": "down", "repeat": 5]), .key("down", repeatCount: 5))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "key", "key": "down", "repeat": true]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "key", "key": "down", "repeat": 0]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "key", "key": "down", "repeat": 21]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "key", "key": "down", "repeat": 2.5]), .invalid("unsupported_action"))
+
+        // wait: ms vs until mutual exclusion & parameter validation
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "ms": 250]), .wait(ms: 250))
+        XCTAssertEqual(
+            LiveControlConnection.parseAction(["type": "wait", "until": "screen_changed"]),
+            .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 1500)
+        )
+        XCTAssertEqual(
+            LiveControlConnection.parseAction(["type": "wait", "until": "screen_changed", "timeout_ms": 50]),
+            .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 100)
+        )
+        XCTAssertEqual(
+            LiveControlConnection.parseAction(["type": "wait", "until": "ax_contains", "text": "Saved", "timeout_ms": 900]),
+            .waitUntil(condition: .axContains, text: "Saved", timeoutMs: 900)
+        )
+        XCTAssertEqual(
+            LiveControlConnection.parseAction(["type": "wait", "until": "ax_absent", "text": "Loading", "timeout_ms": 9999]),
+            .waitUntil(condition: .axAbsent, text: "Loading", timeoutMs: 2000)
+        )
+        // Mutual exclusion & invalid combinations
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait"]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "ms": 100, "until": "screen_changed"]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "until": "screen_changed", "text": "nope"]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "until": "ax_contains"]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "until": "ax_contains", "text": "  "]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "until": "ax_contains", "text": String(repeating: "a", count: 129)]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "wait", "until": "screen_changed", "timeout_ms": true]), .invalid("unsupported_action"))
+
+        // batch: valid, empty, >6, nested batch, point inside batch
+        let validBatch = LiveControlConnection.parseAction([
+            "type": "batch",
+            "steps": [
+                ["type": "click", "x": 100, "y": 200],
+                ["type": "wait", "until": "screen_changed", "timeout_ms": 500],
+                ["type": "key", "key": "down", "repeat": 3],
+            ],
+        ])
+        XCTAssertEqual(validBatch, .batch([
+            .click(x: 100, y: 200, button: .left, clicks: 1),
+            .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 500),
+            .key("down", repeatCount: 3),
+        ]))
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "batch", "steps": []]), .invalid("unsupported_action"))
+        let sevenSteps = (0..<7).map { _ in ["type": "key", "key": "tab"] as [String: Any] }
+        XCTAssertEqual(LiveControlConnection.parseAction(["type": "batch", "steps": sevenSteps]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction([
+            "type": "batch",
+            "steps": [["type": "batch", "steps": [["type": "key", "key": "tab"]]]],
+        ]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction([
+            "type": "batch",
+            "steps": [["type": "point", "x": 10, "y": 20]],
+        ]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction([
+            "type": "batch",
+            "steps": [["type": "open_app", "name": "Notes"], ["type": "type", "text": "hi"]],
+        ]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction([
+            "type": "batch",
+            "steps": [["type": "open_url", "url": "https://example.com"], ["type": "key", "key": "return"]],
+        ]), .invalid("unsupported_action"))
+        XCTAssertEqual(LiveControlConnection.parseAction([
+            "type": "batch",
+            "steps": [["type": "click", "x": 10, "y": 20], ["type": "open_app", "name": "Notes"]],
+        ]), .batch([.click(x: 10, y: 20, button: .left, clicks: 1), .openApp("Notes")]))
+    }
+
+    func testKeyRepeatExecutesAndAbortsImmediatelyOnTakeover() async throws {
+        let frames = MockFrameSource(); frames.frames = [dummyFrame]
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let input = MockInputSink()
+        let clock = MockClock()
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock, isScreenLocked: { false }
+        )
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+
+        let okReceipt = await exec.execute(act: .init(
+            actionID: "rep-ok", action: .key("down", repeatCount: 4),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(okReceipt.outcome, .posted)
+        XCTAssertEqual(input.log, Array(repeating: "key:\(slackWin.windowID):down", count: 4))
+
+        // Takeover after 2nd press aborts remaining presses immediately.
+        input.log.removeAll()
+        input.onPressKey = { [weak exec] count in
+            if count == 6 { exec?.triggerUserTakeover() }
+        }
+        let aborted = await exec.execute(act: .init(
+            actionID: "rep-abort", action: .key("down", repeatCount: 5),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(aborted.outcome, .unknown)
+        XCTAssertEqual(aborted.reason, "user_takeover")
+        XCTAssertEqual(input.log.count, 2)
+    }
+
+    func testWaitUntilScreenChangedAndAXConditionsDeterministic() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let frame1 = LiveControlFrame(
+            jpegData: Data("frame-initial".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let frame2 = LiveControlFrame(
+            jpegData: Data("frame-changed".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1080, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        frames.frames = [frame1]
+        frames.latestFrameSeq = 1
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let provider = MockAXProvider()
+        let axLabels = LockedBox<[LiveControlAXRawElement]>([])
+        provider.handler = { _, _, _, _, _ in .elements(axLabels.get(), truncated: false) }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: MockInputSink(), cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff
+        )
+
+        // 1. screen_changed hits when new frame arrives on 2nd poll
+        let pollCounter = LockedBox(0)
+        frames.onCapture = {
+            let n = pollCounter.get() + 1
+            pollCounter.set(n)
+            if n == 3 {
+                frames.frames = [frame1, frame2]
+                frames.latestFrameSeq = 2
+            }
+        }
+        let scHit = await exec.execute(act: .init(
+            actionID: "w-sc-hit", action: .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 200)
+        ))
+        XCTAssertEqual(scHit.outcome, .posted)
+        XCTAssertNil(scHit.reason)
+
+        // 2. screen_changed times out when no newer frame arrives
+        frames.onCapture = nil
+        frames.frames = [frame2]
+        frames.latestFrameSeq = 2
+        let scTimeout = await exec.execute(act: .init(
+            actionID: "w-sc-to", action: .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 120)
+        ))
+        XCTAssertEqual(scTimeout.outcome, .rejected)
+        XCTAssertEqual(scTimeout.reason, "wait_timeout")
+
+        // 3. ax_contains hits when label appears (case-insensitive)
+        let axPolls = LockedBox(0)
+        provider.handler = { _, _, _, _, _ in
+            let n = axPolls.get() + 1
+            axPolls.set(n)
+            if n >= 2 {
+                return .elements([.init(key: .token("b1"), role: "AXButton", frame: CGRect(x: 150, y: 120, width: 80, height: 24), label: "Settings Saved")], truncated: false)
+            }
+            return .elements([], truncated: false)
+        }
+        let axContainsHit = await exec.execute(act: .init(
+            actionID: "w-axc-hit", action: .waitUntil(condition: .axContains, text: "saved", timeoutMs: 200)
+        ))
+        XCTAssertEqual(axContainsHit.outcome, .posted)
+
+        // 4. ax_contains times out when label never appears
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: false) }
+        let axContainsTimeout = await exec.execute(act: .init(
+            actionID: "w-axc-to", action: .waitUntil(condition: .axContains, text: "Missing", timeoutMs: 120)
+        ))
+        XCTAssertEqual(axContainsTimeout.outcome, .rejected)
+        XCTAssertEqual(axContainsTimeout.reason, "wait_timeout")
+
+        // 5. ax_absent hits when label disappears
+        let absentPolls = LockedBox(0)
+        provider.handler = { _, _, _, _, _ in
+            let n = absentPolls.get() + 1
+            absentPolls.set(n)
+            if n == 1 {
+                return .elements([.init(key: .token("s1"), role: "AXButton", frame: CGRect(x: 150, y: 120, width: 80, height: 24), label: "Loading...")], truncated: false)
+            }
+            return .elements([], truncated: false)
+        }
+        let axAbsentHit = await exec.execute(act: .init(
+            actionID: "w-axa-hit", action: .waitUntil(condition: .axAbsent, text: "loading", timeoutMs: 200)
+        ))
+        XCTAssertEqual(axAbsentHit.outcome, .posted)
+
+        // 6. ax_absent times out when label stays present
+        provider.handler = { _, _, _, _, _ in
+            .elements([.init(key: .token("s1"), role: "AXButton", frame: CGRect(x: 150, y: 120, width: 80, height: 24), label: "Still Loading")], truncated: false)
+        }
+        let axAbsentTimeout = await exec.execute(act: .init(
+            actionID: "w-axa-to", action: .waitUntil(condition: .axAbsent, text: "loading", timeoutMs: 120)
+        ))
+        XCTAssertEqual(axAbsentTimeout.outcome, .rejected)
+        XCTAssertEqual(axAbsentTimeout.reason, "wait_timeout")
+
+        // 7. AXStaticText is matched by ax_contains and blocks ax_absent
+        provider.handler = { _, _, _, _, _ in
+            .elements([.init(key: .token("st1"), role: "AXStaticText", frame: CGRect(x: 150, y: 120, width: 120, height: 20), label: "Settings Saved")], truncated: false)
+        }
+        let staticHit = await exec.execute(act: .init(
+            actionID: "w-static-hit", action: .waitUntil(condition: .axContains, text: "saved", timeoutMs: 120)
+        ))
+        XCTAssertEqual(staticHit.outcome, .posted)
+        let staticBlocksAbsent = await exec.execute(act: .init(
+            actionID: "w-static-absent", action: .waitUntil(condition: .axAbsent, text: "saved", timeoutMs: 120)
+        ))
+        XCTAssertEqual(staticBlocksAbsent.outcome, .rejected)
+        XCTAssertEqual(staticBlocksAbsent.reason, "wait_timeout")
+
+        // 8. Truncated empty AX scan must NOT satisfy ax_absent
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: true) }
+        let truncatedAbsent = await exec.execute(act: .init(
+            actionID: "w-trunc-absent", action: .waitUntil(condition: .axAbsent, text: "loading", timeoutMs: 120)
+        ))
+        XCTAssertEqual(truncatedAbsent.outcome, .rejected)
+        XCTAssertEqual(truncatedAbsent.reason, "wait_timeout")
+    }
+
+    func testBatchExecutionFullSuccessStep0FailurePartialWaitTimeoutAndTakeover() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let frame1 = LiveControlFrame(
+            jpegData: Data("b-frame-1".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let frame2 = LiveControlFrame(
+            jpegData: Data("b-frame-2".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 12_000, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let frame3 = LiveControlFrame(
+            jpegData: Data("b-frame-3".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 15_000, frameSeq: 3, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        frames.frames = [frame1, frame2, frame3]
+        frames.latestFrameSeq = 1
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let input = MockInputSink()
+        let provider = MockAXProvider()
+        provider.handler = { _, _, _, _, _ in .elements([], truncated: false) }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let ocr = MockOCRRecognizer()
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff, ocrRecognizer: ocr
+        )
+
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+
+        // 1. Full batch success with completed_steps == total_steps + next_frame
+        let full = await exec.execute(act: .init(
+            actionID: "batch-full",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .key("down", repeatCount: 2),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(full.outcome, .posted)
+        XCTAssertNil(full.reason)
+        XCTAssertEqual(full.completedSteps, 2)
+        XCTAssertEqual(full.totalSteps, 2)
+        XCTAssertNotNil(full.nextFrame)
+        XCTAssertEqual(input.log, [
+            "click:\(slackWin.windowID):200,200:left:1/1",
+            "key:\(slackWin.windowID):down",
+            "key:\(slackWin.windowID):down",
+        ])
+
+        // 2. Step 0 failure returns .rejected with completedSteps == 0
+        input.log.removeAll()
+        let step0Fail = await exec.execute(act: .init(
+            actionID: "batch-step0-fail",
+            action: .batch([
+                .waitUntil(condition: .axContains, text: "NeverThere", timeoutMs: 120),
+                .key("return", repeatCount: 1),
+            ]),
+            expectedFrameSeq: full.nextFrame?.frameSeq, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(step0Fail.outcome, .rejected)
+        XCTAssertEqual(step0Fail.reason, "wait_timeout")
+        XCTAssertEqual(step0Fail.completedSteps, 0)
+        XCTAssertEqual(step0Fail.totalSteps, 2)
+        XCTAssertTrue(input.log.isEmpty)
+
+        // 3. Mid-batch non-fatal wait_timeout returns .posted + completed_steps=1 + total_steps=3 + reason="wait_timeout" + next_frame, and NEVER executes step 2!
+        let partialReply = await LiveControlConnection.handleMessage([
+            "id": "b-msg-1",
+            "op": "act",
+            "action_id": "batch-partial",
+            "expected_frame_seq": full.nextFrame?.frameSeq ?? 2,
+            "expected_geom_gen": 1,
+            "anchor_window_id": slackWin.windowID,
+            "return_frame_after_ms": 80,
+            "action": [
+                "type": "batch",
+                "steps": [
+                    ["type": "click", "x": 200, "y": 200],
+                    ["type": "wait", "until": "ax_contains", "text": "NeverAppears", "timeout_ms": 120],
+                    ["type": "key", "key": "return"],
+                ],
+            ],
+        ], executor: exec)
+        XCTAssertEqual(partialReply.reply["outcome"] as? String, "posted")
+        XCTAssertEqual(partialReply.reply["reason"] as? String, "wait_timeout")
+        XCTAssertEqual(partialReply.reply["completed_steps"] as? Int, 1)
+        XCTAssertEqual(partialReply.reply["total_steps"] as? Int, 3)
+        XCTAssertTrue(partialReply.reply["next_frame"] is [String: Any])
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+
+        // 4. Mid-batch user_takeover immediately aborts and returns .unknown with completed_steps=1 and clears OCR cache
+        input.log.removeAll()
+        let clearsBeforeTakeover = ocr.clearCacheCount
+        input.onClick = { [weak exec] in exec?.triggerUserTakeover() }
+        let takeoverBatch = await exec.execute(act: .init(
+            actionID: "batch-takeover",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .key("return", repeatCount: 1),
+            ]),
+            expectedFrameSeq: 3, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(takeoverBatch.outcome, .unknown)
+        XCTAssertEqual(takeoverBatch.reason, "user_takeover")
+        XCTAssertEqual(takeoverBatch.completedSteps, 1)
+        XCTAssertEqual(takeoverBatch.totalSteps, 2)
+        XCTAssertGreaterThan(ocr.clearCacheCount, clearsBeforeTakeover)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+    }
+
+    func testBatchPartialExecutionErrorReturnsUnknownAndClearsOCRCache() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource(); frames.frames = [dummyFrame]
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let input = MockInputSink()
+        let ocr = MockOCRRecognizer()
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, ocrRecognizer: ocr
+        )
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+
+        input.throwOnPressKey = LiveControlPartialExecutionError("outcome_unknown")
+        let receipt = await exec.execute(act: .init(
+            actionID: "batch-partial-unknown",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .key("return", repeatCount: 1),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(receipt.outcome, .unknown)
+        XCTAssertEqual(receipt.reason, "outcome_unknown")
+        XCTAssertEqual(receipt.completedSteps, 1)
+        XCTAssertEqual(receipt.totalSteps, 2)
+        XCTAssertEqual(ocr.clearCacheCount, 1)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+    }
+
+    func testBatchPidLockingAbortsWithStaleTargetOnProcessSwitch() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let f1 = LiveControlFrame(
+            jpegData: Data("pid-f1".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f2 = LiveControlFrame(
+            jpegData: Data("pid-f2".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 12_000, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        frames.frames = [f1, f2]
+        frames.latestFrameSeq = 1
+        let otherWin = LiveControlWindowInfo(
+            windowID: 99, pid: 9999, appName: "OtherApp", bundleID: "com.example.other",
+            bounds: CGRect(x: 100, y: 100, width: 800, height: 600)
+        )
+        let windows = MockWindowResolver()
+        windows.active = slackWin
+        windows.windowsByID[slackWin.windowID] = slackWin
+        windows.windowsByID[otherWin.windowID] = otherWin
+        let input = MockInputSink()
+        input.onClick = { windows.active = otherWin }
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock, isScreenLocked: { false }
+        )
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+
+        let receipt = await exec.execute(act: .init(
+            actionID: "batch-pid-lock",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .key("return", repeatCount: 1),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(receipt.outcome, .posted)
+        XCTAssertEqual(receipt.reason, "stale_target")
+        XCTAssertEqual(receipt.completedSteps, 1)
+        XCTAssertEqual(receipt.totalSteps, 2)
+        XCTAssertEqual(input.log, ["click:\(slackWin.windowID):200,200:left:1/1"])
+    }
+
+    func testWaitUntilScreenChangedRealJPEGThumbnailAndBatchPreBaseline() async throws {
+        func makeSolidJPEG(r: UInt8, g: UInt8, b: UInt8) throws -> Data {
+            let w = 64, h = 64
+            var pixels = [UInt8](repeating: 255, count: w * h * 4)
+            for i in stride(from: 0, to: pixels.count, by: 4) {
+                pixels[i] = r; pixels[i + 1] = g; pixels[i + 2] = b; pixels[i + 3] = 255
+            }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = try XCTUnwrap(CGContext(
+                data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            let img = try XCTUnwrap(ctx.makeImage())
+            let data = NSMutableData()
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+            CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return data as Data
+        }
+
+        let darkJPEG = try makeSolidJPEG(r: 20, g: 30, b: 180)
+        let brightJPEG = try makeSolidJPEG(r: 245, g: 230, b: 40)
+
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let f1 = LiveControlFrame(
+            jpegData: darkJPEG, imageWidth: 64, imageHeight: 64,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f2Same = LiveControlFrame(
+            jpegData: darkJPEG, imageWidth: 64, imageHeight: 64,
+            captureTsMs: 1040, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f3Diff = LiveControlFrame(
+            jpegData: brightJPEG, imageWidth: 64, imageHeight: 64,
+            captureTsMs: 1080, frameSeq: 3, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f4After = LiveControlFrame(
+            jpegData: brightJPEG, imageWidth: 64, imageHeight: 64,
+            captureTsMs: 15_000, frameSeq: 4, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let input = MockInputSink()
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock, isScreenLocked: { false }
+        )
+
+        // (a) Real JPEG with identical color does NOT trigger screen_changed
+        frames.frames = [f1, f2Same]
+        frames.latestFrameSeq = 1
+        let sameTimeout = await exec.execute(act: .init(
+            actionID: "jpeg-same", action: .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 120)
+        ))
+        XCTAssertEqual(sameTimeout.outcome, .rejected)
+        XCTAssertEqual(sameTimeout.reason, "wait_timeout")
+
+        // (b) Real JPEG with different color triggers screen_changed via thumbnail32/thumbnailMatches
+        frames.frames = [f1, f3Diff]
+        frames.latestFrameSeq = 1
+        let diffHit = await exec.execute(act: .init(
+            actionID: "jpeg-diff", action: .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 200)
+        ))
+        XCTAssertEqual(diffHit.outcome, .posted)
+
+        // (c) Batch [click, wait(screen_changed)]: frame updates DURING click before wait starts -> pre-baseline catches it immediately!
+        frames.frames = [f1]
+        frames.latestFrameSeq = 1
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        input.onClick = {
+            frames.frames = [f3Diff, f4After]
+            frames.latestFrameSeq = 3
+        }
+        let batchHit = await exec.execute(act: .init(
+            actionID: "batch-pre-baseline",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 200),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(batchHit.outcome, .posted)
+        XCTAssertNil(batchHit.reason)
+        XCTAssertEqual(batchHit.completedSteps, 2)
+        XCTAssertEqual(batchHit.totalSteps, 2)
+    }
+
+    func testBatchTypeWithoutCoordinatesDoesNotReusePreviousClickPoint() async throws {
+        let (exec, _, _, _, input, _, _) = await makeHarness()
+        let receipt = await exec.execute(act: .init(
+            actionID: "batch-type-nil-pt",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .key("tab", repeatCount: 1),
+                .type(x: nil, y: nil, text: "hello", submit: false),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(receipt.outcome, .posted)
+        XCTAssertNil(receipt.reason)
+        XCTAssertEqual(receipt.completedSteps, 3)
+        XCTAssertEqual(receipt.totalSteps, 3)
+        XCTAssertEqual(input.typePoints, [nil])
+        XCTAssertFalse(input.log.contains { $0.hasPrefix("type_click:") })
+        XCTAssertEqual(input.log.prefix(2), [
+            "click:\(slackWin.windowID):200,200:left:1/1",
+            "key:\(slackWin.windowID):tab",
+        ])
+    }
+
+    func testWaitUntilAXLabelsDoNotTruncateAt48BytesAndInspectWaitLabelDirect() async throws {
+        let clock = MockClock()
+        let frames = MockFrameSource(); frames.frames = [dummyFrame]
+        let windows = MockWindowResolver(); windows.active = slackWin; windows.windowsByID[slackWin.windowID] = slackWin
+        let provider = MockAXProvider()
+        let longLabel = String(repeating: "a", count: 48) + " Loading"
+        provider.handler = { _, _, _, _, _ in
+            .elements([
+                .init(key: .token("st-long"), role: "AXStaticText", frame: CGRect(x: 150, y: 120, width: 300, height: 20), label: longLabel),
+            ], truncated: false)
+        }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: MockInputSink(), cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff
+        )
+
+        let containsHit = await exec.execute(act: .init(
+            actionID: "w-long-contains", action: .waitUntil(condition: .axContains, text: "loading", timeoutMs: 120)
+        ))
+        XCTAssertEqual(containsHit.outcome, .posted)
+        XCTAssertNil(containsHit.reason)
+
+        let absentTimeout = await exec.execute(act: .init(
+            actionID: "w-long-absent", action: .waitUntil(condition: .axAbsent, text: "loading", timeoutMs: 120)
+        ))
+        XCTAssertEqual(absentTimeout.outcome, .rejected)
+        XCTAssertEqual(absentTimeout.reason, "wait_timeout")
+
+        // Direct unit test of LiveControlMacAXProvider.inspectWaitLabel
+        let el = AXUIElementCreateApplication(1)
+        var pt = CGPoint(x: 150, y: 120)
+        var sz = CGSize(width: 300, height: 20)
+        let axPos = try XCTUnwrap(AXValueCreate(.cgPoint, &pt))
+        let axSize = try XCTUnwrap(AXValueCreate(.cgSize, &sz))
+        let crop = CGRect(x: 0, y: 0, width: 1000, height: 800)
+
+        let staticAttrs: [AnyObject] = [
+            "AXStaticText" as NSString, NSNull(), axPos, axSize,
+            NSNumber(value: true), NSNumber(value: false),
+            "" as NSString, "" as NSString, longLabel as NSString,
+        ]
+        let staticResult = LiveControlMacAXProvider.inspectWaitLabel(el, attributes: staticAttrs, cropRect: crop)
+        XCTAssertFalse(staticResult.skipSubtree)
+        XCTAssertEqual(staticResult.element?.role, "AXStaticText")
+        XCTAssertEqual(staticResult.element?.label, longLabel)
+
+        let secureAttrs: [AnyObject] = [
+            "AXSecureTextField" as NSString, NSNull(), axPos, axSize,
+            NSNumber(value: true), NSNumber(value: true),
+            "" as NSString, "" as NSString, "super-secret" as NSString,
+        ]
+        let secureResult = LiveControlMacAXProvider.inspectWaitLabel(el, attributes: secureAttrs, cropRect: crop)
+        XCTAssertNil(secureResult.element)
+        XCTAssertTrue(secureResult.skipSubtree)
+
+        let textFieldAttrs: [AnyObject] = [
+            "AXTextField" as NSString, NSNull(), axPos, axSize,
+            NSNumber(value: true), NSNumber(value: true),
+            "Search" as NSString, "" as NSString, "typed-secret" as NSString,
+        ]
+        let textFieldResult = LiveControlMacAXProvider.inspectWaitLabel(el, attributes: textFieldAttrs, cropRect: crop)
+        XCTAssertNil(textFieldResult.element)
+        XCTAssertFalse(textFieldResult.skipSubtree)
+    }
+
+    func testBatchWaitUntilBindsPidEmptyDesktopFailClosedAndZoomBaselineCrop() async throws {
+        // 1) [click(A), wait(ax_contains: "Saved")] where onClick switches to window B (different pid) containing "Saved"
+        //    -> must reject wait with stale_target (.posted, completedSteps=1, totalSteps=2)
+        let clock = MockClock()
+        let frames = MockFrameSource()
+        let f1 = LiveControlFrame(
+            jpegData: Data("pid-w1".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        let f2 = LiveControlFrame(
+            jpegData: Data("pid-w2".utf8), imageWidth: 640, imageHeight: 480,
+            captureTsMs: 12_000, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 640, height: 480)
+        )
+        frames.frames = [f1, f2]
+        frames.latestFrameSeq = 1
+        let otherWin = LiveControlWindowInfo(
+            windowID: 202, pid: 9999, appName: "OtherApp", bundleID: "com.example.other",
+            bounds: CGRect(x: 100, y: 100, width: 800, height: 600)
+        )
+        let windows = MockWindowResolver()
+        windows.active = slackWin
+        windows.windowsByID = [slackWin.windowID: slackWin, otherWin.windowID: otherWin]
+        let input = MockInputSink()
+        input.onClick = { windows.active = otherWin }
+        let provider = MockAXProvider()
+        provider.handler = { win, _, _, _, _ in
+            if win.pid == otherWin.pid {
+                return .elements([.init(key: .token("b-saved"), role: "AXStaticText", frame: CGRect(x: 150, y: 150, width: 80, height: 20), label: "Saved")], truncated: false)
+            }
+            return .elements([], truncated: false)
+        }
+        let diff = LiveControlAXDiff(provider: provider, clock: clock, schedule: { $0() })
+        let exec = LiveControlExecutor(
+            frameSource: frames, windowResolver: windows, axSnapper: MockAXSnapper(),
+            inputSink: input, cursorSink: MockCursorSink(), clock: clock,
+            isScreenLocked: { false }, axMode: .delta, axDiff: diff
+        )
+        guard case .frame = await exec.requestFrame(.init()) else { return XCTFail() }
+        let waitPidSwitch = await exec.execute(act: .init(
+            actionID: "batch-wait-pid-switch",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .waitUntil(condition: .axContains, text: "Saved", timeoutMs: 200),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID,
+            returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(waitPidSwitch.outcome, .posted)
+        XCTAssertEqual(waitPidSwitch.reason, "stale_target")
+        XCTAssertEqual(waitPidSwitch.completedSteps, 1)
+        XCTAssertEqual(waitPidSwitch.totalSteps, 2)
+
+        // 2) Empty desktop start (windows.active == nil during requestFrame):
+        //    [wait(ms: 10), key("return")] where window B appears during wait -> stale_target, 0 input
+        let emptyClock = MockClock()
+        let emptyFrames = MockFrameSource(); emptyFrames.frames = [f1, f2]; emptyFrames.latestFrameSeq = 1
+        let emptyWindows = MockWindowResolver()
+        emptyWindows.active = nil
+        emptyWindows.windowsByID = [otherWin.windowID: otherWin]
+        let emptyInput = MockInputSink()
+        emptyClock.onSleep = { _ in emptyWindows.active = otherWin }
+        let emptyExec = LiveControlExecutor(
+            frameSource: emptyFrames, windowResolver: emptyWindows, axSnapper: MockAXSnapper(),
+            inputSink: emptyInput, cursorSink: MockCursorSink(), clock: emptyClock, isScreenLocked: { false }
+        )
+        guard case .frame = await emptyExec.requestFrame(.init()) else { return XCTFail() }
+        let emptyDesktopBatch = await emptyExec.execute(act: .init(
+            actionID: "batch-empty-desktop",
+            action: .batch([
+                .wait(ms: 10),
+                .key("return", repeatCount: 1),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, returnFrameAfterMs: 80
+        ))
+        XCTAssertEqual(emptyDesktopBatch.outcome, .posted)
+        XCTAssertEqual(emptyDesktopBatch.reason, "stale_target")
+        XCTAssertEqual(emptyDesktopBatch.completedSteps, 1)
+        XCTAssertEqual(emptyDesktopBatch.totalSteps, 2)
+        XCTAssertTrue(emptyInput.log.isEmpty)
+
+        // 3) Zoom frame (obs.cropRect != expectedCropRect):
+        //    [click, wait(screen_changed)] must capture fresh full-window baseline instead of comparing zoom vs full
+        let zoomClock = MockClock()
+        let zoomFrames = MockFrameSource()
+        let zoomObsFrame = LiveControlFrame(
+            jpegData: Data("zoom-jpeg".utf8), imageWidth: 300, imageHeight: 200,
+            captureTsMs: 1000, frameSeq: 1, displayID: 1,
+            cropOriginPt: CGPoint(x: 100, y: 100), cropSizePt: CGSize(width: 300, height: 200)
+        )
+        let fullUnchanged1 = LiveControlFrame(
+            jpegData: Data("full-unchanged-jpeg".utf8), imageWidth: 1280, imageHeight: 800,
+            captureTsMs: 1020, frameSeq: 2, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 1440, height: 900)
+        )
+        let fullUnchanged2 = LiveControlFrame(
+            jpegData: Data("full-unchanged-jpeg".utf8), imageWidth: 1280, imageHeight: 800,
+            captureTsMs: 1060, frameSeq: 3, displayID: 1,
+            cropOriginPt: .zero, cropSizePt: CGSize(width: 1440, height: 900)
+        )
+        zoomFrames.frames = [zoomObsFrame]
+        zoomFrames.latestFrameSeq = 1
+        let zoomWindows = MockWindowResolver()
+        zoomWindows.active = slackWin
+        zoomWindows.windowsByID = [slackWin.windowID: slackWin]
+        let zoomInput = MockInputSink()
+        let zoomExec = LiveControlExecutor(
+            frameSource: zoomFrames, windowResolver: zoomWindows, axSnapper: MockAXSnapper(),
+            inputSink: zoomInput, cursorSink: MockCursorSink(), clock: zoomClock, isScreenLocked: { false }
+        )
+        guard case .frame = await zoomExec.requestFrame(.init(zoomRect: CGRect(x: 100, y: 100, width: 300, height: 200))) else {
+            return XCTFail()
+        }
+        // After zoom observation, full-window captures return identical unchanged full-window JPEGs
+        zoomFrames.frames = [fullUnchanged1, fullUnchanged2]
+        zoomFrames.latestFrameSeq = 2
+        let zoomBatch = await zoomExec.execute(act: .init(
+            actionID: "batch-zoom-baseline",
+            action: .batch([
+                .click(x: 200, y: 200, button: .left, clicks: 1),
+                .waitUntil(condition: .screenChanged, text: nil, timeoutMs: 120),
+            ]),
+            expectedFrameSeq: 1, expectedGeomGen: 1, anchorWindowID: slackWin.windowID
+        ))
+        XCTAssertEqual(zoomBatch.outcome, .posted)
+        XCTAssertEqual(zoomBatch.reason, "wait_timeout")
+        XCTAssertEqual(zoomBatch.completedSteps, 1)
+        XCTAssertEqual(zoomBatch.totalSteps, 2)
     }
 }

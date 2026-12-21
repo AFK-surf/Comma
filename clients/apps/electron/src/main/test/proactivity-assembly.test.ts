@@ -625,6 +625,8 @@ async function assembled({ reportMac = true }: { reportMac?: boolean } = {}) {
     environment,
     shown,
     hostSays: (message: unknown) => hostSays?.(JSON.stringify(message)),
+    sensorLine: (message: unknown) => sensorSays?.(JSON.stringify(message)),
+    toHost,
     toSensor,
     previewWindow,
     /** The person closes the preview window. */
@@ -921,7 +923,7 @@ describe("lanes T and R, assembled", () => {
 
       t.hostSays({
         type: "proposalAction",
-        action: "preview",
+        action: "pop_out",
         itemId: "mail-r#2",
         mailKey: "mail-r",
       });
@@ -1485,6 +1487,50 @@ describe("lanes T and R, assembled", () => {
       expect(
         (await t.localRun()).preferences?.find((p) => p.runtime === "codex")?.enabled
       ).toBe(false);
+    } finally {
+      await t.app.close();
+    }
+  });
+
+  it("P1-2 · normal hideProposals followed by immediate hideProposals during exit animation forwards both to the native host", async () => {
+    const t = await assembled();
+    try {
+      server.answer = (method, path) => {
+        if (method === "POST" && path === "/v1/comma/proactive/anchor-trigger")
+          return { ok: true, skipped_reason: null, proposal: proposalWire() };
+        if (method === "POST" && path.endsWith("/dismiss")) return { ok: true };
+        return undefined;
+      };
+      t.focus(1, ISSUE);
+      t.focus(2, null);
+      await t.settle();
+      expect(t.toHost.some((m) => m.type === "showProposals")).toBe(true);
+
+      // Dismiss the only row -> emits normal hideProposals (without immediate: true)
+      t.hostSays({
+        type: "proposalAction",
+        action: "dismiss",
+        itemId: "mail-t#0",
+        mailKey: "mail-t",
+      });
+      await t.settle();
+      const hidesAfterDismiss = t.toHost.filter((m) => m.type === "hideProposals");
+      expect(hidesAfterDismiss).toHaveLength(1);
+      expect(hidesAfterDismiss[0]).toEqual({ type: "hideProposals" });
+
+      // Privacy veto (locked screen) during exit animation -> must forward hideProposals { immediate: true }!
+      t.sensorLine({
+        type: "environment",
+        locked: true,
+        sessionActive: false,
+        screenSharing: false,
+        accessibilityGranted: true,
+        computerUseActive: false,
+      });
+      await t.settle();
+      const hidesAfterVeto = t.toHost.filter((m) => m.type === "hideProposals");
+      expect(hidesAfterVeto).toHaveLength(2);
+      expect(hidesAfterVeto[1]).toEqual({ type: "hideProposals", immediate: true });
     } finally {
       await t.app.close();
     }

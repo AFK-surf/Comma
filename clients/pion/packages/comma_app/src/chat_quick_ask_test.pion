@@ -1,0 +1,243 @@
+// Words picked in a reply (SelectionActionBar.tsx with its `reply`): the card over them with the words, "Ask about
+// this…" and Add to chat; a question sent on Enter as its own message quoting them; Escape puts it away, never while an
+// input method composes; Add to chat stages the quote and carries a typed question into the composer.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn cqa_page() -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(chat=[ctc_said("u-1", 0L, "How did the launch go?"), ctc_reply("a-1", 5L, "The launch went well overall.")], tasks=[])
+  let t = page(m)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_for(600.0)
+  (m, t)
+}
+
+// (the reply's words dragged over, its card waited for)
+fn cqa_pick(t : ui::Tester) -> Unit {
+  // (the reply in the conversation: the rightmost words saying it (a Task's board may preview it at its start))
+  let mut found : Option[view::Drawn] = None
+  for d in t.drawn() {
+    if d.words == "The launch went well overall." && d.alpha > 0.5 && d.w > 0.0 {
+      match found {
+        Some(f) if f.x >= d.x => ()
+        _ => found = Some(d)
+      }
+    }
+  }
+  let d = match found { Some(d) => d; None => { debug_assert(false, "reply drawn"); return } }
+  t.drag(d.x + 1.0, d.y + d.h * 0.5, d.x + d.w - 0.5, d.y + d.h * 0.5)
+  t.run_for(300.0)
+}
+
+fn cqa_field(t : ui::Tester) -> Unit {
+  let f = t.get(view::Role::TextField, label=msg("chat_selection_reply_placeholder")).rect
+  t.tap(f.0 + f.2 * 0.5, f.1 + f.3 * 0.5)
+  t.run_for(100.0)
+}
+
+// (the key of the newest question sent)
+fn cqa_key() -> Int {
+  quick_ask_sends.v
+}
+
+// (what the question's field holds, as it reads out)
+fn cqa_value(t : ui::Tester) -> String {
+  match t.query(view::Role::TextField, label=msg("chat_selection_reply_placeholder")) {
+    Some(n) => n.value
+    None => "<no field>"
+  }
+}
+
+fn cqa_open(t : ui::Tester) -> Bool {
+  t.query(view::Role::Toolbar, label=msg("chat_selection_menu")) is Some(_)
+}
+
+test "Quick ask: words picked bring the card with them, the field and Add to chat; a question goes on Enter on its own, quoting them, the card put away once it is taken" {
+  let (m, t) = cqa_page()
+  let fx = cas_effects(m)
+  // (a quote already staged in Home's composer stays there)
+  m.act(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote("home", "An earlier quote")))
+  debug_assert(!cqa_open(t), "no card before anything is picked")
+  cqa_pick(t)
+  debug_assert(cqa_open(t), "the card over the words picked")
+  let bar = t.get(view::Role::Toolbar, label=msg("chat_selection_menu")).rect
+  debug_assert((bar.2 - selection_reply_width).abs() <= 0.5, "360 wide: \{bar.2}")
+  debug_assert(t.query(view::Role::Group, label="The launch went well overall.") is Some(_), "the words picked in it")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_add_to_chat")) is Some(_), "Add to chat beside the field")
+  cqa_field(t)
+  debug_assert(cqa_open(t), "the field focused, the card holds what was picked")
+  t.type_text("Why did it go well?")
+  t.key(ui::key_enter)
+  t.run_for(300.0)
+  let want = "Quoted from this conversation:\n> The launch went well overall.\n\nWhy did it go well?"
+  debug_assert(fx.contains(comma_app_state::Effect::SendDirect("home", want, "quick-ask-\{cqa_key()}", "")), "sent on its own quoting the words picked: \{fx.length()} effects")
+  debug_assert(!fx.contains(comma_app_state::Effect::SendMessage("home", want)), "never through the composer's send")
+  debug_assert(cqa_open(t), "the card stays while it goes")
+  // (while it goes: Enter sends nothing more, and what is typed is not taken)
+  let sent = fx.length()
+  t.key(ui::key_enter)
+  t.type_text(" and more")
+  t.run_for(100.0)
+  debug_assert(fx.length() == sent, "no second send while the first goes")
+  debug_assert(cqa_value(t) == "Why did it go well?", "the field holds the question that goes, nothing typed over it: [\{cqa_value(t)}]")
+  m.act(comma_app_state::AppAction::DirectSendSaid("quick-ask-\{cqa_key()}", 1, ""))
+  t.run_for(300.0)
+  debug_assert(!cqa_open(t), "the card put away once taken")
+  let qs = m.quotes_for("home")
+  debug_assert(qs.length() == 1 && qs[0].text == "An earlier quote", "the composer's staged quote untouched")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Quick ask: Escape in the field puts the card away, never while an input method composes" {
+  let (_, t) = cqa_page()
+  cqa_pick(t)
+  cqa_field(t)
+  t.ime_state("ni", 2, 2, ca=0, cb=2)
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(cqa_open(t), "Escape while composing is the input method's")
+  t.ime_finish()
+  t.run_for(50.0)
+  t.key(ui::key_escape)
+  t.run_for(200.0)
+  debug_assert(!cqa_open(t), "Escape then puts it away")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Quick ask: Add to chat stages the words as the composer's quote, a typed question going into the composer after its words" {
+  let (m, t) = cqa_page()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "Draft"))))
+  t.run_for(100.0)
+  cqa_pick(t)
+  cqa_field(t)
+  t.type_text("What changed?")
+  t.run_for(50.0)
+  let add = t.get(view::Role::Button, label=msg("chat_add_to_chat")).rect
+  t.tap(add.0 + add.2 * 0.5, add.1 + add.3 * 0.5)
+  t.run_for(300.0)
+  let qs = m.quotes_for("home")
+  debug_assert(qs.length() == 1 && qs[0].text == "The launch went well overall.", "the words staged as a quote")
+  debug_assert(m.composer_fill.get().2 == "Draft\n\nWhat changed?", "the question in the composer after its words: [\{m.composer_fill.get().2}]")
+  debug_assert(!cqa_open(t), "the card put away")
+  debug_assert(selection_question_into("Draft", "What changed?") == "Draft\n\nWhat changed?", "after the composer's words, a blank line between")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Quick ask: in a Task, its draft and staged file stay as they were; a failed send keeps the question, says why, and Enter sends it again" {
+  let m = ctc_task("t-qa", [ctc_said("u-1", 0L, "How did the launch go?"), ctc_reply("a-1", 5L, "The launch went well overall.")])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-qa", "My half-written note"))))
+  m.ui.attachments.set([comma_app_state::Attachment::{ id: 7, thread: "t-qa", name: "plan.md", size: 2048L, stage: comma_app_state::AttachStage::Attached("up/plan.md") }])
+  let fx = cas_effects(m)
+  let t = page(m)
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.run_for(600.0)
+  cqa_pick(t)
+  debug_assert(cqa_open(t), "the card over the words picked in the Task: sel=[\{t.ctx().selected_text()}] at=\{match ctc_words(t, "The launch went well") { Some(d) => ctc_r(d); None => "none" }}")
+  cqa_field(t)
+  t.type_text("Why?")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  let key = "quick-ask-\{cqa_key()}"
+  let want = "Quoted from this conversation:\n> The launch went well overall.\n\nWhy?"
+  debug_assert(fx.contains(comma_app_state::Effect::SendDirect("t-qa", want, key, "")), "sent on its own into the Task")
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(_, _) | comma_app_state::Effect::SendReply(_, _, _) | comma_app_state::Effect::SendAfterUploads(_, _, _) => debug_assert(false, "never through the composer's send")
+      _ => ()
+    }
+  }
+  debug_assert(m.draft_for("t-qa") == "My half-written note", "the draft kept: [\{m.draft_for("t-qa")}]")
+  let held = m.attachments_for("t-qa")
+  debug_assert(held.length() == 1 && held[0].name == "plan.md", "the staged file kept")
+  // (it fails: the question stays, why is said, the card stays)
+  m.act(comma_app_state::AppAction::DirectSendSaid(key, 2, "forbidden"))
+  t.run_for(200.0)
+  debug_assert(cqa_open(t), "the card stays")
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_selection_reply_failed")) is Some(_), "why it failed said under it")
+  debug_assert(cqa_value(t) == "Why?", "the question kept in the field: [\{cqa_value(t)}]")
+  // (Enter again: the same question goes again as the failed send (its key handed on: the core sends its row again))
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  let again = "quick-ask-\{cqa_key()}"
+  debug_assert(again != key && fx.contains(comma_app_state::Effect::SendDirect("t-qa", want, again, key)), "the kept question sent again in the failed one's place")
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_selection_reply_failed")) is None, "the failure no longer said while it goes")
+  m.act(comma_app_state::AppAction::DirectSendSaid(again, 1, ""))
+  t.run_for(300.0)
+  debug_assert(!cqa_open(t), "taken: the card put away")
+  debug_assert(m.draft_for("t-qa") == "My half-written note" && m.attachments_for("t-qa").length() == 1, "the composer's all still as it was")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Quick ask: a send refused as it is asked keeps the question and says so" {
+  let (m, t) = cqa_page()
+  cqa_pick(t)
+  cqa_field(t)
+  t.type_text("Why?")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::DirectSendSaid("quick-ask-\{cqa_key()}", 2, "refused"))
+  t.run_for(200.0)
+  debug_assert(cqa_open(t) && t.query(view::Role::Alert, label=msg("chat_selection_reply_failed")) is Some(_), "kept, with why")
+  ui::set_pointing(None)
+  t.dispose()
+}
+
+test "Quick ask: a question sent on its own leaves the reply the composer answers, its draft and files; the composer's send takes them" {
+  let m = ctc_task("t-qa", [ctc_said("u-1", 0L, "How did the launch go?"), ctc_reply("a-1", 5L, "The launch went well overall.")])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-qa", "My half-written note"))))
+  m.ui.attachments.set([comma_app_state::Attachment::{ id: 7, thread: "t-qa", name: "plan.md", size: 2048L, stage: comma_app_state::AttachStage::Attached("up/plan.md") }])
+  let target = comma_app_state::ReplyTarget::{ thread: "t-qa", message_id: "u-1", from: "Lin", excerpt: "How did the launch go?" }
+  m.act(comma_app_state::AppAction::SetReplyTarget(target))
+  let direct = m.dispatch(comma_app_state::AppAction::SendDirect("t-qa", "Why?", "qa-m1", ""))
+  debug_assert(direct == [comma_app_state::Effect::SendDirect("t-qa", "Why?", "qa-m1", "")], "its own send alone")
+  debug_assert(m.reply_target.get() == Some(target) && m.draft_for("t-qa") == "My half-written note" && m.attachments_for("t-qa").length() == 1, "the reply target, draft and file kept")
+  debug_assert(m.direct_send_state("qa-m1") == Some((0, "")), "going under its key")
+  // (the composer's own send, by contrast, takes the reply target and the file with it)
+  let fx = m.dispatch(comma_app_state::AppAction::SendTo("t-qa", "Done"))
+  let mut took = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendReply(_, _, _) => took = true
+      _ => ()
+    }
+  }
+  debug_assert(took, "the composer's send answers the reply target")
+}
+
+test "Quick ask: a failed question rewritten goes anew in the failed one's place; an answer for an earlier key never closes the card" {
+  let (m, t) = cqa_page()
+  let fx = cas_effects(m)
+  cqa_pick(t)
+  cqa_field(t)
+  t.type_text("Why?")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  let first = "quick-ask-\{cqa_key()}"
+  m.act(comma_app_state::AppAction::DirectSendSaid(first, 2, "forbidden"))
+  t.run_for(100.0)
+  t.type_text(" Really?")
+  t.key(ui::key_enter)
+  t.run_for(100.0)
+  let second = "quick-ask-\{cqa_key()}"
+  debug_assert(fx.contains(comma_app_state::Effect::SendDirect("home", "Quoted from this conversation:\n> The launch went well overall.\n\nWhy? Really?", second, first)), "the rewritten question hands on the failed key")
+  // (a late word for the first key: nothing changes)
+  m.act(comma_app_state::AppAction::DirectSendSaid(first, 1, ""))
+  t.run_for(200.0)
+  debug_assert(cqa_open(t) && t.query(view::Role::Alert, label=msg("chat_selection_reply_failed")) is None, "the card waits on its own send")
+  // (its own answer lost (none kept for it): failed, the field free again)
+  m.direct_sends.set([])
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_selection_reply_failed")) is Some(_), "no answer kept: failed, never held for good")
+  t.type_text(" Now")
+  t.run_for(100.0)
+  debug_assert(cqa_value(t) == "Why? Really? Now", "free to type again, the question kept: [\{cqa_value(t)}]")
+  ui::set_pointing(None)
+  t.dispose()
+}

@@ -39,7 +39,7 @@ export function FreeRouterModelsView({ model }: { model: FreeRouterModelsModel }
             hierarchy="secondary-gray"
             isDisabled={busy}
             onPress={() => run(model.reload)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_reload()}
           </Button>
@@ -140,7 +140,7 @@ export function FreeRouterModelsView({ model }: { model: FreeRouterModelsModel }
                   <Button
                     hierarchy="secondary-gray"
                     isDisabled={busy || !canAddFreeRouterModel(state)}
-                    size="sm"
+                    size="medium"
                     type="submit"
                   >
                     {messages.admin_add_model()}

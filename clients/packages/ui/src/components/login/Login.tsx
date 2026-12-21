@@ -286,7 +286,7 @@ const EmailLogin = ({
             {onContinueWithGoogle && (
               <div className="flex w-full flex-col gap-sm">
                 <Button
-                  size="lg"
+                  size="large"
                   hierarchy="secondary-gray"
                   iconLeading={
                     googlePending ? (
@@ -311,7 +311,7 @@ const EmailLogin = ({
             )}
             {onContinueWithApple && (
               <Button
-                size="lg"
+                size="large"
                 hierarchy="secondary-gray"
                 iconLeading={<AppleBrandMark className="text-primary" />}
                 className="w-full gap-lg text-sm text-secondary [&>span:first-child]:size-6"
@@ -385,7 +385,7 @@ const EmailLogin = ({
       {secondaryAction && (
         <Button
           hierarchy="link-gray"
-          size="sm"
+          size="medium"
           className="self-center font-regular text-tertiary"
           disabled={disabled}
           isPending={secondaryAction.pending ?? false}
@@ -475,7 +475,7 @@ const VerificationLogin = ({
           {onRetry && (
             <Button
               hierarchy="link-gray"
-              size="sm"
+              size="medium"
               className="font-regular text-primary"
               disabled={disabled}
               onPress={onRetry}
@@ -494,7 +494,7 @@ const VerificationLogin = ({
           ) : (
             <Button
               hierarchy="link-gray"
-              size="sm"
+              size="medium"
               className="font-regular text-primary"
               disabled={disabled}
               onPress={onResend}
@@ -508,7 +508,7 @@ const VerificationLogin = ({
       {onUseDifferentEmail && (
         <Button
           hierarchy="link-gray"
-          size="sm"
+          size="medium"
           className="font-regular text-primary"
           disabled={disabled}
           onPress={onUseDifferentEmail}

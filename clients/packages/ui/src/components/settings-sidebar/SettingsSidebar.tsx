@@ -70,7 +70,7 @@ const SettingsTab = ({ item }: { item: SettingsSidebarItem }) => {
   return (
     <button
       className={cx(
-        "flex h-8 shrink-0 items-center whitespace-nowrap rounded-lg border-0 bg-transparent px-md text-sm leading-5 tracking-[-0.14px] outline-none transition-colors duration-[50ms] focus-visible:shadow-focus-gray",
+        "flex h-7 shrink-0 items-center whitespace-nowrap rounded-lg border-0 bg-transparent px-md text-sm leading-5 tracking-[-0.14px] outline-none transition-colors duration-[50ms] focus-visible:shadow-focus-gray",
         item.selected
           ? "bg-sidebar-bg-item text-sidebar-text-highlight"
           : "text-sidebar-text-secondary hover:bg-sidebar-bg-item hover:text-sidebar-text-highlight",

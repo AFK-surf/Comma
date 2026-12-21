@@ -1,7 +1,7 @@
 defmodule SalixAgent.SessionKernelRoundQueryTest do
   @moduledoc """
   Coverage for the round/actor query catalog in
-  `runtime/VerifiedKernel/Session/Query/Round.lean`.
+  `SalixVerifiedKernel.Session.Query.Round`.
 
   Each case asserts the kernel's answer for a fixture state that exercises
   activation provenance, Telegram and Slack welcome source scopes, async call

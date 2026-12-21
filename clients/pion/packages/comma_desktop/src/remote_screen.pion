@@ -985,6 +985,32 @@ pub fn ScreenView::close(self : ScreenView) -> Unit {
   self.node = None
 }
 
+// A look can be queried before its slot mounts.
+fn screen_look(at : () -> Option[ScreenView]) -> comma_app::ScreenLook {
+  comma_app::ScreenLook::{
+    now: fn() { match at() { Some(v) => v.now.get(); None => comma_app::ScreenNow::ScreenFailed("unavailable") } },
+    ratio: fn() -> Double {
+      let v = match at() { Some(v) => v; None => return 0.0 }
+      let f = v.figures.get()
+      if f.width > 0 && f.height > 0 { f.width.to_double() / f.height.to_double() } else { 0.0 }
+    },
+    control: fn() { match at() { Some(v) => v.control.get(); None => false } },
+    choose: fn(on : Bool) { match at() { Some(v) => { v.choose(on); v.want_control == on }; None => false } },
+    refused: fn() { match at() { Some(v) => v.refused.get(); None => "" } },
+    can: fn() { match at() { Some(v) => { let _ = v.now.get(); v.may_drive() }; None => false } },
+    listed: fn() -> Option[String] {
+      let v = match at() { Some(v) => v; None => return None }
+      let _ = v.now.get()
+      let l = if v.call >= 0 { (v.way.listed)(v.call) } else { json::Json::Null }
+      match l { json::Json::Object(_) => Some(match l.get("title") { Some(json::Json::Str(t)) => t; _ => "" }); _ => None }
+    },
+    gone: fn() -> Bool {
+      let v = match at() { Some(v) => v; None => return true }
+      match v.now.get() { comma_app::ScreenNow::ScreenFailed(_) => v.gone; _ => false }
+    },
+  }
+}
+
 ///|
 /// The sidebar's screens shown over `way`, by device: the one mounted last.
 pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs, save~ : (String, Bytes, (Result[String, String]) -> Unit) -> Unit = fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) { keep_download(name, b, told) }, pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> comma_app::ScreenPort {
@@ -1080,22 +1106,7 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
           }
         })
       })
-      let at = fn() { let _ = round.get(); match cur.v { Some(v) => v; None => abort("a look's view") } }
-      Some(comma_app::ScreenLook::{
-        now: fn() { at().now.get() },
-        ratio: fn() { let f = at().figures.get(); if f.width > 0 && f.height > 0 { f.width.to_double() / f.height.to_double() } else { 0.0 } },
-        control: fn() { at().control.get() },
-        choose: fn(on : Bool) { let v = at(); v.choose(on); v.want_control == on },
-        refused: fn() { at().refused.get() },
-        can: fn() { let v = at(); let _ = v.now.get(); v.may_drive() },
-        listed: fn() {
-          let v = at()
-          let _ = v.now.get()
-          let l = if v.call >= 0 { (v.way.listed)(v.call) } else { json::Json::Null }
-          match l { json::Json::Object(_) => Some(match l.get("title") { Some(json::Json::Str(t)) => t; _ => "" }); _ => None }
-        },
-        gone: fn() { let v = at(); match v.now.get() { comma_app::ScreenNow::ScreenFailed(_) => v.gone; _ => false } },
-      })
+      Some(screen_look(fn() { let _ = round.get(); cur.v }))
     },
   }
 }

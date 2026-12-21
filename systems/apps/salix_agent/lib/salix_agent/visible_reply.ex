@@ -2,7 +2,7 @@ defmodule SalixAgent.VisibleReply do
   @moduledoc """
   External authorization and transient Participant-draft I/O.
 
-  Lean decides scope reuse, retirement, retry, and commit order. This adapter
+  The kernel decides scope reuse, retirement, retry, and commit order. This adapter
   reports authority responses and executes presentation requests. Canonical
   Messages require an explicit provider send.
   """

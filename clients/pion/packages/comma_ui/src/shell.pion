@@ -57,15 +57,14 @@ pub fn rail_item_by(
   RailItem::{ label, icon, badge, filled, on_hover, on_node, on_icon }
 }
 
-// (one item: `rounded-lg py-xs px-0` icon-only column, its icon slot `rounded-sm p-sm text-sidebar-icon-primary`
-// 20 glyph (32x32), `bg-sidebar-bg-item` while selected or hovered (50ms); the unread pip `size-[7.2px]
-// bg-utility-brand-400` ringed 1.5 in bg-window; accessible button label kept)
+// The `size-7` icon slot centers a `size-4.5` glyph and shows `bg-sidebar-bg-item` when selected or hovered.
+// The unread dot sits over the slot with a 1.5px ring.
 fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, press : () -> Unit) -> view::View {
+  let slot_size = tw(7.0)
   headless::button(parent, item.label, fn(_v : view::View) { press() }, fn(v : view::View, _b : headless::Button) -> Unit {
     let hand = eased_by(v, fn() { lit(v, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
     let _ = v
     .width(view::Live::Is(Some(left_rail_width - comma_tokens::space_md)))
-    .padding(view::Live::Is((comma_tokens::space_none, comma_tokens::space_xs, comma_tokens::space_none, comma_tokens::space_xs)))
     .radius(view::Live::Is(comma_tokens::radius_lg))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .cursor(view::Live::By(fn() { interactive_cursor() }))
@@ -83,18 +82,14 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
       // switch_by ensures descendant icon/fill instances rebuild cleanly when the cutout toggles on/off)
       slot_host.switch_by(fn() { (item.badge)() && window_translucency_translucent_now() }, fn(clip_box : view::View, cut : Bool) -> Unit {
         if cut {
-          let _ = clip_box.clip_out(view::Live::By(fn() {
-            let (w, _) = clip_box.laid_size()
-            if w > 0.0 {
-              Some((w - 12.7, 0.5, 10.2, 10.2, 5.1))
-            } else {
-              None
-            }
-          }))
+          let _ = clip_box.clip_out(view::Live::Is(Some((slot_size - 12.7, 0.5, 10.2, 10.2, 5.1))))
         }
         let _ = clip_box.box(fn(slot : view::View) -> Unit {
           let _ = slot
-          .padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+          .width(view::Live::Is(Some(slot_size)))
+          .height(view::Live::Is(Some(slot_size)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
           .radius(view::Live::Is(comma_tokens::radius_sm))
           .ground(view::Live::By(fn() { let c = colors(); if selected() { c.sidebar_bg_item } else { alpha(c.sidebar_bg_item, hand.shown(v)) } }))
           let icon_ink = fn() {
@@ -103,10 +98,10 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
           }
           match item.filled {
             Some(f) => {
-              slot.show(fn() { !selected() }, fn(x : view::View) -> Unit { let _ = icon_node(x, item.icon, tw(5.0), icon_ink) })
-              slot.show(selected, fn(x : view::View) -> Unit { let _ = icon_node(x, f, tw(5.0), icon_ink) })
+              slot.show(fn() { !selected() }, fn(x : view::View) -> Unit { let _ = icon_node(x, item.icon, tw(4.5), icon_ink) })
+              slot.show(selected, fn(x : view::View) -> Unit { let _ = icon_node(x, f, tw(4.5), icon_ink) })
             }
-            None => { let _ = icon_node(slot, item.icon, tw(5.0), icon_ink) }
+            None => { let _ = icon_node(slot, item.icon, tw(4.5), icon_ink) }
           }
         })
       })
@@ -152,14 +147,14 @@ pub fn left_rail_of(
   label~ : String = "Main",
 ) -> view::View {
   parent.box(fn(r : view::View) -> Unit {
-    // (LeftRail.tsx: `flex h-full flex-col items-center justify-between pt-sm`; it lies on `.comma-app-shell`, which moves
+    // (LeftRail.tsx: `flex h-full flex-col items-center justify-between py-md`; it lies on `.comma-app-shell`, which moves
     // the window (window-chrome.css `-webkit-app-region: drag`), each of its controls taking its own press (`no-drag`):
     // where nothing of it is, a press moves the window as the window bar's does)
     let _ = r
     .width(view::Live::Is(Some(left_rail_width)))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_xs))
-    .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
+    .padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md)))
     .says(view::Live::Is(Some(view::said(view::Role::Navigation, label=label))))
     .moves_window(view::Live::Is(true))
     let mut i = 0
@@ -176,7 +171,7 @@ pub fn left_rail_of(
 // ---- WindowBar
 
 ///|
-/// ShellIconButton.tsx: a `size-7 p-xs` tertiary-gray icon button, its glyph `text-sidebar-icon-primary` at rest and
+/// ShellIconButton.tsx: a `size-6 p-xs` tertiary-gray icon button (14px glyph), its glyph `text-sidebar-icon-primary` at rest and
 /// under the pointer, lit on `sidebar-bg-item` (its `--comma-button-hover-bg`); disabled `sidebar-icon-disabled
 /// opacity-80`. Over Windows' acrylic the window bar draws them one step stronger (window-chrome.css: `sidebar-icon-*`
 /// as `sidebar-text-secondary`, disabled `fg-quaternary`). `danger` (its `tone="danger"`, the window's close button):
@@ -199,8 +194,8 @@ pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons
     let btn = headless::button(wrap, label, fn(_v : view::View) { press() }, disabled=disabled, fn(v : view::View, _b : headless::Button) -> Unit {
       let hand = eased_by(v, fn() { !disabled() && (hovered() || lit(v, fn() { true })) }, 50.0, comma_tokens::ease_smooth_out)
       let _ = v
-      .width(view::Live::Is(Some(tw(7.0))))
-      .height(view::Live::Is(Some(tw(7.0))))
+      .width(view::Live::Is(Some(tw(6.0))))
+      .height(view::Live::Is(Some(tw(6.0))))
       .shrink(view::Live::Is(0.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
@@ -214,7 +209,7 @@ pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons
         press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
       }
       v.switch_by(active, fn(slot : view::View, is_on : Bool) -> Unit {
-        let glyph = icon_node(slot, if is_on { icon_on } else { icon_off }, tw(5.0), fn() {
+        let glyph = icon_node(slot, if is_on { icon_on } else { icon_off }, tw(3.5), fn() {
           match on_ink {
             Some(f) if is_on => return f()
             _ => ()
@@ -352,7 +347,7 @@ pub fn window_buttons_node(parent : view::View, loc : () -> comma_i18n::Locale, 
     let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
     let _ = g.box(fn(d : view::View) -> Unit {
       let _ = d
-      .width(view::Live::Is(Some(comma_tokens::border_width_default)))
+      .width(view::Live::By(fn() { Some(default_border_width(d)) }))
       .height(view::Live::Is(Some(tw(4.0))))
       .shrink(view::Live::Is(0.0))
       .margin(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
@@ -579,7 +574,7 @@ fn round_control(parent : view::View, icon : comma_icons::Icon, label : () -> St
       .ground(view::Live::By(fn() { mix(hover(), hand.shown(v), ground()) }))
       .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
       press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
-      let _ = icon_node(v, icon, tw(4.0), ink)
+      let _ = icon_node(v, icon, tw(3.5), ink)
       ring_node(v, ink=focus_ink_brand())
     })
     out.push(btn)
@@ -947,8 +942,8 @@ pub fn task_list_item_node(
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .gap(view::Live::Is(comma_tokens::space_lg))
-    .min_height(view::Live::Is(Some(tw(11.0))))
-    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_lg, comma_tokens::space_lg + end_room, comma_tokens::space_lg)))
+    .min_height(view::Live::Is(Some(tw(9.0))))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg + end_room, comma_tokens::space_md)))
     .radius(view::Live::Is(comma_tokens::radius_xl))
     .ground(view::Live::By(fn() { let c = colors(); if selected() { c.sidebar_bg_item } else { alpha(c.sidebar_bg_item, hand.shown(v)) } }))
     .cursor(view::Live::By(fn() { interactive_cursor() }))
@@ -956,9 +951,9 @@ pub fn task_list_item_node(
       let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
       // (a Loop that does not run now stands for its Task: taskStatusIcon's `loopStop`, `loopStanding`)
       match loop_glyph {
-        Some(g) => { let _ = loop_glyph_node(main, g, 18.0) }
+        Some(g) => { let _ = loop_glyph_node(main, g, comma_tokens::space_xl) }
         None => {
-          let glyph = icon_node(main, status.glyph(), 18.0, fn() { status.look().1 })
+          let glyph = icon_node(main, status.glyph(), comma_tokens::space_xl, fn() { status.look().1 })
           if spins && status == TaskStatus::InProgress {
             task_status_spin(glyph)
           }

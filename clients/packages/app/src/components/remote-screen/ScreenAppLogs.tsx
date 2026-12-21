@@ -287,7 +287,7 @@ export function ScreenAppLogs({
                     }
                     hierarchy="tertiary-gray"
                     onPress={() => setMode(value)}
-                    size="xs"
+                    size="small"
                   >
                     {label}
                   </Button>

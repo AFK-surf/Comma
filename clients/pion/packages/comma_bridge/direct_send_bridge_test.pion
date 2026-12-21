@@ -1,0 +1,31 @@
+// A question sent on its own (Effect::SendDirect: SelectionActionBar's reply) through the bridge: the core sends it
+// apart from the composer (CoreCmd::SendDirect, never SetComposer/Send nor SendHomeMessage), and how it went reaches
+// the model under its key (AppAction::DirectSendSaid): taken, or refused where nothing could go.
+
+import "comma_app_state"
+import "signals"
+
+test "bridge direct send: Home's question goes apart from the composer; taken or refused, the model is told under its key" {
+  let (r, home) = attach_run()
+  r.b.sync()
+  let m = r.b.model
+  let before = r.cmds.length()
+  r.b.act(comma_app_state::AppAction::SendDirect("home", "Why did it pass?", "qa-b1", ""))
+  r.b.sync()
+  let sent : Array[String] = []
+  for i in before..<r.cmds.length() {
+    sent.push(r.cmds[i])
+  }
+  debug_assert(!sent.contains("SendHomeMessage") && !sent.contains("SetComposer") && home.length() == 0, "never the composer's way: " + sent.join(","))
+  for _ in 0..<20 {
+    if signals::untracked(fn() { m.direct_send_state("qa-b1") }) == Some((1, "")) {
+      break
+    }
+    r.app.settle()
+    r.b.sync()
+  }
+  debug_assert(signals::untracked(fn() { m.direct_send_state("qa-b1") }) == Some((1, "")), "taken, told under its key")
+  r.b.act(comma_app_state::AppAction::SendDirect("t-nowhere", "Why?", "qa-b2", ""))
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.direct_send_state("qa-b2") }) == Some((2, "refused")), "nothing to send into: refused")
+}

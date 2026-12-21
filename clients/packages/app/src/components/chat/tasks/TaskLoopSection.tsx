@@ -31,8 +31,8 @@ export function TaskLoopSection({
                 data-interactive="true"
                 onPress={() => onOpenTasksFilter({ loopRule: rule })}
               >
-                <span aria-hidden="true" className="comma-icon-slot size-5 shrink-0">
-                  <Icon className="size-5 text-quaternary" />
+                <span aria-hidden="true" className="comma-icon-slot size-4 shrink-0">
+                  <Icon className="size-4 text-quaternary" />
                 </span>
                 <span className="comma-task-loop-rule" title={title}>
                   {text}
@@ -49,8 +49,8 @@ export function TaskLoopSection({
               data-tone={tone}
               title={title}
             >
-              <span aria-hidden="true" className="comma-icon-slot size-5 shrink-0">
-                <Icon className="size-5 text-quaternary" />
+              <span aria-hidden="true" className="comma-icon-slot size-4 shrink-0">
+                <Icon className="size-4 text-quaternary" />
               </span>
               <span className="min-w-0 break-words">{text}</span>
             </li>

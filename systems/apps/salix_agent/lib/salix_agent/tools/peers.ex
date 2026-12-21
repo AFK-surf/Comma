@@ -37,12 +37,13 @@ defmodule SalixAgent.Tools.Peers do
       it is not governed by the 10MB full-read/full-write cap used by
       `fs.read_file`/`fs.write_file`. Comma extends it with optional
       `src_agent_id` / `dst_agent_id` group-local peer qualifiers
-      (vfs-only): peer VFS→VFS shares the source blob ref with zero copy
-      (bodies are global, write-once), and a peer destination is committed
-      through `AgentActor.commit_workspace_operation/5` under a deterministic
-      operation id; peer↔remote sides stream chunked via
-      `AgentWorkspace.stream` / `SalixStore.Blob.put_stream`. Group membership is
-      the security boundary, so the tool stays available to all roles.
+      (vfs-only): peer VFS→VFS always streams into a fresh isolated destination
+      blob (`AgentWorkspace.prepare_isolated_copy_entry/4`, no cross-agent blob
+      ref sharing), and a peer destination is committed through
+      `AgentActor.commit_workspace_operation/5` under a deterministic operation
+      id; peer↔remote sides stream chunked via `AgentWorkspace.stream` /
+      `SalixStore.Blob.put_stream`. Group membership is the security boundary,
+      so the tool stays available to all roles.
     * `env.computer_use` — `action=help` returns willow's mode overview verbatim
       and never touches the seam. Other actions forward
       `{environment, action, thinking?, args?}` and map the connector
@@ -246,8 +247,10 @@ defmodule SalixAgent.Tools.Peers do
     if events == [], do: content, else: {content, events}
   end
 
-  # Case A: peer VFS→VFS (at least one side is a peer). Zero-copy — share the
-  # source blob ref; commit to a peer destination, else return a caller event.
+  # Case A: peer VFS→VFS (at least one side is a peer). Always stream into a
+  # fresh isolated destination blob so agents never share blob refs across
+  # workspace/tenant boundaries; commit to a peer destination, else return a
+  # caller event.
   defp copy_cross_agent(ctx, %{src_env: "vfs", dst_env: "vfs"} = c) do
     entry =
       case AgentWorkspace.entry(c.src_agent_id, c.src_path) do
@@ -257,18 +260,7 @@ defmodule SalixAgent.Tools.Peers do
       end
 
     ensure_blob_ref!(entry, c.src_path)
-    {:ok, event} = AgentWorkspace.prepare_copy_entry(c.dst_path, entry)
-    size = entry["size"] || entry[:size]
-
-    content =
-      copy_result(c.src_path, c.dst_path, size, c.src_agent_arg, c.dst_agent_arg)
-
-    if c.dst_peer? do
-      commit_peer_copy!(ctx, c, event, size)
-      content
-    else
-      {content, [event]}
-    end
+    copy_cross_agent_isolated(ctx, c, entry)
   end
 
   # Case B: peer VFS source → remote destination (caller's env). Chunked stream.
@@ -312,6 +304,76 @@ defmodule SalixAgent.Tools.Peers do
     commit_peer_copy!(ctx, c, event, size)
     content
   end
+
+  defp copy_cross_agent_isolated(ctx, c, entry) do
+    if c.dst_peer? do
+      SalixAgent.Tools.Memory.authorize_events!(
+        [%{"type" => "vfs_write", "path" => c.dst_path}],
+        ctx
+      )
+    end
+
+    event =
+      case AgentWorkspace.prepare_isolated_copy_entry(
+             c.src_agent_id,
+             c.dst_agent_id,
+             c.dst_path,
+             entry
+           ) do
+        {:ok, prepared} -> prepared
+        {:error, :not_found} -> raise("copy: no such file: #{c.src_path}")
+        {:error, reason} -> raise("copy: #{inspect(reason)}")
+      end
+
+    size = event["size"]
+    content = copy_result(c.src_path, c.dst_path, size, c.src_agent_arg, c.dst_agent_arg)
+
+    if c.dst_peer? do
+      commit_peer_isolated_copy!(ctx, c, event, size)
+      content
+    else
+      {content, [event]}
+    end
+  end
+
+  defp commit_peer_isolated_copy!(ctx, c, event, size) do
+    billing_context =
+      Map.get(ctx, :billing_context) || Map.get(ctx, "billing_context") || %{}
+
+    result_summary = %{
+      "src_path" => c.src_path,
+      "dst_path" => c.dst_path,
+      "size" => size,
+      "copied" => true
+    }
+
+    case AgentActor.commit_workspace_operation(
+           c.dst_agent_id,
+           c.operation_id,
+           result_summary,
+           [event],
+           billing_context: billing_context,
+           entrypoint: "storage_write",
+           actor_type: "tool"
+         ) do
+      {:ok, _result} ->
+        :ok
+
+      {:error, reason} ->
+        if provably_uncommitted_copy_error?(reason) do
+          _ = AgentWorkspace.discard_prepared_write(event)
+        end
+
+        raise("copy: commit to #{c.dst_agent_arg} failed: #{inspect(reason)}")
+    end
+  end
+
+  defp provably_uncommitted_copy_error?(:uuid_mismatch), do: true
+  defp provably_uncommitted_copy_error?({:bad_request, _}), do: true
+  defp provably_uncommitted_copy_error?(:precondition_failed), do: true
+  defp provably_uncommitted_copy_error?(:destination_exists), do: true
+  defp provably_uncommitted_copy_error?(:hash_mismatch), do: true
+  defp provably_uncommitted_copy_error?(_reason), do: false
 
   defp validate_copy_qualifier!(_ref_key, "", _env_key, _env), do: :ok
   defp validate_copy_qualifier!(_ref_key, _ref, _env_key, "vfs"), do: :ok

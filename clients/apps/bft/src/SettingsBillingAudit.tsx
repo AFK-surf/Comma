@@ -443,7 +443,7 @@ function AuditResults({
             hierarchy="tertiary-gray"
             isDisabled={!positions.length || write.busy}
             onPress={() => navigate(positions.slice(0, -1))}
-            size="sm"
+            size="medium"
           >
             {t.previousPage}
           </Button>
@@ -456,7 +456,7 @@ function AuditResults({
             onPress={() => {
               if (nextCursor) navigate([...positions, nextCursor]);
             }}
-            size="sm"
+            size="medium"
           >
             {t.nextPage}
           </Button>

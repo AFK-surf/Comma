@@ -88,6 +88,64 @@ print(json.dumps(out))
   [ordered]@{ path = $db[0].FullName; prefs = $prefs; locale = $locale; done = "$($j.'comma.legacy-settings-done')" }
 }
 
+# The build's cache as each launch opened it (T6, T7). A cache it does not open (an old one its SQLite does not read) is
+# kept in memory for the run and every setting is lost at the next start: the net worker's line in the host log says
+# which (comma_host's cache_said). Only what the logs gained since the step's launch is read: `Log-Mark` before it.
+$script:LogMarks = @{}
+function Cache-LogFiles() {
+  @(foreach ($dir in @((Join-Path $PionData "host\logs"), (Join-Path $PionData "logs"))) {
+    if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Filter "*.log" -File -ErrorAction SilentlyContinue }
+  })
+}
+function Log-Mark([string]$Step) {
+  $m = @{}
+  foreach ($f in Cache-LogFiles) { $m[$f.FullName] = [int64]$f.Length }
+  $script:LogMarks[$Step] = $m
+}
+# The lines the logs gained since the step's mark (a file not there then is read whole; one shorter than then, too).
+function Log-NewLines([string]$Step) {
+  $m = $script:LogMarks[$Step]
+  @(foreach ($f in Cache-LogFiles) {
+    $from = [int64]0
+    if ($m -and $m.ContainsKey($f.FullName)) { $from = [int64]$m[$f.FullName] }
+    $bytes = $null; try { $bytes = Read-SharedBytes $f.FullName } catch { continue }
+    if ($from -gt $bytes.Length) { $from = 0 }
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes, [int]$from, $bytes.Length - [int]$from)
+    foreach ($l in $text -split "`r?`n") { if ($l) { "$($f.Name): $l" } }
+  })
+}
+# Whether the step's build must log its cache: as twohop.ps1 -RequireCacheLog names (none: no step), else T7 always,
+# but for the four production builds released before the line (realhop on prod, 2.0.0-pion.1 to .4).
+function Cache-LogRequired([string]$Step) {
+  if ($CacheLogNamed) { return ($RequireCacheLog -contains $Step) }
+  if ($Step -cne "T7") { return $false }
+  $v = if ($FixPkg) { "$($FixPkg.version)" } else { "" }
+  -not ($Real -and $Channel -ceq "prod" -and $v -match '^2\.0\.0-pion\.[1-4]$')
+}
+
+# $Require: this step's build is one that logs its cache (twohop.ps1 -RequireCacheLog): its line must come within 60 s.
+# Otherwise (a build older than that line) only the fallback lines are looked for, in what the logs hold now.
+function Check-CacheOpened([string]$Step, [bool]$Require) {
+  $bad = '(UnkeptStore|store does not open|cannot open the cache|cannot initialize the cache)'
+  if (-not $script:LogMarks.ContainsKey($Step)) { Say "$($Step): no log mark before its launch: the logs are read whole" }
+  # (the net worker opens the cache once the window is up and says so then: read until this launch has, up to 60 s)
+  $fail = @(); $kept = @(); $d = (Get-Date).AddSeconds(60)
+  do {
+    $lines = Log-NewLines $Step
+    $fail = @($lines | Where-Object { $_ -match $bad })
+    $kept = @($lines | Where-Object { $_ -match 'cache: on the device' })
+    if ($fail.Count -gt 0 -or $kept.Count -gt 0 -or -not $Require) { break }
+    Start-Sleep -Seconds 2
+  } while ((Get-Date) -lt $d)
+  $Summary["cache_open_$Step"] = [ordered]@{ on_device = $kept; failures = $fail; required = $Require }
+  Verdict $Step "this launch's log says no cache fell back to memory (no UnkeptStore, 'cannot open the cache', 'cannot initialize the cache', 'store does not open')" ($fail.Count -eq 0) $(if ($fail.Count) { ($fail | Select-Object -First 3) -join " || " } else { "none" })
+  if ($Require) {
+    Verdict $Step "this launch's log says its cache opened on the device ('cache: on the device')" ($kept.Count -gt 0) $(if ($kept.Count) { ($kept | Select-Object -First 2) -join " || " } else { "not in this launch's log (waited up to 60 s for it or a fallback line)" })
+  } else {
+    Say "$($Step): this step's build is not required to log its cache (Cache-LogRequired): only the fallback lines are looked for ($($kept.Count) success line(s) seen)"
+  }
+}
+
 # After the takeover (T6) or an update (T7): the import as the build took it.
 function Check-Settings([string]$Step) {
   Settings-Untouched $Step

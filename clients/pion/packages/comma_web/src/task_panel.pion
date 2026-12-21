@@ -953,9 +953,9 @@ fn tp_render_telegram_failure(parent : view::View, panel : TaskPanelApp, account
       let _ = b.words(view::Live::Is(body), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
     })
     if account_mismatch {
-      let _ = comma_ui::button_node(m, fn() { comma_app::msg("im_claim_open_comma") }, fn() { (panel.host.navigate)("/") }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(m, fn() { comma_app::msg("im_claim_open_comma") }, fn() { (panel.host.navigate)("/") }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium)
     } else {
-      let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_sign_in_with_comma") }, fn() { panel.fallback_to_comma_sign_in() }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_sign_in_with_comma") }, fn() { panel.fallback_to_comma_sign_in() }, hierarchy=comma_ui::Hierarchy::LinkColor, size=comma_ui::Size::Medium)
     }
   })
 }
@@ -969,8 +969,8 @@ fn tp_render_reopen(parent : view::View, panel : TaskPanelApp) -> Unit {
     let _ = m.box(fn(b : view::View) -> Unit {
       let _ = b.words(view::Live::Is(comma_app::msg("task_panel_reopen_body")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
     })
-    let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_reopen_action") }, fn() { (panel.host.close)() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md, full_width=true)
-    let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_sign_in_with_comma") }, fn() { panel.fallback_to_comma_sign_in() }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, full_width=true)
+    let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_reopen_action") }, fn() { (panel.host.close)() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Normal, full_width=true)
+    let _ = comma_ui::button_node(m, fn() { comma_app::msg("task_panel_sign_in_with_comma") }, fn() { panel.fallback_to_comma_sign_in() }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, full_width=true)
   })
 }
 
@@ -991,7 +991,7 @@ fn tp_render_list(parent : view::View, panel : TaskPanelApp) -> Unit {
               fn() { tp_filter_label(bucket) },
               fn() { panel.select_filter(bucket) },
               hierarchy=if active_f == bucket { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::TertiaryGray },
-              size=comma_ui::Size::Xs,
+              size=comma_ui::Size::Small,
             )
           }
         })
@@ -1013,7 +1013,7 @@ fn tp_render_list(parent : view::View, panel : TaskPanelApp) -> Unit {
               let _ = e.box(fn(t : view::View) -> Unit {
                 let _ = t.words(view::Live::Is(comma_app::msg("tasks_unavailable")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
               })
-              let _ = comma_ui::button_node(e, fn() { comma_app::msg("common_retry") }, fn() { panel.load_list("") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+              let _ = comma_ui::button_node(e, fn() { comma_app::msg("common_retry") }, fn() { panel.load_list("") }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
             })
           }
           TaskPanelListState::TpListReady(items, has_more, next_cursor, loading_more, more_error) => {
@@ -1064,7 +1064,7 @@ fn tp_render_list(parent : view::View, panel : TaskPanelApp) -> Unit {
                 fn() { if loading_more { comma_app::msg("common_loading_more") } else { comma_app::msg("common_load_more") } },
                 fn() { panel.load_list(cur) },
                 hierarchy=comma_ui::Hierarchy::TertiaryGray,
-                size=comma_ui::Size::Md,
+                size=comma_ui::Size::Normal,
                 full_width=true,
                 disabled=fn() { loading_more },
               )
@@ -1095,7 +1095,7 @@ fn tp_render_details(parent : view::View, panel : TaskPanelApp) -> Unit {
               let _ = e.box(fn(t : view::View) -> Unit {
                 let _ = t.words(view::Live::Is(comma_app::msg("chat_ref_task_unavailable")), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
               })
-              let _ = comma_ui::button_node(e, fn() { comma_app::msg("common_retry") }, fn() { panel.load_detail(signals::untracked(fn() { panel.active_conv.get() })) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+              let _ = comma_ui::button_node(e, fn() { comma_app::msg("common_retry") }, fn() { panel.load_detail(signals::untracked(fn() { panel.active_conv.get() })) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
             })
           }
           TaskPanelDetailState::TpDetailReady(preview, msgs) => {
@@ -1153,7 +1153,7 @@ fn tp_render_details(parent : view::View, panel : TaskPanelApp) -> Unit {
                       fn() { if st.1 { comma_app::msg("task_panel_show_less") } else { comma_app::msg("task_panel_show_more") } },
                       fn() { panel.reply_expanded.set(!signals::untracked(fn() { panel.reply_expanded.get() })) },
                       hierarchy=comma_ui::Hierarchy::LinkGray,
-                      size=comma_ui::Size::Xs,
+                      size=comma_ui::Size::Small,
                     )
                   }
                 }
@@ -1231,7 +1231,7 @@ fn tp_render_details(parent : view::View, panel : TaskPanelApp) -> Unit {
       let _ = ft.gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_lg)))
       comma_ui::face(ft, fn() { 0.0 }, fn() { comma_ui::colors().main_panel_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_secondary) })
       if panel.host.supports_close {
-        let _ = comma_ui::button_node(ft, fn() { comma_app::msg("task_panel_back_to_telegram") }, fn() { (panel.host.close)() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md, full_width=true)
+        let _ = comma_ui::button_node(ft, fn() { comma_app::msg("task_panel_back_to_telegram") }, fn() { (panel.host.close)() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Normal, full_width=true)
       }
       if panel.target.workspace_id != "" {
         let _ = comma_ui::button_node(
@@ -1243,7 +1243,7 @@ fn tp_render_details(parent : view::View, panel : TaskPanelApp) -> Unit {
             (panel.host.open_external)(href)
           },
           hierarchy=comma_ui::Hierarchy::LinkGray,
-          size=comma_ui::Size::Sm,
+          size=comma_ui::Size::Medium,
           full_width=true,
         )
       }
@@ -1303,11 +1303,11 @@ pub fn render_task_panel(root : view::View, panel : TaskPanelApp) -> Unit {
                     let _ = ti.grow(view::Live::Is(1.0)).words(view::Live::Is(comma_app::msg(title_key)), look=comma_ui::words_in(comma_tokens::type_scale_text_md, weight=comma_tokens::weight_semibold)).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
                   })
                 } else {
-                  let _ = comma_ui::button_node(hb, fn() { comma_app::msg("tasks_all") }, fn() { panel.go_back_to_list() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+                  let _ = comma_ui::button_node(hb, fn() { comma_app::msg("tasks_all") }, fn() { panel.go_back_to_list() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
                   let _ = hb.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
                 }
                 if sc == "details" {
-                  let _ = comma_ui::button_node(hb, fn() { comma_app::msg("common_refresh") }, fn() { panel.load_detail(signals::untracked(fn() { panel.active_conv.get() })) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+                  let _ = comma_ui::button_node(hb, fn() { comma_app::msg("common_refresh") }, fn() { panel.load_detail(signals::untracked(fn() { panel.active_conv.get() })) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
                 }
               })
             })

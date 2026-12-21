@@ -15,16 +15,18 @@
 // into Downloads a part at a time (Main's `saveOpen` / `saveWrite` / `saveClose`). It has no link (`no_link`): the
 // web reads it a part at a time and hands it to the browser.
 //
-// Bounds: one request per call, stopped when the UI lets the call go; nothing kept and no automatic retry (the person's
-// next action reads again); a file over 10 MB fails `too_large` after at most 10 MB and a byte arrived; a read is given
-// up after 10 minutes.
+// Bounds: signed media URLs are cached per account (up to 128 entries, refreshed 60s before expiry, in-flight mints
+// deduplicated, failed direct reads cooled down for 60s) when the host supports direct media reads (`Host.readMediaUrl`),
+// falling back once to the Comma API proxy on direct refusal or transport error; stopped when the UI lets the call go or
+// the session closes; a file over 10 MB fails `too_large` after at most 10 MB and a byte arrived; a read is given up
+// after 10 minutes in total.
 import { lazySchema } from "@comma/chat-contract";
 import {
   chatAgentBlobRefSchema,
   chatAttachmentDownloadMaxBytes,
 } from "@comma/chat-contract";
 import { CoreError, type HostError, utf8 } from "@comma/core-kernel";
-import { Effect } from "effect";
+import { Effect, Fiber, type Exit } from "effect";
 import { z } from "zod";
 import type { Account } from "./account.ts";
 import { route } from "./api.ts";
@@ -41,7 +43,7 @@ type FileRequest =
   | { method: "POST"; path: string; body: unknown };
 import { collaborationTaskPath, conversationBasePath } from "./collaborations.ts";
 import type { Ctx } from "./ctx.ts";
-import { header } from "./host.ts";
+import { header, MEDIA_TOO_LARGE_ERROR } from "./host.ts";
 import { ACTIVE_WORKSPACE_META } from "./workspaces.ts";
 
 export const FILE_READ_TIMEOUT_MS = 600_000;
@@ -151,7 +153,8 @@ export interface HostedFiles {
     conversation: string,
     message: string,
     index: number,
-    max: number
+    max: number,
+    options?: { thumb?: boolean }
   ): Effect.Effect<{ bytes: Uint8Array; type: string }, CoreError>;
   /** Up to `length` bytes of it from `offset` (at most HOSTED_PART), and its whole size. */
   readAttachmentPart(
@@ -285,7 +288,272 @@ const rangeSchema = lazySchema(() =>
     length: z.number().int().positive().max(chatAttachmentDownloadMaxBytes),
   })
 );
-const CONTENT_RANGE = /^bytes (?:\d+-\d+|\*)\/(\d+)$/;
+const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+)$/;
+const MEDIA_URL_CACHE_MAX = 128;
+const MEDIA_URL_FRESH_MS = 60_000;
+const MEDIA_DIRECT_COOLDOWN_MS = 60_000;
+const MEDIA_DIRECT_COOLDOWN_MAX = 128;
+
+type MediaUrlEntry = { url: string; expiresAtMs: number };
+type InFlightMediaMint = {
+  exit?: Exit.Exit<MediaUrlEntry, CoreError>;
+  fiber?: Fiber.Fiber<MediaUrlEntry, CoreError>;
+  listeners: Set<(exit: Exit.Exit<MediaUrlEntry, CoreError>) => void>;
+};
+
+const mediaUrlCache = new WeakMap<Account, Map<string, MediaUrlEntry>>();
+const mediaUrlInFlight = new WeakMap<Account, Map<string, InFlightMediaMint>>();
+const mediaDirectCooldown = new WeakMap<Account, Map<string, number>>();
+
+function storeMediaUrl(account: Account, path: string, media: MediaUrlEntry): void {
+  let map = mediaUrlCache.get(account);
+  if (!map) {
+    map = new Map();
+    mediaUrlCache.set(account, map);
+  }
+  map.delete(path);
+  while (map.size >= MEDIA_URL_CACHE_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(path, media);
+}
+
+function isMediaDirectCoolingDown(ctx: Ctx, account: Account, path: string): boolean {
+  const map = mediaDirectCooldown.get(account);
+  const until = map?.get(path);
+  if (until === undefined) return false;
+  if (ctx.now() >= until) {
+    map!.delete(path);
+    return false;
+  }
+  return true;
+}
+
+function markMediaDirectCooldown(ctx: Ctx, account: Account, path: string): void {
+  let map = mediaDirectCooldown.get(account);
+  if (!map) {
+    map = new Map();
+    mediaDirectCooldown.set(account, map);
+  }
+  map.delete(path);
+  while (map.size >= MEDIA_DIRECT_COOLDOWN_MAX) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+  map.set(path, ctx.now() + MEDIA_DIRECT_COOLDOWN_MS);
+}
+
+function cachedMediaUrl(
+  ctx: Ctx,
+  account: Account,
+  path: string
+): Effect.Effect<MediaUrlEntry, CoreError> {
+  return Effect.suspend(() => {
+    const entries = mediaUrlCache.get(account);
+    const existing = entries?.get(path);
+    if (existing && existing.expiresAtMs - ctx.now() > MEDIA_URL_FRESH_MS) {
+      // Refresh LRU order.
+      entries!.delete(path);
+      entries!.set(path, existing);
+      return Effect.succeed(existing);
+    }
+    let inFlightMap = mediaUrlInFlight.get(account);
+    if (!inFlightMap) {
+      inFlightMap = new Map();
+      mediaUrlInFlight.set(account, inFlightMap);
+    }
+    let inFlight = inFlightMap.get(path);
+    const isOwner = !inFlight;
+    if (!inFlight) {
+      inFlight = { listeners: new Set() };
+      inFlightMap.set(path, inFlight);
+    }
+    const entry = inFlight;
+    const awaitEntry = Effect.callback<MediaUrlEntry, CoreError>((resume) => {
+      if (entry.exit) {
+        resume(entry.exit);
+        return;
+      }
+      const onDone = (exit: Exit.Exit<MediaUrlEntry, CoreError>) => resume(exit);
+      entry.listeners.add(onDone);
+      return Effect.suspend(() => {
+        entry.listeners.delete(onDone);
+        if (!entry.exit && entry.listeners.size === 0) {
+          const current = mediaUrlInFlight.get(account);
+          if (current?.get(path) === entry) current.delete(path);
+          if (entry.fiber) return Fiber.interrupt(entry.fiber);
+        }
+        return Effect.void;
+      });
+    });
+    if (!isOwner) return awaitEntry;
+    const runMint = mintMediaUrl(ctx, account, path).pipe(
+      Effect.tap((media) => Effect.sync(() => storeMediaUrl(account, path, media))),
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          entry.exit = exit;
+          const current = mediaUrlInFlight.get(account);
+          if (current?.get(path) === entry) current.delete(path);
+          for (const listener of entry.listeners) listener(exit);
+          entry.listeners.clear();
+        })
+      )
+    );
+    return Effect.forkDetach(runMint).pipe(
+      Effect.tap((fiber) =>
+        Effect.sync(() => {
+          entry.fiber = fiber;
+        })
+      ),
+      Effect.andThen(awaitEntry)
+    );
+  });
+}
+
+function evictMediaUrl(account: Account, path: string, expectedUrl: string): boolean {
+  const entries = mediaUrlCache.get(account);
+  const current = entries?.get(path);
+  if (current && current.url !== expectedUrl) return false;
+  entries?.delete(path);
+  return true;
+}
+
+function parsePartialRange(
+  response: { status: number; headers: [string, string][]; body: Uint8Array },
+  offset: number,
+  length: number
+): FileRange | null {
+  const match = header(response, "content-range")?.match(CONTENT_RANGE);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  const total = Number(match[3]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start !== offset ||
+    end < start ||
+    end >= total ||
+    response.body.byteLength !== end - start + 1 ||
+    response.body.byteLength > length
+  ) {
+    return null;
+  }
+  return {
+    bytes: response.body,
+    type: header(response, "content-type") ?? "",
+    size: total,
+  };
+}
+
+function parseRangeResponse(
+  response: { status: number; headers: [string, string][]; body: Uint8Array },
+  offset: number,
+  length: number
+): Effect.Effect<FileRange, CoreError> {
+  if (response.status === 206) {
+    const partial = parsePartialRange(response, offset, length);
+    if (!partial)
+      return Effect.fail(
+        new CoreError("invalid_response", "The server returned an invalid range.")
+      );
+    return Effect.succeed(partial);
+  }
+  const type = header(response, "content-type") ?? "";
+  if (response.body.byteLength > chatAttachmentDownloadMaxBytes)
+    return Effect.fail(new CoreError("too_large", "The file is larger than 10 MB."));
+  return Effect.succeed({
+    bytes: response.body.subarray(offset, offset + length),
+    type,
+    size: response.body.byteLength,
+  });
+}
+
+function readRangeViaMediaUrl(
+  ctx: Ctx,
+  account: Account,
+  path: string,
+  offset: number,
+  length: number,
+  deadline: number
+): Effect.Effect<FileRange | null, CoreError> {
+  const readMediaUrl = ctx.host.readMediaUrl;
+  if (!readMediaUrl || isMediaDirectCoolingDown(ctx, account, path))
+    return Effect.succeed(null);
+  return Effect.gen(function* () {
+    const mintRemainingMs = deadline - ctx.now();
+    if (mintRemainingMs <= 0)
+      return yield* Effect.fail(new CoreError("timeout", "The request timed out."));
+    const media = yield* cachedMediaUrl(ctx, account, path).pipe(
+      Effect.timeoutOrElse({
+        duration: mintRemainingMs,
+        orElse: () => Effect.fail(new CoreError("timeout", "The request timed out.")),
+      }),
+      Effect.catchIf(
+        (error) => error.code !== "signed_out" && error.status !== 401,
+        (error) => {
+          if (error.code === "timeout" && deadline - ctx.now() <= 0) {
+            return Effect.fail(error);
+          }
+          markMediaDirectCooldown(ctx, account, path);
+          return Effect.succeed(null);
+        }
+      )
+    );
+    if (!media) return null;
+    const fetchRemainingMs = deadline - ctx.now();
+    if (fetchRemainingMs <= 0)
+      return yield* Effect.fail(new CoreError("timeout", "The request timed out."));
+    const sessionClosed = ctx.session
+      .closed(account.lease)
+      .pipe(
+        Effect.andThen(Effect.fail(new CoreError("signed_out", "Sign in to continue.")))
+      );
+    const fetched = yield* readMediaUrl({
+      url: media.url,
+      headers: [["range", `bytes=${offset}-${offset + length - 1}`]],
+      maxBytes: chatAttachmentDownloadMaxBytes + 1,
+    }).pipe(
+      Effect.mapError((error) =>
+        error.message === MEDIA_TOO_LARGE_ERROR
+          ? new CoreError("too_large", "The file is larger than 10 MB.")
+          : new CoreError("media_fetch_failed", error.message)
+      ),
+      Effect.timeoutOrElse({
+        duration: fetchRemainingMs,
+        orElse: () => Effect.fail(new CoreError("timeout", "The request timed out.")),
+      }),
+      Effect.raceFirst(sessionClosed),
+      Effect.catchIf(
+        (error) => error.code === "media_fetch_failed",
+        () => {
+          if (evictMediaUrl(account, path, media.url))
+            markMediaDirectCooldown(ctx, account, path);
+          return Effect.succeed(null);
+        }
+      )
+    );
+    if (!fetched) return null;
+    if (fetched.status === 416)
+      return { bytes: new Uint8Array(), type: "", size: offset };
+    if (fetched.status === 206) {
+      const partial = parsePartialRange(fetched, offset, length);
+      if (partial) return partial;
+      if (evictMediaUrl(account, path, media.url))
+        markMediaDirectCooldown(ctx, account, path);
+      return null;
+    }
+    if (fetched.status === 200)
+      return yield* parseRangeResponse(fetched, offset, length);
+    if (evictMediaUrl(account, path, media.url))
+      markMediaDirectCooldown(ctx, account, path);
+    return null;
+  });
+}
 
 /**
  * The span a `Range` names: a server that serves ranges (an attachment) answers just it; one that does not answers the
@@ -297,7 +565,8 @@ function readRange(
   source: Source,
   offset: number,
   length: number,
-  activeWorkspaceId?: () => string | undefined
+  activeWorkspaceId?: () => string | undefined,
+  deadline?: number
 ): Effect.Effect<FileRange, CoreError> {
   const onStation = hostedAttachment(hosted, source);
   // Its station answers the span a part at a time: up to its part of it.
@@ -312,10 +581,25 @@ function readRange(
     );
   const request = fileRequest(source, ctx, activeWorkspaceId);
   return Effect.gen(function* () {
+    const resolvedDeadline = deadline ?? ctx.now() + FILE_READ_TIMEOUT_MS;
     const account = yield* ctx.session.account();
+    if (request.method === "GET" && hasMediaUrl(source) && ctx.host.readMediaUrl) {
+      const direct = yield* readRangeViaMediaUrl(
+        ctx,
+        account,
+        request.path,
+        offset,
+        length,
+        resolvedDeadline
+      );
+      if (direct !== null) return direct;
+    }
+    const remainingMs = resolvedDeadline - ctx.now();
+    if (remainingMs <= 0)
+      return yield* Effect.fail(new CoreError("timeout", "The request timed out."));
     const response = yield* ctx.api
       .raw(account, request.method, request.path, {
-        timeoutMs: FILE_READ_TIMEOUT_MS,
+        timeoutMs: remainingMs,
         headers: [
           ["range", `bytes=${offset}-${offset + length - 1}`],
           ...("body" in request
@@ -331,31 +615,24 @@ function readRange(
         )
       );
     if (response === null) return { bytes: new Uint8Array(), type: "", size: offset };
-    const type = header(response, "content-type") ?? "";
-    const total = header(response, "content-range")?.match(CONTENT_RANGE)?.[1];
-    if (response.status === 206 && total !== undefined)
-      return { bytes: response.body, type, size: Number(total) };
-    if (response.body.byteLength > chatAttachmentDownloadMaxBytes)
-      return yield* Effect.fail(
-        new CoreError("too_large", "The file is larger than 10 MB.")
-      );
-    return {
-      bytes: response.body.subarray(offset, offset + length),
-      type,
-      size: response.body.byteLength,
-    };
+    return yield* parseRangeResponse(response, offset, length);
   });
 }
 
 /** A hosted attachment whole, bounded as a read is. */
-function hostedWhole(hosted: HostedFiles, source: Source & { source: "attachment" }) {
+function hostedWhole(
+  hosted: HostedFiles,
+  source: Source & { source: "attachment" },
+  options?: { thumb?: boolean }
+) {
   return hosted
     .readAttachment(
       source.group,
       source.conversation,
       source.message,
       source.index,
-      chatAttachmentDownloadMaxBytes
+      chatAttachmentDownloadMaxBytes,
+      options
     )
     .pipe(
       Effect.mapError((error) =>
@@ -603,23 +880,58 @@ export function readFile(
   ctx: Ctx,
   hosted: HostedFiles | undefined,
   source: Source,
-  activeWorkspaceId?: () => string | undefined
+  activeWorkspaceId?: () => string | undefined,
+  options?: { thumb?: boolean }
 ): Effect.Effect<FileBytes, CoreError> {
   // Its station answers it whole, bounded as a read is.
   const onStation = hostedAttachment(hosted, source);
-  if (onStation) return hostedWhole(hosted!, onStation);
-  return readRange(
-    ctx,
-    hosted,
-    source,
-    0,
-    chatAttachmentDownloadMaxBytes + 1,
-    activeWorkspaceId
-  ).pipe(
-    Effect.flatMap((span) =>
-      span.size > chatAttachmentDownloadMaxBytes
-        ? Effect.fail(new CoreError("too_large", "The file is larger than 10 MB."))
-        : Effect.succeed({ bytes: span.bytes, type: span.type })
-    )
-  );
+  if (onStation) return hostedWhole(hosted!, onStation, options);
+  return Effect.gen(function* () {
+    const deadline = ctx.now() + FILE_READ_TIMEOUT_MS;
+    const first = yield* readRange(
+      ctx,
+      hosted,
+      source,
+      0,
+      chatAttachmentDownloadMaxBytes + 1,
+      activeWorkspaceId,
+      deadline
+    );
+    if (first.size > chatAttachmentDownloadMaxBytes)
+      return yield* Effect.fail(
+        new CoreError("too_large", "The file is larger than 10 MB.")
+      );
+    if (first.bytes.byteLength === first.size)
+      return { bytes: first.bytes, type: first.type };
+    if (first.bytes.byteLength === 0 || first.bytes.byteLength > first.size)
+      return yield* Effect.fail(
+        new CoreError("invalid_response", "The server returned a truncated file.")
+      );
+    const out = new Uint8Array(first.size);
+    out.set(first.bytes, 0);
+    let offset = first.bytes.byteLength;
+    while (offset < first.size) {
+      const next = yield* readRange(
+        ctx,
+        hosted,
+        source,
+        offset,
+        first.size - offset,
+        activeWorkspaceId,
+        deadline
+      );
+      if (
+        next.bytes.byteLength === 0 ||
+        next.size !== first.size ||
+        offset + next.bytes.byteLength > first.size
+      ) {
+        return yield* Effect.fail(
+          new CoreError("invalid_response", "The server returned a truncated file.")
+        );
+      }
+      out.set(next.bytes, offset);
+      offset += next.bytes.byteLength;
+    }
+    return { bytes: out, type: first.type };
+  });
 }

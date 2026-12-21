@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 
 import type { MainClock } from "../clock";
+import { normalizeSiteHost } from "./scope-and-veto";
 
 // -- Arbiter ----------------------------------------------------------------------
 
@@ -149,17 +150,43 @@ export interface PersistedGovernance {
   day: string;
   shownToday: number;
   t1Today: number;
+  ownerKey?: string;
+  mutedSiteHosts?: string[];
+  pausedUntilMs?: number;
 }
 
 export function isPersistedGovernance(value: unknown): value is PersistedGovernance {
   const v = value as Partial<PersistedGovernance> | null;
-  return (
-    !!v &&
-    (v.version === 1 || v.version === 2) &&
-    typeof v.day === "string" &&
-    Number.isInteger(v.shownToday) &&
-    Number.isInteger(v.t1Today)
-  );
+  if (
+    !v ||
+    (v.version !== 1 && v.version !== 2) ||
+    typeof v.day !== "string" ||
+    !Number.isInteger(v.shownToday) ||
+    !Number.isInteger(v.t1Today)
+  )
+    return false;
+  if (
+    v.ownerKey !== undefined &&
+    (typeof v.ownerKey !== "string" || v.ownerKey.length > 128)
+  )
+    return false;
+  if (
+    v.mutedSiteHosts !== undefined &&
+    (!Array.isArray(v.mutedSiteHosts) ||
+      v.mutedSiteHosts.length > 256 ||
+      !v.mutedSiteHosts.every(
+        (h) => typeof h === "string" && normalizeSiteHost(h) === h
+      ))
+  )
+    return false;
+  if (
+    v.pausedUntilMs !== undefined &&
+    (typeof v.pausedUntilMs !== "number" ||
+      !Number.isSafeInteger(v.pausedUntilMs) ||
+      v.pausedUntilMs <= 0)
+  )
+    return false;
+  return true;
 }
 
 export class ProactivityGovernance {

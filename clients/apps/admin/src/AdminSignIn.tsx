@@ -254,7 +254,7 @@ function AdminSignIn({ login }: { login: LoginState }) {
                     ) : (
                       <Button
                         hierarchy="link-gray"
-                        size="sm"
+                        size="medium"
                         onPress={() => run(auth.resendCode)}
                         disabled={busy}
                       >

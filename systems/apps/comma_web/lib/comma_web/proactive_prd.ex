@@ -411,7 +411,9 @@ defmodule CommaWeb.ProactivePrd do
     end
   end
 
-  defp clip_title(title) when is_binary(title), do: String.slice(title, 0, 160)
+  defp clip_title(title) when is_binary(title),
+    do: Comma.ProactiveText.clip_utf8_bytes(title, 160)
+
   defp clip_title(_), do: nil
 
   defp all_cited?(items, allowed, local) do
@@ -473,7 +475,7 @@ defmodule CommaWeb.ProactivePrd do
   defp render(draft, read) do
     links = citation_links(read)
     default_title = default_title_for(draft["format"])
-    title = draft["title"] || read["title"] || default_title
+    title = clip_title(draft["title"] || read["title"] || default_title) || default_title
 
     header = [
       "# " <> one_line(title),

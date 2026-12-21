@@ -93,7 +93,7 @@ export function LineCodePanel({
                   m
                 );
               }}
-              size="xs"
+              size="small"
             />
           </div>
           <Button
@@ -103,7 +103,7 @@ export function LineCodePanel({
               void openNativePlatformExternalUrl(messageUrl).catch(() => undefined);
             }}
             className="-ml-[2px] h-auto"
-            size="sm"
+            size="medium"
           >
             {m.settings_line_open()}
           </Button>

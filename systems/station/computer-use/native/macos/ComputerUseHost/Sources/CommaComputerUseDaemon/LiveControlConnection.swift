@@ -37,6 +37,24 @@ final class LiveControlConnection: @unchecked Sendable {
         if isEscapeKey { LiveControlTakeoverHub.shared.notifyLocalTakeover() }
         else { executor?.handleLocalPointerInput(isScroll: isScroll) }
     }
+    static func handleGlobalEvent(
+        type: NSEvent.EventType,
+        keyCode: UInt16,
+        eventUserData: Int64,
+        foregroundSessionActive: Bool,
+        executor: LiveControlExecutor?
+    ) {
+        if eventUserData == ForegroundHIDInputDriver.syntheticEventUserDataTag {
+            return
+        }
+        if type == .keyDown {
+            if keyCode == 53 || foregroundSessionActive {
+                handleLocalInput(isEscapeKey: true, isScroll: false, executor: executor)
+            }
+            return
+        }
+        handleLocalInput(isEscapeKey: false, isScroll: type == .scrollWheel, executor: executor)
+    }
     func run(
         options: [String: Any], sessionId: String? = nil, initialPending: Data = Data(), executor overrideExecutor: LiveControlExecutor? = nil,
         skipPermissionCheck: Bool = false, watchdogArm: ((@escaping @Sendable () -> Void) -> (() -> Void))? = nil, restart: () -> Void = {},
@@ -65,7 +83,8 @@ final class LiveControlConnection: @unchecked Sendable {
             isSecureInput: { LiveControlPrivacyFilter.isSecureInputActive() },
             isLeaseValid: { SessionRegistry.isLiveControlActive(id: leaseToken) },
             defaultCrop: defaultCrop, defaultMaxWidth: defaultMaxWidth, defaultQuality: defaultQuality,
-            axMode: axMode, axDiff: axMode == .off ? nil : LiveControlAXDiff(provider: LiveControlMacAXProvider())
+            axMode: axMode, axDiff: axMode == .off ? nil : LiveControlAXDiff(provider: LiveControlMacAXProvider()),
+            ocrRecognizer: axMode == .off ? nil : LiveControlAppleVisionOCR()
         )
         let center: NotificationCenter? = localStopCenter ?? (skipPermissionCheck ? nil : DistributedNotificationCenter.default())
         let stopObserver = center?.addObserver(forName: Notification.Name("com.comma.cua.daemonStopRequested"), object: nil, queue: nil) {
@@ -86,10 +105,13 @@ final class LiveControlConnection: @unchecked Sendable {
             Task { @MainActor [weak executor] in
                 if let m = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel], handler: {
                     [weak executor] event in
-                    let escape = event.type == .keyDown && event.keyCode == 53
-                    if escape || event.type != .keyDown {
-                        Self.handleLocalInput(isEscapeKey: escape, isScroll: event.type == .scrollWheel, executor: executor)
-                    }
+                    Self.handleGlobalEvent(
+                        type: event.type,
+                        keyCode: event.type == .keyDown ? event.keyCode : 0,
+                        eventUserData: event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0,
+                        foregroundSessionActive: ForegroundHIDInputDriver.hasActiveForegroundSession,
+                        executor: executor
+                    )
                 }) { installed = monitorHandle.attach(m) }; sem.signal()
             }
             if sem.wait(timeout: .now() + 2.0) != .success || !installed { sendJSON(Self.errorEnvelope(id: nil, code: "permission_denied", message: "Global event monitor unavailable")); return }
@@ -177,6 +199,8 @@ final class LiveControlConnection: @unchecked Sendable {
                 "post_action_ts_ms": r.postActionTsMs ?? NSNull(), "elapsed_ms": r.elapsedMs,
             ]
             if let effectChanged = r.effectChanged { payload["effect_changed"] = effectChanged }
+            if let completedSteps = r.completedSteps { payload["completed_steps"] = completedSteps }
+            if let totalSteps = r.totalSteps { payload["total_steps"] = totalSteps }
             if actReq.returnFrameAfterMs != nil { payload["next_frame"] = r.nextFrame.map(frameFields) ?? NSNull() }
             return (withID(id, payload), false)
         default: return (errorEnvelope(id: id, code: "unsupported_action", message: "Unsupported op: \(op)"), false)
@@ -191,20 +215,71 @@ final class LiveControlConnection: @unchecked Sendable {
         guard let n = d[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.int64Value >= 0, n.doubleValue.rounded() == n.doubleValue else { return nil }
         return UInt64(n.int64Value)
     }
-    private static func parseAction(_ a: [String: Any]) -> LiveControlAction {
+    private static func strictInt(_ d: [String: Any], _ k: String) -> Int? {
+        guard let n = d[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+              n.doubleValue.isFinite, n.doubleValue.rounded() == n.doubleValue,
+              n.doubleValue >= Double(Int.min), n.doubleValue <= Double(Int.max) else { return nil }
+        return Int(n.doubleValue)
+    }
+    internal static func parseAction(_ a: [String: Any], allowBatch: Bool = true) -> LiveControlAction {
         let kind = (a["type"] as? String ?? "").lowercased(), x = num(a, "x")?.doubleValue, y = num(a, "y")?.doubleValue, bad = LiveControlAction.invalid("unsupported_action")
         switch kind {
         case "click", "double_click", "right_click":
             guard let x, let y else { return bad }
             return .click(x: x, y: y, button: kind == "right_click" ? .right : .left, clicks: kind == "double_click" ? 2 : 1)
         case "point":
-            guard let px = finiteDouble(a, "x"), let py = finiteDouble(a, "y") else { return bad }
+            guard allowBatch, let px = finiteDouble(a, "x"), let py = finiteDouble(a, "y") else { return bad }
             return .point(x: px, y: py)
         case "drag": guard let x, let y, let x2 = num(a, "x2")?.doubleValue, let y2 = num(a, "y2")?.doubleValue else { return bad }; return .drag(x: x, y: y, x2: x2, y2: y2)
         case "scroll": guard let x, let y, let dx = num(a, "dx")?.intValue, let dy = num(a, "dy")?.intValue else { return bad }; return .scroll(x: x, y: y, dx: Int32(dx), dy: Int32(dy))
         case "type": guard (x == nil) == (y == nil), let t = a["text"] as? String else { return bad }; return .type(x: x, y: y, text: t, submit: (a["submit"] as? Bool) ?? false)
-        case "key": return .key((a["key"] as? String) ?? ""); case "open_app": return .openApp((a["name"] as? String) ?? "")
-        case "open_url": return .openURL((a["url"] as? String) ?? ""); case "wait": return .wait(ms: num(a, "ms")?.intValue ?? 500)
+        case "key":
+            guard let combo = a["key"] as? String, !combo.isEmpty else { return bad }
+            if a["repeat"] != nil {
+                guard let rep = strictInt(a, "repeat"), (1...20).contains(rep) else { return bad }
+                return .key(combo, repeatCount: rep)
+            }
+            return .key(combo, repeatCount: 1)
+        case "open_app": return .openApp((a["name"] as? String) ?? "")
+        case "open_url": return .openURL((a["url"] as? String) ?? "")
+        case "wait":
+            let hasMs = a["ms"] != nil, hasUntil = a["until"] != nil
+            if hasMs && !hasUntil {
+                guard a["timeout_ms"] == nil, a["text"] == nil, let ms = strictInt(a, "ms") else { return bad }
+                return .wait(ms: min(2000, max(0, ms)))
+            }
+            if hasUntil && !hasMs {
+                guard let untilStr = a["until"] as? String, let cond = LiveControlWaitCondition(rawValue: untilStr) else { return bad }
+                let timeoutMs: Int
+                if a["timeout_ms"] != nil {
+                    guard let t = strictInt(a, "timeout_ms") else { return bad }
+                    timeoutMs = min(2000, max(100, t))
+                } else {
+                    timeoutMs = 1500
+                }
+                switch cond {
+                case .screenChanged:
+                    guard a["text"] == nil else { return bad }
+                    return .waitUntil(condition: cond, text: nil, timeoutMs: timeoutMs)
+                case .axContains, .axAbsent:
+                    guard let txt = a["text"] as? String, !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, txt.utf8.count <= 128 else { return bad }
+                    return .waitUntil(condition: cond, text: txt, timeoutMs: timeoutMs)
+                }
+            }
+            return bad
+        case "batch":
+            guard allowBatch, let rawSteps = a["steps"] as? [[String: Any]], (1...6).contains(rawSteps.count) else { return bad }
+            var parsed: [LiveControlAction] = []
+            parsed.reserveCapacity(rawSteps.count)
+            for (idx, step) in rawSteps.enumerated() {
+                let s = parseAction(step, allowBatch: false)
+                switch s {
+                case .invalid, .batch, .point: return bad
+                case .openApp where idx < rawSteps.count - 1, .openURL where idx < rawSteps.count - 1: return bad
+                default: parsed.append(s)
+                }
+            }
+            return .batch(parsed)
         case "system":
             guard let act = a["action"] as? String, LiveControlAction.validSystemActions.contains(act) else { return bad }
             if act == "set_volume" {

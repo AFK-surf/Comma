@@ -1,0 +1,81 @@
+// Only fixed lifecycle tags and the route enum cross this boundary. Never pass
+// a URL, title, identifier or other user content to the native recorder.
+import "comma_app_state"
+
+extern "C" fn comma_crash_install(dir : Ptr, version : Ptr, commit : Ptr, channel : Ptr) -> Int
+extern "C" fn comma_crash_breadcrumb(tag : Ptr) -> Unit
+extern "C" fn comma_crash_uninstall() -> Unit
+
+fn crash_tag(tag : String) -> Unit {
+  comma_crash_breadcrumb(tag.as_cstr())
+  let _ = tag.length()
+}
+
+fn crash_route(r : comma_app_state::Route) -> String {
+  match r {
+    comma_app_state::Route::Login => "route:login"
+    comma_app_state::Route::Chat(_) => "route:chat"
+    comma_app_state::Route::Home => "route:home"
+    comma_app_state::Route::InboxOpen(_) => "route:inbox"
+    comma_app_state::Route::Tasks(_, _, _) => "route:tasks"
+    comma_app_state::Route::Place(nav) => {
+      let key = nav.message_key()
+      "route:" + (if key.starts_with("nav_") { key.slice(4, key.length()).to_string() } else { key })
+    }
+  }
+}
+
+// Recognize only the filenames emitted by the handler. Order by numeric
+// epoch, then pid, keeping a text report and its optional dump together.
+fn crash_number(s : String) -> Int64 {
+  if s.length() == 0 || s.length() > 18 { return -1L }
+  let mut n = 0L
+  for i in 0..<s.length() {
+    let digit = s.code_unit_at(i) - 48
+    if digit < 0 || digit > 9 { return -1L }
+    n = n * 10L + digit.to_int64()
+  }
+  n
+}
+
+fn crash_prune(dir : String) -> Unit {
+  let names = match ls_fs_list_dir_whole(dir) { Some(xs) => xs; None => return }
+  let latest : Array[(Int64, Int64, String)] = []
+  for name in names {
+    if !name.starts_with("crash-") || !(name.ends_with(".txt") || name.ends_with(".dmp")) { continue }
+    let stem = name.slice(0, name.length() - 4).to_string()
+    let parts = stem.split("-")
+    if parts.length() != 3 { continue }
+    let epoch = crash_number(parts[1])
+    let pid = crash_number(parts[2])
+    if epoch < 0L || pid < 0L { continue }
+    if !ls_fs_kind(dir + "/" + name).starts_with("file:") { continue }
+    let group = (epoch, pid, stem)
+    if latest.contains(group) { continue }
+    let mut i = latest.length()
+    latest.push(group)
+    while i > 0 && (latest[i-1].0 < epoch || (latest[i-1].0 == epoch && latest[i-1].1 < pid)) {
+      latest[i] = latest[i-1]
+      i = i - 1
+    }
+    latest[i] = group
+    if latest.length() > 5 {
+      let old = dir + "/" + latest[5].2
+      let _ = latest.pop()
+      let _ = ls_fs_remove(old + ".txt")
+      let _ = ls_fs_remove(old + ".dmp")
+    }
+  }
+}
+
+fn crash_diag_install(dir : String, version : String, commit : String, channel : String) -> Bool {
+  if dir == "" || dir.length() > 975 { return false }
+  if ls_fs_kind(dir) == "none" && !fs_mkdir_private(dir) { return false }
+  if ls_fs_kind(dir) != "dir" { return false }
+  let ok = comma_crash_install(dir.as_cstr(), version.as_cstr(), commit.as_cstr(), channel.as_cstr())
+  let _ = (dir.length(), version.length(), commit.length(), channel.length())
+  if ok == 0 { return false }
+  crash_tag("boot")
+  crash_prune(dir)
+  true
+}

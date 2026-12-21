@@ -1,0 +1,529 @@
+// A picture's bytes as the preview can draw them (TiffFilePreview.tsx over tiff.ts, FilePreviewContent.tsx's image
+// kinds): a TIFF, which no host draws everywhere, decoded here to RGBA and made a PNG; the rest (PNG, JPEG, GIF, WebP,
+// AVIF, BMP, ICO) drawn by the host as they are, their sides read from their headers.
+//
+// The TIFF read is a baseline one, its first image: uncompressed, PackBits, LZW or Deflate strips (horizontal
+// differencing undone); grey (white or black is zero), RGB, RGBA or a palette of 8-bit indices; 8 or 16 bits a
+// sample; little-endian (`II`) or big-endian (`MM`). Bounded so a broken or hostile header cannot run past its bytes or ask for more memory than a picture may take: the file at most
+// `tiff_preview_max_bytes` (`tiffPreviewMaxBytes`), its sides at most `tiff_side_max` and its pixels at most
+// `tiff_pixels_max` (`maxPixels`), every tag's values and every strip inside the file, at most `tiff_tags_max` tags
+// and `tiff_strips_max` strips read, a strip's decoded bytes never past the rows it holds; a strip or a file that
+// holds fewer than its rows is refused, never drawn with zeros in their place.
+
+import "pixels"
+
+///|
+/// The largest TIFF read whole to be drawn (`tiffPreviewMaxBytes`: 32 MB).
+pub let tiff_preview_max_bytes : Int = 33554432
+
+///|
+/// The most pixels a TIFF is decoded to (`maxPixels`, as a PDF page's canvas).
+pub let tiff_pixels_max : Int = 16777216
+
+///|
+/// The longest side a TIFF is decoded at.
+pub let tiff_side_max : Int = 32768
+
+let tiff_tags_max : Int = 512
+
+let tiff_strips_max : Int = 65536
+
+///|
+/// Why a TIFF was not decoded.
+#derive(Eq)
+pub enum TiffRefused {
+  // Not a TIFF (its first bytes say neither `II*\0` nor `MM\0*`).
+  NotTiff
+  // Past `tiff_preview_max_bytes`.
+  TiffTooLarge
+  // Its header or a tag points past its bytes, or says sides that are none or past the bounds.
+  TiffBroken
+  // A kind this does not read (its compression, its samples, its planes).
+  TiffUnsupported
+}
+
+///|
+/// A TIFF decoded: its width, height and RGBA pixels (straight alpha).
+pub struct TiffImage {
+  width : Int
+  height : Int
+  rgba : FixedArray[Byte]
+}
+
+///|
+/// Whether `b` begins as a TIFF does (`II*\0` or `MM\0*`).
+pub fn is_tiff(b : Bytes) -> Bool {
+  b.length() >= 4 && ((b[0].to_int() == 0x49 && b[1].to_int() == 0x49 && b[2].to_int() == 42 && b[3].to_int() == 0) || (b[0].to_int() == 0x4D && b[1].to_int() == 0x4D && b[2].to_int() == 0 && b[3].to_int() == 42))
+}
+
+// (an unsigned 16- or 32-bit number at `at`, -1 where it runs past the bytes)
+fn tiff_u16(b : Bytes, at : Int, le : Bool) -> Int {
+  if at < 0 || at + 2 > b.length() {
+    return -1
+  }
+  if le { b[at].to_int() | (b[at + 1].to_int() << 8) } else { (b[at].to_int() << 8) | b[at + 1].to_int() }
+}
+
+fn tiff_u32(b : Bytes, at : Int, le : Bool) -> Int64 {
+  if at < 0 || at + 4 > b.length() {
+    return -1L
+  }
+  let x0 = b[at].to_int().to_int64()
+  let x1 = b[at + 1].to_int().to_int64()
+  let x2 = b[at + 2].to_int().to_int64()
+  let x3 = b[at + 3].to_int().to_int64()
+  if le { x0 | (x1 << 8) | (x2 << 16) | (x3 << 24) } else { (x0 << 24) | (x1 << 16) | (x2 << 8) | x3 }
+}
+
+// (a tag's values: BYTE, SHORT or LONG; inline when they fit in 4 bytes, else at the offset there; None past the bytes)
+fn tiff_values(b : Bytes, le : Bool, kind : Int, count : Int64, field : Int) -> Option[Array[Int]] {
+  let unit = match kind { 1 | 7 => 1; 3 => 2; 4 => 4; _ => 0 }
+  if unit == 0 {
+    return Some([])
+  }
+  if count < 0L || count > b.length().to_int64() {
+    return None
+  }
+  let total = count * unit.to_int64()
+  let start = if total <= 4L { field.to_int64() } else { tiff_u32(b, field, le) }
+  if start < 0L || start + total > b.length().to_int64() {
+    return None
+  }
+  let s = start.to_int()
+  let n = count.to_int()
+  let out : Array[Int] = Array::with_capacity(n)
+  for i in 0..<n {
+    let v = match unit {
+      1 => b[s + i].to_int()
+      2 => tiff_u16(b, s + i * 2, le)
+      _ => {
+        let x = tiff_u32(b, s + i * 4, le)
+        if x > 2147483647L { -1 } else { x.to_int() }
+      }
+    }
+    out.push(v)
+  }
+  Some(out)
+}
+
+// (PackBits, a scan line at a time (TIFF 6.0: no run crosses a row's end): a header byte n, then n+1 bytes as they
+// are (n ≥ 0) or the next byte 1-n times (n < 0), -128 nothing; `expected` bytes in rows of `row` bytes. None where a
+// run is cut by the strip's end or crosses its row's end, or where anything but -128 is left once the rows are full)
+fn tiff_packbits(b : Bytes, from : Int, to : Int, expected : Int, row : Int) -> Option[FixedArray[Byte]] {
+  if row <= 0 {
+    return None
+  }
+  let out = FixedArray::make(expected, 0.to_byte())
+  let mut i = from
+  let mut o = 0
+  while o < expected {
+    let row_end = if o + row < expected { o + row } else { expected }
+    while o < row_end {
+      if i >= to {
+        return None
+      }
+      let h = b[i].to_int()
+      let n = if h >= 128 { h - 256 } else { h }
+      i += 1
+      if n >= 0 {
+        if i + n + 1 > to || o + n + 1 > row_end {
+          return None
+        }
+        for k in 0..=n {
+          out[o + k] = b[i + k]
+        }
+        o += n + 1
+        i += n + 1
+      } else if n != -128 {
+        if i >= to || o + 1 - n > row_end {
+          return None
+        }
+        let v = b[i]
+        i += 1
+        for k in 0..<(1 - n) {
+          out[o + k] = v
+        }
+        o += 1 - n
+      }
+    }
+  }
+  // (the rows full: only no-op bytes may follow)
+  while i < to {
+    if b[i].to_int() != 0x80 {
+      return None
+    }
+    i += 1
+  }
+  Some(out)
+}
+
+// (LZW as TIFF writes it: codes MSB first, 9 to 12 bits, Clear 256, End 257, the width growing one code early; at most
+// `expected` bytes made, None where the codes end before the End code, name one not made or make more; each entry its first byte, its length and the entry
+// before it, so the table is 4096 numbers)
+fn tiff_lzw(b : Bytes, from : Int, to : Int, expected : Int) -> Option[FixedArray[Byte]] {
+  let out = FixedArray::make(expected, 0.to_byte())
+  let prefix = FixedArray::make(4096, -1)
+  let last = FixedArray::make(4096, 0)
+  let first = FixedArray::make(4096, 0)
+  let length = FixedArray::make(4096, 0)
+  for i in 0..<256 {
+    prefix[i] = -1
+    last[i] = i
+    first[i] = i
+    length[i] = 1
+  }
+  let total_bits = (to - from) * 8
+  let mut bit = 0
+  let mut width = 9
+  let mut next = 258
+  let mut prev = -1
+  let mut o = 0
+  // (an entry written out at `o`, from its last byte back; cut where the output ends)
+  let put = fn(code : Int, at : Int) -> Int {
+    let n = length[code]
+    let mut c = code
+    let mut k = n - 1
+    while k >= 0 && c >= 0 {
+      if at + k < expected {
+        out[at + k] = last[c].to_byte()
+      }
+      c = prefix[c]
+      k -= 1
+    }
+    n
+  }
+  // (read to the End code: codes that run out before it, an unknown code or bytes past the rows are a broken strip)
+  let mut ended = false
+  while !ended {
+    if bit + width > total_bits {
+      return None
+    }
+    let mut code = 0
+    for k in 0..<width {
+      let at = bit + k
+      code = (code << 1) | ((b[from + (at >> 3)].to_int() >> (7 - (at & 7))) & 1)
+    }
+    bit += width
+    if code == 257 {
+      ended = true
+      continue
+    }
+    if code == 256 {
+      width = 9
+      next = 258
+      prev = -1
+      continue
+    }
+    let known = code < next && (code < 256 || code >= 258)
+    if !known && !(code == next && prev >= 0) {
+      return None
+    }
+    if prev >= 0 && next < 4096 {
+      // (the entry before, then this one's first byte: the code itself when it is the one being made)
+      let head = if known { first[code] } else { first[prev] }
+      prefix[next] = prev
+      last[next] = head
+      first[next] = first[prev]
+      length[next] = length[prev] + 1
+      next += 1
+      if next == 511 {
+        width = 10
+      } else if next == 1023 {
+        width = 11
+      } else if next == 2047 {
+        width = 12
+      }
+    }
+    let len = if known { length[code] } else { length[prev] + 1 }
+    if o + len > expected {
+      return None
+    }
+    o += put(code, o)
+    prev = code
+  }
+  if o < expected { None } else { Some(out) }
+}
+
+// (Adler-32 of `out`, as zlib's trailer holds it)
+fn tiff_adler32(out : FixedArray[Byte], n : Int) -> Int64 {
+  let mut a = 1L
+  let mut c = 0L
+  for k in 0..<n {
+    a = (a + out[k].to_int().to_int64()) % 65521L
+    c = (c + a) % 65521L
+  }
+  (c << 16) | a
+}
+
+// (Deflate (8, and the old 32946): its stream inflated whole and ended (its last block read, office_inflate.pion), as
+// many bytes as the strip's rows, no more; in zlib's wrapping, its trailer's Adler-32 the bytes'; None otherwise)
+fn tiff_inflate(b : Bytes, from : Int, to : Int, expected : Int) -> Option[FixedArray[Byte]] {
+  let zlib = to - from >= 6 && (b[from].to_int() & 0x0F) == 8 && ((b[from].to_int() << 8) | b[from + 1].to_int()) % 31 == 0
+  // (one byte more asked for than the rows hold: a stream that makes more is refused, one that stops short is too)
+  match inflate_start(b, if zlib { from + 2 } else { from }, if zlib { to - 4 } else { to }, expected + 1) {
+    Some(got) if got.length() == expected => {
+      let o = FixedArray::make(expected, 0.to_byte())
+      for k in 0..<expected {
+        o[k] = got[k]
+      }
+      if zlib {
+        let want = (b[to - 4].to_int().to_int64() << 24) | (b[to - 3].to_int().to_int64() << 16) | (b[to - 2].to_int().to_int64() << 8) | b[to - 1].to_int().to_int64()
+        if tiff_adler32(o, expected) != want {
+          return None
+        }
+      }
+      Some(o)
+    }
+    _ => None
+  }
+}
+
+///|
+/// The first image of the TIFF `b` as RGBA, or why it was not decoded (bounded as the file's head says).
+pub fn decode_tiff(b : Bytes) -> Result[TiffImage, TiffRefused] {
+  if !is_tiff(b) {
+    return Err(TiffRefused::NotTiff)
+  }
+  if b.length() > tiff_preview_max_bytes {
+    return Err(TiffRefused::TiffTooLarge)
+  }
+  let le = b[0].to_int() == 0x49
+  let ifd64 = tiff_u32(b, 4, le)
+  if ifd64 < 8L || ifd64 + 2L > b.length().to_int64() {
+    return Err(TiffRefused::TiffBroken)
+  }
+  let ifd = ifd64.to_int()
+  let entries = tiff_u16(b, ifd, le)
+  if entries <= 0 || entries > tiff_tags_max {
+    return Err(TiffRefused::TiffBroken)
+  }
+  let tags : Map[Int, Array[Int]] = Map::new()
+  for i in 0..<entries {
+    let at = ifd + 2 + i * 12
+    if at + 12 > b.length() {
+      break
+    }
+    let tag = tiff_u16(b, at, le)
+    let kind = tiff_u16(b, at + 2, le)
+    let count = tiff_u32(b, at + 4, le)
+    if (tag == 273 || tag == 279) && count > tiff_strips_max.to_int64() {
+      return Err(TiffRefused::TiffBroken)
+    }
+    match tiff_values(b, le, kind, count, at + 8) {
+      Some(v) => tags.set(tag, v)
+      None => return Err(TiffRefused::TiffBroken)
+    }
+  }
+  let one = fn(tag : Int, or : Int) -> Int {
+    match tags.get(tag) {
+      Some(v) if v.length() > 0 => v[0]
+      _ => or
+    }
+  }
+  let width = one(256, 0)
+  let height = one(257, 0)
+  if width <= 0 || height <= 0 || width > tiff_side_max || height > tiff_side_max || width.to_int64() * height.to_int64() > tiff_pixels_max.to_int64() {
+    return Err(TiffRefused::TiffBroken)
+  }
+  let bits = match tags.get(258) { Some(v) if v.length() > 0 => v; _ => [8] }
+  let compression = one(259, 1)
+  let photometric = one(262, 2)
+  let offsets = match tags.get(273) { Some(v) => v; None => [] }
+  let samples = one(277, bits.length())
+  let rows_per = one(278, height)
+  let counts = match tags.get(279) { Some(v) => v; None => [] }
+  let planar = one(284, 1)
+  let predictor = one(317, 1)
+  let palette = match tags.get(320) { Some(v) => v; None => [] }
+  let bps = bits[0]
+  if planar != 1 || offsets.length() == 0 || (bps != 8 && bps != 16) || samples < 1 || samples > 8 {
+    return Err(TiffRefused::TiffUnsupported)
+  }
+  if compression != 1 && compression != 32773 && compression != 5 && compression != 8 && compression != 32946 {
+    return Err(TiffRefused::TiffUnsupported)
+  }
+  if predictor != 1 && predictor != 2 {
+    return Err(TiffRefused::TiffUnsupported)
+  }
+  let gray = photometric == 0 || photometric == 1
+  // (a palette of 8-bit indices: its three channels each 1 << bps 16-bit entries; a 16-bit index not read)
+  let paletted = photometric == 3 && bps == 8 && samples == 1 && palette.length() >= 3 * (1 << bps)
+  if !(gray || (photometric == 2 && samples >= 3) || paletted) {
+    return Err(TiffRefused::TiffUnsupported)
+  }
+  let size = bps / 8
+  let rows_each = if rows_per <= 0 || rows_per > height { height } else { rows_per }
+  // Budget one full-size RGBA16 strip, including for files with extra samples.
+  let stride = width * samples * size
+  if rows_each * stride > tiff_pixels_max * 8 {
+    return Err(TiffRefused::TiffTooLarge)
+  }
+  let rgba = FixedArray::make(width * height * 4, 0.to_byte())
+  let mut row = 0
+  let mut s = 0
+  while s < offsets.length() && row < height {
+    let rows = if rows_each < height - row { rows_each } else { height - row }
+    let expected = rows * stride
+    let start = offsets[s]
+    let count = if s < counts.length() { counts[s] } else { expected }
+    if start < 0 || count < 0 || start.to_int64() + count.to_int64() > b.length().to_int64() {
+      return Err(TiffRefused::TiffBroken)
+    }
+    let made = match compression {
+      1 =>
+        if count < expected {
+          None
+        } else {
+          let o = FixedArray::make(expected, 0.to_byte())
+          for k in 0..<expected {
+            o[k] = b[start + k]
+          }
+          Some(o)
+        }
+      32773 => tiff_packbits(b, start, start + count, expected, stride)
+      5 => tiff_lzw(b, start, start + count, expected)
+      _ => tiff_inflate(b, start, start + count, expected)
+    }
+    // (a strip that holds fewer bytes than its rows: broken, never drawn with zeros in their place)
+    let strip = match made {
+      Some(x) => x
+      None => return Err(TiffRefused::TiffBroken)
+    }
+    // (horizontal differencing: each sample after the first of a row the difference from the one before it, 8-bit or
+    // 16-bit in the file's byte order)
+    if predictor == 2 {
+      let per_row = width * samples
+      for r in 0..<rows {
+        for x in samples..<per_row {
+          let at = r * per_row + x
+          if size == 1 {
+            strip[at] = ((strip[at].to_int() + strip[at - samples].to_int()) & 0xFF).to_byte()
+          } else {
+            let get = fn(k : Int) -> Int { if le { strip[k * 2].to_int() | (strip[k * 2 + 1].to_int() << 8) } else { (strip[k * 2].to_int() << 8) | strip[k * 2 + 1].to_int() } }
+            let v = (get(at) + get(at - samples)) & 0xFFFF
+            if le {
+              strip[at * 2] = (v & 0xFF).to_byte()
+              strip[at * 2 + 1] = (v >> 8).to_byte()
+            } else {
+              strip[at * 2] = (v >> 8).to_byte()
+              strip[at * 2 + 1] = (v & 0xFF).to_byte()
+            }
+          }
+        }
+      }
+    }
+    let sample = fn(i : Int) -> Int {
+      if size == 1 {
+        strip[i].to_int()
+      } else {
+        // (the high byte of a 16-bit sample, in the file's order)
+        if le { strip[i * 2 + 1].to_int() } else { strip[i * 2].to_int() }
+      }
+    }
+    for r in 0..<rows {
+      let y = row + r
+      for x in 0..<width {
+        let src = (r * width + x) * samples
+        let dst = (y * width + x) * 4
+        if gray {
+          let v = sample(src)
+          let g = if photometric == 0 { 255 - v } else { v }
+          rgba[dst] = g.to_byte()
+          rgba[dst + 1] = g.to_byte()
+          rgba[dst + 2] = g.to_byte()
+          rgba[dst + 3] = (if samples >= 2 { sample(src + 1) } else { 255 }).to_byte()
+        } else if photometric == 3 {
+          let k = sample(src)
+          let span = 1 << bps
+          rgba[dst] = ((palette[k] >> 8) & 0xFF).to_byte()
+          rgba[dst + 1] = ((palette[span + k] >> 8) & 0xFF).to_byte()
+          rgba[dst + 2] = ((palette[2 * span + k] >> 8) & 0xFF).to_byte()
+          rgba[dst + 3] = (255).to_byte()
+        } else {
+          rgba[dst] = sample(src).to_byte()
+          rgba[dst + 1] = sample(src + 1).to_byte()
+          rgba[dst + 2] = sample(src + 2).to_byte()
+          rgba[dst + 3] = (if samples >= 4 { sample(src + 3) } else { 255 }).to_byte()
+        }
+      }
+    }
+    row += rows
+    s += 1
+  }
+  // (fewer strips than rows: broken)
+  if row != height {
+    return Err(TiffRefused::TiffBroken)
+  }
+  Ok(TiffImage::{ width, height, rgba })
+}
+
+///|
+/// A picture's bytes as the host draws them: a TIFF decoded and made a PNG (Err: why not), any other as it is.
+pub fn drawable_picture(b : Bytes) -> Result[Bytes, TiffRefused] {
+  if !is_tiff(b) {
+    return Ok(b)
+  }
+  match decode_tiff(b) {
+    Ok(img) => Ok(pixels::png(img.width, img.height, img.rgba))
+    Err(why) => Err(why)
+  }
+}
+
+// (a little-endian 16- or 32-bit number at `at`, 0 past the bytes)
+fn le16_at(b : Bytes, at : Int) -> Int {
+  if at + 2 > b.length() { 0 } else { b[at].to_int() | (b[at + 1].to_int() << 8) }
+}
+
+fn le32_at(b : Bytes, at : Int) -> Int {
+  if at + 4 > b.length() { 0 } else { le16_at(b, at) | (le16_at(b, at + 2) << 16) }
+}
+
+///|
+/// The width and height a picture's header says (`pixels::image_size`'s kinds, and BMP, ICO and TIFF), or None.
+pub fn picture_sides(b : Bytes) -> Option[(Int, Int)] {
+  match pixels::image_size(b) {
+    Some(s) => return Some(s)
+    None => ()
+  }
+  let n = b.length()
+  // (BMP: `BM`, then its info header's width and height; a height below zero is a picture drawn top down)
+  if n >= 26 && b[0].to_int() == 0x42 && b[1].to_int() == 0x4D {
+    let w = le32_at(b, 18)
+    let h = le32_at(b, 22)
+    let hh = if h < 0 { -h } else { h }
+    return if w > 0 && hh > 0 { Some((w, hh)) } else { None }
+  }
+  // (ICO: reserved 0, type 1, its first picture's sides, 0 for 256)
+  if n >= 8 && le16_at(b, 0) == 0 && le16_at(b, 2) == 1 && le16_at(b, 4) >= 1 {
+    let w = b[6].to_int()
+    let h = b[7].to_int()
+    return Some((if w == 0 { 256 } else { w }, if h == 0 { 256 } else { h }))
+  }
+  if is_tiff(b) {
+    let le = b[0].to_int() == 0x49
+    let ifd = tiff_u32(b, 4, le)
+    if ifd >= 8L && ifd + 2L <= n.to_int64() {
+      let at = ifd.to_int()
+      let entries = tiff_u16(b, at, le)
+      let mut w = 0
+      let mut h = 0
+      let mut i = 0
+      while i < entries && i < tiff_tags_max && at + 2 + i * 12 + 12 <= n {
+        let e = at + 2 + i * 12
+        let tag = tiff_u16(b, e, le)
+        let kind = tiff_u16(b, e + 2, le)
+        let v = if kind == 3 { tiff_u16(b, e + 8, le) } else { tiff_u32(b, e + 8, le).to_int() }
+        if tag == 256 {
+          w = v
+        } else if tag == 257 {
+          h = v
+        }
+        i += 1
+      }
+      if w > 0 && h > 0 {
+        return Some((w, h))
+      }
+    }
+  }
+  None
+}

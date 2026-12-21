@@ -116,7 +116,7 @@ export const dialogComposerShell =
   "border-[0.5px] border-solid border-primary bg-secondary p-md text-left shadow-md outline-none";
 
 /** Composer header bar inside the outer shell, above the inner composer card. */
-export const dialogComposerHeader = "flex h-8 w-full min-w-0 items-center gap-sm px-sm";
+export const dialogComposerHeader = "flex h-7 w-full min-w-0 items-center gap-xs px-xs";
 
 /** Composer header title when rendered as plain text (single kind). */
 export const dialogComposerTitle = "min-w-0 text-xs font-medium text-primary";
@@ -124,7 +124,7 @@ export const dialogComposerTitle = "min-w-0 text-xs font-medium text-primary";
 /** Nested composer card inside `dialogComposerShell`: concentric 12px radius. */
 export const dialogComposerCard =
   "flex w-full flex-col gap-md rounded-xl border-[0.5px] border-solid border-primary " +
-  "bg-ai-input-panel-bg-input px-xl pt-lg pb-md";
+  "bg-ai-input-panel-bg-input px-lg pt-md pb-sm";
 
 /** The Settings close control's hover fill. */
 export const dialogCloseButtonStyle = {

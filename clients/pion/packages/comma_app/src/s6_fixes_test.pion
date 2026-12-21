@@ -1,0 +1,159 @@
+import "comma_app_state"
+import "view"
+
+// The leading icon can still be pressed with half the picker outside the scroll area.
+test "S6 Settings Custom and category actions stay inside the visible column" {
+  for size in [(600.0, 640.0), (732.0, 640.0), (760.0, 640.0), (853.0, 540.0), (900.0, 680.0), (1024.0, 640.0), (1440.0, 900.0)] {
+    let (w, h) = size
+    let m = comma_app_state::AppModel::new(w~, h~)
+    m.act(comma_app_state::AppAction::SetStudio(comma_app_state::Studio::{ hue: 180.0, chroma: 0.08, lightness: 0.43, scheme: comma_app_state::Scheme::Light }))
+    let t = page(m, w~, h~)
+    for tab in [comma_app_state::SettingsTab::Appearance, comma_app_state::SettingsTab::General, comma_app_state::SettingsTab::Models, comma_app_state::SettingsTab::InboundApi] {
+      m.act(comma_app_state::AppAction::OpenSettings(tab))
+      t.run_shown(600.0)
+      let label = match tab {
+        comma_app_state::SettingsTab::Appearance => spg_trigger()
+        comma_app_state::SettingsTab::General => msg("settings_language") + ": " + msg("settings_language_english")
+        comma_app_state::SettingsTab::InboundApi => msg("settings_inbound_api_new")
+        _ => msg("settings_providers_add_profile")
+      }
+      let b = t.get(view::Role::Button, label~).rect
+      let area = wf_seen(t)
+      let right = b.0 + b.2
+      let info = "\{w}x\{h} \{label} " + tbg_r(b) + " in " + tbg_r(area)
+      debug_assert(wf_across(area, b), info)
+      if w <= 732.0 { debug_assert((area.2 - (w - 32.0)).abs() < 0.5, info) }
+      if tab == comma_app_state::SettingsTab::InboundApi && w == 1440.0 {
+        debug_assert(right - wf_words(t, msg("settings_inbound_api_title")).0 > 640.0, info)
+      }
+      if tab == comma_app_state::SettingsTab::Appearance && w >= 1024.0 {
+        // At full width the picker ends two xl insets and a half-pixel border inside the centred column.
+        debug_assert((right - (area.0 + area.2 / 2.0 + 320.0 - 32.5)).abs() < 0.5, info)
+      }
+    }
+    t.dispose()
+  }
+}
+
+// Measure from the position under the held pointer, even when the neighbour has
+// already started moving. S5 also checks both titles for collisions in each frame.
+test "S6 Board neighbour moves continuously on release unless motion is reduced" {
+  let now = comma_app_state::fixture_now_ms
+  for reduced in [false, true] {
+    let m = tbg_board([tbg_task("a", "One card", comma_app_state::TaskState::Done, now), tbg_task("b", "Two card", comma_app_state::TaskState::Done, now - 1000L)])
+    let t = page(m)
+    t.set_reduce_motion(reduced)
+    t.run_for(500.0)
+    let (x, y) = rs_mid(tbg_card(t, "One card"))
+    let by = rs_mid(tbg_card(t, "Two card")).1
+    let end = s5_word(t, "One card").1
+    let lower = s5_word(t, "Two card").1
+    t.hold_drag(x, y, x, by)
+    t.run_for(100.0)
+    let start = s5_word(t, "Two card").1
+    t.release(x, by)
+    let path : Array[Double] = []
+    for i in 0..<32 {
+      t.frame(ms=16.0)
+      let a = s5_word(t, "One card")
+      let b = s5_word(t, "Two card")
+      debug_assert((a.1 - lower).abs() < 0.5 && b.1 + b.3 <= a.1, "drop frame \{i}")
+      path.push(b.1)
+    }
+    if reduced { s5_path(path, lower, end, true, "board") } else { rtg_assert_way(path, start, end, "board") }
+    t.dispose()
+  }
+}
+
+fn s6_cards(count : Int) -> Array[comma_app_state::TaskItem] {
+  let cards : Array[comma_app_state::TaskItem] = []
+  for i in 0..<count {
+    cards.push(tbg_task("id-\{i}", "Card \{i}.", comma_app_state::TaskState::Done, comma_app_state::fixture_now_ms - i.to_int64() * 1000L))
+  }
+  cards
+}
+
+test "S6 Board reverses a drop while the neighbour is still settling" {
+  let t = page(tbg_board(s6_cards(4)))
+  t.set_reduce_motion(false)
+  t.run_for(500.0)
+  let (x, y) = rs_mid(tbg_card(t, "Card 1."))
+  let by = rs_mid(tbg_card(t, "Card 2.")).1
+  let end = s5_word(t, "Card 2.").1
+  t.hold_drag(x, y, x, by)
+  t.run_for(80.0)
+  t.release(x, by)
+  t.frame(ms=16.0)
+  let before = s5_word(t, "Card 2.").1
+  debug_assert(before > end - (by - y) + 10.0, "the first move is still in flight")
+  // Aim just below the slot midpoint, above the moving neighbour's visual midpoint.
+  let mut prev = before
+  for i in 1..=10 {
+    let pos = by + (y + 1.0 - by) * i.to_double() / 10.0
+    if i == 1 { t.hold_drag(x, by, x, pos, steps=1) } else { t.hold_move(x, pos) }
+    let next = s5_word(t, "Card 2.").1
+    debug_assert((next - prev).abs() < (by - y) * 0.35, "second lift frame \{i}: \{prev} -> \{next}")
+    prev = next
+  }
+  t.release(x, y + 1.0)
+  for i in 0..<20 {
+    t.frame(ms=16.0)
+    let next = s5_word(t, "Card 2.").1
+    debug_assert((next - prev).abs() < (by - y) * 0.35, "second drop frame \{i}: \{prev} -> \{next}")
+    prev = next
+  }
+  debug_assert((s5_word(t, "Card 2.").1 - end).abs() < 0.5 && (rs_mid(tbg_card(t, "Card 1.")).1 - y).abs() < 0.5, "second drop returned to the intended slot")
+  t.dispose()
+}
+
+test "S6 Board a scrolled column keeps the viewport on drops across the first visible slot" {
+  for down in [true, false] {
+    let t = page(tbg_board(s6_cards(30)))
+    t.set_reduce_motion(false)
+    t.run_for(500.0)
+    let (cx, cy) = rs_mid(t.get(view::Role::ScrollArea, label=msg("tasks_done")))
+    let span = rs_mid(tbg_card(t, "Card 1.")).1 - rs_mid(tbg_card(t, "Card 0.")).1
+    t.wheel(cx, cy, span * 5.0)
+    t.run_for(600.0)
+    let (a, b) = if down { ("Card 5.", "Card 6.") } else { ("Card 6.", "Card 5.") }
+    let (x, y) = rs_mid(tbg_card(t, a))
+    let by = rs_mid(tbg_card(t, b)).1
+    let rest = s5_word(t, "Card 8.").1
+    let end = s5_word(t, a).1
+    t.hold_drag(x, y, x, by, steps=1)
+    t.run_for(100.0)
+    let start = s5_word(t, b).1
+    t.release(x, by)
+    let path : Array[Double] = []
+    for i in 0..<24 {
+      t.frame(ms=16.0)
+      let still = s5_word(t, "Card 8.").1
+      debug_assert((still - rest).abs() < 0.5, "down=\{down} viewport moved \{rest} -> \{still} frame \{i}")
+      path.push(s5_word(t, b).1)
+    }
+    rtg_assert_way(path, start, end, "scrolled \{down}")
+    t.dispose()
+  }
+}
+
+test "S6 Board a new task cancels an active drag before release" {
+  let m = tbg_board(s6_cards(3))
+  let fx = effects_of(m)
+  let t = page(m)
+  t.run_for(500.0)
+  let (x, y) = rs_mid(tbg_card(t, "Card 0."))
+  let by = rs_mid(tbg_card(t, "Card 1.")).1
+  let first = s5_word(t, "Card 0.").1
+  let second = s5_word(t, "Card 1.").1
+  t.hold_drag(x, y, x, by)
+  t.run_for(100.0)
+  m.act(comma_app_state::AppAction::TasksLoaded(s6_cards(4)))
+  t.run_for(400.0)
+  debug_assert((s5_word(t, "Card 0.").1 - first).abs() < 0.5 && (s5_word(t, "Card 1.").1 - second).abs() < 0.5, "cancel before pointer up")
+  t.release(x, by)
+  t.run_for(300.0)
+  for e in fx {
+    if e is comma_app_state::Effect::More(comma_app_state::MoreCmd::SetTaskOrder(_, _)) { debug_assert(false, "stale task order") }
+  }
+  t.dispose()
+}

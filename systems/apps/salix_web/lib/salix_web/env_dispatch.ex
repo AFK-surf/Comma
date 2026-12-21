@@ -261,10 +261,23 @@ defmodule SalixWeb.EnvDispatch do
            Control.get_command_environment(id, environment, scope.group_id, scope.tenant_id),
          %{"status" => "connected"} <- entry(device, env),
          %{"status" => "connected", "connector_run_id" => run} when is_binary(run) <- device do
-      timeout = if params.op in ["close", "heartbeat"], do: 1800, else: 9000
+      timeout = live_control_timeout(params)
       Connector.Live.dispatch(run, Protocol.request("live_control", params), timeout)
     else
       _ -> {:error, :no_environment}
+    end
+  end
+
+  @doc false
+  def live_control_timeout(params) when is_map(params) do
+    op = Map.get(params, :op) || Map.get(params, "op")
+    action = Map.get(params, :action) || Map.get(params, "action")
+    action_type = is_map(action) and (Map.get(action, "type") || Map.get(action, :type))
+
+    cond do
+      op in ["close", "heartbeat"] -> 1_800
+      op == "act" and action_type in ["batch", :batch] -> 16_000
+      true -> 9_000
     end
   end
 

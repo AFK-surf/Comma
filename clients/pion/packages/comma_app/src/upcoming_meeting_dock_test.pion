@@ -31,11 +31,11 @@ test "upcoming meeting: its card at the window's top right, Join over Record loc
     "the card at the window's top right, 370 wide: \{umd_r(card)}",
   )
   debug_assert(shows(t, msg("upcoming_meeting_in_minutes", args=[("minutes", "12")])), "its countdown as Electron says it")
-  // (Join: primary sm (36) across the card's `xl` padding; Record locally under it, 4xl (32), as wide)
+  // (Join: primary medium (28) across the card's `xl` padding; Record locally under it, 4xl (32), as wide)
   let join = t.get(view::Role::Button, label=msg("upcoming_meeting_join_google_meet")).rect
   let rec = t.get(view::Role::Button, label=msg("upcoming_meeting_record_locally")).rect
   let inner = comma_tokens::meeting_recorder_width - 2.0 * comma_tokens::space_xl
-  debug_assert((join.2 - inner).abs() < 0.5 && (join.3 - comma_ui::tw(9.0)).abs() < 0.5, "Join across the card, 36 high: \{umd_r(join)}")
+  debug_assert((join.2 - inner).abs() < 0.5 && (join.3 - comma_ui::tw(7.0)).abs() < 0.5, "Join across the card, 28 high: \{umd_r(join)}")
   debug_assert((rec.2 - inner).abs() < 0.5 && (rec.3 - comma_tokens::space_4xl).abs() < 0.5 && rec.1 >= join.1 + join.3, "Record locally under Join, as wide, 32 high: \{umd_r(rec)}")
   // (its X: a 3xl square `xxs` up and `xs` out of the card's top right padding)
   let x = t.get(view::Role::Button, label=msg("upcoming_meeting_dismiss")).rect

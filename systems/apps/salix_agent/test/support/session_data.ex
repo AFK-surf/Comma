@@ -3,7 +3,7 @@ defmodule SalixAgent.TestSupport.SessionData do
   Reads a stored session as data for assertions. Tests may look at the
   exported state; production code reads sessions only through the handle.
 
-  Session semantics live in the Lean kernel. Tests that build or inspect a
+  Session semantics live in the verified kernel. Tests that build or inspect a
   `%State{}` go through these helpers instead of an Elixir reimplementation.
   """
 

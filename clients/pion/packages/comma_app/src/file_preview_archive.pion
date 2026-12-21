@@ -137,16 +137,16 @@ fn archive_days(y0 : Int, m : Int, d : Int) -> Int64 {
 // (every folder an entry stands for: itself where it is one, and each folder on its path)
 // (how many it added)
 fn add_folders(folders : Map[String, Bool], path : String, folder : Bool) -> Int {
-  let mut end = if folder { path.length() } else { last_slash(path, path.length()) }
+  let parts = split_path(path, folder)
   let mut added = 0
-  while end > 0 {
-    let f = path.slice(0, end)
-    if folders.contains(f) {
-      return added
+  let mut prefix = ""
+  let count = if folder { parts.length() } else { parts.length() - 1 }
+  for i in 0..<count {
+    prefix = if i == 0 { parts[i] } else { prefix + "/" + parts[i] }
+    if !folders.contains(prefix) {
+      folders.set(prefix, true)
+      added += 1
     }
-    folders.set(f, true)
-    added += 1
-    end = last_slash(f, f.length())
   }
   added
 }
@@ -693,12 +693,27 @@ fn total_up(nodes : Array[ArchiveNode]) -> (Int64, Int, Int64) {
   (size, files, latest)
 }
 
-fn split_path(p : String) -> Array[String] {
+// Keep the entire suffix as the last name. Both the directory count and tree
+// see at most 64 folders, and the full path still distinguishes every entry.
+let archive_folder_limit : Int = 64
+
+fn split_path(p : String, folder : Bool) -> Array[String] {
   let out : Array[String] = []
+  let last = archive_folder_limit - 1
   let mut start = 0
   for i in 0..=p.length() {
     if i == p.length() || p.code_unit_at(i) == 0x2F {
       if i > start {
+        if out.length() == last {
+          let slash = if folder { -1 } else { last_slash(p, p.length()) }
+          if slash > start {
+            out.push(p.slice(start, slash))
+            out.push(p.slice(slash + 1, p.length()))
+          } else {
+            out.push(p.slice(start, p.length()))
+          }
+          break
+        }
         out.push(p.slice(start, i))
       }
       start = i + 1
@@ -713,53 +728,36 @@ pub fn archive_tree(entries : Array[ArchiveItem]) -> Array[ArchiveNode] {
   let root : Array[ArchiveNode] = []
   let by_path : Map[String, ArchiveNode] = Map::new()
   for e in entries {
-    let segs = split_path(e.path)
-    if segs.length() == 0 {
-      continue
-    }
-    if e.folder {
-      let f = folder_of(segs, segs.length() - 1, root, by_path)
-      if f.modified < 0L {
-        f.modified = e.modified
+    let parts = split_path(e.path, e.folder)
+    let mut children = root
+    let mut path = ""
+    for i, name in parts {
+      path = if i == 0 { name } else { path + "/" + name }
+      let last = i + 1 == parts.length()
+      let folder = !last || e.folder
+      let node = match by_path.get(path) {
+        Some(existing) => existing
+        None => {
+          let made = ArchiveNode::{
+            name, path, folder,
+            size: if folder { 0L } else { e.size },
+            file_count: if folder { 0 } else { 1 },
+            modified: if last { e.modified } else { -1L },
+            children: [],
+          }
+          by_path.set(path, made)
+          children.push(made)
+          made
+        }
       }
-      continue
-    }
-    let path = segs.join("/")
-    if by_path.contains(path) {
-      continue
-    }
-    let leaf = ArchiveNode::{ name: segs[segs.length() - 1], path, folder: false, size: e.size, file_count: 1, modified: e.modified, children: [] }
-    by_path.set(path, leaf)
-    if segs.length() == 1 {
-      root.push(leaf)
-    } else {
-      folder_of(segs, segs.length() - 2, root, by_path).children.push(leaf)
+      if last && e.folder && node.modified < 0L {
+        node.modified = e.modified
+      }
+      children = node.children
     }
   }
   let _ = total_up(root)
   root
-}
-
-// (the folder of the first `upto + 1` parts, made where it is not yet, in the folder above it)
-fn folder_of(segs : Array[String], upto : Int, root : Array[ArchiveNode], by_path : Map[String, ArchiveNode]) -> ArchiveNode {
-  let parts : Array[String] = []
-  for i in 0..=upto {
-    parts.push(segs[i])
-  }
-  let path = parts.join("/")
-  match by_path.get(path) {
-    Some(n) => n
-    None => {
-      let n = ArchiveNode::{ name: segs[upto], path, folder: true, size: 0L, file_count: 0, modified: -1L, children: [] }
-      by_path.set(path, n)
-      if upto == 0 {
-        root.push(n)
-      } else {
-        folder_of(segs, upto - 1, root, by_path).children.push(n)
-      }
-      n
-    }
-  }
 }
 
 ///|

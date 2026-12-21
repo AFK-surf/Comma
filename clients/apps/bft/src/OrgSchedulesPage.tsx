@@ -99,7 +99,7 @@ export function OrgSchedulesPage({ org }: { org: string }) {
                           onPress={() =>
                             load({ project: swarm.id, cursor: swarm.cursor })
                           }
-                          size="xs"
+                          size="small"
                         >
                           {t.loadSwarm(swarm.name)}
                         </Button>
@@ -117,7 +117,7 @@ export function OrgSchedulesPage({ org }: { org: string }) {
                             data.next_swarm_cursor &&
                             load({ swarmCursor: data.next_swarm_cursor })
                           }
-                          size="xs"
+                          size="small"
                         >
                           {t.loadSwarms}
                         </Button>

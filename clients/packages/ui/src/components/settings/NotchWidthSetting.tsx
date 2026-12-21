@@ -167,7 +167,7 @@ export const NotchWidthSetting = ({
                     const field = fieldRef.current;
                     if (field) onPreview(field.settledValue());
                   }}
-                  size="sm"
+                  size="medium"
                 >
                   {labels.preview}
                 </Button>

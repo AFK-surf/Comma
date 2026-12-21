@@ -288,16 +288,16 @@ export function MiniAppNotice({ kind, reason, onRetry }: MiniAppNoticeProps) {
       data-testid={`mini-app-notice-${kind}`}
     >
       {kind === "paused" ? (
-        <PauseIcon className="size-5 text-fg-quaternary" />
+        <PauseIcon className="size-4 text-fg-quaternary" />
       ) : (
-        <CircleInfoIcon className="size-5 text-fg-quaternary" />
+        <CircleInfoIcon className="size-4 text-fg-quaternary" />
       )}
       <p className="text-sm font-semibold text-primary">{title}</p>
       {detail ? (
         <p className="max-w-(--container-xs) text-sm text-tertiary">{detail}</p>
       ) : null}
       {onRetry ? (
-        <Button hierarchy="secondary-gray" onPress={onRetry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={onRetry} size="medium">
           {kind === "stopped" ? messages.mini_app_resume() : messages.mini_app_reload()}
         </Button>
       ) : null}

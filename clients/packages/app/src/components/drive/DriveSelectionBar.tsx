@@ -38,7 +38,7 @@ export function DriveSelectionBar({
         onClick={onAskCommaAgent}
         type="button"
       >
-        <Cursor1Icon aria-hidden className="size-5" />
+        <Cursor1Icon aria-hidden className="size-4" />
         <span className="px-xxs whitespace-nowrap">
           {messages.drive_ask_comma_agent()}
         </span>
@@ -49,7 +49,7 @@ export function DriveSelectionBar({
         onClick={onDownloadAll}
         type="button"
       >
-        <DownloadIcon aria-hidden className="size-5" />
+        <DownloadIcon aria-hidden className="size-4" />
         <span className="px-xxs whitespace-nowrap">
           {messages.drive_download_all()}
         </span>
@@ -61,7 +61,7 @@ export function DriveSelectionBar({
           onClick={onDelete}
           type="button"
         >
-          <TrashCanIcon aria-hidden className="size-5" />
+          <TrashCanIcon aria-hidden className="size-4" />
           <span className="px-xxs whitespace-nowrap">
             {messages.drive_delete_selected()}
           </span>

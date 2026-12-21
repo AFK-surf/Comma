@@ -86,7 +86,7 @@ export function SettingsBillingPage({
       wide
       actions={
         topupAvailable ? (
-          <Button onPress={() => setTopup(true)} size="sm">
+          <Button onPress={() => setTopup(true)} size="medium">
             {t.topup}
           </Button>
         ) : undefined
@@ -329,7 +329,7 @@ function TopupDialog({
               hierarchy="secondary-gray"
               onPress={() => setAmount(String(dollars))}
               isDisabled={write.busy}
-              size="xs"
+              size="small"
             >
               {usdAmount(dollars * 100 * creditsPerCent)}
             </Button>
@@ -439,7 +439,7 @@ function AutoTopup({
             onEdit();
             setOpen(on || hasCard ? "settings" : "card");
           }}
-          size="sm"
+          size="medium"
         >
           {on ? messages.settings.edit : t.turnOn}
         </Button>
@@ -472,7 +472,7 @@ function AutoTopup({
                 ({ url }) => redirect(url)
               )
             }
-            size="sm"
+            size="medium"
           >
             {t.changeCard}
           </Button>

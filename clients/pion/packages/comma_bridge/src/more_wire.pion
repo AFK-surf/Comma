@@ -143,8 +143,6 @@ struct MoreWire {
   mut plugin_detail_ver : Int
   mut plugin_detail_seen : Option[comma_app_state::PluginDetailFeed]
   mut plugin_install_ver : Int
-  // The personal IM settings as last told the model (personal_im.pion).
-  mut personal_im_ver : Int
   // The MCP change asked and not answered yet: (add | connect | remove, its server, its name).
   mut mcp_op : Option[(String, String, String)]
   mut task_previews_ver : Int
@@ -257,7 +255,6 @@ fn MoreWire::new() -> MoreWire {
     plugin_detail_ver: -1,
     plugin_detail_seen: None,
     plugin_install_ver: -1,
-    personal_im_ver: -1,
     mcp_op: None,
     task_previews_ver: -1,
     task_previews_seen: [],
@@ -1006,11 +1003,6 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       let url = self.ports.core.config().api_base_url + comma_protocol::public_share_attachment_path(token, seq, index)
       (self.ports.open_url)(url)
     }
-    comma_app_state::MoreCmd::LoadPersonalIm(ws) => (self.ports.dispatch)(comma_core::CoreCmd::PersonalIm(comma_core::PersonalImCmd::Load(ws)))
-    comma_app_state::MoreCmd::SetPersonalImSuffix(ws, on) => (self.ports.dispatch)(comma_core::CoreCmd::PersonalIm(comma_core::PersonalImCmd::SetSuffix(ws, on)))
-    comma_app_state::MoreCmd::SetPersonalImLocale(ws, locale) => (self.ports.dispatch)(comma_core::CoreCmd::PersonalIm(comma_core::PersonalImCmd::SetLocale(ws, locale)))
-    comma_app_state::MoreCmd::RemovePersonalImTarget(ws, provider, target_type, target_id) =>
-    (self.ports.dispatch)(comma_core::CoreCmd::PersonalIm(comma_core::PersonalImCmd::RemoveTarget(ws, provider, target_type, target_id)))
     comma_app_state::MoreCmd::OpenPluginDetail(plugin_id) => {
       x.plugin_detail_for = plugin_id
       x.plugin_detail_ver = -1
@@ -4474,7 +4466,6 @@ fn Bridge::wire_from_core(self : Bridge) -> Unit {
   self.panel_dismissals_from_core()
   self.plugin_detail_from_core()
   self.plugin_install_from_core()
-  self.personal_im_from_core()
   self.mcp_from_core()
   self.task_previews_from_core()
   self.task_orders_from_core()

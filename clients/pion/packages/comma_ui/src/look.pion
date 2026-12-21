@@ -360,6 +360,17 @@ fn shadow_layers_to_drops(layers : Array[comma_tokens::ShadowLayer]) -> Array[pa
 // (active plain_button_face_host: when a caller draws `face(b, ...)` on that exact node, skip default plain hover ground)
 let plain_button_face_host : signals::Ref[Option[(view::View, signals::Ref[Bool])]] = signals::ref_new(None)
 
+///|
+/// Default border width for `v`: 0.5pt hairline on Retina (`pixel_scale >= 2.0`), 1.0pt on 1x displays
+/// (matching Web's `--border-width-default` media query).
+pub fn default_border_width(v : view::View) -> Double {
+  if v.pixel_scale() >= 2.0 {
+    comma_tokens::border_width_0_5
+  } else {
+    comma_tokens::border_width_default
+  }
+}
+
 pub fn face(
   v : view::View,
   corner : () -> Double,
@@ -387,7 +398,13 @@ pub fn face(
     None => ()
   }
   match edge {
-    Some(e) => { let _ = v.edge(view::Live::By(e)) }
+    Some(e) => {
+      let _ = v.edge(view::Live::By(fn() {
+        let (w, ink) = e()
+        let w = if w == comma_tokens::border_width_default { default_border_width(v) } else { w }
+        (w, ink)
+      }))
+    }
     None => ()
   }
   match shadow {

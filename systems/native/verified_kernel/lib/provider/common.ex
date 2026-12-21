@@ -242,7 +242,7 @@ defmodule SalixVerifiedKernel.Provider.Common do
     end
   end
 
-  # Enforce Lean's 64-level `convert 64` budget iteratively before calling `:json.decode/3`.
+  # Enforce the 64-level `convert 64` JSON nesting budget iteratively before calling `:json.decode/3`.
   defp check_json_depth(<<>>, 0, false, _escaped), do: :ok
   defp check_json_depth(<<>>, _depth, _in_str, _escaped), do: :error
 

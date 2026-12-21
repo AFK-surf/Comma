@@ -152,7 +152,7 @@ export function RepoSnapshotPrEntry({
         data-testid="task-panel-snapshot-pr"
         onPress={() => setOpen(true)}
       >
-        <span aria-hidden="true" className="comma-icon-slot size-5 shrink-0">
+        <span aria-hidden="true" className="comma-icon-slot size-4 shrink-0">
           <PullRequestIcon className="size-4 text-quaternary" />
         </span>
         <span className="truncate font-normal text-tertiary">
@@ -545,11 +545,11 @@ function FailureNote({
 }) {
   const action =
     failure.remedy === "connect" ? (
-      <Button hierarchy="link-gray" onPress={onConnect} size="sm">
+      <Button hierarchy="link-gray" onPress={onConnect} size="medium">
         {messages.repo_snapshot_connect()}
       </Button>
     ) : failure.remedy === "reload" || retry ? (
-      <Button hierarchy="link-gray" onPress={onReload} size="sm">
+      <Button hierarchy="link-gray" onPress={onReload} size="medium">
         {failure.remedy === "reload"
           ? messages.repo_snapshot_pr_reload()
           : messages.common_retry()}

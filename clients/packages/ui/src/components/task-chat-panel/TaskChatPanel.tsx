@@ -75,7 +75,7 @@ export const TaskChatPanel = ({
             onClick={onClose}
             type="button"
           >
-            <ChevronDoubleRightIcon className="size-5" />
+            <ChevronDoubleRightIcon className="size-3.5" />
           </button>
           <button
             aria-label={messages.task_open_chat()}
@@ -84,7 +84,7 @@ export const TaskChatPanel = ({
             onClick={onExpand}
             type="button"
           >
-            <ExpandSimpleIcon className="size-5" />
+            <ExpandSimpleIcon className="size-3.5" />
           </button>
         </div>
         <button
@@ -94,7 +94,7 @@ export const TaskChatPanel = ({
           onClick={onCopyLink}
           type="button"
         >
-          <ChainLinkIcon className="size-5" />
+          <ChainLinkIcon className="size-3.5" />
         </button>
       </header>
 

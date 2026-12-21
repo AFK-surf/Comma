@@ -121,7 +121,7 @@ export function UsagePage({
                   showFlash({ kind: "error", text: t.exportFailed }, path)
                 );
               }}
-              size="sm"
+              size="medium"
             >
               {t.exportImage}
             </Button>
@@ -133,7 +133,7 @@ export function UsagePage({
               { id: "30", label: t.lastDays(30) },
             ]}
             onChange={(days) => pick({ days: days === "30" ? null : days, day: null })}
-            size="sm"
+            size="medium"
             value={String(query.days)}
             variant="segmented"
           />
@@ -180,7 +180,7 @@ export function UsagePage({
                       .filter(({ by }) => by !== data.only?.by)
                       .map(({ by }) => ({ id: by, label: t.by[by] }))}
                     onChange={(by) => pick({ by })}
-                    size="sm"
+                    size="medium"
                     value={shown.by}
                     variant="segmented"
                   />

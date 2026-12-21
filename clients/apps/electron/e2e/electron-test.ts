@@ -1,3 +1,4 @@
+import { electronVideoOptions } from "../../../e2e/helpers/electron-video";
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -355,6 +356,8 @@ export interface SharedElectronApp {
   readonly userDataDir: string;
   /** Its Downloads folder, given at launch, the same for every test until the app is launched again. A test that downloads removes what it saved. */
   readonly downloadsDir: string;
+  /** The origin Main uses to reach the routed stub. */
+  readonly apiBaseUrl: string;
   /** Hands the app's Comma API requests to `stub` (the test's stub server) until the test ends. */
   useApi(stub: Server): void;
   /**
@@ -368,7 +371,10 @@ export interface SharedElectronApp {
 /** The worker's app: launched for its first test, reset for each test after, launched again after a failed one. */
 interface WorkerElectron {
   /** The app for the next test, with the start hooks of `env` (`electronE2eStartHookEnv`). */
-  forTest(env: ElectronE2eStartHookEnv): Promise<SharedElectronApp>;
+  forTest(
+    env: ElectronE2eStartHookEnv,
+    video?: ElectronLaunchOptions["recordVideo"]
+  ): Promise<SharedElectronApp>;
   /**
    * The test that had it ended; a failed one leaves it to be replaced, not reset. A passed one that left Main changed
    * (`changedInMain`) fails, and the app is replaced too.
@@ -409,6 +415,7 @@ export const test = base.extend<
      * they do not take a launch of their own.
      */
     sharedElectronEnv: ElectronE2eStartHookEnv;
+    sharedElectronVideo: string | undefined;
   },
   { workerElectron: WorkerElectron }
 >({
@@ -426,17 +433,34 @@ export const test = base.extend<
     { scope: "worker" },
   ],
   sharedElectronEnv: [{}, { option: true }],
+  sharedElectronVideo: [undefined, { option: true }],
   sharedElectron: async (
-    { workerElectron, sharedElectronEnv, electronFailureDiagnostics: _diagnostics },
+    {
+      workerElectron,
+      sharedElectronEnv,
+      sharedElectronVideo,
+      electronFailureDiagnostics: _diagnostics,
+    },
     use,
     testInfo
   ) => {
     // The shared app's tests run as one project (`electron-shell-shared`): one in another launches it again.
     if (!testInfo.tags.includes("@shared-app"))
       throw new Error('A test that takes sharedElectron is tagged "@shared-app".');
-    const shared = await workerElectron.forTest(sharedElectronEnv);
+    // A recording needs its own launch. Playwright finalizes it at app close.
+    const video = sharedElectronVideo && electronVideoOptions(testInfo).recordVideo;
+    if (video) await parkSharedApp?.();
+    const shared = await workerElectron.forTest(sharedElectronEnv, video || undefined);
+    const recording = shared.mainWindow.video();
     await use(shared);
-    await workerElectron.ended(testInfo.status === testInfo.expectedStatus);
+    try {
+      await workerElectron.ended(testInfo.status === testInfo.expectedStatus);
+    } finally {
+      if (sharedElectronVideo && recording) {
+        await parkSharedApp?.();
+        await recording.saveAs(testInfo.outputPath(sharedElectronVideo));
+      }
+    }
   },
   electronFailureDiagnostics: [
     // Playwright requires fixture dependencies to use object destructuring.
@@ -554,7 +578,10 @@ async function startWorkerElectron(): Promise<WorkerElectron> {
     await exited;
   };
 
-  const launch = async (hooks: ElectronE2eStartHookEnv) => {
+  const launch = async (
+    hooks: ElectronE2eStartHookEnv,
+    recordVideo?: ElectronLaunchOptions["recordVideo"]
+  ) => {
     const {
       ELECTRON_RUN_AS_NODE: _electronRunAsNode,
       COMMA_ELECTRON_STARTUP_SESSION_EMAIL: _startupEmail,
@@ -568,6 +595,7 @@ async function startWorkerElectron(): Promise<WorkerElectron> {
     await mkdir(downloadsDir);
     const app = await electron.launch(
       {
+        ...(recordVideo ? { recordVideo } : {}),
         args: [electronMainEntry, "--lang=en-US", `--user-data-dir=${userDataDir}`],
         cwd: electronAppDir,
         env: { ...env, ...hooks, COMMA_API_BASE_URL: api.baseUrl, NODE_ENV: "test" },
@@ -610,7 +638,7 @@ async function startWorkerElectron(): Promise<WorkerElectron> {
   };
 
   return {
-    async forTest(hooks) {
+    async forTest(hooks, video) {
       if (
         current &&
         (broken || !childRunning(trackElectronTestApp(current.app).child))
@@ -622,7 +650,7 @@ async function startWorkerElectron(): Promise<WorkerElectron> {
       current =
         current && used
           ? await reset(current.app, hooks)
-          : (current ?? (await launch(hooks)));
+          : (current ?? (await launch(hooks, video)));
       used = true;
       const { app, mainWindow } = current;
       return {
@@ -630,6 +658,7 @@ async function startWorkerElectron(): Promise<WorkerElectron> {
         mainWindow,
         userDataDir,
         downloadsDir,
+        apiBaseUrl: api.baseUrl,
         useApi: (stub) => api.route(stub),
         signIn: (account) => signIn(app, mainWindow, account),
       };

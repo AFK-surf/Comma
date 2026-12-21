@@ -119,7 +119,7 @@ export function DriveSyncFoldersDialog({
                   onChange={(event) => toggle(space.id, event.target.checked)}
                   size="sm"
                 />
-                <Folder1Icon aria-hidden className="size-5 shrink-0 text-quaternary" />
+                <Folder1Icon aria-hidden className="size-4 shrink-0 text-quaternary" />
                 <span className="min-w-0 flex-1 truncate text-sm text-primary">
                   {space.name}
                 </span>

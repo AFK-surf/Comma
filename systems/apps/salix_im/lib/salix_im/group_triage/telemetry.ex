@@ -9,6 +9,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
 
   @batch_event [:salix_im, :group_triage, :batch]
   @intake_gate_event [:salix_im, :group_triage, :intake_gate]
+  @team_memory_view_event [:salix_im, :group_triage, :team_memory_view]
 
   @providers ~w(slack feishu lark telegram other)
   @voices ~w(triage lead operator router paused unknown other)
@@ -46,6 +47,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
     other
   )
   @gate_outcomes ~w(silence_chatter silence_no_addition investigate unconfigured error other)
+  @team_memory_view_variants ~w(recency channel_priority topic_index other)
 
   @batch_duration_buckets [5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 15_000]
   @gate_duration_buckets [5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000]
@@ -84,6 +86,18 @@ defmodule SalixIM.GroupTriage.Telemetry do
         tags: [:provider, :outcome],
         tag_values: &intake_gate_tags/1,
         reporter_options: [buckets: @gate_duration_buckets]
+      ),
+      counter("salix_im.group_triage.team_memory_view.total",
+        event_name: @team_memory_view_event,
+        tags: [:provider, :variant],
+        tag_values: &team_memory_view_tags/1
+      ),
+      distribution("salix_im.group_triage.team_memory_view.bytes",
+        event_name: @team_memory_view_event,
+        measurement: :bytes,
+        tags: [:provider, :variant],
+        tag_values: &team_memory_view_tags/1,
+        reporter_options: [buckets: [0, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 24_576]]
       )
     ]
   end
@@ -137,6 +151,52 @@ defmodule SalixIM.GroupTriage.Telemetry do
     _, _ -> :ok
   end
 
+  def emit_team_memory_view(provider, %{} = stats) do
+    b = if(is_integer(stats[:bytes]) and stats[:bytes] >= 0, do: stats[:bytes], else: 0)
+    m = team_memory_view_tags(%{provider: provider, organization: stats[:organization]})
+    SystemsRuntime.Telemetry.execute(@team_memory_view_event, %{count: 1, bytes: b}, m)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def emit_team_memory_view(_provider, _stats), do: :ok
+
+  def emit_team_memory_view_async(provider, %{} = stats) do
+    ref =
+      :persistent_term.get({__MODULE__, :tmv_inflight}, nil) ||
+        tap(:atomics.new(1, signed: true), &:persistent_term.put({__MODULE__, :tmv_inflight}, &1))
+
+    if :atomics.add_get(ref, 1, 1) <= 32,
+      do: start_tmv_async(ref, provider, stats),
+      else: :atomics.sub(ref, 1, 1)
+
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def emit_team_memory_view_async(_provider, _stats), do: :ok
+
+  defp start_tmv_async(ref, p, s) do
+    {:ok, _} =
+      SystemsRuntime.Task.start(fn ->
+        try do
+          emit_team_memory_view(p, s)
+        after
+          :atomics.sub(ref, 1, 1)
+        end
+      end)
+  rescue
+    _ -> :atomics.sub(ref, 1, 1)
+  catch
+    _, _ -> :atomics.sub(ref, 1, 1)
+  end
+
   defp batch_tags(meta) do
     %{
       provider: finite(meta[:provider], @providers),
@@ -159,6 +219,13 @@ defmodule SalixIM.GroupTriage.Telemetry do
     %{
       provider: finite(meta[:provider], @providers),
       outcome: finite(meta[:outcome], @gate_outcomes)
+    }
+  end
+
+  defp team_memory_view_tags(meta) do
+    %{
+      provider: finite(meta[:provider], @providers),
+      variant: finite(meta[:variant] || meta[:organization], @team_memory_view_variants)
     }
   end
 

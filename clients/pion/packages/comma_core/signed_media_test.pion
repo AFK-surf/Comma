@@ -1,0 +1,218 @@
+import "comma_protocol"
+
+let DIRECT_URL : String = "https://objects.example.org/file?sig=one"
+
+fn mint_file(h : FakeHost, url : String, seconds~ : Int64 = 3600L) -> Unit {
+  let expiry = h.now() / 1000L + seconds
+  debug_assert(h.respond("POST", MX_ATT_PATH + "/media", 200, "{\"url\":\"" + url + "\",\"expires_at\":" + expiry.to_string() + "}"), "mint")
+}
+
+test "signed media: too_large neither retries nor cools down" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  mint_file(h, DIRECT_URL)
+  debug_assert(h.fail("GET", DIRECT_URL, "too_large"), "direct")
+  match h.core.media(MX_ATT) {
+    MediaRead::MediaFailed(e) => debug_assert(e == "too_large", e)
+    _ => debug_assert(false, "expected refusal")
+  }
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 0 && wx_count(h, "GET", DIRECT_URL) == 2, "retry stays direct")
+}
+
+test "signed media: unauthorized mint never proxies" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 4L, 2L)))
+  debug_assert(wx_count(h, "POST", MX_ATT_PATH + "/media") == 1, "one shared mint")
+  debug_assert(h.core.media(MX_ATT) is MediaRead::MediaLoading && h.core.media_span_read(MX_ATT, 4L) is MediaRead::MediaLoading, "both waiting")
+  // Observe lease closure before the vault finishes signing out and discards all account state.
+  h.vault_slow = true
+  debug_assert(h.respond("POST", MX_ATT_PATH + "/media", 401, "{}"), "mint refused")
+  debug_assert(h.core.media(MX_ATT) is MediaRead::MediaFailed(_), "whole reader settled")
+  debug_assert(h.core.media_span_read(MX_ATT, 4L) is MediaRead::MediaFailed(_), "range reader settled")
+  h.release_vault()
+  debug_assert(h.core.media(MX_ATT) is MediaRead::MediaNone && h.core.media_span_read(MX_ATT, 4L) is MediaRead::MediaNone, "signed out clears both")
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 0, "no proxy")
+}
+
+test "signed media: one mint, uncredentialed ranges and segmented whole" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 1L, 2L)))
+  debug_assert(wx_count(h, "POST", MX_ATT_PATH + "/media") == 1, "shared")
+  mint_file(h, DIRECT_URL)
+  debug_assert(wx_count(h, "GET", DIRECT_URL) == 2, "two readers")
+  for s in h.sent {
+    if s.req.path == DIRECT_URL {
+      debug_assert(s.req.lease.is_none() && s.authorization.is_none() && s.req.headers.length() == 1, "no credentials")
+    }
+  }
+  debug_assert(h.respond_with("GET", DIRECT_URL, 206, [("content-range", "bytes 0-1/4")], "ab"), "first")
+  debug_assert(h.respond_with("GET", DIRECT_URL, 206, [("content-range", "bytes 1-2/4")], "bc"), "range")
+  debug_assert(mx_header(h, "GET", DIRECT_URL, "range") == "bytes=2-3", "remaining")
+  debug_assert(h.respond_with("GET", DIRECT_URL, 206, [("content-range", "bytes 2-3/4")], "cd"), "last")
+  match h.core.media(MX_ATT) {
+    MediaRead::MediaReady(s) => debug_assert(s.bytes.to_string() == "abcd", "assembled")
+    _ => debug_assert(false, "missing completed file")
+  }
+}
+
+test "signed media: invalid partial cools down then remints" {
+  for cr in ["bytes */100", "bytes 1-2/100", "bytes 0-3/100"] {
+    let h = wx_host(direct_media=true)
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 0L, 4L)))
+    mint_file(h, DIRECT_URL)
+    debug_assert(h.respond_with("GET", DIRECT_URL, 206, [("content-range", cr)], "ab"), "broken")
+    debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 0-1/2")], "ab"), "proxy")
+    debug_assert(h.core.media_span(MX_ATT, 0L).is_some(), "recovered")
+    h.advance(59999L)
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 1L, 1L)))
+    debug_assert(h.respond("GET", MX_ATT_PATH, 416, ""), "cooldown")
+    h.advance(1L)
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 2L, 1L)))
+    mint_file(h, DIRECT_URL)
+  }
+}
+
+test "signed media: a late failure cannot evict or cool a refreshed link" {
+  let h = wx_host(direct_media=true)
+  let fresh = "https://objects.example.org/new"
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  mint_file(h, DIRECT_URL, seconds=61L)
+  h.advance(1000L)
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 1L, 1L)))
+  mint_file(h, fresh)
+  debug_assert(h.respond("GET", DIRECT_URL, 403, ""), "old refused")
+  debug_assert(h.has_request("GET", MX_ATT_PATH), "old reader uses proxy")
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 2L, 1L)))
+  debug_assert(wx_count(h, "GET", fresh) == 2, "new link remains usable")
+}
+
+test "signed media: sign out cancels a live GET and discards the lease cache" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  mint_file(h, DIRECT_URL)
+  debug_assert(h.has_request("GET", DIRECT_URL), "direct")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(!h.has_request("GET", DIRECT_URL) && wx_count(h, "GET", MX_ATT_PATH) == 0, "cancelled without fallback")
+}
+
+test "signed media: mint and direct read have one deadline" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  h.advance(5000L)
+  mint_file(h, DIRECT_URL)
+  h.advance(595000L)
+  match h.core.media(MX_ATT) {
+    MediaRead::MediaFailed(e) => debug_assert(e == "timeout", e)
+    _ => debug_assert(false, "deadline")
+  }
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 0, "no fallback")
+}
+
+test "files: proxy rejects malformed ranges, empty continuations and changed totals" {
+  for mode in ["invalid", "empty", "changed"] {
+    let h = wx_host()
+    h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+    if mode == "invalid" {
+      debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes */4")], "ab"), "malformed")
+    } else {
+      debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 0-1/4")], "ab"), "first")
+      if mode == "empty" {
+        debug_assert(h.respond("GET", MX_ATT_PATH, 416, ""), "truncated")
+      } else {
+        debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 2-3/5")], "cd"), "changed")
+      }
+    }
+    match h.core.media(MX_ATT) {
+      MediaRead::MediaFailed(e) => debug_assert(e == "invalid_response", e)
+      _ => debug_assert(false, mode)
+    }
+  }
+}
+
+test "signed media: station files never mint even on a native host" {
+  let h = wx_host(direct_media=true)
+  let src = comma_protocol::FileSource::Attachment("g_1", AO_STATION_TASK, "m1", 0)
+  let before = h.sent.length()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(src)))
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(src, 0L, 8L)))
+  debug_assert(h.sent.length() == before, "no network")
+  debug_assert(h.core.media(src) is MediaRead::MediaFailed("station_mesh_unavailable"), "whole refused")
+  debug_assert(h.core.media_span_read(src, 0L) is MediaRead::MediaFailed("station_mesh_unavailable"), "span refused")
+}
+
+test "signed media: storage refusals and transport errors proxy once and cool down" {
+  for status in [401, 403, 302, 0] {
+    let h = wx_host(direct_media=true)
+    h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+    mint_file(h, DIRECT_URL)
+    if status == 0 {
+      debug_assert(h.fail("GET", DIRECT_URL, "offline"), "network failure")
+    } else {
+      debug_assert(h.respond_with("GET", DIRECT_URL, status, [("location", "https://other.example.org/")], ""), "object refused")
+    }
+    debug_assert(wx_count(h, "GET", "https://other.example.org/") == 0, "never followed")
+    debug_assert(h.fail("GET", MX_ATT_PATH, "offline"), "proxy fails")
+    debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 1 && h.core.media(MX_ATT) is MediaRead::MediaFailed("network"), "one fallback")
+    h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+    debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 2 && wx_count(h, "GET", DIRECT_URL) == 1, "cooldown")
+    debug_assert(h.respond("GET", MX_ATT_PATH, 200, "ok"), "proxy works")
+    h.advance(60000L)
+    h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 0L, 1L)))
+    mint_file(h, "https://objects.example.org/new")
+  }
+}
+
+test "signed media: two failures of one URL start only one cooldown" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 1L, 1L)))
+  mint_file(h, DIRECT_URL)
+  debug_assert(h.respond("GET", DIRECT_URL, 403, ""), "first refusal")
+  h.advance(5000L)
+  debug_assert(h.fail("GET", DIRECT_URL, "late"), "second refusal")
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 2, "both proxy")
+  h.advance(54999L)
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 2L, 1L)))
+  debug_assert(wx_count(h, "GET", MX_ATT_PATH) == 3, "still cooling")
+  h.advance(1L)
+  h.cmd(mx(ChatMoreCmd::LoadMediaRange(MX_ATT, 3L, 1L)))
+  mint_file(h, "https://objects.example.org/new")
+}
+
+test "files: a continuation past the first total is invalid" {
+  let h = wx_host()
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 0-1/4")], "ab"), "first")
+  debug_assert(h.respond_with("GET", MX_ATT_PATH, 206, [("content-range", "bytes 2-4/4")], "cde"), "overrun")
+  debug_assert(h.core.media(MX_ATT) is MediaRead::MediaFailed("invalid_response"), "never publish oversized bytes")
+}
+
+test "files: segmented binary 206 preserves every byte" {
+  let h = wx_host(direct_media=true)
+  h.cmd(mx(ChatMoreCmd::LoadMedia(MX_ATT)))
+  mint_file(h, DIRECT_URL)
+  let data = [0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10, 0, 255]
+  let raw = Bytes::new(data.length())
+  for i in 0..<data.length() {
+    raw[i] = data[i].to_byte()
+  }
+  for i in 0..<2 {
+    let cr = if i == 0 { "bytes 0-4/10" } else { "bytes 5-9/10" }
+    match h.find("GET", DIRECT_URL) {
+      Some(req) => h.answer_id(req.id, 206, [("content-range", cr)], raw.slice(i * 5, i * 5 + 5))
+      None => debug_assert(false, "missing part")
+    }
+  }
+  match h.core.media(MX_ATT) {
+    MediaRead::MediaReady(s) => {
+      debug_assert(s.bytes.length() == data.length(), "same length")
+      for i in 0..<data.length() {
+        debug_assert(s.bytes[i].to_int() == data[i], "raw byte " + i.to_string())
+      }
+    }
+    _ => debug_assert(false, "missing file")
+  }
+}

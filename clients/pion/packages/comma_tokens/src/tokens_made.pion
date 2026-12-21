@@ -2771,11 +2771,11 @@ pub let type_micro : TypeRole = TypeRole::{ size: 11.0, line: 16.0, tracking: 0.
 
 ///|
 /// typography.ts compactTypeScale.mini.
-pub let type_mini : TypeRole = TypeRole::{ size: 12.0, line: 18.0, tracking: 0.0 }
+pub let type_mini : TypeRole = TypeRole::{ size: 12.0, line: 18.0, tracking: -0.01 }
 
 ///|
 /// typography.ts compactTypeScale.small.
-pub let type_small : TypeRole = TypeRole::{ size: 13.0, line: 20.0, tracking: 0.0 }
+pub let type_small : TypeRole = TypeRole::{ size: 13.0, line: 20.0, tracking: -0.01 }
 
 ///|
 /// typography.ts compactTypeScale.regular.
@@ -2835,11 +2835,11 @@ pub let type_scale_text_md : TypeRole = TypeRole::{ size: 15.0, line: 24.0, trac
 
 ///|
 /// typography.ts typeScale.textSm.
-pub let type_scale_text_sm : TypeRole = TypeRole::{ size: 13.0, line: 20.0, tracking: 0.0 }
+pub let type_scale_text_sm : TypeRole = TypeRole::{ size: 13.0, line: 20.0, tracking: -0.01 }
 
 ///|
 /// typography.ts typeScale.textXs.
-pub let type_scale_text_xs : TypeRole = TypeRole::{ size: 12.0, line: 18.0, tracking: 0.0 }
+pub let type_scale_text_xs : TypeRole = TypeRole::{ size: 12.0, line: 18.0, tracking: -0.01 }
 
 ///|
 /// fontWeight `regular`.

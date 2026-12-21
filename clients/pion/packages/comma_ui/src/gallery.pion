@@ -54,7 +54,7 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
     .gap(view::Live::Is(comma_tokens::space_2xl))
     .lines_up(view::Live::Is(Some(view::Along::Start)))
     .ground(view::Live::By(fn() { colors().bg_primary }))
-    section(page, "Button · hierarchy (md)", fn(r : view::View) {
+    section(page, "Button · hierarchy (normal)", fn(r : view::View) {
       for h in [
         ("primary", Hierarchy::Primary),
         ("secondary-color", Hierarchy::SecondaryColor),
@@ -70,11 +70,11 @@ pub fn gallery_page(root : view::View, open~ : GalleryOpen = GalleryOpen::Nothin
       }
     })
     section(page, "Button · size (primary / secondary-gray / disabled)", fn(r : view::View) {
-      for s in [("xs", Size::Xs), ("sm", Size::Sm), ("md", Size::Md), ("lg", Size::Lg)] {
+      for s in [("small", Size::Small), ("medium", Size::Medium), ("normal", Size::Normal), ("large", Size::Large)] {
         let (name, sz) = s
         let _ = button_node(r, fn() { "Primary " + name }, fn() { () }, size=sz)
       }
-      for s in [("xs", Size::Xs), ("sm", Size::Sm), ("md", Size::Md), ("lg", Size::Lg)] {
+      for s in [("small", Size::Small), ("medium", Size::Medium), ("normal", Size::Normal), ("large", Size::Large)] {
         let (name, sz) = s
         let _ = button_node(r, fn() { "Secondary " + name }, fn() { () }, size=sz, hierarchy=Hierarchy::SecondaryGray)
       }

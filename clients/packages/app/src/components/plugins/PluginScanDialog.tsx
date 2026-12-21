@@ -66,14 +66,14 @@ export function PluginScanDialog({
         <div className="flex flex-wrap items-center justify-center gap-md">
           <Button
             hierarchy="secondary-color"
-            size="sm"
+            size="medium"
             onPress={() => void openNativePlatformExternalUrl(url)}
           >
             {messages.plugins_scan_open({ name })}
           </Button>
           <Button
             hierarchy="secondary-gray"
-            size="sm"
+            size="medium"
             onPress={() =>
               void nativePlatformClipboard.writeText(url).then(
                 () => toast.success(messages.plugins_scan_link_copied()),

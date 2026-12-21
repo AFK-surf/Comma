@@ -194,7 +194,7 @@ export function useTeamSettingsMcpTab(
                     <Button
                       className={settingsCompactButtonClassName}
                       hierarchy="secondary-gray"
-                      size="sm"
+                      size="medium"
                       isDisabled={!!busy}
                       onPress={enable}
                     >
@@ -274,7 +274,7 @@ export function useTeamSettingsMcpTab(
               <Button
                 className={settingsCompactButtonClassName}
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 isDisabled={!!busy}
                 onPress={reconnect}
               >
@@ -341,7 +341,7 @@ export function useTeamSettingsMcpTab(
                             hierarchy="secondary-gray"
                             className={settingsCompactButtonClassName}
                             iconLeading={<PlusSmallIcon />}
-                            size="sm"
+                            size="medium"
                             onPress={() => setDialog({ kind: "add" })}
                           >
                             {m.team_settings_mcp_add_server()}

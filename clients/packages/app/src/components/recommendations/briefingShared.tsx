@@ -97,7 +97,7 @@ export function RecommendationsNoBriefing({
           className="comma-recommendations-empty-action h-7 px-lg"
           hierarchy="secondary-gray"
           onPress={onConnectApps}
-          size="sm"
+          size="medium"
         >
           {messages.recommendations_connect_apps()}
         </Button>

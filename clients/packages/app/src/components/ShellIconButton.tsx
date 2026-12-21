@@ -40,13 +40,13 @@ export function ShellIconButtonControl({
   return (
     <Button
       className={cx(
-        "comma-icon-button size-7 border-0 bg-transparent p-xs text-sidebar-icon-primary transition-colors duration-[50ms] focus-visible:shadow-focus-gray disabled:cursor-default disabled:text-sidebar-icon-disabled disabled:opacity-80",
+        "comma-icon-button size-6 border-0 bg-transparent p-xs text-sidebar-icon-primary transition-colors duration-[50ms] focus-visible:shadow-focus-gray disabled:cursor-default disabled:text-sidebar-icon-disabled disabled:opacity-80 [&_.comma-icon-slot]:size-3.5",
         className
       )}
       hierarchy="tertiary-gray"
       iconLeading={icon}
       iconOnly
-      size="sm"
+      size="small"
       {...(disabled === undefined ? {} : { disabled })}
       {...(isDisabled === undefined ? {} : { isDisabled })}
       {...(!resolvedDisabled

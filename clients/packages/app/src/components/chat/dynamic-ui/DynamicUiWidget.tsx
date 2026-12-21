@@ -756,7 +756,7 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
       {failure ? (
         <WidgetFailureNotice failure={failure} onRetry={reload} />
       ) : released === "shown" ? (
-        <Button hierarchy="secondary-gray" onPress={reload} size="xs">
+        <Button hierarchy="secondary-gray" onPress={reload} size="small">
           {messages.chat_ui_reload()}
         </Button>
       ) : null}

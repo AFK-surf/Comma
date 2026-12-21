@@ -136,7 +136,7 @@ The pool keeps bounded excerpts, without raw payloads, for five days after last 
 Revocation, rebinding or source removal deletes the items of that source at once.
 One bounded, toolless judgment uses the owner Router's model. Sources are untrusted.
 The server accepts only pooled matter IDs, a screening decision and plain text.
-ConversationActor enforces the switch and the handoff and notification budgets.
+ConversationActor enforces the automatic-message switch and repetition deduplication.
 
 Owner requests start watches. Enrollment pins Router Session, owner, Workspace, account and consent revision.
 The host checks them around reads and before Router admission.

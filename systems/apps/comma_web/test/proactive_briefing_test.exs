@@ -1354,15 +1354,18 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       question = ConversationQuestion.question_block(built["content"])
       labels = Enum.map(question["choices"], & &1["label"])
-      assert labels == ["发这版回复到 #release-ops", "云端 Sandbox 处理 PR #418", "先不用"]
+      assert labels == ["发这版回复到 #release-ops", "先不用"]
 
-      [first_choice, second_choice, _dismiss] = question["choices"]
+      [first_choice, _dismiss] = question["choices"]
       assert first_choice["label"] == "发这版回复到 #release-ops"
       # Outbound Slack send must never be pre-selected as `recommended`.
       refute first_choice["recommended"] == true
       assert first_choice["description"] == "「#{exact_180}」"
-      assert second_choice["label"] == "云端 Sandbox 处理 PR #418"
-      refute second_choice["recommended"] == true
+      # Coding coordinates remain available in router_context.execution for explicit follow-ups.
+      assert Enum.any?(
+               built["router_context"]["execution"]["suggested_actions"],
+               &(&1["kind"] == "sandbox_pr")
+             )
 
       # Signals skip post-decision 3-part briefing rewrite so they stay crisp.
       refute ProactiveBriefing.eligible?(
@@ -1430,11 +1433,15 @@ defmodule CommaWeb.ProactiveBriefingTest do
 
       assert Enum.map(gmail_q["choices"], & &1["label"]) == [
                "存为 Gmail 回复草稿",
-               "云端 Sandbox 处理 PR #418",
                "先不用"
              ]
 
       assert hd(gmail_q["choices"])["recommended"] == true
+
+      assert Enum.any?(
+               gmail_built["router_context"]["execution"]["suggested_actions"],
+               &(&1["kind"] == "sandbox_pr")
+             )
     end
 
     test "Gmail mailbox parsing ignores spoofed display-name emails and rejects multi/truncated headers" do
@@ -1579,6 +1586,447 @@ defmodule CommaWeb.ProactiveBriefingTest do
       assert is_map(reply_choice)
       assert reply_choice["description"] =~ "Approved — go ahead with the staging cutover."
       refute reply_choice["recommended"] == true
+    end
+
+    test "passes continues into brief_reminder input matter and includes prior-context recap guidance" do
+      continues_meta = %{
+        "key" => "slack:C01:thread_1",
+        "subject" => "Staging cutover checklist"
+      }
+
+      item = %{
+        "sourceId" => "src_slack",
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "decision" => "interrupt",
+        "role" => "act",
+        "pool" => "ordinary",
+        "url" => "https://acme.slack.com/archives/C0DEPLOY01/p1795000010000100",
+        "title" => "Staging cutover approval",
+        "continues" => continues_meta,
+        "facts" => %{"channelName" => "comma-deploy", "sender" => "Lena"}
+      }
+
+      test_pid = self()
+
+      {_msg, _ev} =
+        ProactiveBriefing.enrich(
+          %{"id" => "wsp_1"},
+          %{group_id: "grp_1"},
+          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
+          item,
+          "Lena 问能否现在切换 staging。",
+          %{"linked" => []},
+          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+          brief_fn: fn input, _locale, _now ->
+            send(test_pid, {:brief_input, input})
+            {:ok, %{"message" => "此前讨论的 staging 切换清单已补齐，Lena 问现在能否切流。", "replyDraft" => nil}}
+          end,
+          locale: "zh-CN"
+        )
+
+      assert_received {:brief_input, input}
+      assert input["matter"]["continues"] == continues_meta
+
+      # Never falls back to raw assessment.continues when Delivery filtered continues to nil,
+      # and triggers briefing purely from a filtered continues map even without thread/research.
+      github_continues_item = %{
+        "id" => "m_gh_continues",
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => "https://github.com/AFK-surf/Cue/pull/8420",
+        "title" => "Staging cutover follow-up PR",
+        "excerpt" => "Ready for final review",
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "role" => "act",
+        "reason" => "Review requested on staging follow-up",
+        "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
+        "assessment" => %{"continues" => continues_meta}
+      }
+
+      {enriched_msg, _ev_gh} =
+        ProactiveBriefing.enrich(
+          %{"id" => "wsp_1"},
+          %{group_id: "grp_1"},
+          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
+          github_continues_item,
+          "Lena 请你评审 PR #8420。",
+          %{"linked" => []},
+          continues: continues_meta,
+          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+          brief_fn: fn input, _locale, _now ->
+            send(test_pid, {:brief_input_continues_only, input})
+            {:ok, %{"message" => "此前讨论的 staging 切换已提 PR #8420，Lena 请你评审。", "replyDraft" => nil}}
+          end,
+          locale: "zh-CN"
+        )
+
+      assert_received {:brief_input_continues_only, input_gh}
+      assert input_gh["matter"]["continues"] == continues_meta
+      assert enriched_msg =~ "staging 切换"
+
+      # Explicit continues: nil suppresses raw assessment.continues even when briefing runs via reply_ok?/context.
+      {_msg2, _ev2} =
+        ProactiveBriefing.enrich(
+          %{"id" => "wsp_1"},
+          %{group_id: "grp_1"},
+          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
+          item
+          |> Map.delete("continues")
+          |> Map.put("assessment", %{"continues" => continues_meta}),
+          "Lena 问能否现在切换 staging。",
+          %{"linked" => []},
+          continues: nil,
+          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+          brief_fn: fn input, _locale, _now ->
+            send(test_pid, {:brief_input_suppressed, input})
+            {:ok, %{"message" => "Lena 问能否现在切换 staging。", "replyDraft" => nil}}
+          end,
+          locale: "zh-CN"
+        )
+
+      assert_received {:brief_input_suppressed, input2}
+      refute Map.has_key?(input2["matter"], "continues")
+
+      plain_item = Map.delete(item, "continues")
+
+      {_msg3, _ev3} =
+        ProactiveBriefing.enrich(
+          %{"id" => "wsp_1"},
+          %{group_id: "grp_1"},
+          %{user_id: "usr_1", timezone: "Asia/Shanghai", locale: "zh-CN", sources: []},
+          plain_item,
+          "Lena 问能否现在切换 staging。",
+          %{"linked" => []},
+          gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+          brief_fn: fn input, _locale, _now ->
+            send(test_pid, {:brief_input_plain, input})
+            {:ok, %{"message" => "Lena 问能否现在切换 staging。", "replyDraft" => nil}}
+          end,
+          locale: "zh-CN"
+        )
+
+      assert_received {:brief_input_plain, input3}
+      refute Map.has_key?(input3["matter"], "continues")
+    end
+
+    test "route_screened propagates cross-key continues to ProactiveBriefing and filters same-key self-continuation" do
+      prev_direct = SystemsRuntime.get_env(:comma_web, :proactive_direct_home_enabled)
+
+      on_exit(fn ->
+        if is_nil(prev_direct),
+          do: SystemsRuntime.delete_env(:comma_web, :proactive_direct_home_enabled),
+          else: SystemsRuntime.put_env(:comma_web, :proactive_direct_home_enabled, prev_direct)
+      end)
+
+      SystemsRuntime.put_env(:comma_web, :proactive_direct_home_enabled, true)
+
+      if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+        do: SalixStore.S3.Fake.reset(),
+        else: start_supervised!(SalixStore.S3.Fake)
+
+      {:ok, user} =
+        Accounts.create_user(%{
+          "email" => "briefing-cont-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+        })
+
+      assert :adopted = Accounts.adopt_locale(user["id"], "zh-CN")
+      workspace = create_ready_workspace!(user, %{"name" => "Briefing Continues E2E"})
+      {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      daytime_tz =
+        Enum.find(
+          ~w(Pacific/Honolulu America/Los_Angeles America/New_York Europe/London Asia/Shanghai Pacific/Auckland),
+          "UTC",
+          fn tz ->
+            case DateTime.shift_zone(now_dt, tz) do
+              {:ok, local} -> local.hour in 10..20
+              _ -> false
+            end
+          end
+        )
+
+      profile =
+        Repo.update!(
+          Ecto.Changeset.change(profile,
+            timezone: daytime_tz,
+            relevance_mode: "member",
+            sources: [%{"connectionId" => "src_github", "toolkit" => "github", "enabled" => true}]
+          )
+        )
+
+      {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+      group = workspace["default_group_id"]
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 profile.id,
+                 %{
+                   collected: %{
+                     "src_github" => %{"toolkit" => "github", "app" => "GitHub", "items" => []}
+                   }
+                 },
+                 ["src_github"],
+                 now_dt
+               )
+
+      record_gh_item = fn url, title, excerpt ->
+        assert {:ok, %{new: 1}} =
+                 MemberSourceItems.record(
+                   profile.id,
+                   %{
+                     collected: %{
+                       "src_github" => %{
+                         "toolkit" => "github",
+                         "app" => "GitHub",
+                         "items" => [
+                           %{
+                             "item_key" => "github:" <> url,
+                             "toolkit" => "github",
+                             "app" => "GitHub",
+                             "url" => url,
+                             "title" => title,
+                             "excerpt" => excerpt,
+                             "relationship" => "review_requested",
+                             "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"}
+                           }
+                         ]
+                       }
+                     }
+                   },
+                   ["src_github"],
+                   DateTime.add(now_dt, 5, :second)
+                 )
+
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where: i.profile_id == ^profile.id and i.source_id == "src_github" and i.url == ^url
+          )
+        )
+      end
+
+      # 1. Seed an earlier active Home matter so cross-key continues stays on the direct_home path.
+      earlier_url = "https://github.com/AFK-surf/Cue/pull/8501"
+      earlier_rec = record_gh_item.(earlier_url, "Staging cutover checklist", "Initial checklist")
+
+      earlier_item = %{
+        "id" => "m_earlier",
+        "record" => earlier_rec,
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => earlier_url,
+        "title" => earlier_rec.title,
+        "excerpt" => earlier_rec.excerpt,
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Initial checklist needs review",
+        "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
+        "linked" => [],
+        "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
+      }
+
+      {:ok, _h0, snap0} = ProactiveDirectHome.snapshot_history(group, home)
+      {:ok, conv0} = Conversations.get_group_conversation_record(group, home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv0,
+                 [{earlier_item, {:ok, {:handoff, earlier_item, "Lena 请你先看 staging 切流清单。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap0
+               )
+
+      {:ok, conv1} = Conversations.get_group_conversation_record(group, home)
+      earlier_entries = SalixIM.MailInteraction.entries(conv1)
+      [{earlier_key, _entry}] = Map.to_list(earlier_entries)
+
+      continues_meta = %{
+        "key" => earlier_key,
+        "subject" => "Staging cutover checklist",
+        "state" => "active"
+      }
+
+      test_pid = SystemsRuntime.Proc.self()
+
+      # 2. Cross-key continues (no thread, no research, no relatedContext) -> triggers brief_fn with filtered continues.
+      followup_url = "https://github.com/AFK-surf/Cue/pull/8502"
+      followup_rec = record_gh_item.(followup_url, "Staging cutover execution", "Ready to switch")
+
+      followup_item = %{
+        "id" => "m_followup",
+        "record" => followup_rec,
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => followup_url,
+        "title" => followup_rec.title,
+        "excerpt" => followup_rec.excerpt,
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Follow-up PR ready for review",
+        "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
+        "linked" => [],
+        "assessment" => %{
+          "role" => "act",
+          "link" => "review_requested",
+          "reversible" => true,
+          "continues" => continues_meta
+        }
+      }
+
+      {:ok, _h1, snap1} = ProactiveDirectHome.snapshot_history(group, home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv1,
+                 [{followup_item, {:ok, {:handoff, followup_item, "Lena 提交了 PR #8502 请你评审。"}}}],
+                 now_ms + 1_000,
+                 3,
+                 snapshot_tail_seq: snap1,
+                 gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+                 brief_fn: fn input, _locale, _now ->
+                   send(test_pid, {:e2e_cross_key_brief, input})
+                   {:ok, %{"message" => "此前讨论的 staging 切流清单已进入执行阶段，Lena 提交了 [PR #8502](#{followup_url}) 请你评审。", "replyDraft" => nil}}
+                 end
+               )
+
+      assert_received {:e2e_cross_key_brief, cross_input}
+      assert cross_input["matter"]["continues"] == continues_meta
+
+      {:ok, msgs_after_cross} = Conversations.list_group_conversation_messages(group, home)
+
+      assert Enum.any?(
+               msgs_after_cross,
+               &(&1["kind"] == "message" and &1["actor_type"] == "agent" and
+                   String.contains?(Jason.encode!(&1["content"]), "staging 切流清单已进入执行阶段"))
+             )
+
+      # 3. Same-key self-continuation -> Delivery filters continues to nil, so brief_fn never sees raw assessment.continues.
+      self_url = "https://github.com/AFK-surf/Cue/pull/8503"
+      self_rec = record_gh_item.(self_url, "Self-continuation PR", "Updated")
+
+      self_base = %{
+        "id" => "m_self_cont",
+        "record" => self_rec,
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => self_url,
+        "title" => self_rec.title,
+        "excerpt" => self_rec.excerpt,
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Updated PR",
+        "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
+        "linked" => [],
+        "relatedContext" => [%{"source" => "memory", "excerpt" => "Related context so briefing runs"}]
+      }
+
+      self_key = CommaWeb.ProactiveCheck.Closure.item_key(self_base)
+
+      self_item =
+        Map.put(self_base, "assessment", %{
+          "role" => "act",
+          "link" => "review_requested",
+          "reversible" => true,
+          "continues" => %{
+            "key" => self_key,
+            "subject" => "Self-continuation PR",
+            "state" => "active"
+          }
+        })
+
+      {:ok, conv2} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h2, snap2} = ProactiveDirectHome.snapshot_history(group, home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv2,
+                 [{self_item, {:ok, {:handoff, self_item, "Lena 更新了 PR #8503。"}}}],
+                 now_ms + 2_000,
+                 3,
+                 snapshot_tail_seq: snap2,
+                 gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+                 brief_fn: fn input, _locale, _now ->
+                   send(test_pid, {:e2e_self_key_brief, input})
+                   {:ok, %{"message" => "Lena 更新了 [PR #8503](#{self_url})。", "replyDraft" => nil}}
+                 end
+               )
+
+      assert_received {:e2e_self_key_brief, self_input}
+      refute Map.has_key?(self_input["matter"], "continues")
+
+      # 4. No continues (with relatedContext) -> input["matter"] omits continues.
+      plain_url = "https://github.com/AFK-surf/Cue/pull/8504"
+      plain_rec = record_gh_item.(plain_url, "Plain PR", "Fresh")
+
+      plain_e2e_item = %{
+        "id" => "m_plain_e2e",
+        "record" => plain_rec,
+        "sourceId" => "src_github",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "url" => plain_url,
+        "title" => plain_rec.title,
+        "excerpt" => plain_rec.excerpt,
+        "relationship" => "review_requested",
+        "decision" => "interrupt",
+        "urgency" => "high",
+        "role" => "act",
+        "reason" => "Fresh PR",
+        "facts" => %{"author" => "Lena", "repo" => "AFK-surf/Cue"},
+        "linked" => [],
+        "relatedContext" => [%{"source" => "memory", "excerpt" => "Related context so briefing runs"}],
+        "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
+      }
+
+      {:ok, conv3} = Conversations.get_group_conversation_record(group, home)
+      {:ok, _h3, snap3} = ProactiveDirectHome.snapshot_history(group, home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 workspace,
+                 ctx,
+                 home,
+                 profile,
+                 conv3,
+                 [{plain_e2e_item, {:ok, {:handoff, plain_e2e_item, "Lena 新开了 PR #8504。"}}}],
+                 now_ms + 3_000,
+                 3,
+                 snapshot_tail_seq: snap3,
+                 gather_fn: fn _, _ -> %{thread: [], research: [], thread_urls: []} end,
+                 brief_fn: fn input, _locale, _now ->
+                   send(test_pid, {:e2e_plain_brief, input})
+                   {:ok, %{"message" => "Lena 新开了 [PR #8504](#{plain_url})。", "replyDraft" => nil}}
+                 end
+               )
+
+      assert_received {:e2e_plain_brief, plain_input}
+      refute Map.has_key?(plain_input["matter"], "continues")
     end
   end
 end

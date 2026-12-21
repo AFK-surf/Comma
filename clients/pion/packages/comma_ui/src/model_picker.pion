@@ -334,12 +334,12 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
         slot.switch_by(loading, fn(b : view::View, is_loading : Bool) -> Unit {
           if is_loading {
             // (LoadingIndicator in the icon's place: `size-4` LoadingCircle turning, an `output` said busy)
-            let btn = button_node(b, fn() { words }, toggle, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, leading=comma_icons::outlined_loading_circle, spins=true, disabled~, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let btn = button_node(b, fn() { words }, toggle, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, leading=comma_icons::outlined_loading_circle, spins=true, disabled~, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
             let _ = btn.box(fn(x : view::View) -> Unit {
               let _ = x.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status, label=loading_label))))
             })
           } else {
-            let _ = button_node(b, fn() { words }, toggle, hierarchy=Hierarchy::SecondaryGray, size=Size::Sm, leading=icon, disabled~, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let _ = button_node(b, fn() { words }, toggle, hierarchy=Hierarchy::SecondaryGray, size=Size::Medium, leading=icon, disabled~, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
           }
         })
       })

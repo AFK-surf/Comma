@@ -1,5 +1,5 @@
 defmodule SalixLlm.Anthropic do
-  @moduledoc "Anthropic transport entry point. Lean owns the Messages protocol."
+  @moduledoc "Anthropic transport entry point. The verified kernel owns the Messages protocol."
   @behaviour SalixAgent.LLM
 
   @impl true

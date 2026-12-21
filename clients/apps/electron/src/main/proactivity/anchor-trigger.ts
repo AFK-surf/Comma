@@ -1,6 +1,7 @@
 // Parse strong anchors locally. Only canonical keys and authorized document excerpts may accompany a trigger.
 import { clockTimeoutSignal, type MainClock } from "../clock";
 import { boundedDocs, type Companion, type LocalDoc } from "./companion-context";
+import { pageOriginHost } from "./scope-and-veto";
 
 export const ANCHOR_TYPES = [
   "slack",
@@ -286,10 +287,12 @@ export type LocalWritingPayload = {
   text: string;
   selection_mode?: boolean;
   intent_hint?: LocalWritingIntent;
+  page_origin?: string;
 };
 
 export interface AnchorTriggerBody extends ClaimBody {
   breakpoint_kind: BreakpointKind;
+  on_demand_draft?: boolean;
   companion_anchors?: Companion[];
   local_docs?: LocalDoc[];
   local_writing?: LocalWritingPayload;
@@ -309,10 +312,19 @@ export function anchorTriggerBody(fields: AnchorTriggerBody): AnchorTriggerBody 
     ?.slice(0, 3)
     .map(({ anchor_type, anchor_key }) => ({ anchor_type, anchor_key }));
   const docs = boundedDocs(fields.local_docs ?? []);
+  const localWriting = fields.local_writing
+    ? (() => {
+        const { page_origin, ...rest } = fields.local_writing;
+        const validOrigin =
+          page_origin && pageOriginHost(page_origin) ? page_origin.trim() : undefined;
+        return validOrigin ? { ...rest, page_origin: validOrigin } : rest;
+      })()
+    : undefined;
   return {
     ...(companions?.length ? { companion_anchors: companions } : {}),
     ...(docs.length ? { local_docs: docs } : {}),
-    ...(fields.local_writing ? { local_writing: fields.local_writing } : {}),
+    ...(localWriting ? { local_writing: localWriting } : {}),
+    ...(fields.on_demand_draft ? { on_demand_draft: true } : {}),
     ...claimBody(fields),
     breakpoint_kind: fields.breakpoint_kind,
   };
@@ -344,6 +356,7 @@ export interface AnchorObservation {
     text: string;
     elementHash: number | null;
     selectionMode?: boolean;
+    readonlyWebArea?: boolean;
   } | null;
 }
 

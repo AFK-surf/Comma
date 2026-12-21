@@ -549,7 +549,7 @@ fn profile_models_section(parent : view::View, m : comma_app_state::AppModel, p 
           let _ = words_node(copy, fn() { models_summary_words(p) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
           let _ = words_node(copy, fn() { msg("settings_providers_profile_models_hint") }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
         })
-        let _ = comma_ui::button_node(line, fn() { if open.get() { msg("settings_providers_models_hide") } else { msg("settings_providers_models_choose") } }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        let _ = comma_ui::button_node(line, fn() { if open.get() { msg("settings_providers_models_hide") } else { msg("settings_providers_models_choose") } }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
       })
       r.show(fn() { open.get() }, fn(list : view::View) -> Unit {
         let _ = list.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, 0.0)))
@@ -879,7 +879,7 @@ fn local_model_row(card : view::View, m : comma_app_state::AppModel, r : comma_a
     } else if problem != "" {
       let _ = comma_ui::badge_node(x, fn() { problem }, tone=comma_ui::Tone::Warning)
     }
-    let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", title)]) }, fn() { models_go(m, comma_app_state::ModelsPage::ModelsLocalDetail(rt)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
+    let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", title)]) }, fn() { models_go(m, comma_app_state::ModelsPage::ModelsLocalDetail(rt)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
   }, last~, leading=fn(g : view::View) {
     device_tile(g, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { provider_mark(t, "local-model", title) })
   })
@@ -904,7 +904,7 @@ fn models_token_dance_page(c : view::View, f : Frame) -> Unit {
   let failed = fn() { let s = state(); s != "" && s != "pending" }
   models_head(c, msg("settings_providers_pick"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsPick) }, fn() { msg("settings_providers_connect_title", args=[("name", token_dance_name)]) }, description=fn() { msg("settings_providers_tokendance_hint") }, action=fn(a : view::View) {
     a.show(failed, fn(x : view::View) -> Unit {
-      let _ = comma_ui::button_node(x, fn() { msg("settings_providers_tokendance_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::TokenDanceConnect) }, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(x, fn() { msg("settings_providers_tokendance_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::TokenDanceConnect) }, size=comma_ui::Size::Medium)
     })
   })
   let _ = c.box(fn(body : view::View) -> Unit {

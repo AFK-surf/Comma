@@ -84,9 +84,9 @@ test "HtmlPreviewSlot stays DocLoading until rendered, falls back on timeout, re
   let mounted_doc_html = [false]
   let mounted_doc_md = [false]
   let t = ui::Tester::tree(fn(root : view::View) {
-    let _ = root.box(fn(s1 : view::View) { mounted_small[0] = host.mount(s1, comma_app::WebSlot::HtmlPreviewSlot("f-html-1", "<!doctype html><html><body><h1>Hello</h1></body></html>".to_bytes())) })
-    let _ = root.box(fn(s2 : view::View) { mounted_timeout[0] = host.mount(s2, comma_app::WebSlot::HtmlPreviewSlot("f-html-timeout", "<!doctype html><html><body><p>Fallback source</p></body></html>".to_bytes())) })
-    let _ = root.box(fn(s3 : view::View) { mounted_big[0] = host.mount(s3, comma_app::WebSlot::HtmlPreviewSlot("f-html-big", big_bytes)) })
+    let _ = root.box(fn(s1 : view::View) { mounted_small[0] = host.mount(s1, comma_app::WebSlot::HtmlPreviewSlot("f-html-1", "<!doctype html><html><body><h1>Hello</h1></body></html>".to_bytes(), (0.0, 0.0, 0.0, 0.0))) })
+    let _ = root.box(fn(s2 : view::View) { mounted_timeout[0] = host.mount(s2, comma_app::WebSlot::HtmlPreviewSlot("f-html-timeout", "<!doctype html><html><body><p>Fallback source</p></body></html>".to_bytes(), (0.0, 0.0, 0.0, 0.0))) })
+    let _ = root.box(fn(s3 : view::View) { mounted_big[0] = host.mount(s3, comma_app::WebSlot::HtmlPreviewSlot("f-html-big", big_bytes, (0.0, 0.0, 0.0, 0.0))) })
     let _ = root.box(fn(s4 : view::View) { mounted_doc_html[0] = host.mount(s4, comma_app::WebSlot::DocumentSlot("f-html-doc")) })
     let _ = root.box(fn(s5 : view::View) { mounted_doc_md[0] = host.mount(s5, comma_app::WebSlot::DocumentSlot("f-md-1")) })
   }, w=1200.0, h=800.0, dark=false, theme=comma_ui::ui_theme, platform=0)

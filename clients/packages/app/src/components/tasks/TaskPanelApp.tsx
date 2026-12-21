@@ -134,7 +134,7 @@ function TaskPanelReopen({
         <p className="text-sm text-tertiary text-pretty">
           {messages.task_panel_reopen_body()}
         </p>
-        <Button className="w-full" hierarchy="primary" onPress={onReopen} size="md">
+        <Button className="w-full" hierarchy="primary" onPress={onReopen} size="normal">
           {messages.task_panel_reopen_action()}
         </Button>
         <button
@@ -315,7 +315,7 @@ function TaskPanelReader({
                 aria-hidden="true"
                 className="comma-embedded-task-panel-logo"
                 paused
-                size={20}
+                size={16}
               />
               {title}
             </span>
@@ -325,7 +325,7 @@ function TaskPanelReader({
               hierarchy="tertiary-gray"
               iconLeading={<ChevronLeftSmallIcon />}
               onPress={back}
-              size="sm"
+              size="medium"
             >
               {messages.tasks_all()}
             </Button>
@@ -406,7 +406,7 @@ function TaskPanelReader({
                     <Button
                       hierarchy="secondary-gray"
                       onPress={() => setRevision((current) => current + 1)}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.common_retry()}
                     </Button>
@@ -422,7 +422,7 @@ function TaskPanelReader({
                       className="w-full"
                       hierarchy="primary"
                       onPress={host.close}
-                      size="md"
+                      size="normal"
                     >
                       {messages.task_panel_back_to_telegram()}
                     </Button>
@@ -543,7 +543,7 @@ function TaskPanelList({
                     hierarchy="tertiary-gray"
                     isDisabled={loadingMore}
                     onPress={loadMore}
-                    size="md"
+                    size="normal"
                   >
                     {loadingMore
                       ? messages.common_loading_more()
@@ -565,7 +565,7 @@ function TaskPanelList({
               <Button
                 hierarchy="secondary-gray"
                 onPress={() => setRevision((current) => current + 1)}
-                size="sm"
+                size="medium"
               >
                 {messages.common_retry()}
               </Button>

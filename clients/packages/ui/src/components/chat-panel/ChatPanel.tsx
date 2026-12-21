@@ -97,7 +97,7 @@ const Header = ({ title, subtitle }: { title: string; subtitle: string }) => (
         {title}
       </p>
       <div className="flex min-w-16 items-center gap-md text-sm leading-5 tracking-[-0.14px]">
-        <PanelLeftIcon className="size-5 shrink-0 text-ai-input-header-icon-primary" />
+        <PanelLeftIcon className="size-3.5 shrink-0 text-ai-input-header-icon-primary" />
         <span className="min-w-0 truncate text-ai-input-header-text-secondary">
           {subtitle}
         </span>
@@ -106,7 +106,7 @@ const Header = ({ title, subtitle }: { title: string; subtitle: string }) => (
           className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm p-xs text-ai-input-header-icon-primary transition-colors hover:bg-sidebar-bg-item"
           type="button"
         >
-          <MoreHorizontalIcon className="size-5" />
+          <MoreHorizontalIcon className="size-3.5" />
         </button>
       </div>
     </div>
@@ -115,7 +115,7 @@ const Header = ({ title, subtitle }: { title: string; subtitle: string }) => (
       className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm p-xs text-ai-input-header-icon-primary transition-colors hover:bg-sidebar-bg-item"
       type="button"
     >
-      <PanelRightIcon className="size-5" />
+      <PanelRightIcon className="size-3.5" />
     </button>
   </header>
 );
@@ -134,7 +134,7 @@ export const ChatPanelAttachmentPill = ({
       className="inline-flex size-6 shrink-0 items-center justify-center rounded-xs bg-panel-bg-file"
       data-slot="file-icon-surface"
     >
-      <FileIcon className="size-[18px]" />
+      <FileIcon className="size-4" />
     </span>
     <span className="max-w-40 truncate">{attachment.label}</span>
   </span>
@@ -233,7 +233,7 @@ const ToolMessage = ({ message }: { message: ChatPanelMessage }) => (
   <div className="flex w-full flex-col items-start text-sm leading-5 text-markdown-text-tool-primary">
     <div className="flex items-center gap-xs">
       <span>{message.content}</span>
-      <ChevronDownIcon className="size-5" />
+      <ChevronDownIcon className="size-3.5" />
     </div>
   </div>
 );
@@ -249,7 +249,7 @@ const AssistantMessage = ({
     {variant === "task" && message.author ? (
       <div className="flex h-6 min-w-0 items-center gap-xs">
         {message.authorAvatar ?? (
-          <SparklesIcon className="size-6 shrink-0 text-fg-brand-primary" />
+          <SparklesIcon className="size-4 shrink-0 text-fg-brand-primary" />
         )}
         <span className="min-w-0 truncate text-sm font-medium text-primary">
           {message.author}
@@ -278,7 +278,7 @@ const AssistantMessage = ({
           title={message.copyLabel ?? "Copy response"}
           type="button"
         >
-          <FileIcon className="size-5" />
+          <FileIcon className="size-4" />
         </button>
         <time
           className="text-md leading-6 tracking-[-0.16px] text-markdown-text-primary"
@@ -294,7 +294,7 @@ const AssistantMessage = ({
 
 const PermissionMessage = ({ message }: { message: ChatPanelMessage }) => (
   <div className="flex w-full items-start gap-lg rounded-xl border-[0.5px] border-primary bg-popup-secondary p-lg shadow-xs">
-    <SparklesIcon className="size-6 shrink-0 text-markdown-icon-primary" />
+    <SparklesIcon className="size-4 shrink-0 text-markdown-icon-primary" />
     <div className="flex min-w-0 flex-1 flex-col gap-md">
       <div className="flex flex-col gap-xxs text-sm leading-5">
         <p className="text-markdown-text-primary">{message.content}</p>
@@ -305,8 +305,8 @@ const PermissionMessage = ({ message }: { message: ChatPanelMessage }) => (
         ) : null}
       </div>
       <div className="flex gap-2">
-        <Button size="sm">Approve</Button>
-        <Button hierarchy="secondary-gray" size="sm">
+        <Button size="medium">Approve</Button>
+        <Button hierarchy="secondary-gray" size="medium">
           Reject
         </Button>
       </div>

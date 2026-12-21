@@ -549,7 +549,7 @@ export function useProactivitySettingsCategory(
                       className={`${settingsCompactButtonClassName} -my-xxs`}
                       hierarchy="secondary-gray"
                       onPress={params.onOpenDevices}
-                      size="sm"
+                      size="medium"
                     >
                       {m.settings_proactivity_local_cli_manage_action()}
                     </Button>

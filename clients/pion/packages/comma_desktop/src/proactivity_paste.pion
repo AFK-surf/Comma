@@ -516,6 +516,9 @@ pub struct PersistedGovernance {
   pub day : String
   pub shown_today : Int
   pub t1_today : Int
+  pub owner_key : String
+  pub muted_site_hosts : Array[String]
+  pub paused_until_ms : Option[Int64]
 }
 
 ///|
@@ -564,12 +567,26 @@ fn taken_key_digest(key : DismissKey, win_id : Int) -> String {
 
 ///|
 pub fn encode_persisted_governance(g : PersistedGovernance) -> String {
-  comma_protocol::encode(comma_protocol::jobj([
+  let pairs : Array[(String, json::Json)] = [
     ("version", json::Json::Int(g.version.to_int64())),
     ("day", comma_protocol::jstr(g.day)),
     ("shownToday", json::Json::Int(g.shown_today.to_int64())),
     ("t1Today", json::Json::Int(g.t1_today.to_int64())),
-  ]))
+  ]
+  if g.owner_key != "" {
+    pairs.push(("ownerKey", comma_protocol::jstr(g.owner_key)))
+  }
+  if g.muted_site_hosts.length() > 0 {
+    let hosts : Array[json::Json] = []
+    for h in g.muted_site_hosts {
+      hosts.push(comma_protocol::jstr(h))
+    }
+    pairs.push(("mutedSiteHosts", json::Json::Array(hosts)))
+  }
+  if g.paused_until_ms is Some(until) && until > 0L {
+    pairs.push(("pausedUntilMs", json::Json::Int(until)))
+  }
+  comma_protocol::encode(comma_protocol::jobj(pairs))
 }
 
 ///|
@@ -595,7 +612,32 @@ pub fn parse_persisted_governance(raw : String) -> Option[PersistedGovernance] {
     Some(n) if n >= 0L => n.to_int()
     _ => return None
   }
-  Some(PersistedGovernance::{ version, day, shown_today, t1_today })
+  let owner_key = match v.get_str("ownerKey") {
+    Some(s) if s.length() <= 128 => s
+    _ => ""
+  }
+  let muted_site_hosts : Array[String] = []
+  match v.get("mutedSiteHosts") {
+    Some(json::Json::Array(xs)) => {
+      for x in xs {
+        if muted_site_hosts.length() >= 256 { break }
+        match x {
+          json::Json::Str(s) =>
+            match normalize_site_host(s) {
+              Some(clean) if !muted_site_hosts.contains(clean) => muted_site_hosts.push(clean)
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let paused_until_ms = match v.get_i64("pausedUntilMs") {
+    Some(n) if n > 0L => Some(n)
+    _ => None
+  }
+  Some(PersistedGovernance::{ version, day, shown_today, t1_today, owner_key, muted_site_hosts, paused_until_ms })
 }
 
 ///|
@@ -652,6 +694,9 @@ pub fn ProactivityGovernance::persisted(self : ProactivityGovernance, now_ms : I
     day: self.day,
     shown_today: self.shown_today,
     t1_today: self.t1_today,
+    owner_key: "",
+    muted_site_hosts: [],
+    paused_until_ms: None,
   }
 }
 

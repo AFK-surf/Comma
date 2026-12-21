@@ -604,7 +604,7 @@ export function UpcomingMeetingReminderCard({
                     </div>
                     <div className="comma-upcoming-meeting-session-actions">
                       <Button
-                        size="xs"
+                        size="small"
                         hierarchy="secondary-gray"
                         className="comma-upcoming-meeting-session-action [&_.comma-icon-slot]:size-3.5"
                         iconLeading={
@@ -625,7 +625,7 @@ export function UpcomingMeetingReminderCard({
                           : m.ui_meeting_recorder_block_pause()}
                       </Button>
                       <Button
-                        size="xs"
+                        size="small"
                         hierarchy="destructive"
                         className="comma-upcoming-meeting-session-action [&_.comma-icon-slot]:size-3"
                         iconLeading={<StopIcon />}
@@ -663,7 +663,7 @@ export function UpcomingMeetingReminderCard({
                       >
                         {canViewBotTask && (
                           <Button
-                            size="xs"
+                            size="small"
                             hierarchy="secondary-gray"
                             className="comma-upcoming-meeting-session-action [&_.comma-icon-slot]:size-3.5"
                             iconLeading={<ArrowUpRightIcon />}
@@ -674,7 +674,7 @@ export function UpcomingMeetingReminderCard({
                         )}
                         {onLeaveBot && (
                           <Button
-                            size="xs"
+                            size="small"
                             hierarchy="destructive"
                             className="comma-upcoming-meeting-session-action [&_.comma-icon-slot]:size-3"
                             iconLeading={<StopIcon />}
@@ -693,7 +693,7 @@ export function UpcomingMeetingReminderCard({
                 {hasActiveSession ? (
                   joinUrl ? (
                     <Button
-                      size="xs"
+                      size="small"
                       hierarchy="secondary-gray"
                       className="comma-upcoming-meeting-join-secondary [&_.comma-icon-slot]:size-3.5"
                       iconTrailing={<ArrowUpRightIcon />}
@@ -706,7 +706,7 @@ export function UpcomingMeetingReminderCard({
                   <div className="comma-upcoming-meeting-actions">
                     {joinUrl && (
                       <Button
-                        size="sm"
+                        size="medium"
                         hierarchy="primary"
                         className="comma-upcoming-meeting-join"
                         onPress={() => onJoinMeeting(meeting)}
@@ -728,7 +728,7 @@ export function UpcomingMeetingReminderCard({
                       >
                         {canSendBot && (
                           <Button
-                            size="xs"
+                            size="small"
                             hierarchy={
                               isSplitCapture ? "tertiary-gray" : "secondary-gray"
                             }
@@ -769,7 +769,7 @@ export function UpcomingMeetingReminderCard({
                         )}
                         {canStartLocal && onStartLocalRecording && (
                           <Button
-                            size="xs"
+                            size="small"
                             hierarchy={
                               isSplitCapture ? "tertiary-gray" : "secondary-gray"
                             }

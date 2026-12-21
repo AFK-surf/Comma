@@ -5755,7 +5755,7 @@ describe("ConversationThread", () => {
     ).toBeNull();
   });
 
-  it("holds one full-count placeholder until every preview in a multi-image message settles", async () => {
+  it("reveals ready images progressively inside one full-count group as previews settle", async () => {
     const attachments = Array.from({ length: 3 }, (_, index) =>
       localImageAttachment(index)
     );
@@ -5789,8 +5789,8 @@ describe("ConversationThread", () => {
       placeholder()!.querySelectorAll(".chat-panel-image-group-card")
     ).toHaveLength(3);
 
-    // The first preview landing alone must not open a one-card group beside a
-    // two-card placeholder: the message keeps its single reserved footprint.
+    // The first preview landing alone reveals progressively inside the single
+    // three-card group with loading slots for the remaining two previews.
     await act(async () => {
       resolvers.get(attachments[0]!.localFileRef!)!({
         release: vi.fn(),
@@ -5799,11 +5799,14 @@ describe("ConversationThread", () => {
       await Promise.resolve();
     });
     expect(groups()).toHaveLength(1);
-    expect(placeholder()).not.toBeNull();
+    expect(placeholder()).toBeNull();
+    expect(groups()[0]!.querySelectorAll(".chat-panel-image-group-card")).toHaveLength(
+      3
+    );
+    expect(groups()[0]!.querySelectorAll("[data-loading='true']")).toHaveLength(2);
     expect(
-      placeholder()!.querySelectorAll(".chat-panel-image-group-card")
-    ).toHaveLength(3);
-    expect(screen.queryByRole("img", { name: attachments[0]!.fileName! })).toBeNull();
+      screen.getByRole("img", { name: attachments[0]!.fileName! })
+    ).toHaveAttribute("src", "blob:settling-1");
 
     await act(async () => {
       resolvers.get(attachments[1]!.localFileRef!)!({
@@ -5822,6 +5825,7 @@ describe("ConversationThread", () => {
     expect(groups()[0]!.querySelectorAll(".chat-panel-image-group-card")).toHaveLength(
       3
     );
+    expect(groups()[0]!.querySelectorAll("[data-loading='true']")).toHaveLength(0);
   });
 
   it("keeps the deck's reserved geometry when one preview fails before the others settle", async () => {
@@ -5879,16 +5883,31 @@ describe("ConversationThread", () => {
 
     await settle(0, "blob:early-1");
     await settle(2, "blob:early-3");
-    expect(placeholder()).not.toBeNull();
+    expect(placeholder()).toBeNull();
+    expect(
+      rendered.container.querySelectorAll(".chat-panel-image-group-card")
+    ).toHaveLength(3);
+    expect(rendered.container.querySelectorAll("[data-loading='true']")).toHaveLength(
+      1
+    );
+    expect(
+      screen.getByRole("img", { name: attachments[0]!.fileName! })
+    ).toHaveAttribute("src", "blob:early-1");
+    expect(
+      screen.getByRole("img", { name: attachments[2]!.fileName! })
+    ).toHaveAttribute("src", "blob:early-3");
     expect(screen.queryByTestId("chat-attachment-file-msg_early_failure-1")).toBeNull();
 
-    // The last preview settles: three images and the fallback reveal together.
+    // The last preview settles: all three images and the fallback card are shown.
     await settle(3, "blob:early-4");
     await waitForNamedImageSrc(attachments[3]!.fileName!, "blob:early-4");
     expect(placeholder()).toBeNull();
     expect(
       rendered.container.querySelectorAll(".chat-panel-image-group-card")
     ).toHaveLength(3);
+    expect(rendered.container.querySelectorAll("[data-loading='true']")).toHaveLength(
+      0
+    );
     expect(
       screen.getByTestId("chat-attachment-file-msg_early_failure-1")
     ).toBeInTheDocument();
@@ -5907,7 +5926,7 @@ describe("ConversationThread", () => {
     expect(previewLocalFile).toHaveBeenCalledTimes(4);
   });
 
-  it("reveals the settled images once a preview outlives the settle deadline", async () => {
+  it("reveals ready images progressively and falls back once a stalled preview outlives the settle deadline", async () => {
     const attachments = Array.from({ length: 3 }, (_, index) =>
       localImageAttachment(index)
     );
@@ -5950,21 +5969,38 @@ describe("ConversationThread", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
 
-    // The middle preview never answers. Just short of the deadline the message
-    // is still one reserved three-card placeholder.
+    // The middle preview never answers. Just short of the deadline the ready
+    // images are already visible beside one loading slot, with no fallback yet.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(19_999);
     });
-    expect(placeholder()).not.toBeNull();
+    expect(placeholder()).toBeNull();
     expect(
-      placeholder()!.querySelectorAll(".chat-panel-image-group-card")
+      rendered.container.querySelectorAll(".chat-panel-image-group-card")
     ).toHaveLength(3);
-    expect(screen.queryByRole("img", { name: attachments[0]!.fileName! })).toBeNull();
+    expect(rendered.container.querySelectorAll("[data-loading='true']")).toHaveLength(
+      1
+    );
+    expect(
+      screen.getByRole("img", { name: attachments[0]!.fileName! })
+    ).toHaveAttribute("src", "blob:stall-1");
+    expect(
+      screen.getByRole("img", { name: attachments[2]!.fileName! })
+    ).toHaveAttribute("src", "blob:stall-3");
+    expect(
+      screen.queryByTestId("chat-attachment-file-msg_stalled_preview-1")
+    ).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
     expect(placeholder()).toBeNull();
+    expect(
+      rendered.container.querySelectorAll(".chat-panel-image-group-card")
+    ).toHaveLength(2);
+    expect(rendered.container.querySelectorAll("[data-loading='true']")).toHaveLength(
+      0
+    );
     expect(
       screen.getByRole("img", { name: attachments[0]!.fileName! })
     ).toHaveAttribute("src", "blob:stall-1");

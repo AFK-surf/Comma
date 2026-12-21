@@ -103,7 +103,7 @@ test "drive: a Markdown preview's toolbar lists its outline, copies its Markdown
   t.run_for(300.0)
   t.click(view::Role::Button, label=msg("file_preview_document_copy_markdown"))
   t.run_for(200.0)
-  debug_assert(t.clipboard() == body, "the Markdown copied as it is")
+  debug_assert(t.clipboard() == body + "\n", "the Markdown copied as other products take it (one line break at its end)")
   debug_assert(shows(t, msg("file_preview_document_copied")), "and said: \{joined(drawn_words(t))}")
   t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", "plan.md")]))
   t.run_for(300.0)

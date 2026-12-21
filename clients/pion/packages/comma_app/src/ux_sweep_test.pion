@@ -78,7 +78,7 @@ fn sweep_hover_exempt(page_name : String, label : String, bx : Double, workspace
       }
     }
   }
-  if page_name == "Inbox" && (label == msg("inbox_actions") || label == msg("inbox_filters_actions")) {
+  if page_name == "Inbox" && (label == msg("inbox_actions") || label == msg("inbox_threads_unread_only") || label == msg("inbox_filters_actions")) {
     return true
   }
   // (chat dock focus main button: chat-task-dock.css `.comma-chat-dock-focus-main` has `background: transparent` and

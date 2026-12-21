@@ -139,6 +139,7 @@ enum Timer {
   StationRelay(String)
   Reprobe(Int, Int)
   BootstrapRetry(Int)
+  WorkspacesRetry(Int)
   // A chat's read waiting (read_loop.pion): its round.
   ChatWait(String, Int)
   // A chat's reply awaited 150 s (read_loop.pion `reply_wait`): its conversation.
@@ -347,6 +348,16 @@ pub struct ChatState {
   // The newest seq seen before the chat was read again in another scope (None: never switched): what the next read
   // holds up to it was seen already, never notified; what it holds past it arrived.
   mut notice_watermark : Option[Int64]
+  // `scope=main`'s folded question deciders (conversationChannel.ts `qd`, `uqd`, `qCur`, `qpCur`): the person's reply
+  // that decides each question (by its id), at most 512, those whose question the transcript holds kept; the ones no
+  // authoritative read (`question_answers`) confirmed yet; where the next `open_question_ids` rotation starts, of the
+  // questions shown and of the answers on their way.
+  question_deciders : Map[String, comma_protocol::SalixMessage]
+  // (the questions of `question_deciders`, the one decided longest ago first: the order they go in past 512)
+  qd_order : Array[String]
+  unverified_question_ids : Map[String, Bool]
+  mut q_cur : Int
+  mut qp_cur : Int
 }
 
 ///|
@@ -423,6 +434,7 @@ pub struct Settings {
 pub struct Core {
   info : HostInfo
   mut config : comma_protocol::CommaConfig
+  direct_media : Bool
   mut now : Int64
   mut next_id : Int
   mut rng : Int64
@@ -472,6 +484,8 @@ pub struct Core {
   mut locale_saves : Int
   mut workspaces : Array[comma_protocol::Workspace]
   mut workspaces_error : Option[String]
+  mut workspaces_retry : Int
+  mut workspaces_timer : Option[Int]
   // The lease generation the workspace list was last answered under (-1 none: `workspaces_answered`).
   mut workspaces_answered : Int
   mut point_to_ask_enabled : Bool
@@ -602,6 +616,9 @@ pub struct Core {
   // place in the order they were sent (1 the first): what tells a turn sent here from the same turn read back or synced,
   // and one sent before a view opened from one sent since (Core::sent_order, Core::newest_sent_order).
   sent_ids : Map[String, Int]
+  // The sends made apart from any composer (CoreCmd::SendDirect), each as it stands (DirectSend): every one going, and
+  // the newest DIRECT_SENDS_ENDED_KEPT ended.
+  mut direct_sends : Array[DirectSend]
   // Latest device coordinates reported by the host when Share location is enabled (P1-267).
   mut client_location : Option[comma_protocol::ClientLocation]
 }
@@ -646,7 +663,7 @@ fn new_tasks_state() -> TasksState {
   }
 }
 
-pub fn Core::new(info : HostInfo) -> Core {
+pub fn Core::new(info : HostInfo, direct_media~ : Bool = true) -> Core {
   let kind = match info.client_kind {
     comma_protocol::ClientKind::Web => comma_protocol::AuthorityKind::WebCookie
     comma_protocol::ClientKind::Android => comma_protocol::AuthorityKind::AndroidKeystore
@@ -656,6 +673,7 @@ pub fn Core::new(info : HostInfo) -> Core {
   let core = Core::{
     info,
     config: comma_protocol::config_for(info.channel),
+    direct_media: direct_media && !(info.client_kind is comma_protocol::ClientKind::Web),
     now: 0L,
     next_id: 1,
     rng: info.seed,
@@ -698,6 +716,8 @@ pub fn Core::new(info : HostInfo) -> Core {
     locale_saves: 0,
     workspaces: [],
     workspaces_error: None,
+    workspaces_retry: 0,
+    workspaces_timer: None,
     workspaces_answered: -1,
     point_to_ask_enabled: false,
     proactivity_enabled: false,
@@ -776,6 +796,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     live_control: new_live_control_state(),
     host_rpc: new_host_rpc_state(),
     sent_ids: Map::new(),
+    direct_sends: [],
     client_location: None,
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
@@ -1115,6 +1136,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::MessageContext(conv, message) => self.read_message_context(conv, message)
     CoreCmd::SetComposer(conv, text) => self.set_composer(conv, text)
     CoreCmd::Send(conv) => self.send(conv)
+    CoreCmd::SendDirect(conv, text, key, replaces) => self.send_direct(conv, text, key, replaces)
     CoreCmd::RetrySend(conv, crid) => self.retry_send(conv, crid)
     CoreCmd::RebindSendAttachment(conv, crid, att_id, name, key) => self.rebind_send_attachment(conv, crid, att_id, name, key)
     CoreCmd::DiscardSend(conv, crid) => self.discard_send(conv, crid)
@@ -1182,6 +1204,13 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     }
     Timer::Activity(gen) => self.on_activity_timer(gen)
     Timer::Reprobe(epoch, idx) => self.on_reprobe(epoch, idx)
+    Timer::WorkspacesRetry(gen) => {
+      if self.workspaces_timer != Some(id) { return }
+      self.workspaces_timer = None
+      if gen == self.lease_gen() && self.lease().is_some() && self.workspaces.is_empty() {
+        self.request_workspaces()
+      }
+    }
     Timer::BootstrapRetry(gen) => if gen == self.lease_gen() { self.request_bootstrap() }
     Timer::ChatWait(conv, round) => self.on_chat_wait(conv, round, id)
     Timer::ReplyWait(conv) => self.on_reply_wait(conv, id)
@@ -1268,7 +1297,15 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::DesktopFlag(gen) => self.on_product(gen, r, timed_out,
       fn(v : json::Json) { self.desktop_flag_answer(id, v) },
       fn(_e : comma_protocol::ApiError) { self.desktop_flag_answer(id, json::Json::Null) })
-    Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_workspaces(v, request=id) }, fn(e : comma_protocol::ApiError) { self.on_workspaces_error(e, request=id) })
+    Pending::Workspaces(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) {
+      self.on_workspaces(v, request=id)
+    }, fn(e : comma_protocol::ApiError) {
+      let retry = match r {
+        HttpResult::Answered(_, headers, _) => comma_protocol::header_value(headers, "retry-after")
+        _ => None
+      }
+      self.on_workspaces_error(e, request=id, retry_after=retry)
+    })
     Pending::Bootstrap(gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_bootstrap(v) }, fn(e : comma_protocol::ApiError) { self.on_bootstrap_error(e) })
     Pending::Detail(gen, conv, round) => self.on_detail(gen, conv, round, id, r, timed_out)
     Pending::GapPage(gen, conv, round, pages, after, next_range_start) => self.on_gap_page(gen, conv, round, id, pages, after, next_range_start, r, timed_out)

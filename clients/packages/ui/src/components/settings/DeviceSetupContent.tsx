@@ -57,7 +57,7 @@ export function DeviceSetupHelp({
     <Collapse open={open} onOpenChange={setOpen}>
       <Button
         hierarchy="tertiary-gray"
-        size="sm"
+        size="medium"
         className="comma-device-setup-help__trigger"
         iconLeading={<HelpCircleIcon />}
         iconTrailing={<ChevronDownSmallIcon />}

@@ -1,7 +1,6 @@
 import type {
   AgentLocationRequest,
   AgentOAuthRequest,
-  AgentPersonalImSendRequest,
   AgentPhoneRequest,
   AgentPluginRequest,
   AgentRequest,
@@ -10,7 +9,6 @@ import type {
 import { useCall, useTopic } from "@comma/core-client";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
-import { Checkbox } from "@comma/ui/components/checkbox";
 import { InputField } from "@comma/ui/components/input";
 import {
   normalizeProviderBrandName,
@@ -123,13 +121,6 @@ export function agentRequestTitle(
       return messages.agent_request_plugin_title({ name: request.plugin.name });
     case "task_create":
       return request.taskCreate.title || messages.agent_request_task_create_title();
-    case "personal_im_send":
-      if (request.personalImSend.provider === "slack") {
-        return messages.agent_request_personal_im_title_slack();
-      }
-      return request.personalImSend.provider === "lark"
-        ? messages.agent_request_personal_im_title_lark()
-        : messages.agent_request_personal_im_title_feishu();
   }
 }
 
@@ -440,7 +431,7 @@ function RequestInputCard({
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={decline}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_decline()}
             </Button>
@@ -448,7 +439,7 @@ function RequestInputCard({
               hierarchy="primary"
               isDisabled={!ready || busy || sent}
               onPress={send}
-              size="xs"
+              size="small"
             >
               {isPaste
                 ? messages.agent_request_login_submit()
@@ -499,12 +490,6 @@ export const AgentRequestCard = memo(function AgentRequestCard({
           groupId={groupId}
           request={request}
           workspaceId={workspaceId}
-        />
-      ) : request.type === "personal_im_send" ? (
-        <PersonalImSendRequestCard
-          conversationId={conversationId}
-          groupId={groupId}
-          request={request}
         />
       ) : request.type === "computer_use_start" ? (
         <PhoneRequestCard
@@ -671,7 +656,7 @@ function LocationRequestCard({
               hierarchy="tertiary-gray"
               isDisabled={busy !== null}
               onPress={decline}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_decline()}
             </Button>
@@ -679,7 +664,7 @@ function LocationRequestCard({
               hierarchy="secondary-gray"
               isDisabled={busy !== null}
               onPress={() => share(false)}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_location_share_once()}
             </Button>
@@ -687,7 +672,7 @@ function LocationRequestCard({
               hierarchy="primary"
               isDisabled={busy !== null}
               onPress={() => share(true)}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_location_share_always()}
             </Button>
@@ -882,7 +867,7 @@ function AccountRequestCard({
               hierarchy="secondary-gray"
               isDisabled={declining}
               onPress={decline}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_decline()}
             </Button>
@@ -893,7 +878,7 @@ function AccountRequestCard({
                 : { iconTrailing: <ArrowUpRightIcon /> })}
               isDisabled={!url}
               onPress={authorize}
-              size="xs"
+              size="small"
             >
               {opened
                 ? messages.agent_request_reopen()
@@ -1032,7 +1017,7 @@ function PhoneRequestCard({
               hierarchy="secondary-gray"
               isDisabled={busy}
               onPress={() => decide(false)}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_phone_deny()}
             </Button>
@@ -1040,7 +1025,7 @@ function PhoneRequestCard({
               hierarchy="primary"
               isDisabled={busy}
               onPress={() => decide(true)}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_phone_allow()}
             </Button>
@@ -1170,7 +1155,7 @@ function PluginRequestCard({
               hierarchy="secondary-gray"
               isDisabled={declining}
               onPress={decline}
-              size="xs"
+              size="small"
             >
               {messages.agent_request_decline()}
             </Button>
@@ -1178,7 +1163,7 @@ function PluginRequestCard({
               hierarchy={browser ? "secondary-gray" : "primary"}
               isDisabled={busy}
               onPress={add}
-              size="xs"
+              size="small"
             >
               {browser
                 ? messages.agent_request_reopen()
@@ -1428,327 +1413,6 @@ function TaskCreateRequestReceipt({
           ? messages.agent_request_cancelled()
           : messages.agent_request_failed()
       }
-      testId="agent-request-receipt"
-    />
-  );
-}
-
-/**
- * Confirmation card for sending a Feishu or Lark message as the sole owner's
- * personal account (`personal_im.send_message`). Recomputes the canonical
- * SHA-256 digest locally before enabling approval and submits the local digest.
- */
-function PersonalImSendRequestCard({
-  request,
-  groupId,
-  conversationId,
-}: {
-  request: AgentPersonalImSendRequest;
-  groupId: string;
-  conversationId: string;
-}) {
-  const messages = useCommaMessages();
-  const call = useCall();
-  const titleId = useId();
-  const spec = request.personalImSend;
-  const pending = request.status === "pending";
-  const executing = request.status === "executing";
-  const active = pending || executing;
-  const seconds = useSecondsLeft(request.expiresAt, pending);
-  const expired = request.status === "expired" || (pending && seconds === 0);
-
-  const [trustTarget, setTrustTarget] = useState(false);
-  const [busy, setBusy] = useState<"sending" | "declining" | null>(null);
-  const [errorNote, setErrorNote] = useState<string | null>(null);
-
-  const title = agentRequestTitle(request, messages);
-
-  if (!active || expired) {
-    return (
-      <PersonalImSendRequestReceipt expired={expired} request={request} title={title} />
-    );
-  }
-
-  const isSending = executing || busy === "sending";
-  const isBusy = isSending || busy === "declining";
-  const soon = seconds !== null && seconds <= 30;
-  const canApprove = !isBusy;
-
-  const approve = () => {
-    if (!canApprove) return;
-    setBusy("sending");
-    setErrorNote(null);
-    void call("agentRequests.decidePersonalImSend", {
-      group: groupId,
-      conversation: conversationId,
-      request: request.id,
-      approved: true,
-      trustTarget: spec.targetLabelVerified ? trustTarget : false,
-      contentSha256: spec.contentSha256,
-    })
-      .catch(() => setErrorNote(messages.agent_request_personal_im_approve_uncertain()))
-      .finally(() => setBusy(null));
-  };
-
-  const decline = () => {
-    if (isBusy) return;
-    setBusy("declining");
-    setErrorNote(null);
-    void call("agentRequests.decidePersonalImSend", {
-      group: groupId,
-      conversation: conversationId,
-      request: request.id,
-      approved: false,
-      trustTarget: false,
-    })
-      .catch(() => setErrorNote(messages.agent_request_personal_im_send_failed()))
-      .finally(() => setBusy(null));
-  };
-
-  const targetTypeLabel =
-    spec.targetType === "chat_id"
-      ? messages.agent_request_personal_im_target_type_chat()
-      : messages.agent_request_personal_im_target_type_user();
-
-  return (
-    <AgentCard
-      state={isSending ? "working" : "pending"}
-      testId="agent-request-card"
-      titleId={titleId}
-    >
-      <AgentCardHead
-        mark={
-          <PluginBrandArtwork
-            brand={spec.provider}
-            name={providerName(spec.provider)}
-          />
-        }
-        title={title}
-        titleId={titleId}
-      />
-
-      <dl className="comma-agent-card-detail">
-        <dt>{messages.agent_request_personal_im_sender_label()}</dt>
-        <dd>
-          {spec.senderName ? (
-            <span
-              className="font-medium text-primary"
-              title={spec.senderOpenId ?? undefined}
-            >
-              {spec.senderName}
-            </span>
-          ) : spec.senderOpenId ? (
-            <code className="font-mono text-xs text-secondary">
-              {spec.senderOpenId}
-            </code>
-          ) : null}
-        </dd>
-
-        <dt>{messages.agent_request_personal_im_target_label()}</dt>
-        <dd className="flex flex-col gap-xxs">
-          {spec.targetLabelVerified && spec.targetLabel ? (
-            <span
-              className="font-medium text-primary"
-              title={`${targetTypeLabel} (${spec.targetId})`}
-            >
-              {spec.targetLabel}
-            </span>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-baseline gap-x-sm gap-y-xxs">
-                <span className="font-medium text-primary">{targetTypeLabel}</span>
-                <code className="font-mono text-xs text-secondary">
-                  {spec.targetId}
-                </code>
-              </div>
-              <p className="m-0 text-xs text-warning-primary">
-                {messages.agent_request_personal_im_target_unverified_note()}
-              </p>
-            </>
-          )}
-        </dd>
-
-        {spec.replyToMessageId ? (
-          <>
-            <dt>{messages.agent_request_personal_im_reply_label()}</dt>
-            <dd>
-              <span className="text-secondary" title={spec.replyToMessageId}>
-                {spec.replyInThread
-                  ? messages.agent_request_personal_im_reply_in_thread()
-                  : messages.agent_request_personal_im_reply_to_message()}
-              </span>
-            </dd>
-          </>
-        ) : null}
-      </dl>
-
-      <div className="mt-md px-md">
-        <div className="rounded-xl bg-secondary px-lg py-md">
-          <div
-            className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words text-sm text-primary"
-            data-testid="personal-im-message-text"
-          >
-            {spec.text}
-          </div>
-          {spec.attributionApplied ? (
-            <div className="mt-sm text-xs text-tertiary">
-              —{" "}
-              {spec.attributionText ??
-                messages.agent_request_personal_im_default_attribution()}
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-      {pending && spec.targetLabelVerified ? (
-        <div className="px-xl pt-md">
-          <Checkbox
-            checked={trustTarget}
-            disabled={isBusy}
-            label={messages.agent_request_personal_im_trust_target()}
-            onChange={(event) => setTrustTarget(event.target.checked)}
-            size="sm"
-          />
-        </div>
-      ) : null}
-
-      {errorNote ? (
-        <p className="comma-agent-card-note text-error-primary" role="alert">
-          {errorNote}
-        </p>
-      ) : null}
-
-      <AgentCardFoot
-        actions={
-          <>
-            <Button
-              hierarchy="secondary-gray"
-              isDisabled={isBusy}
-              onPress={decline}
-              size="xs"
-            >
-              {messages.agent_request_decline()}
-            </Button>
-            <Button
-              hierarchy="primary"
-              isDisabled={!canApprove}
-              onPress={approve}
-              size="xs"
-            >
-              {isSending
-                ? messages.agent_request_personal_im_sending()
-                : messages.agent_request_personal_im_confirm()}
-            </Button>
-          </>
-        }
-        lead={
-          isSending ? (
-            <output className="comma-agent-card-status">
-              <LoadingCircleIcon
-                aria-hidden="true"
-                className="motion-safe:animate-spin"
-              />
-              {messages.agent_request_personal_im_sending()}
-            </output>
-          ) : seconds !== null ? (
-            <span
-              className="comma-agent-card-time"
-              data-soon={soon ? "" : undefined}
-              role="timer"
-            >
-              {soon
-                ? messages.agent_request_expires_soon({ time: clock(seconds) })
-                : messages.agent_request_expires_in({ time: clock(seconds) })}
-            </span>
-          ) : null
-        }
-      />
-    </AgentCard>
-  );
-}
-
-/** Terminal receipt for a personal IM send confirmation card. */
-function PersonalImSendRequestReceipt({
-  request,
-  title,
-  expired,
-}: {
-  request: AgentPersonalImSendRequest;
-  title: string;
-  expired: boolean;
-}) {
-  const messages = useCommaMessages();
-  const spec = request.personalImSend;
-  const targetDisplay =
-    spec.targetLabelVerified && spec.targetLabel ? spec.targetLabel : spec.targetId;
-
-  if (request.status === "completed" && request.outcome === "sent") {
-    const sentText = messages.agent_request_personal_im_sent({ target: targetDisplay });
-    return (
-      <AgentReceipt
-        about={title}
-        label={title}
-        outcome={
-          spec.messageId ? <span title={spec.messageId}>{sentText}</span> : sentText
-        }
-        testId="agent-request-receipt"
-      />
-    );
-  }
-
-  if (request.status === "completed" && request.outcome === "declined") {
-    return (
-      <AgentReceipt
-        about={title}
-        icon={<XIcon aria-hidden="true" />}
-        label={title}
-        muted
-        outcome={messages.agent_request_personal_im_declined()}
-        testId="agent-request-receipt"
-      />
-    );
-  }
-
-  if (expired) {
-    return (
-      <AgentReceipt
-        about={title}
-        icon={<ClockIcon aria-hidden="true" />}
-        label={title}
-        muted
-        note={messages.agent_request_personal_im_expired_note()}
-        outcome={messages.agent_request_expired()}
-        testId="agent-request-receipt"
-      />
-    );
-  }
-
-  if (request.status === "cancelled") {
-    return (
-      <AgentReceipt
-        about={title}
-        icon={<ReloadIcon aria-hidden="true" />}
-        label={title}
-        muted
-        outcome={messages.agent_request_cancelled()}
-        testId="agent-request-receipt"
-      />
-    );
-  }
-
-  const failureNote =
-    spec.error === "unknown_delivery_outcome_do_not_retry"
-      ? messages.agent_request_personal_im_unknown_outcome()
-      : (spec.error ?? undefined);
-
-  return (
-    <AgentReceipt
-      about={title}
-      icon={<ReloadIcon aria-hidden="true" />}
-      label={title}
-      muted
-      note={failureNote}
-      outcome={messages.agent_request_personal_im_failed()}
       testId="agent-request-receipt"
     />
   );

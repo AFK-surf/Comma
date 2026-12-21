@@ -73,6 +73,7 @@ defmodule CommaWeb.ProactiveNotebook do
           locale: Comma.Accounts.locale(owner),
           timezone: (profile && profile.timezone) || "Etc/UTC",
           automatic: MailInteraction.enabled?(conversation, owner),
+          quiet_window: MailInteraction.upcoming_or_active_quiet_window(conversation, owner, now),
           matters: matters(conversation, owner),
           monitors: monitors,
           scope_rules: MailInteraction.active_scope_rules(conversation, owner, now),
@@ -466,7 +467,29 @@ defmodule CommaWeb.ProactiveNotebook do
   defp section(heading, rows, _empty), do: ["", "## " <> heading, "" | rows]
 
   defp status_line(facts, t) do
-    if facts.automatic, do: t.automatic_on, else: t.automatic_off
+    base = if facts.automatic, do: t.automatic_on, else: t.automatic_off
+
+    case quiet_window_line(facts, t) do
+      nil -> base
+      line -> [base, line]
+    end
+  end
+
+  defp quiet_window_line(facts, t) do
+    case Map.get(facts, :quiet_window) do
+      %{"from_ms" => from_ms, "until_ms" => until_ms} = qw
+      when is_integer(from_ms) and is_integer(until_ms) and until_ms > facts.now ->
+        reason = clean(qw["reason"])
+
+        if from_ms <= facts.now do
+          t.quiet_window_active.(time(until_ms, facts), reason)
+        else
+          t.quiet_window_scheduled.(time(from_ms, facts), time(until_ms, facts), reason)
+        end
+
+      _ ->
+        nil
+    end
   end
 
   # Where one matter belongs. A matter the Router told the owner about, or a
@@ -854,6 +877,14 @@ defmodule CommaWeb.ProactiveNotebook do
       intro: "Comma 会自动更新这页：它在跟进什么、做了什么决定、为什么没打扰你。这里的修改会被覆盖；想调整请直接在聊天里告诉 Comma。",
       automatic_on: "自动提醒已开启。",
       automatic_off: "自动提醒已关闭。Comma 不会检查新到的消息，你让它盯着的事情照常跟进。",
+      quiet_window_active: fn until_str, reason ->
+        suffix = if is_binary(reason) and reason != "", do: "（#{reason}）", else: ""
+        "临时免打扰进行中：至 #{until_str}#{suffix}。"
+      end,
+      quiet_window_scheduled: fn from_str, until_str, reason ->
+        suffix = if is_binary(reason) and reason != "", do: "（#{reason}）", else: ""
+        "已预约临时免打扰：#{from_str}–#{until_str}#{suffix}。"
+      end,
       today: "今天先确认",
       empty_today: "现在没有需要你处理的事。",
       later: "接下来",
@@ -943,6 +974,14 @@ defmodule CommaWeb.ProactiveNotebook do
       automatic_on: "Automatic messages are on.",
       automatic_off:
         "Automatic messages are off. Comma does not check new arrivals; matters you asked it to follow continue.",
+      quiet_window_active: fn until_str, reason ->
+        suffix = if is_binary(reason) and reason != "", do: " (#{reason})", else: ""
+        "Temporary quiet window active until #{until_str}#{suffix}."
+      end,
+      quiet_window_scheduled: fn from_str, until_str, reason ->
+        suffix = if is_binary(reason) and reason != "", do: " (#{reason})", else: ""
+        "Scheduled temporary quiet window: #{from_str}–#{until_str}#{suffix}."
+      end,
       today: "Needs you",
       empty_today: "Nothing needs you right now.",
       later: "Coming up",

@@ -611,7 +611,7 @@ public enum ComputerUseSnapshotStore {
 
 package enum ScreenAccess {
     @TaskLocal package static var isScreenLocked: @Sendable () -> Bool = {
-        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+        LiveControlMacAdapters.liveScreenLockFlagSet()
     }
 
     static func requireUnlocked() throws {

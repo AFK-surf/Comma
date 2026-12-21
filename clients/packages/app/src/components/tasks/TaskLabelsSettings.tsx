@@ -268,7 +268,7 @@ function LabelRow({
             iconLeading={<MoreHorizontalIcon />}
             iconOnly
             isDisabled={busy}
-            size="sm"
+            size="medium"
           />
           <MenuPopover placement="bottom end">
             <Menu
@@ -416,7 +416,7 @@ export function TaskLabelsPage({
             iconLeading={<PlusIcon />}
             isDisabled={busy !== undefined || draft !== undefined || !catalog}
             onPress={startDraft}
-            size="sm"
+            size="medium"
           >
             {messages.settings_labels_new()}
           </Button>
@@ -439,7 +439,7 @@ export function TaskLabelsPage({
               className="h-7 px-lg"
               hierarchy="secondary-gray"
               onPress={startDraft}
-              size="sm"
+              size="medium"
             >
               {messages.settings_labels_new()}
             </Button>
@@ -504,7 +504,7 @@ export function TaskLabelsPage({
                       className="h-7 px-lg"
                       hierarchy="secondary-gray"
                       onPress={onRetry}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.common_retry()}
                     </Button>

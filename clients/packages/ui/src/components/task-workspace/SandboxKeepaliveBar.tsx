@@ -56,7 +56,7 @@ export function SandboxKeepaliveBar({
               hierarchy="secondary-gray"
               isDisabled={renewing || stopping || renewDisabled}
               onPress={onRenew}
-              size="xs"
+              size="small"
             >
               {messages.sandbox_keepalive_renew()}
             </Button>
@@ -66,7 +66,7 @@ export function SandboxKeepaliveBar({
             hierarchy="secondary-gray"
             isDisabled={stopping || renewing}
             onPress={onStop}
-            size="xs"
+            size="small"
           >
             {messages.sandbox_keepalive_stop()}
           </Button>

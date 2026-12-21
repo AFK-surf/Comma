@@ -113,7 +113,7 @@ export function AppsRoute({
           onPress={() =>
             workspace && void call("miniApps.refresh", { workspace }).catch(() => {})
           }
-          size="sm"
+          size="medium"
         >
           {messages.mini_apps_retry()}
         </Button>
@@ -133,7 +133,7 @@ export function AppsRoute({
             {messages.mini_apps_empty()}
           </p>
         </div>
-        <Button hierarchy="primary" onPress={newApp} size="sm">
+        <Button hierarchy="primary" onPress={newApp} size="medium">
           {messages.mini_apps_new()}
         </Button>
       </div>
@@ -190,7 +190,7 @@ export function AppsRoute({
                   <InputField
                     aria-label={messages.mini_apps_search()}
                     fieldSize="sm"
-                    leadingIcon={<SearchIcon className="size-5" />}
+                    leadingIcon={<SearchIcon className="size-4" />}
                     onChange={(event) => setQuery(event.target.value)}
                     placeholder={messages.mini_apps_search_placeholder()}
                     // A click leaves the field quiet; keyboard focus keeps its ring.
@@ -203,7 +203,7 @@ export function AppsRoute({
                   hierarchy="primary"
                   iconLeading={<PlusIcon />}
                   onPress={newApp}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.mini_apps_new()}
                 </Button>
@@ -269,7 +269,7 @@ function AppsViewToggle({
       />
       <ViewButton
         current={view}
-        icon={<LayoutGridIcon className="size-4" />}
+        icon={<LayoutGridIcon className="size-3.5" />}
         indicatorReady={ready}
         label={galleryLabel}
         onPress={onSelect}
@@ -277,7 +277,7 @@ function AppsViewToggle({
       />
       <ViewButton
         current={view}
-        icon={<ListBulletsIcon className="size-4" />}
+        icon={<ListBulletsIcon className="size-3.5" />}
         indicatorReady={ready}
         label={listLabel}
         onPress={onSelect}
@@ -309,7 +309,7 @@ function ViewButton({
       aria-label={label}
       aria-pressed={pressed}
       className={cx(
-        "flex size-8 cursor-pointer items-center justify-center rounded-full border-0 outline-none transition-colors focus-visible:shadow-focus-gray",
+        "flex size-6 cursor-pointer items-center justify-center rounded-full border-0 outline-none transition-colors focus-visible:shadow-focus-gray",
         pressed
           ? indicatorReady
             ? "bg-transparent text-primary"
@@ -487,7 +487,7 @@ function AppEntry({
       />
     ) : (
       <SquareGridCircleIcon
-        className={cx("text-fg-quaternary", size === "gallery" ? "size-8" : "size-5")}
+        className={cx("text-fg-quaternary", size === "gallery" ? "size-8" : "size-4")}
       />
     );
   const text = (
@@ -519,7 +519,7 @@ function AppEntry({
         hierarchy={view === "gallery" ? "secondary-gray" : "tertiary-gray"}
         iconLeading={<MoreHorizontalIcon />}
         iconOnly
-        size="xs"
+        size="small"
       />
       <MenuPopover placement="bottom end">
         <Menu

@@ -406,8 +406,8 @@
 .comma-chat-channel-comma {
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   border: 0.5px solid var(--color-border-secondary);
   border-radius: var(--radius-full);
   background: var(--color-base-white);

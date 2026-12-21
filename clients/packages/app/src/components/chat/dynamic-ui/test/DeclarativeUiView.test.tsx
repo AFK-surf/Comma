@@ -222,4 +222,55 @@ describe("DeclarativeUiView (native React renderer)", () => {
     expect(svg.querySelectorAll("path")).toHaveLength(1);
     expect(svg.querySelector("text")?.textContent).toBe("Noon");
   });
+
+  it("renders all bar category labels with full tooltips and multi-digit y ticks", () => {
+    const labels = [
+      "Registration",
+      "Workspace created",
+      "Download click",
+      "Website app click",
+      "Desktop launch",
+      "Task created",
+      "Client opened",
+    ];
+    view({
+      version: 4,
+      summary: "Seven events",
+      view: {
+        type: "chart",
+        chart: "bar",
+        title: "Seven project-wide events · daily comparison",
+        labels,
+        series: [
+          { name: "December 20", values: [25, 22, 10, 11, 20, 205, 72] },
+          { name: "December 19", values: [19, 14, 9, 15, 32, 204, 225] },
+        ],
+      },
+    });
+    expect(screen.getAllByText("200").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("100").length).toBeGreaterThanOrEqual(1);
+    for (const label of labels) {
+      expect(screen.getByTitle(label).textContent).toBe(label);
+    }
+  });
+
+  it("samples dense line chart x labels and keeps the latest point visible", () => {
+    const labels = Array.from({ length: 10 }, (_, i) => `Category Label ${i + 1}`);
+    view({
+      version: 4,
+      summary: "Line trend",
+      view: {
+        type: "chart",
+        chart: "line",
+        labels,
+        values: [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+      },
+    });
+    expect(screen.getByTitle("Category Label 10").textContent).toBe(
+      "Category Label 10"
+    );
+    const shown = labels.filter((l) => screen.queryByTitle(l) !== null);
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown.length).toBeLessThanOrEqual(4);
+  });
 });

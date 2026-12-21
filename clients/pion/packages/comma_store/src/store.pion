@@ -1,11 +1,8 @@
 // The client cache: one writer (the core, through its `StorePut` / `StoreDelete` / `StoreDeletePrefix` effects, in
 // order) and a cold-start read of everything (`entries`, handed to the core as `Input::Start`), which says when it could
-// not read it all: never a part of it taken for the whole. The stores: memory (tests, wasm32 until its OPFS store); the
-// system SQLite (desktop), one `kv` table in WAL mode, or the same table in one append-only file on Android
-// (`native/kv_android.c`); and `UnkeptStore` where a disk was asked for and did not open (`open_cache`).
-// The Android file does not tell a read that failed from its end yet (`replay`, kv_android.c:293-303, a `pread` error
-// ends the replay as the end does; the open then cuts the file there, :339-342): its `entries` answers Ok then, so on
-// Android no deletion may rest on it.
+// not read it all: never a part of it taken for the whole. The stores: memory (tests, wasm32 until its OPFS store);
+// pure Pion SQLite (`AFK-surf/pion-packages/packages/sqlite`), one `kv` table in WAL mode across desktop and mobile
+// (macOS, Linux, Windows, iOS, Android); and `UnkeptStore` where a disk was asked for and did not open (`open_cache`).
 
 pub trait KvStore {
   get(self : Self, key : String) -> Option[String]
@@ -16,6 +13,7 @@ pub trait KvStore {
   entries(self : Self) -> Result[Array[(String, String)], String]
   // Whether what it writes is kept on the device past this run (a store in memory alone: no).
   on_device(self : Self) -> Bool
+  close(self : Self) -> Unit
 }
 
 pub struct MemoryStore {
@@ -73,6 +71,10 @@ impl KvStore for MemoryStore {
     false
   }
 
+  fn close(self : MemoryStore) -> Unit {
+    let _ = self
+  }
+
   fn entries(self : MemoryStore) -> Result[Array[(String, String)], String] {
     let out : Array[(String, String)] = []
     for k in self.map.keys() {
@@ -125,6 +127,10 @@ impl KvStore for UnkeptStore {
   fn on_device(self : UnkeptStore) -> Bool {
     let _ = self
     false
+  }
+
+  fn close(self : UnkeptStore) -> Unit {
+    let _ = self
   }
 
   fn entries(self : UnkeptStore) -> Result[Array[(String, String)], String] {

@@ -515,7 +515,7 @@ export function TaskWorkspace({
           hierarchy="secondary-gray"
           iconLeading={<PlusSmallIcon className="size-4 text-quaternary" />}
           onPress={onCreateTask}
-          size="sm"
+          size="medium"
         >
           {messages.tasks_create_new()}
         </Button>
@@ -784,7 +784,7 @@ export function TaskWorkspace({
             }}
             type="button"
           >
-            <Cursor1Icon aria-hidden className="size-5" />
+            <Cursor1Icon aria-hidden className="size-4" />
             <span className="px-xxs whitespace-nowrap">
               {messages.tasks_ask_comma()}
             </span>
@@ -814,7 +814,7 @@ export function TaskWorkspace({
                 }}
                 type="button"
               >
-                <ArchiveIcon aria-hidden className="size-5" />
+                <ArchiveIcon aria-hidden className="size-4" />
                 <span className="px-xxs whitespace-nowrap">
                   {messages.tasks_archive_selected()}
                 </span>
@@ -892,7 +892,7 @@ function TaskWorkspaceErrorState({
           className="h-auto px-lg py-xs"
           hierarchy="secondary-gray"
           onPress={onRetry}
-          size="sm"
+          size="medium"
         >
           {messages.tasks_try_again()}
         </Button>
@@ -924,7 +924,7 @@ function TaskWorkspaceEmptyState({
       {onCreateTask || onChatWithComma ? (
         <div className="flex flex-wrap items-start justify-center gap-md">
           {onCreateTask ? (
-            <Button className="h-auto px-md py-xs" onPress={onCreateTask} size="sm">
+            <Button className="h-auto px-md py-xs" onPress={onCreateTask} size="medium">
               {messages.tasks_create_new()}
             </Button>
           ) : null}
@@ -933,7 +933,7 @@ function TaskWorkspaceEmptyState({
               className="h-auto px-lg py-xs"
               hierarchy="secondary-gray"
               onPress={onChatWithComma}
-              size="sm"
+              size="medium"
             >
               {messages.tasks_chat_with_comma()}
             </Button>

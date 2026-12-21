@@ -27,8 +27,8 @@ fn brt_case(loading : signals::Signal[Bool], reloads : signals::Ref[Int]) -> ui:
           comma_ui::cause(fn() { loading.set(true) })
         }, fn() { comma_ui::cause(fn() { loading.set(false) }) })
         // (the two glyphs on their own, to know them by)
-        let _ = page.box(fn(r : view::View) -> Unit { let _ = comma_ui::icon_node(r, ic("ReloadIcon"), comma_tokens::space_2xl, fn() { 0xFF0000FFL }) })
-        let _ = page.box(fn(x : view::View) -> Unit { let _ = comma_ui::icon_node(x, ic("XIcon"), comma_tokens::space_2xl, fn() { 0xFF0000FFL }) })
+        let _ = page.box(fn(r : view::View) -> Unit { let _ = comma_ui::icon_node(r, ic("ReloadIcon"), comma_ui::tw(3.5), fn() { 0xFF0000FFL }) })
+        let _ = page.box(fn(x : view::View) -> Unit { let _ = comma_ui::icon_node(x, ic("XIcon"), comma_ui::tw(3.5), fn() { 0xFF0000FFL }) })
       })
     },
     w=400.0,

@@ -693,8 +693,8 @@
 }
 
 .comma-chat-user-bubble-toggle > svg {
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: 14px;
+  height: 14px;
   transition: transform var(--motion-duration-state-change)
     var(--motion-easing-smooth-out);
 }
@@ -1046,8 +1046,8 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 .comma-worker-session-mark {
   position: relative;
   display: inline-flex;
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   flex-shrink: 0;
   align-items: center;
   justify-content: center;
@@ -1099,7 +1099,7 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   max-width: 100%;
 }
 
-/* One line, in the Environment rows' type: the mark in their 20px glyph
+/* One line, in the Environment rows' type: the mark in their 16px glyph
    slot, then the name and its handle on one baseline. */
 .comma-worker-session-item {
   display: flex;
@@ -1224,8 +1224,8 @@ button.comma-chat-user-bubble-toggle:focus-visible {
 }
 
 .comma-chat-task-list-model-mark {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   flex: none;
 }
 
@@ -1434,8 +1434,8 @@ button.comma-chat-attachment-pill:hover {
 
 .comma-chat-attachment-file-icon {
   display: inline-flex;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
   align-items: center;
   justify-content: center;

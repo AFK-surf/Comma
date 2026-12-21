@@ -244,7 +244,7 @@ export function TeamInviteDialog({
               />
             }
             onPress={() => setOtherAccount(!otherAccount)}
-            size="sm"
+            size="medium"
           >
             {m.team_settings_invite_comma_email_toggle()}
           </Button>
@@ -271,7 +271,7 @@ export function TeamInviteDialog({
             className="w-fit"
             hierarchy="link-color"
             onPress={onAddSeats}
-            size="sm"
+            size="medium"
           >
             {m.team_settings_seats_add()}
           </Button>

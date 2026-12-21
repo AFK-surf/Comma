@@ -158,7 +158,7 @@ export function ScreenPhonesDialog({
               hierarchy="secondary-gray"
               isDisabled={busy || address.trim() === ""}
               onPress={() => change({ connect: address.trim() })}
-              size="sm"
+              size="medium"
             >
               {messages.remote_screen_phones_connect()}
             </Button>

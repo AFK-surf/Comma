@@ -364,4 +364,127 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
       assert worker_vis[name] == "hidden", name
     end
   end
+
+  test "Routers disclose declarative-only ui.create inline and via help, while Workers keep full summary disclosure" do
+    ctx = SalixAgent.TestSupport.with_plugin_projection(%{runtime_kind: :internal})
+    router_disclosure = ToolDisclosure.materialize_static("router", :internal, ctx)
+    disabled_ctx = Map.put(ctx, :disabled_tools, ["ui.create"])
+    disabled_disclosure = ToolDisclosure.materialize_static("router", :internal, disabled_ctx)
+    worker_disclosure = ToolDisclosure.materialize_static("worker", :internal, ctx)
+
+    router_ui = Enum.find(router_disclosure["tools"], &(&1["name"] == "ui.create"))
+    assert router_ui["prompt_visibility"] == "manual"
+    assert router_ui["callable"] == true
+    router_schema = ToolDisclosure.entry_schema(router_ui)
+
+    assert Map.keys(router_schema["properties"]) |> Enum.sort() ==
+             ~w(previous_ui_ref state summary view)
+
+    assert router_schema["required"] |> Enum.sort() == ~w(summary view)
+    refute Map.has_key?(router_schema["properties"], "html")
+    refute Map.has_key?(router_schema["properties"], "script")
+    refute Map.has_key?(router_schema["properties"], "data")
+
+    router_section = ToolDisclosure.prompt_section(router_disclosure, :internal)
+    disabled_section = ToolDisclosure.prompt_section(disabled_disclosure, :internal)
+    section_delta = byte_size(router_section) - byte_size(disabled_section)
+    assert section_delta > 0 and section_delta < 6_000
+
+    help_payload =
+      SalixAgent.Tools.help(
+        %{"tool" => "ui.create"},
+        Map.put(ctx, :tool_disclosure, router_disclosure)
+      )
+      |> Jason.decode!()
+
+    assert Map.keys(help_payload["input_schema"]["properties"]) |> Enum.sort() ==
+             ~w(previous_ui_ref state summary view)
+
+    example_params = get_in(help_payload, ["examples", "internal_llm", "arguments", "params"])
+
+    assert {:ok, %{"version" => 4}} =
+             SalixAgent.Tools.DynamicUI.validate(example_params, declarative_only: true)
+
+    # Worker disclosure keeps ui.create at summary visibility with full legacy+view schema.
+    worker_ui = Enum.find(worker_disclosure["tools"], &(&1["name"] == "ui.create"))
+    assert worker_ui["prompt_visibility"] == "summary"
+    worker_schema = ToolDisclosure.entry_schema(worker_ui)
+    assert Map.has_key?(worker_schema["properties"], "html")
+    assert Map.has_key?(worker_schema["properties"], "script")
+    assert Map.has_key?(worker_schema["properties"], "data")
+    assert Map.has_key?(worker_schema["properties"], "view")
+
+    # Disabling ui.create removes disclosure, rejects help, and omits the Router UI prompt section.
+    refute Enum.any?(disabled_disclosure["tools"], &(&1["name"] == "ui.create"))
+
+    assert {:tool_status, "guidance", disabled_help_json, []} =
+             SalixAgent.Tools.help(
+               %{"tool" => "ui.create"},
+               Map.put(disabled_ctx, :tool_disclosure, disabled_disclosure)
+             )
+
+    assert %{"guidance_reason" => "not_callable"} = Jason.decode!(disabled_help_json)
+
+    router_prompt =
+      SalixAgent.ToolPolicy.session_prompt("router", %{}, nil, :internal, router_disclosure, %{})
+
+    disabled_prompt =
+      SalixAgent.ToolPolicy.session_prompt(
+        "router",
+        %{},
+        nil,
+        :internal,
+        disabled_disclosure,
+        %{}
+      )
+
+    assert byte_size(router_prompt) - byte_size(disabled_prompt) > section_delta
+
+    # Guest Router gets declarative-only ui.create without leaking denied tools.
+    im_entries =
+      Enum.map(~w(im_api.internal.task.create im_api.internal.read_conversation), fn name ->
+        %{
+          "name" => name,
+          "summary" => "Summary for #{name}.",
+          "input_schema" => %{"type" => "object"}
+        }
+      end)
+
+    ordinary_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        runtime_kind: :internal,
+        guest_policy: :ordinary
+      })
+
+    guest_ctx =
+      SalixAgent.TestSupport.with_plugin_projection(%{
+        runtime_kind: :internal,
+        guest_policy: :restricted
+      })
+
+    ordinary_disclosure =
+      ToolDisclosure.materialize_prepared("router", :internal, ordinary_ctx, im_entries, [])
+
+    guest_disclosure =
+      ToolDisclosure.materialize_prepared("router", :internal, guest_ctx, im_entries, [])
+      |> Map.put("guest_policy", "restricted")
+
+    ordinary_callable =
+      for %{"callable" => true, "name" => name} <- ordinary_disclosure["tools"], do: name
+
+    guest_callable =
+      for %{"callable" => true, "name" => name} <- guest_disclosure["tools"], do: name
+
+    assert "im_api.internal.task.create" in ordinary_callable
+    refute "im_api.internal.task.create" in guest_callable
+    refute "env.exec" in guest_callable
+    assert "im_api.internal.read_conversation" in guest_callable
+
+    guest_ui = Enum.find(guest_disclosure["tools"], &(&1["name"] == "ui.create"))
+    assert guest_ui["prompt_visibility"] == "manual"
+    assert guest_ui["callable"] == true
+
+    assert Map.keys(ToolDisclosure.entry_schema(guest_ui)["properties"]) |> Enum.sort() ==
+             ~w(previous_ui_ref state summary view)
+  end
 end

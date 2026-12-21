@@ -27,7 +27,6 @@ import { McpServers } from "./McpServers";
 import { PluginBrandArtwork } from "./PluginBrandArtwork";
 import { PluginColabUninstallDialog } from "./PluginColabUninstallDialog";
 import { usePluginInstall } from "./pluginInstall";
-import { PersonalImSettingsSection } from "./PersonalImSettingsSection";
 import { PluginPersonalSources, withMcpGrants } from "./PluginPersonalSources";
 import { PluginStations } from "./PluginStations";
 import { PluginScanDialog } from "./PluginScanDialog";
@@ -99,10 +98,6 @@ export function PluginsRoute() {
   const [confirmUninstallColab, setConfirmUninstallColab] = useState(false);
 
   const workspaceId = state.status === "ready" ? state.workspace : undefined;
-  const { value: workspacesState } = useTopic({ topic: "workspaces" });
-  const groupId = workspacesState?.workspaces.find(
-    (w) => w.id === workspaceId
-  )?.groupId;
   // Only an account with no workspace selected yet works in the one the catalog picked: a selected one (a team
   // workspace still being set up, whose catalog falls back to another) stays the person's choice.
   useEffect(() => {
@@ -204,7 +199,7 @@ export function PluginsRoute() {
     return (
       <PluginsRouteStatus label={messages.plugins_title()} role="alert">
         <span>{messages.plugins_load_failed()}</span>
-        <Button hierarchy="secondary-gray" onPress={retry} size="sm">
+        <Button hierarchy="secondary-gray" onPress={retry} size="medium">
           {messages.common_retry()}
         </Button>
       </PluginsRouteStatus>
@@ -343,7 +338,7 @@ export function PluginsRoute() {
             <Button
               className="relative -my-xxs h-7 px-lg py-xs after:absolute after:inset-x-0 after:-inset-y-md"
               hierarchy="tertiary-gray"
-              size="sm"
+              size="medium"
               isDisabled={pendingIds.has(selectedPlugin.id)}
               onPress={() => void mutatePlugin(selectedPlugin.id, true)}
             >
@@ -396,14 +391,6 @@ export function PluginsRoute() {
               plugin={selectedPlugin}
               reauthorizingConnectionId={reauthorizingConnectionId}
             />
-            {selectedPlugin.id === "feishu" ||
-            selectedPlugin.id === "lark" ||
-            selectedPlugin.id === "slack" ? (
-              <PersonalImSettingsSection
-                groupId={groupId}
-                provider={selectedPlugin.id}
-              />
-            ) : null}
           </>
         ) : null}
       </PluginDetail>
@@ -489,7 +476,11 @@ export function PluginsRoute() {
             <p role="alert" className="m-0 text-sm text-secondary">
               {messages.plugins_skills_load_failed()}
             </p>
-            <Button hierarchy="secondary-gray" onPress={skillCatalog.retry} size="sm">
+            <Button
+              hierarchy="secondary-gray"
+              onPress={skillCatalog.retry}
+              size="medium"
+            >
               {messages.common_retry()}
             </Button>
           </div>

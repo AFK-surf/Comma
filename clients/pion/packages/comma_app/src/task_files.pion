@@ -186,7 +186,7 @@ pub fn task_file_row_node(parent : view::View, f : Frame, thread : String, task 
     let hold = signals::ref_new(row)
     let _ = row.box(fn(p : view::View) -> Unit {
       let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_2xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::attachment_size_label(fl.size) } else { "" })
+      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::attachment_size_label(fl.size) } else { "" })
     })
     let cm = file_row_hangs(hold.v, f, thread, task, fl)
     let _ = row.box(fn(slot : view::View) -> Unit {
@@ -214,7 +214,7 @@ fn snapshot_row(parent : view::View, f : Frame, label : String, title : String, 
       let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((-(comma_tokens::space_xs + comma_tokens::space_xxs), 0.0, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary_hover, hand.shown(b)) }))
       comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
       let _ = b.box(fn(g : view::View) -> Unit {
-        let _ = g.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::type_small.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::type_small.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         if busy {
           spins(comma_ui::icon_node(g, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }))
         } else {
@@ -286,7 +286,7 @@ pub fn doc_import_words(e : comma_app_state::WorkEnd) -> String {
 
 // (a quiet way to import: `+` and its words, `text-tertiary font-normal`)
 fn quiet_pill(parent : view::View, icon : String, words : String, press : () -> Unit) -> Unit {
-  let _ = panel_pill(parent, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic(icon), if icon == "PlusSmallIcon" { comma_tokens::space_2xl } else { comma_tokens::space_xl }, fn() { comma_ui::colors().text_quaternary }) }, fn() { words }, press~, quiet=true)
+  let _ = panel_pill(parent, fn(g : view::View) { let _ = comma_ui::icon_node(g, ic(icon), comma_ui::tw(3.5), fn() { comma_ui::colors().text_quaternary }) }, fn() { words }, press~, quiet=true)
 }
 
 // (what a refusal says under a form: `text-sm text-error-primary`, said as an alert)
@@ -482,7 +482,7 @@ fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals:
           let _ = comma_ui::button_node(r, fn() { msg("doc_import_error_connect") }, fn() {
             comma_ui::cause(fn() { open.set(false) })
             open_plugins(m)
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         })
       }
     })
@@ -507,9 +507,9 @@ fn change_refusal(parent : view::View, e : comma_app_state::WorkEnd, repo : Stri
     let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
     let _ = words_node(v, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
     if remedy == "connect" {
-      let _ = comma_ui::button_node(v, fn() { msg("repo_snapshot_connect") }, connect, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(v, fn() { msg("repo_snapshot_connect") }, connect, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium)
     } else if remedy == "reload" || retry {
-      let _ = comma_ui::button_node(v, fn() { msg(if remedy == "reload" { "repo_snapshot_pr_reload" } else { "common_retry" }) }, reload, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(v, fn() { msg(if remedy == "reload" { "repo_snapshot_pr_reload" } else { "common_retry" }) }, reload, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium)
     }
   })
 }
@@ -653,7 +653,7 @@ fn change_dialog(owner : view::View, f : Frame, id : String, open : signals::Sig
       let _ = v.gap(view::Live::Is(comma_tokens::space_lg))
       if kind == 0 {
         let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, comma_tokens::space_4xl))).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("repo_snapshot_pr_loading")))))
-        spins(comma_ui::icon_node(v, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary }))
+        spins(comma_ui::icon_node(v, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }))
         return
       }
       let r = match signals::untracked(review) { Some(r) => r; None => return }
@@ -769,7 +769,7 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
   let shows = fn() { match files() { Some(v) => v.status != "" && (v.status != "ready" || v.files.length() > 0 || v.team); None => false } }
   p.show(shows, at_once=true, fn(v : view::View) -> Unit {
     let _ = v.box(fn(sec : view::View) -> Unit {
-      let _ = sec.gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, comma_tokens::space_4xl, 0.0, 0.0)))
+      let _ = sec.gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, comma_tokens::space_2xl, 0.0, 0.0)))
       let listed = fn() { match files() { Some(x) => x.status == "ready"; None => false } }
       sec.switch_by(listed, fn(h : view::View, can : Bool) -> Unit {
         let _ = h.row(view::Live::Is(true))
@@ -786,7 +786,7 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
           let way = comma_ui::eased_by(b, fn() { open.get() }, comma_tokens::ms_disclosure_turn, comma_tokens::ease_smooth_out)
           let _ = b.box(fn(g : view::View) -> Unit {
             let _ = g.height(view::Live::Is(Some(comma_tokens::type_mini.line))).lies_along(view::Live::Is(view::Lies::Middle))
-            let c = comma_ui::icon_node(g, ic("ChevronDownSmallIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+            let c = comma_ui::icon_node(g, ic("ChevronDownSmallIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_quaternary })
             let _ = c.turn(view::Live::By(fn() { 3.141592653589793 * way.shown(c) }))
           })
         })
@@ -918,7 +918,7 @@ pub fn doc_import_prompt(parent : view::View, f : Frame, id : String) -> Unit {
         let _ = comma_ui::button_node(a, fn() { msg("doc_import_action") }, fn() {
           asked.v = url
           comma_ui::cause(fn() { confirming.set(true) })
-        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
         let _ = more_button(a, "XIcon", fn() { msg("doc_import_prompt_dismiss") }, fn() { dismissed.set(url) })
       })
     })

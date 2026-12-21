@@ -141,9 +141,8 @@ pub fn rail_order_words(order : Array[comma_app_state::Nav]) -> String {
   s
 }
 
-// (one rail item's room down the rail (comma_ui `rail_item_node`): `py-xs` round its icon slot (`p-sm`, the 20 glyph),
-// then the rail's `gap-xs`; the rail starts `pt-sm` down)
-let rail_pitch : Double = comma_tokens::space_xs * 2.0 + comma_tokens::space_sm * 2.0 + comma_ui::tw(5.0) + comma_tokens::space_xs
+// (`rail_item_node`'s `size-7` slot followed by the rail's `gap-xs`)
+let rail_pitch : Double = comma_ui::tw(7.0) + comma_tokens::space_xs
 
 ///|
 /// The parts of the frame the pages float things in.
@@ -333,8 +332,6 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
   })
   let inviting = fn() { !m.more.guest_session.get() && m.more.invitations.get().length() > 0 }
   let _ = r.box(fn(sw : view::View) -> Unit {
-    // (SidebarChrome.tsx:169 / LeftRail.tsx:47-90 / comma_ui rail_item_node: foot has no extra bottom margin because
-    // the row's `py-xs` (4) + avatar slot padding `p-xs` (4) supply the 8px bottom inset)
     // (named for the workspace worked in, else the account's)
     let face_label = fn() {
       let w = match current_workspace(m) { Some(x) => x.name; None => m.account.get().workspace }
@@ -344,22 +341,21 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
       let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
       let _ = b
       .width(view::Live::Is(Some(comma_ui::left_rail_width - comma_tokens::space_md)))
-      .padding(view::Live::Is((comma_tokens::space_none, comma_tokens::space_xs, comma_tokens::space_none, comma_tokens::space_xs)))
       .radius(view::Live::Is(comma_tokens::radius_lg))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = b.box(fn(host : view::View) -> Unit {
         let _ = host.box(fn(slot : view::View) -> Unit {
           let _ = slot
-          .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+          .padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
           .radius(view::Live::Is(comma_tokens::radius_full))
           .ground(view::Live::By(fn() { let c = comma_ui::colors(); if open.get() { c.sidebar_bg_item } else { comma_ui::alpha(c.sidebar_bg_item, hand.shown(b)) } }))
           workspace_face(slot, m, fn() { current_workspace(m) }, size=comma_ui::AvatarSize::AvatarXs)
         })
       })
-      // (LeftRailItemControl's `badge`: belongs to the whole 36x40 button as an unclipped overlay, not inside the 32x32 circular slot; top 4+2=6, right 2+4=6)
+      // The overlay is attached to the button. Its right inset includes the 4px between the button and the slot.
       b.show(inviting, at_once=true, fn(d : view::View) -> Unit {
         let _ = d
-        .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_sm), Some(comma_tokens::space_sm), None))
+        .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_xxs), Some(comma_tokens::space_md), None))
         .width(view::Live::Is(Some(7.2)))
         .height(view::Live::Is(Some(7.2)))
         .points(view::Live::Is(false))
@@ -537,6 +533,7 @@ pub fn edit_menu_words() -> Array[String] {
 pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view::View, Frame) -> Unit, traffic_lights~ : Bool = false, layer? : comma_ui::Layer) -> Unit {
   let layer = own_layer(root, layer)
   let frame = Frame::{ layer, model: m }
+  task_preview_layer.provide(root, view::Live::Is(Some(layer)))
   // (the rail's order, this device's preference; a drag along the rail moves a place, the drop's slot shown meanwhile)
   let order = fn() { rail_order(m.pref(rail_order_pref, ""), people=m.people_enabled()) }
   let dragging : signals::Signal[Option[(Int, Int)]] = signals::signal(None)
@@ -623,7 +620,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           fn() { msg("guest_banner_sign_up") },
           fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::BeginGuestSignUp))) },
           hierarchy=comma_ui::Hierarchy::LinkColor,
-          size=comma_ui::Size::Sm,
+          size=comma_ui::Size::Medium,
         )
       })
     })
@@ -643,6 +640,12 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           // the row spans the rail while only its centred slot is painted), its shortcut's keycaps after its words, none
           // while a place is dragged along the rail (`tooltipDisabled={dragging}`))
           let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places, tip=fn(n : comma_app_state::Nav, node : view::View, icon_slot : view::View) {
+            for i in 0..<places.length() {
+              if places[i] == n {
+                let _ = rail_shift(node, i, dragging)
+                break
+              }
+            }
             let (key, shortcut) = rail_item_tip(n)
             let keys = match shortcut {
               Some(sc) => binding_caps(sc)
@@ -757,7 +760,7 @@ fn panel_card(card : view::View, body : (view::View) -> Unit) -> Unit {
 // `railOrder`); meanwhile a 2px brand line shows the slot it goes to. A press without a drag is the item's.)
 fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, dragging : signals::Signal[Option[(Int, Int)]]) -> Unit {
   let slot_at = fn(y : Double) -> Int {
-    let i = ((y - comma_tokens::space_sm) / rail_pitch).floor().to_int()
+    let i = ((y - comma_tokens::space_md) / rail_pitch).floor().to_int()
     if i < 0 { 0 } else if i >= count { count - 1 } else { i }
   }
   // (the rail takes over a press on one of its places once it moves along the rail past the slop (View::claims): a
@@ -776,7 +779,7 @@ fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, draggin
     match d.kind {
       view::DragIs::Down => {
         let from = slot_at(d.y - claimed[0])
-        dragging.set(if d.y - claimed[0] < comma_tokens::space_sm + rail_pitch * count.to_double() { Some((from, slot_at(d.y))) } else { None })
+        dragging.set(if d.y - claimed[0] < comma_tokens::space_md + rail_pitch * count.to_double() { Some((from, slot_at(d.y))) } else { None })
       }
       view::DragIs::Moved =>
         match signals::untracked(fn() { dragging.get() }) {
@@ -787,11 +790,13 @@ fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, draggin
         match signals::untracked(fn() { dragging.get() }) {
           Some((from, _)) => {
             let to = slot_at(d.y)
-            dragging.set(None)
-            if to != from {
-              let next = rail_moved(rail_order(signals::untracked(fn() { m.pref(rail_order_pref, "") }), people=signals::untracked(fn() { m.people_enabled() })), from, to)
-              m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(rail_order_pref, rail_order_words(next)))))
-            }
+            signals::batch(fn() {
+              if to != from {
+                let next = rail_moved(rail_order(signals::untracked(fn() { m.pref(rail_order_pref, "") }), people=signals::untracked(fn() { m.people_enabled() })), from, to)
+                m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(rail_order_pref, rail_order_words(next)))))
+              }
+              dragging.set(None)
+            })
           }
           None => ()
         }
@@ -804,7 +809,7 @@ fn rail_drag(r : view::View, m : comma_app_state::AppModel, count : Int, draggin
     .height(view::Live::Is(Some(comma_tokens::space_xxs)))
     .points(view::Live::Is(false))
     .radius(view::Live::Is(comma_tokens::space_xxs))
-    .offset(view::Live::By(fn() { match dragging.get() { Some((f, t)) => (0.0, comma_tokens::space_sm + rail_pitch * (if t > f { t + 1 } else { t }).to_double() - comma_tokens::space_xs / 2.0); None => (0.0, 0.0) } }))
+    .offset(view::Live::By(fn() { match dragging.get() { Some((f, t)) => (0.0, comma_tokens::space_md + rail_pitch * (if t > f { t + 1 } else { t }).to_double() - comma_tokens::space_xs / 2.0); None => (0.0, 0.0) } }))
     .alpha(view::Live::By(fn() { match dragging.get() { Some((f, t)) => if f != t { 1.0 } else { 0.0 }; None => 0.0 } }))
     .ground(view::Live::By(fn() { comma_ui::colors().fg_brand_primary }))
   })
@@ -1052,7 +1057,7 @@ pub fn app_root(root : view::View, m : comma_app_state::AppModel, traffic_lights
 
 ///|
 /// This device's Appearance preferences (`comma.client-prefs`) applied to the whole window as they change: Font size
-/// (`fontSize`: small 0.90, default the system's, large 1.12, `comma_app_state::font_scale_for`) the size every word is
+/// (`fontSize`: smaller 0.875, small 0.9375, default the system's, large 1.125, larger 1.25, `comma_app_state::font_scale_for`) the size every word is
 /// drawn at, Reduce motion (`reducedMotion`) every motion at its end at once over what the system says. Each app calls
 /// it once on its root. A person's act through the model (`AppModel::act`) is told as a transition's cause from then
 /// on (`view::transition`): the window moves only for one, and what it opens or closes makes its way.
@@ -1063,15 +1068,11 @@ pub fn follow_device_prefs(root : view::View, m : comma_app_state::AppModel) -> 
   comma_app_state::set_local_offset(fn(ms : Int64) { ui::utc_offset_min(ms.to_double()) })
   // (desktop pointer drags select text rather than panning scroll areas; touch drags still scroll;
   // wire in on_before_frame so it runs after Invar's view_wire_tree initializes pointer_drags_scroll)
-  let drag_wired = [false]
-  let _ = ui::on_before_frame(fn() {
-    if !drag_wired[0] && root.alive() {
-      drag_wired[0] = true
-      let _ = root.tree.pointer_drags_scroll(fn() { ui::pointing() is ui::Pointing::Finger })
-    }
+  before_frame_once(root, fn() {
+    let _ = root.tree.pointer_drags_scroll(fn() { ui::pointing() is ui::Pointing::Finger })
   })
   root.reacts(fn() { m.pref("fontSize", "default") }, fn(size : String) {
-    ui::set_font_scale(if size == "small" || size == "large" { Some(comma_app_state::font_scale_for(size)) } else { None })
+    ui::set_font_scale(match size { "smaller" | "small" | "large" | "larger" => Some(comma_app_state::font_scale_for(size)); _ => None })
   })
   // (the font family: one installed here at the head of the app's words, or Comma's own; a menu's key as an older
   // build kept it (`family:` before the name) read as its name)
@@ -1145,4 +1146,47 @@ pub fn appearance_of(t : comma_app_state::ThemeChoice, s : comma_app_state::Stud
       (dark, Some(s.theme()))
     }
   }
+}
+
+// Equal-height slots: invert the change of index while the stored order remains untouched.
+// A changed target retargets the running tween, including cancellation.
+fn rail_shift(row : view::View, index : Int, drag : signals::Signal[Option[(Int, Int)]]) -> () -> Double {
+  let shift = comma_ui::Eased::new(0.0)
+  let target = signals::signal(0.0)
+  row.reacts(fn() { drag.get() }, fn(order : Option[(Int, Int)]) {
+    let slots = match order {
+      Some((a, b)) if index == a => b - a
+      Some((a, b)) if index > a && index <= b => -1
+      Some((a, b)) if index < a && index >= b => 1
+      _ => 0
+    }
+    let y = rail_pitch * slots.to_double()
+    target.set(y)
+    if !ui::reduced_motion() {
+      comma_ui::cause(fn() { shift.go(row, y, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out) })
+    }
+  }, at_start=false)
+  let y = fn() { if ui::reduced_motion() { target.get() } else { shift.shown(row) } }
+  let _ = row.offset(view::Live::By(fn() { (0.0, y()) }))
+  y
+}
+
+// Invar runs a snapshot. Removing the hook frees its captures, but an earlier
+// callback in this frame may have already disposed the owner.
+fn before_frame_once(owner : view::View, work : () -> Unit) -> Unit {
+  if !owner.alive() { return }
+  let id = [0]
+  let cancel = fn() {
+    if id[0] != 0 {
+      ui::remove_before_frame(id[0])
+      id[0] = 0
+    }
+  }
+  id[0] = ui::on_before_frame(fn() {
+    if id[0] != 0 {
+      cancel()
+      work()
+    }
+  })
+  let _ = owner.owns(cancel)
 }

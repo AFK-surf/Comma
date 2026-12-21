@@ -66,24 +66,127 @@ defmodule SalixAgent.FollowupReplyGuard do
   def model_calls(_calls), do: nil
 
   # The open person entries a queued, not yet materialized follow-up from the
-  # same thread waits behind.
+  # same thread (or a standalone main-chat message from the same sender in the
+  # same Comma `user_chat`) waits behind.
   defp held_entries(session) do
-    threads =
+    keys =
       session
       |> InternalSession.unacked_queue_items()
       |> List.wrap()
       |> Enum.filter(&wakeable_human_item?/1)
-      |> Enum.map(&InternalSession.origin_thread(origin_of(&1)))
-      |> Enum.reject(&is_nil/1)
+      |> Enum.flat_map(&followup_keys(origin_of(&1)))
       |> MapSet.new()
 
-    session
-    |> SalixAgent.ProviderReplyObligation.pending()
-    |> Enum.filter(fn entry ->
-      entry["kind"] != "task_card" and is_map(entry["trusted_origin"]) and
-        MapSet.member?(threads, InternalSession.origin_thread(entry["trusted_origin"]))
-    end)
+    if MapSet.size(keys) == 0 do
+      []
+    else
+      session
+      |> SalixAgent.ProviderReplyObligation.pending()
+      |> Enum.flat_map(&held_entry(session, &1, keys))
+    end
   end
+
+  defp held_entry(_session, %{"kind" => "task_card"}, _keys), do: []
+
+  defp held_entry(session, %{} = entry, keys) do
+    origins = entry_origins(session, entry)
+
+    {matched, unmatched} =
+      Enum.split_with(origins, fn origin ->
+        Enum.any?(followup_keys(origin), &MapSet.member?(keys, &1))
+      end)
+
+    case matched do
+      [] ->
+        []
+
+      _ ->
+        [
+          %{
+            key: entry["key"],
+            held_source_ids: origin_source_ids(matched, entry),
+            held_reply_targets: origin_reply_targets(matched),
+            unheld_reply_targets: origin_reply_targets(unmatched)
+          }
+        ]
+    end
+  end
+
+  defp held_entry(_session, _entry, _keys), do: []
+
+  defp entry_origins(session, entry) do
+    sources = List.wrap(entry["source_message_ids"])
+
+    case InternalSession.current_turn_trusted_origins(session, sources) do
+      [_ | _] = origins ->
+        Enum.filter(origins, &is_map/1)
+
+      _ ->
+        if is_map(entry["trusted_origin"]), do: [entry["trusted_origin"]], else: []
+    end
+  end
+
+  defp origin_source_ids(origins, entry) do
+    ids =
+      origins
+      |> Enum.map(&present_string(field(&1, :source_message_id)))
+      |> Enum.reject(&is_nil/1)
+
+    case ids do
+      [_ | _] -> MapSet.new(ids)
+      [] -> MapSet.new(List.wrap(entry["source_message_ids"]))
+    end
+  end
+
+  defp origin_reply_targets(origins) do
+    origins
+    |> Enum.flat_map(fn origin ->
+      [
+        present_string(field(origin, :message_id)),
+        present_string(field(origin, :thread_root_message_id)),
+        present_string(field(origin, :source_message_id))
+      ]
+    end)
+    |> Enum.reject(&is_nil/1)
+    |> MapSet.new()
+  end
+
+  defp followup_keys(origin) when is_map(origin) do
+    [InternalSession.origin_thread(origin), internal_user_chat_sender_key(origin)]
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp followup_keys(_origin), do: []
+
+  defp internal_user_chat_sender_key(origin) do
+    if field(origin, :provider) == "internal" and
+         field(origin, :conversation_kind) == "user_chat" and
+         standalone_user_chat_root?(origin) do
+      conversation = present_string(field(origin, :conversation_id))
+      sender = present_string(field(origin, :source_participant_id))
+
+      if is_binary(conversation) and is_binary(sender) do
+        ["internal", "user_chat_sender", conversation, sender]
+      end
+    end
+  end
+
+  defp standalone_user_chat_root?(origin) do
+    root = present_string(field(origin, :thread_root_message_id))
+
+    message_id =
+      present_string(field(origin, :message_id)) ||
+        present_string(field(origin, :source_message_id))
+
+    is_nil(root) or (is_binary(message_id) and root == message_id)
+  end
+
+  defp present_string(value) when is_binary(value) do
+    trimmed = String.trim(value)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp present_string(_value), do: nil
 
   defp guard_calls([call], held) do
     if intercept_end_turn?(call) or intercept_reaching?(call, held) do
@@ -133,23 +236,44 @@ defmodule SalixAgent.FollowupReplyGuard do
 
   # A Task holds when it names a held person's source, or names none.
   defp reaches_held?("im_api.internal.task.create", params, {_session, held}) do
-    case field(params, :source_message_id) do
-      source when is_binary(source) and source != "" ->
-        Enum.any?(held, &(source in List.wrap(&1["source_message_ids"])))
+    case present_string(field(params, :source_message_id)) do
+      source when is_binary(source) ->
+        Enum.any?(held, &MapSet.member?(&1.held_source_ids, source))
 
-      _ ->
+      nil ->
         true
     end
   end
 
   # A send holds when the kernel would let it answer a held person's entry:
-  # the same match that resolves the entry once the send succeeds.
+  # the same match that resolves the entry once the send succeeds. When a
+  # `user_chat` send explicitly targets an unheld materialized message/thread
+  # via `reply_to_message_id`, allow it through.
   defp reaches_held?(target, params, {session, held}) do
     case InternalSession.query(session, :send_resolves, {target, params}) do
-      key when is_binary(key) -> Enum.any?(held, &(&1["key"] == key))
-      _ -> false
+      key when is_binary(key) ->
+        case Enum.find(held, &(&1.key == key)) do
+          nil -> false
+          entry -> send_targets_held?(target, params, entry)
+        end
+
+      _ ->
+        false
     end
   end
+
+  defp send_targets_held?("im_api.internal.send_message", params, entry) do
+    case present_string(field(params, :reply_to_message_id)) do
+      reply_to when is_binary(reply_to) ->
+        not (MapSet.member?(entry.unheld_reply_targets, reply_to) and
+               not MapSet.member?(entry.held_reply_targets, reply_to))
+
+      nil ->
+        true
+    end
+  end
+
+  defp send_targets_held?(_target, _params, _entry), do: true
 
   defp reaching_tool?("im_api.internal.task.create"), do: true
 

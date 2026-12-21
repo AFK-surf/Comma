@@ -235,15 +235,77 @@ fn url_dir(url : String) -> String {
   if i < 0 { url } else { url.slice(0, i + 1) }
 }
 
+// Manifests have a fixed deadline. An installer can take longer while data arrives.
+fn update_exchange(
+  w : World,
+  o : comma_net::Origin,
+  req : String,
+  connect_timeout_ms : Int,
+  total_timeout_ms : Int,
+  receive : (comma_net::ResponseEvent) -> Bool,
+  idle_timeout_ms~ : Int = 0,
+) -> Result[Unit, String] {
+  let intr = comma_tls::Interrupt::new()
+  if total_timeout_ms <= 0 && idle_timeout_ms <= 0 {
+    return comma_net::exchange(w, o, req, intr, receive, connect_timeout_ms~)
+  }
+  let total = total_timeout_ms.to_int64()
+  let idle = idle_timeout_ms.to_int64()
+  let budget = if total > 0L && (connect_timeout_ms <= 0 || connect_timeout_ms > total_timeout_ms) {
+    total_timeout_ms
+  } else { connect_timeout_ms }
+  let start = compute_mono_ms()
+  let last = AtomicInt::new(start.to_int())
+  let on_event = fn(ev : comma_net::ResponseEvent) -> Bool {
+    if idle > 0L {
+      match ev {
+        comma_net::ResponseEvent::Head(_, _) => last.store(compute_mono_ms().to_int())
+        comma_net::ResponseEvent::Body(b) => if b.length() > 0 { last.store(compute_mono_ms().to_int()) }
+        comma_net::ResponseEvent::End => ()
+      }
+    }
+    receive(ev)
+  }
+  // One watchdog per exchange. Only it waits, and scope joins it on every exit.
+  let done : Channel[Bool] = Channel::new(1)
+  let idle_expired = AtomicInt::new(0)
+  let mut result : Result[Unit, String] = Ok(())
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let mark = last.load()
+        let now = compute_mono_ms()
+        // Subtract before widening so the 32-bit millisecond tick can wrap.
+        let idle_left = idle - (now.to_int() - mark).to_uint().to_int64()
+        let total_left = total - (now - start)
+        let use_idle = idle > 0L && (total <= 0L || idle_left < total_left)
+        let left = if use_idle { idle_left } else { total_left }
+        if left <= 0L {
+          if use_idle && last.load() != mark { continue }
+          if use_idle { idle_expired.store(1) }
+          intr.fire()
+          break
+        }
+        if done.recv_timeout(left) is Ok(_) { break }
+      }
+    })
+    result = comma_net::exchange(w, o, req, intr, on_event, connect_timeout_ms=budget)
+    let _ = done.send(true)
+  })
+  if idle_expired.load() != 0 { return Err("update download timed out") }
+  if intr.fired() { return Err("update feed timed out") }
+  result
+}
+
 // GET `url` (http or https) through comma_net's transport: the body, or why not.
-fn fetch_text(w : World, url : String) -> Result[String, String] {
+fn fetch_text(w : World, url : String, timeout_ms~ : Int = 30000) -> Result[String, String] {
   let o = comma_net::parse_origin(url)?
   let origin = comma_app_state::url_origin(url)
   let path = if url.length() > origin.length() { url.slice(origin.length(), url.length()) } else { "/" }
   let req = comma_net::encode_request(o, "GET", path, [("accept", "application/json")], None, None)?.to_string()
   let mut status = 0
   let body = StringBuilder()
-  comma_net::exchange(w, o, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+  update_exchange(w, o, req, timeout_ms, timeout_ms, fn(ev : comma_net::ResponseEvent) -> Bool {
     match ev {
       comma_net::ResponseEvent::Head(st, _) => status = st
       comma_net::ResponseEvent::Body(b) => body.write_string(b.to_string())
@@ -1898,7 +1960,7 @@ pub fn Shell::mount(self : Shell, slot : view::View, what : comma_app::WebSlot) 
       self.answer_documents()
       true
     }
-    comma_app::WebSlot::HtmlPreviewSlot(id, bytes) => comma_host::mount_html_preview(slot, id, bytes)
+    comma_app::WebSlot::HtmlPreviewSlot(id, bytes, corners) => comma_host::mount_html_preview(slot, id, bytes, corners=corners)
     comma_app::WebSlot::DynamicUiSlot(ui) => comma_host::mount_dynamic_ui(slot, ui)
     comma_app::WebSlot::MiniAppSlot(id) => self.mini.mount(slot, id)
   }

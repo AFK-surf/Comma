@@ -105,7 +105,7 @@ export function OnboardingRowAction({
           hierarchy="secondary-gray"
           isPending={state === "pending"}
           onPress={onAction}
-          size="sm"
+          size="medium"
         >
           {label}
         </Button>
@@ -134,7 +134,7 @@ export function OnboardingRowAction({
             className="comma-onboarding-action__button"
             hierarchy="secondary-gray"
             onPress={onSettings}
-            size="sm"
+            size="medium"
           >
             {settingsLabel}
           </Button>

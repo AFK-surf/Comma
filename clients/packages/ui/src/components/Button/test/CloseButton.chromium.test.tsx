@@ -11,9 +11,9 @@ const tierExpectations: ReadonlyArray<{
   box: number;
   icon: number;
 }> = [
-  { size: "lg", box: 28, icon: 20 },
-  { size: "md", box: 24, icon: 16 },
-  { size: "sm", box: 20, icon: 16 },
+  { size: "lg", box: 28, icon: 16 },
+  { size: "md", box: 24, icon: 14 },
+  { size: "sm", box: 20, icon: 14 },
 ];
 
 describe("CloseButton sizing tiers", () => {

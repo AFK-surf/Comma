@@ -291,7 +291,7 @@ test "Chat Activity: a Task's working line sits in the agent bubbles' column, 40
   cas_done(t)
 }
 
-test "Chat Activity: Home names the Task its Worker runs; after 300ms its card says the title and the latest step; pressed, it opens the Task beside the chat" {
+test "Chat Activity: Home names the Task its Worker runs; 250ms on its card lists the Task: its Worker, title and latest step; pressed, it opens the Task beside the chat" {
   let task = comma_app_state::TaskItem::{ id: "t-run", title: "Write the report", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
   let chat = [
     comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms - 600000L, parts: [comma_app_state::Part::Said("Write the weekly report")] },
@@ -305,11 +305,11 @@ test "Chat Activity: Home names the Task its Worker runs; after 300ms its card s
   let b = t.get(view::Role::Button, label=words).rect
   ui::set_pointing(Some(ui::Pointing::Mouse))
   t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
-  let card = "Write the report · Reading the sales sheet"
+  let card = "Reading the sales sheet"
   t.run_for(150.0)
-  debug_assert(cas_drawn(t, card) is None, "no card before 300ms")
+  debug_assert(cas_drawn(t, card) is None, "no card before 250ms")
   t.run_for(350.0)
-  debug_assert(cas_drawn(t, card) is Some(_), "its card: the title and the latest step")
+  debug_assert(cas_drawn(t, card) is Some(_), "its card: the Task's row with its Worker's latest step")
   t.tap(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
   t.run_for(400.0)
   debug_assert(m.sidebar_view().active() == "task:t-run", "pressed, it opens the Task beside the chat")
@@ -560,8 +560,9 @@ test "Chat Activity: Home's thinking bubble becomes the running Task's link as t
   let b1 = t.get(view::Role::Button, label=first).rect
   ui::set_pointing(Some(ui::Pointing::Mouse))
   t.move_to(b1.0 + b1.2 * 0.5, b1.1 + b1.3 * 0.5)
+  let rows_before = t.all(view::Role::Button, label="Write the report").length()
   t.run_for(450.0)
-  debug_assert(cas_drawn(t, "Write the report · " + msg("chat_activity_working")) is Some(_), "its card after 300ms")
+  debug_assert(t.all(view::Role::Button, label="Write the report").length() == rows_before + 1, "its card after 250ms: the Task's row")
   t.tap(b1.0 + b1.2 * 0.5, b1.1 + b1.3 * 0.5)
   t.run_for(400.0)
   debug_assert(m.sidebar_view().active() == "task:t-1", "it opens the Task it names beside the chat")

@@ -104,7 +104,7 @@ test "hand: off, it neither lights nor sinks" {
 
 test "button: a caller's held ground while pressed, its hover ground under the pointer, never scaled" {
   let t = case(fn(p : view::View) {
-    let _ = button_node(p, fn() { "Record" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, hover_ground=fn() { colors().bg_secondary_hover }, held_ground=fn() { colors().bg_quaternary })
+    let _ = button_node(p, fn() { "Record" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Small, hover_ground=fn() { colors().bg_secondary_hover }, held_ground=fn() { colors().bg_quaternary })
   })
   let r = rect_of(t, view::Role::Button, "Record")
   let (x, y, w, h) = r

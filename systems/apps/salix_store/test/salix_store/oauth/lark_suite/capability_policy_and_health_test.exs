@@ -1,8 +1,7 @@
 defmodule SalixStore.OAuth.LarkSuite.CapabilityPolicyAndHealthTest do
   use ExUnit.Case, async: false
 
-  alias SalixStore.OAuth.EgressPolicy
-  alias SalixStore.OAuth.LarkSuite.{AppScopes, ScopeCatalog}
+  alias SalixStore.OAuth.LarkSuite.{AppScopes, OrgPolicy, ScopeCatalog}
 
   setup do
     AppScopes.create_cache()
@@ -166,39 +165,153 @@ defmodule SalixStore.OAuth.LarkSuite.CapabilityPolicyAndHealthTest do
     assert "docx:document:readonly" in effective
   end
 
-  test "EgressPolicy.path_capability/2 maps /open-apis/ prefixes accurately" do
-    assert EgressPolicy.path_capability("GET", "/open-apis/im/v1/chats") == "im_read"
-    assert EgressPolicy.path_capability("POST", "/open-apis/search/v2/message") == "im_read"
-    assert EgressPolicy.path_capability("GET", "/open-apis/bitable/v1/apps/x") == "tables_read"
+  test "OrgPolicy.path_capability/2 maps /open-apis/ prefixes accurately" do
+    assert OrgPolicy.path_capability("GET", "/open-apis/im/v1/chats") == "im_read"
+    assert OrgPolicy.path_capability("POST", "/open-apis/search/v2/message") == "im_read"
+    assert OrgPolicy.path_capability("GET", "/open-apis/bitable/v1/apps/x") == "tables_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/sheets/v3/spreadsheets/x") ==
+    assert OrgPolicy.path_capability("GET", "/open-apis/sheets/v3/spreadsheets/x") ==
              "tables_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/vc/v1/meetings/x") == "meetings_read"
+    assert OrgPolicy.path_capability("GET", "/open-apis/vc/v1/meetings/x") == "meetings_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/minutes/v1/minutes/x") ==
+    assert OrgPolicy.path_capability("GET", "/open-apis/minutes/v1/minutes/x") ==
              "meetings_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/calendar/v4/calendars") == "calendar"
-    assert EgressPolicy.path_capability("GET", "/open-apis/contact/v3/users") == "directory_read"
+    assert OrgPolicy.path_capability("GET", "/open-apis/calendar/v4/calendars") == "calendar"
+    assert OrgPolicy.path_capability("GET", "/open-apis/contact/v3/users") == "directory_read"
 
-    assert EgressPolicy.path_capability("POST", "/open-apis/directory/v1/employees") ==
+    assert OrgPolicy.path_capability("POST", "/open-apis/directory/v1/employees") ==
              "directory_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/docx/v1/documents/abc") == "docs_read"
-    assert EgressPolicy.path_capability("HEAD", "/open-apis/drive/v1/files") == "docs_read"
+    assert OrgPolicy.path_capability("GET", "/open-apis/docx/v1/documents/abc") == "docs_read"
+    assert OrgPolicy.path_capability("HEAD", "/open-apis/drive/v1/files") == "docs_read"
 
-    assert EgressPolicy.path_capability("POST", "/open-apis/docx/v1/documents/abc/blocks") ==
+    assert OrgPolicy.path_capability("POST", "/open-apis/docx/v1/documents/abc/blocks") ==
              "docs_write"
 
-    assert EgressPolicy.path_capability("PATCH", "/open-apis/wiki/v2/spaces/x") == "docs_write"
-    assert EgressPolicy.path_capability("GET", "/open-apis/authen/v1/user_info") == :core
+    assert OrgPolicy.path_capability("PATCH", "/open-apis/wiki/v2/spaces/x") == "docs_write"
+    assert OrgPolicy.path_capability("GET", "/open-apis/authen/v1/user_info") == :core
 
-    assert EgressPolicy.path_capability("POST", "/open-apis/search/v2/doc_wiki/search") ==
+    assert OrgPolicy.path_capability("POST", "/open-apis/search/v2/doc_wiki/search") ==
              "docs_read"
 
-    assert EgressPolicy.path_capability("GET", "/open-apis/suite/docs-api/meta") == "docs_read"
-    assert EgressPolicy.path_capability("GET", "/open-apis/unknown/v1/resource") == nil
+    assert OrgPolicy.path_capability("GET", "/open-apis/suite/docs-api/meta") == "docs_read"
+    assert OrgPolicy.path_capability("GET", "/open-apis/unknown/v1/resource") == nil
+    assert OrgPolicy.path_capability("POST", "/open-apis/im/v1/messages") == "im_speak"
+    assert OrgPolicy.path_capability("PUT", "/open-apis/im/v1/messages/om_1") == "im_speak"
+    assert OrgPolicy.path_capability("POST", "/open-apis/message/v4/batch_send") == "im_speak"
+    assert OrgPolicy.path_capability("GET", "/open-apis/message/v4/read_users") == "im_read"
+
+    assert OrgPolicy.path_capability("POST", "/open-apis/vc/v1/meetings/x/message") == "im_speak"
+
+    assert OrgPolicy.path_capability("GET", "/open-apis/vc/v1/meetings/x/message") ==
+             "meetings_read"
+
+    assert OrgPolicy.path_capability("POST", "/open-apis/im/v1/messages;bypass") == nil
+    assert OrgPolicy.path_capability("POST", "/open-apis/im/v1/messages?x=1") == nil
+    assert OrgPolicy.path_capability("POST", "/open-apis/im/v1/messages#frag") == nil
+  end
+
+  test "OrgPolicy enforces IM send gates, Slack RPC classification, and scope detection" do
+    empty_policy = %{
+      require_directory_email_match: false,
+      personal_im_attribution_suffix: false,
+      disabled_personal_im_capabilities: []
+    }
+
+    no_speak_policy = %{empty_policy | disabled_personal_im_capabilities: ["im_speak"]}
+    no_read_policy = %{empty_policy | disabled_personal_im_capabilities: ["im_read"]}
+
+    assert :ok = OrgPolicy.check_member_path(empty_policy, "GET", "/open-apis/im/v1/chats")
+
+    assert {:error, :im_send_requires_personal_im_tool} =
+             OrgPolicy.check_member_path(empty_policy, "POST", "/open-apis/im/v1/messages")
+
+    assert {:error, {:capability_disabled, "im_speak"}} =
+             OrgPolicy.check_member_path(no_speak_policy, "POST", "/open-apis/im/v1/messages")
+
+    assert {:error, :invalid_member_path} =
+             OrgPolicy.check_member_path(empty_policy, "POST", "/open-apis/im/v1/messages;x")
+
+    assert :ok =
+             OrgPolicy.check_slack_member_path(
+               empty_policy,
+               "GET",
+               "slack.com",
+               "/api/conversations.history"
+             )
+
+    assert :ok =
+             OrgPolicy.check_slack_member_path(
+               empty_policy,
+               "GET",
+               "slack.com",
+               "/api/chat.getPermalink"
+             )
+
+    assert {:error, :im_send_requires_personal_im_tool} =
+             OrgPolicy.check_slack_member_path(
+               empty_policy,
+               "POST",
+               "slack.com",
+               "/api/chat.getPermalink"
+             )
+
+    assert {:error, :im_send_requires_personal_im_tool} =
+             OrgPolicy.check_slack_member_path(
+               empty_policy,
+               "GET",
+               "slack.com",
+               "/api/chat.postMessage"
+             )
+
+    assert {:error, {:capability_disabled, "im_speak"}} =
+             OrgPolicy.check_slack_member_path(
+               no_speak_policy,
+               "POST",
+               "slack.com",
+               "/api/chat.postMessage"
+             )
+
+    assert {:error, {:capability_disabled, "im_read"}} =
+             OrgPolicy.check_slack_member_path(
+               no_read_policy,
+               "GET",
+               "slack.com",
+               "/api/conversations.history"
+             )
+
+    assert :ok =
+             OrgPolicy.check_slack_member_path(
+               no_read_policy,
+               "POST",
+               "slack.com",
+               "/api/auth.test"
+             )
+
+    assert :ok =
+             OrgPolicy.check_slack_member_path(
+               empty_policy,
+               "GET",
+               "files.slack.com",
+               "/files-pri/T1/f.png"
+             )
+
+    assert {:error, :im_send_requires_personal_im_tool} =
+             OrgPolicy.check_slack_member_path(
+               empty_policy,
+               "POST",
+               "files.slack.com",
+               "/files-pri/T1/f.png"
+             )
+
+    assert OrgPolicy.has_member_im_send_scope?("feishu", %{"scopes" => "im:message.send_as_user"})
+    assert OrgPolicy.has_member_im_send_scope?("lark", %{"scopes" => ["im:message"]})
+    refute OrgPolicy.has_member_im_send_scope?("feishu", %{"scopes" => ["im:message:readonly"]})
+    assert OrgPolicy.has_member_im_send_scope?("slack", %{"scopes" => "channels:read,chat:write"})
+    assert OrgPolicy.has_member_im_send_scope?("slack", %{"scopes" => ["reactions:write"]})
+    refute OrgPolicy.has_member_im_send_scope?("slack", %{"scopes" => ["channels:read"]})
   end
 
   defmodule UnexpectedShapeWorkspaces do
@@ -209,8 +322,6 @@ defmodule SalixStore.OAuth.LarkSuite.CapabilityPolicyAndHealthTest do
   end
 
   test "OrgPolicy.for_group/1 fails closed on unexpected return shapes and team workspaces missing org_id" do
-    alias SalixStore.OAuth.LarkSuite.OrgPolicy
-
     prev_ws = SystemsRuntime.get_env(:salix_agent, :workspaces_mod)
     SystemsRuntime.put_env(:salix_agent, :workspaces_mod, UnexpectedShapeWorkspaces)
 

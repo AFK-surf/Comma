@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import CUShared
 import Foundation
@@ -709,9 +710,12 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(sample(&unknownPage, chrome, title: "Inbox - Gmail", origin: "https://docs.google.com").veto
             == .notAllowlisted)
         #expect(unknownPage.asked.isEmpty)
-        var urlBar = FakeElement(roles: .value(.init(role: "AXTextField", subrole: nil)))
+        var urlBar = FakeElement(roles: .value(.init(role: "AXComboBox", subrole: nil)))
         #expect(sample(&urlBar, chrome, title: "Inbox", origin: "https://mail.google.com").veto == .notAllowlisted)
         #expect(!urlBar.asked.contains("values"))
+        var searchBar = FakeElement(roles: .value(.init(role: "AXTextField", subrole: "AXSearchField")))
+        #expect(sample(&searchBar, chrome, title: "Inbox", origin: "https://mail.google.com").veto == .notAllowlisted)
+        #expect(!searchBar.asked.contains("values"))
         var composer = FakeElement()
         let read = sample(&composer, chrome, title: "Inbox", origin: "https://mail.google.com")
         #expect(read.veto == nil)
@@ -1253,9 +1257,12 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             #expect(!allow(bundleId: excluded), "\(excluded)")
         }
 
-        // Unconfigured, browser, built-in blocked, self-app, user-blocked, private/excluded windows never activate.
+        // Unconfigured, built-in blocked, self-app, user-blocked, private/excluded windows never activate.
+        // Non-private, non-blocked browsers activate Phase A (`AXManualAccessibility` only, never Phase B).
         #expect(!allow(policy: ProactivityComposerPolicy()))
-        #expect(!allow(bundleId: "com.google.Chrome"))
+        #expect(allow(bundleId: "com.google.Chrome"))
+        #expect(!allow(bundleId: "com.google.Chrome", title: "New Incognito Tab"))
+        #expect(!allow(bundleId: "com.google.Chrome", origin: "https://mail.secret.example"))
         #expect(!allow(bundleId: "com.1password.1password"))
         #expect(!allow(bundleId: "surf.comma.desktop"))
         var blockedCtx = chat
@@ -1264,8 +1271,8 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(!allow(title: "Private Window"))
         #expect(!allow(title: "2026 payroll sheet"))
 
-        // Fullscreen allowlisted chat and contracted Electron writing apps (when allowAllApps=true) may activate,
-        // while non-allowlisted, browser, and blocked fullscreen apps never activate.
+        // Fullscreen allowlisted chat, contracted Electron writing apps (when allowAllApps=true), and non-private
+        // browsers (prior to URL resolution) may activate Phase A, while non-allowlisted and blocked fullscreen apps never activate.
         var fullscreenChat = chat
         fullscreenChat.windowFullscreen = true
         #expect(allow(fullscreenChat, bundleId: "com.tinyspeck.slackmacgap"))
@@ -1274,7 +1281,8 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         #expect(!allow(fullscreenChat, policy: composerPolicy, bundleId: "notion.id"))
         #expect(!allow(fullscreenChat, policy: composerPolicy, bundleId: "md.obsidian"))
         #expect(!allow(fullscreenChat, bundleId: "com.apple.QuickTimePlayerX"))
-        #expect(!allow(fullscreenChat, bundleId: "com.google.Chrome"))
+        #expect(allow(fullscreenChat, bundleId: "com.google.Chrome"))
+        #expect(!allow(fullscreenChat, bundleId: "com.google.Chrome", title: "Incognito"))
 
         // Untrusted window metadata, locked/inactive/shared screen, untrusted AX, and secure input never activate even for allowlisted apps.
         for mutate: (inout ProactivitySampleContext) -> Void in [
@@ -1492,7 +1500,7 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             )
             #expect(editableRes.veto == nil, "\(origin)")
             #expect(editableRes.element?.editable == true)
-            #expect(editableRes.element?.selectedText == "Compare option A vs option B")
+            #expect(editableRes.element?.selectedText == "Compare\toption A\nvs option B")
             #expect(editableRes.element?.selectionBounds == selRect)
 
             var docReader = FakeElement(roles: webArea, values: values, webAreaEditable: .value(false))
@@ -1503,7 +1511,7 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             #expect(docRes.veto == nil, "\(origin) doc")
             #expect(docRes.element?.editable == false)
             #expect(docRes.element?.value == nil)
-            #expect(docRes.element?.selectedText == "Compare option A vs option B")
+            #expect(docRes.element?.selectedText == "Compare\toption A\nvs option B")
             #expect(docRes.element?.selectionBounds == selRect)
         }
 
@@ -1530,7 +1538,7 @@ private struct FakePasteTarget: ProactivityPasteTarget {
             reader: &feishuDocReader
         )
         #expect(feishuDocRes.veto == nil)
-        #expect(feishuDocRes.element?.selectedText == "Compare option A vs option B")
+        #expect(feishuDocRes.element?.selectedText == "Compare\toption A\nvs option B")
 
         for disallowedSuiteUrl in [
             nil,
@@ -1614,5 +1622,1882 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         let vetoedElem = try #require(vetoedJson["element"] as? [String: Any])
         #expect(vetoedElem["selectedText"] == nil)
         #expect(vetoedElem["selectionBounds"] == nil)
+    }
+
+    // MARK: - R1-S1..S5 Adversarial Regression Tests
+
+    @Test func r1s1ChromiumAXActivationBreaksDeadlockAndBlocksPrivateOrExcludedBrowsers() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: ["com.tinyspeck.slackmacgap"],
+            browserBundleIds: ["com.google.Chrome", "company.thebrowser.Browser", "com.microsoft.edgemac", "com.brave.Browser"],
+            allowedBrowserOriginHosts: ["notion.so", "docs.google.com", "feishu.cn"],
+            blockedWindowPatterns: ["payroll", "bank.example"],
+            allowAllApps: false
+        )
+        for browser in ["com.google.Chrome", "company.thebrowser.Browser", "com.microsoft.edgemac", "com.brave.Browser"] {
+            let ctx = ProactivitySampleContext(bundleId: browser)
+            // URL not known yet (pageOrigin == nil): Phase A must activate to break the Chromium AX deadlock.
+            #expect(ProactivityAXActivationPolicy.preActivationVeto(
+                context: ctx, policy: policy, bundleId: browser, windowTitle: "Q4 Planning"
+            ) == nil, "\(browser)")
+            #expect(ProactivityAXActivationPolicy.shouldActivate(
+                context: ctx, policy: policy, bundleId: browser, windowTitle: "Q4 Planning", pageOrigin: nil
+            ), "\(browser)")
+            // Fullscreen browser before URL resolution also activates Phase A so URL can be checked.
+            let fullCtx = ProactivitySampleContext(bundleId: browser, windowFullscreen: true)
+            #expect(ProactivityAXActivationPolicy.shouldActivate(
+                context: fullCtx, policy: policy, bundleId: browser, windowTitle: "Q4 Planning", pageOrigin: nil
+            ), "\(browser) fullscreen")
+            // Browsers must NEVER trigger Phase B AXEnhancedUserInterface.
+            let noFocus = ProactivitySampleResult(element: nil, veto: .noFocus, axCalls: 1)
+            #expect(!ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: noFocus, bundleId: browser), "\(browser)")
+            // Private/incognito (title or chrome flag) and excluded windows/origins must NOT activate.
+            #expect(!ProactivityAXActivationPolicy.shouldActivate(
+                context: ctx, policy: policy, bundleId: browser, windowTitle: "Q4 Planning", isPrivateWindow: true
+            ), "\(browser) chrome private")
+            #expect(!ProactivityAXActivationPolicy.shouldActivate(
+                context: ctx, policy: policy, bundleId: browser, windowTitle: "New Incognito Window"
+            ), "\(browser) title private")
+            #expect(!ProactivityAXActivationPolicy.shouldActivate(
+                context: ctx, policy: policy, bundleId: browser, windowTitle: "2026 Payroll"
+            ), "\(browser) blocked title")
+            #expect(!ProactivityAXActivationPolicy.shouldActivate(
+                context: ctx, policy: policy, bundleId: browser, windowTitle: "Dashboard", pageOrigin: "https://bank.example"
+            ), "\(browser) blocked origin")
+        }
+
+        // Focused input polling is allowed for verified allowlisted browser origins and blocked for non-allowlisted ones.
+        #expect(ProactivityAXActivationPolicy.shouldPollFocusedInput(
+            veto: nil, editable: true, axEnabled: true, isBrowser: true, isAllowedBrowserOrigin: true
+        ))
+        #expect(!ProactivityAXActivationPolicy.shouldPollFocusedInput(
+            veto: nil, editable: true, axEnabled: true, isBrowser: true, isAllowedBrowserOrigin: false
+        ))
+
+        // P2-2: AXManualAccessibility getter unsupported/noValue/notImplemented still attempts setter.
+        for absent: Int32 in [-25205, -25208, -25212] {
+            #expect(ProactivityAXActivationPolicy.manualAccessibilityAction(
+                readError: absent, currentValue: nil
+            ) == .attemptEnable, "\(absent)")
+        }
+        #expect(ProactivityAXActivationPolicy.manualAccessibilityAction(readError: 0, currentValue: true) == .alreadyEnabled)
+        #expect(ProactivityAXActivationPolicy.manualAccessibilityAction(readError: 0, currentValue: false) == .attemptEnable)
+        #expect(ProactivityAXActivationPolicy.manualAccessibilityAction(readError: -25204, currentValue: nil) == .retryLater)
+    }
+
+    @Test func r1s1NonASCIIBrowserURLsAndBoundedWebAreaURLResolution() {
+        // Non-ASCII Feishu / Notion / Google Docs URLs preserve pageOrigin and percent-encoded anchorUrl.
+        let feishu = ProactivityWindowDocument.read("https://acme.feishu.cn/docx/设计评审文档?tab=概览", isBrowser: true)
+        #expect(feishu.pageOrigin == "https://acme.feishu.cn")
+        #expect(feishu.anchorUrl == "https://acme.feishu.cn/docx/%E8%AE%BE%E8%AE%A1%E8%AF%84%E5%AE%A1%E6%96%87%E6%A1%A3?tab=%E6%A6%82%E8%A7%88")
+
+        let docPolicy = ProactivityComposerPolicy(
+            configured: true,
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["feishu.cn", "notion.so", "docs.google.com"]
+        )
+        #expect(docPolicy.isAllowedBrowserOrigin(feishu.pageOrigin, anchorUrl: feishu.anchorUrl))
+
+        let notion = ProactivityWindowDocument.read("https://www.notion.so/工作区/产品规划-1234", isBrowser: true)
+        #expect(notion.pageOrigin == "https://www.notion.so")
+        #expect(notion.anchorUrl == "https://www.notion.so/%E5%B7%A5%E4%BD%9C%E5%8C%BA/%E4%BA%A7%E5%93%81%E8%A7%84%E5%88%92-1234")
+
+        // P2-1: Reject control characters BEFORE trim, userinfo on BOTH ASCII and non-ASCII URLs,
+        // non-https non-ASCII, non-ASCII hosts, and overlong non-ASCII URLs.
+        for rejected in [
+            "https://notion.so\n",
+            "https://notion.so\r\n",
+            "https://notion.so/\u{0000}doc",
+            "https://user:pass@docs.google.com/document/d/1/edit",
+            "https://user:pass@acme.feishu.cn/docx/设计文档",
+            "https://user@www.notion.so/工作区/规划",
+            "http://acme.feishu.cn/docx/设计文档",
+            "https://acme.feishu.cn/docx/设计\u{0007}文档",
+            "https://例.feishu.cn/docx/设计文档",
+            "https://acme.feishu.cn/docx/" + String(repeating: "文", count: 300),
+        ] {
+            let read = ProactivityWindowDocument.read(rejected, isBrowser: true)
+            #expect(read.pageOrigin == nil, "\(rejected)")
+            #expect(read.anchorUrl == nil, "\(rejected)")
+        }
+
+        // P2-1: Punycode lookalike domain is never allowlisted end-to-end.
+        let puny = ProactivityWindowDocument.read("https://xn--ntion-yta.so/page", isBrowser: true)
+        #expect(puny.pageOrigin != "https://notion.so")
+        #expect(puny.anchorUrl == nil)
+        #expect(!docPolicy.isAllowedBrowserOrigin(puny.pageOrigin, anchorUrl: puny.anchorUrl))
+        var punyReader = FakeElement(roles: .value(.init(role: "AXStaticText", subrole: nil)))
+        let punyRes = ProactivitySafeReadOrder.sample(
+            context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+            policy: docPolicy, windowTitle: "Page", pageOrigin: puny.pageOrigin, anchorUrl: puny.anchorUrl,
+            reader: &punyReader
+        )
+        #expect(punyRes.veto == .notAllowlisted)
+        #expect(punyReader.asked.isEmpty)
+
+        // Bounded AXWebArea URL resolution: strict focus binding + ownerWindow check in BFS.
+        final class Node {
+            let role: String?
+            let url: String?
+            weak var parent: Node?
+            weak var owner: Node?
+            var children: [Node]
+            init(role: String?, url: String? = nil, owner: Node? = nil, children: [Node] = []) {
+                self.role = role
+                self.url = url
+                self.owner = owner
+                self.children = children
+                for c in children { c.parent = self }
+            }
+        }
+        let leaf = Node(role: "AXStaticText")
+        let webArea = Node(role: "AXWebArea", url: "https://docs.google.com/document/d/abc", children: [Node(role: "AXGroup", children: [leaf])])
+        let win = Node(role: "AXWindow", children: [Node(role: "AXToolbar"), Node(role: "AXGroup", children: [webArea])])
+        webArea.owner = win
+
+        // 1) Bound focus walk finds enclosing AXWebArea URL when ownerWindow matches window.
+        let fromAncestor = ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+            focused: leaf, window: win, role: { $0.role }, parent: { $0.parent }, url: { $0.url },
+            ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+        )
+        #expect(fromAncestor == "https://docs.google.com/document/d/abc")
+
+        // 2) Bound focus negative cases (ALL fail-closed nil, zero fallback to windowDocument or BFS):
+        //    Keep strong references and extend lifetimes so ARC never releases `weak var parent` mid-test!
+        //    a) enclosing AXWebArea missing URL
+        let blindLeaf = Node(role: "AXStaticText")
+        let blindWebArea = Node(role: "AXWebArea", url: nil, owner: win, children: [blindLeaf])
+        let splitWin = Node(role: "AXWindow", children: [webArea, blindWebArea])
+        var blindUrlChecked: [Node] = []
+        let blindRes = withExtendedLifetime((splitWin, blindWebArea)) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: blindLeaf, window: win, role: { $0.role }, parent: { $0.parent },
+                url: { blindUrlChecked.append($0); return $0.url },
+                ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(blindRes == nil)
+        #expect(blindUrlChecked.contains(where: { $0 === blindWebArea }))
+
+        //    b) ancestor role == nil (stops at nilRoleParent, never touches nilRoleWeb)
+        let nilRoleLeaf = Node(role: "AXStaticText")
+        let nilRoleParent = Node(role: nil, children: [nilRoleLeaf])
+        let nilRoleWeb = Node(role: "AXWebArea", url: "https://docs.google.com/document/d/abc", owner: win, children: [nilRoleParent])
+        var nilRoleVisited: [Node] = []
+        let nilRoleRes = withExtendedLifetime((nilRoleWeb, nilRoleParent)) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: nilRoleLeaf, window: win,
+                role: { nilRoleVisited.append($0); return $0.role },
+                parent: { $0.parent }, url: { $0.url },
+                ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(nilRoleRes == nil)
+        #expect(nilRoleVisited.contains(where: { $0 === nilRoleParent }))
+        #expect(!nilRoleVisited.contains(where: { $0 === nilRoleWeb }))
+
+        //    c) parent chain terminates before reaching AXWebArea
+        let orphanLeaf = Node(role: "AXStaticText")
+        let orphanGroup = Node(role: "AXGroup", children: [orphanLeaf])
+        var orphanVisited: [Node] = []
+        let orphanRes = withExtendedLifetime(orphanGroup) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: orphanLeaf, window: win,
+                role: { orphanVisited.append($0); return $0.role },
+                parent: { $0.parent }, url: { $0.url },
+                ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(orphanRes == nil)
+        #expect(orphanVisited.contains(where: { $0 === orphanGroup }))
+
+        //    d) ancestor depth exceeds urlAncestorMaxDepth (12)
+        let deepLeaf = Node(role: "AXStaticText")
+        var cur = deepLeaf
+        for _ in 0..<(ProactivityBrowserPrivacy.urlAncestorMaxDepth + 2) {
+            let p = Node(role: "AXGroup", children: [cur])
+            cur = p
+        }
+        let deepWeb = Node(role: "AXWebArea", url: "https://docs.google.com/document/d/too-deep", owner: win, children: [cur])
+        var deepSteps = 0
+        var deepUrlAsked = 0
+        let deepRes = withExtendedLifetime(deepWeb) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: deepLeaf, window: win,
+                role: { deepSteps += 1; return $0.role },
+                parent: { $0.parent },
+                url: { deepUrlAsked += 1; return $0.url },
+                ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(deepRes == nil)
+        #expect(deepSteps == ProactivityBrowserPrivacy.urlAncestorMaxDepth + 1)
+        #expect(deepUrlAsked == 0)
+
+        //    e) target AXWebArea has ownerWindow == nil
+        let unownedLeaf = Node(role: "AXStaticText")
+        let unownedWebArea = Node(role: "AXWebArea", url: "https://docs.google.com/document/d/unowned", owner: nil, children: [unownedLeaf])
+        var unownedOwnerChecked: [Node] = []
+        var unownedUrlAsked = 0
+        let unownedRes = withExtendedLifetime(unownedWebArea) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: unownedLeaf, window: win, role: { $0.role }, parent: { $0.parent },
+                url: { unownedUrlAsked += 1; return $0.url },
+                ownerWindow: { unownedOwnerChecked.append($0); return $0.owner },
+                sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(unownedRes == nil)
+        #expect(unownedOwnerChecked.contains(where: { $0 === unownedWebArea }))
+        #expect(unownedUrlAsked == 0)
+        // Re-binding the exact same node to `win` immediately succeeds (proves failure was owner check, not broken chain).
+        unownedWebArea.owner = win
+        let unownedAfterBind = withExtendedLifetime(unownedWebArea) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: unownedLeaf, window: win, role: { $0.role }, parent: { $0.parent }, url: { $0.url },
+                ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(unownedAfterBind == "https://docs.google.com/document/d/unowned")
+
+        //    f) target AXWebArea belongs to a different window (sameWindow == false)
+        let otherWin = Node(role: "AXWindow")
+        let foreignLeaf = Node(role: "AXStaticText")
+        let foreignWebArea = Node(role: "AXWebArea", url: "https://docs.google.com/document/d/foreign", owner: otherWin, children: [foreignLeaf])
+        var foreignOwnerChecked: [Node] = []
+        var foreignUrlAsked = 0
+        let foreignRes = withExtendedLifetime((otherWin, foreignWebArea)) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: foreignLeaf, window: win, role: { $0.role }, parent: { $0.parent },
+                url: { foreignUrlAsked += 1; return $0.url },
+                ownerWindow: { foreignOwnerChecked.append($0); return $0.owner },
+                sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(foreignRes == nil)
+        #expect(foreignOwnerChecked.contains(where: { $0 === foreignWebArea }))
+        #expect(foreignUrlAsked == 0)
+        // Re-binding the exact same node to `win` immediately succeeds.
+        foreignWebArea.owner = win
+        let foreignAfterBind = withExtendedLifetime((otherWin, foreignWebArea)) {
+            ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                focused: foreignLeaf, window: win, role: { $0.role }, parent: { $0.parent }, url: { $0.url },
+                ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+            )
+        }
+        #expect(foreignAfterBind == "https://docs.google.com/document/d/foreign")
+
+        // 3) Window metadata BFS skips BOTH foreign-window AND ownerWindow == nil AXWebArea nodes!
+        let foreignWeb = Node(role: "AXWebArea", url: "https://www.notion.so/foreign", owner: otherWin)
+        let unownedWeb = Node(role: "AXWebArea", url: "https://www.notion.so/unowned", owner: nil)
+        let mixedWin = Node(role: "AXWindow", children: [foreignWeb, unownedWeb, webArea])
+        webArea.owner = mixedWin
+        let fromBfs = ProactivityBrowserPrivacy.resolveWindowMetadataURL(
+            window: mixedWin, role: { $0.role }, url: { $0.url },
+            children: { $0.children }, ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+        )
+        #expect(fromBfs == "https://docs.google.com/document/d/abc")
+
+        // BFS with ONLY unowned AXWebArea returns nil (never trusts owner == nil).
+        let onlyUnownedWin = Node(role: "AXWindow", children: [unownedWeb])
+        #expect(ProactivityBrowserPrivacy.resolveWindowMetadataURL(
+            window: onlyUnownedWin, role: { $0.role }, url: { $0.url },
+            children: { $0.children }, ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+        ) == nil)
+
+        // 4) Expired time budget stops immediately and returns nil.
+        let expired = ProactivityBrowserPrivacy.resolveWindowMetadataURL(
+            window: win, role: { $0.role }, url: { $0.url }, children: { $0.children },
+            ownerWindow: { $0.owner }, sameWindow: { $0 === $1 },
+            isExpired: { true }
+        )
+        #expect(expired == nil)
+
+        // 5) Deeper than urlBfsMaxDepth (6) is bounded and not traversed.
+        let deepLeafWeb = Node(role: "AXWebArea", url: "https://docs.google.com/document/d/too-deep")
+        var deep: Node = deepLeafWeb
+        for _ in 0..<8 { deep = Node(role: "AXGroup", children: [deep]) }
+        deepLeafWeb.owner = deep
+        let tooDeep = ProactivityBrowserPrivacy.resolveWindowMetadataURL(
+            window: deep, role: { $0.role }, url: { $0.url }, children: { $0.children },
+            ownerWindow: { $0.owner }, sameWindow: { $0 === $1 }
+        )
+        #expect(tooDeep == nil)
+    }
+
+    @Test func r1s1BoundedIncognitoChromeDetectionSkipsWebAreaContent() {
+        final class ChromeNode {
+            let role: String
+            let labels: [String]
+            let failInspect: Bool
+            let failChildren: Bool
+            var children: [ChromeNode]
+            init(
+                role: String, labels: [String] = [], failInspect: Bool = false,
+                failChildren: Bool = false, children: [ChromeNode] = []
+            ) {
+                self.role = role
+                self.labels = labels
+                self.failInspect = failInspect
+                self.failChildren = failChildren
+                self.children = children
+            }
+        }
+        func check(
+            _ root: ChromeNode,
+            maxVisited: Int = ProactivityBrowserPrivacy.privateChromeMaxVisited,
+            isExpired: () -> Bool = { false }
+        ) -> ProactivityPrivacyCheckResult {
+            ProactivityBrowserPrivacy.detectPrivateChrome(
+                root: root,
+                inspect: { $0.failInspect ? nil : ProactivityBrowserChromeNode(role: $0.role, labels: $0.labels) },
+                children: { $0.failChildren ? nil : $0.children },
+                maxVisited: maxVisited,
+                isExpired: isExpired
+            )
+        }
+
+        // macOS Chrome incognito window whose AXTitle omits "Incognito", but top toolbar has an Incognito button.
+        let incognitoWin = ChromeNode(role: "AXWindow", children: [
+            ChromeNode(role: "AXToolbar", children: [
+                ChromeNode(role: "AXButton", labels: ["Back"]),
+                ChromeNode(role: "AXButton", labels: ["Incognito"]),
+            ]),
+            ChromeNode(role: "AXWebArea", children: []),
+        ])
+        #expect(check(incognitoWin) == .privateWindow)
+
+        // Chinese localized "无痕" button is detected too.
+        let zhWin = ChromeNode(role: "AXWindow", children: [
+            ChromeNode(role: "AXToolbar", children: [ChromeNode(role: "AXButton", labels: ["无痕模式"])]),
+        ])
+        #expect(check(zhWin) == .privateWindow)
+
+        // Normal window whose web page (inside AXWebArea) contains a button labeled "Incognito" must NOT false-positive.
+        let normalWin = ChromeNode(role: "AXWindow", children: [
+            ChromeNode(role: "AXToolbar", children: [ChromeNode(role: "AXButton", labels: ["Profile"])]),
+            ChromeNode(role: "AXWebArea", children: [ChromeNode(role: "AXButton", labels: ["Open Incognito Help"])]),
+        ])
+        #expect(check(normalWin) == .normal)
+
+        // Normal Chrome window with background/foreground tabs titled "隐私政策 - 飞书" or "How Incognito Works",
+        // or a toolbar button with bare "隐私" (e.g. "隐私与安全"), or a menu bar item must NOT false-positive.
+        let tabBarWin = ChromeNode(role: "AXWindow", children: [
+            ChromeNode(role: "AXTabGroup", children: [
+                ChromeNode(role: "AXRadioButton", labels: ["隐私政策 - 飞书"]),
+                ChromeNode(role: "AXRadioButton", labels: ["How Incognito Works"]),
+                ChromeNode(role: "AXTab", labels: ["Private Browsing Guide"]),
+            ]),
+            ChromeNode(role: "AXMenuBar", children: [
+                ChromeNode(role: "AXMenu", labels: ["New Incognito Window"]),
+            ]),
+            ChromeNode(role: "AXToolbar", children: [
+                ChromeNode(role: "AXButton", labels: ["隐私与安全"]),
+            ]),
+        ])
+        #expect(check(tabBarWin) == .normal)
+
+        // P0-3: Timeout, AX read errors, and truncated/incomplete scans MUST return .indeterminate (fail-closed!).
+        #expect(check(normalWin, isExpired: { true }) == .indeterminate)
+        let errNodeWin = ChromeNode(role: "AXWindow", children: [ChromeNode(role: "AXToolbar", failInspect: true)])
+        #expect(check(errNodeWin) == .indeterminate)
+        let errKidsWin = ChromeNode(role: "AXWindow", children: [ChromeNode(role: "AXToolbar", failChildren: true)])
+        #expect(check(errKidsWin) == .indeterminate)
+        #expect(check(normalWin, maxVisited: 2) == .indeterminate)
+
+        // P0-3: Sample and clipboard screenshot fail closed on private, nil window, untrusted metadata, and changeCount drift.
+        let docPolicy = ProactivityComposerPolicy(
+            configured: true,
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["notion.so"],
+            allowAllApps: true
+        )
+        var reader = FakeElement()
+        let privCtx = ProactivitySampleContext(bundleId: "com.google.Chrome", isPrivateWindow: true)
+        let res = ProactivitySafeReadOrder.sample(
+            context: privCtx, policy: docPolicy, windowTitle: "Notion", pageOrigin: "https://notion.so", reader: &reader
+        )
+        #expect(res.veto == .unknownPrivacy)
+        #expect(reader.asked.isEmpty)
+
+        let trustedWin = ProactivityWindowInfo(
+            windowId: 1, title: "Notion", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            documentPath: nil, pageOrigin: "https://notion.so", fullscreen: false, metadataTrusted: true
+        )
+        let untrustedWin = ProactivityWindowInfo(
+            windowId: 1, title: "Notion", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            documentPath: nil, pageOrigin: "https://notion.so", fullscreen: false, metadataTrusted: false
+        )
+        let privWin = ProactivityWindowInfo(
+            windowId: 1, title: "Notion", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            documentPath: nil, pageOrigin: "https://notion.so", fullscreen: false, metadataTrusted: true, isPrivateWindow: true
+        )
+        #expect(ProactivityClipboardScreenshot.canCaptureWindow(
+            trustedWin, bundleId: "com.google.Chrome", policy: docPolicy, blockedBundleIds: [],
+            locked: false, sessionActive: true, screenSharing: false, secureEventInput: false
+        ))
+        #expect(!ProactivityClipboardScreenshot.canCaptureWindow(
+            nil, bundleId: "com.google.Chrome", policy: docPolicy, blockedBundleIds: [],
+            locked: false, sessionActive: true, screenSharing: false, secureEventInput: false
+        ))
+        #expect(!ProactivityClipboardScreenshot.canCaptureWindow(
+            untrustedWin, bundleId: "com.google.Chrome", policy: docPolicy, blockedBundleIds: [],
+            locked: false, sessionActive: true, screenSharing: false, secureEventInput: false
+        ))
+        #expect(!ProactivityClipboardScreenshot.canCaptureWindow(
+            privWin, bundleId: "com.google.Chrome", policy: docPolicy, blockedBundleIds: [],
+            locked: false, sessionActive: true, screenSharing: false, secureEventInput: false
+        ))
+        #expect(ProactivityClipboardScreenshot.changeCountStable(before: 7, after: 7))
+        #expect(!ProactivityClipboardScreenshot.changeCountStable(before: 7, after: 8))
+    }
+
+    @Test func r1s2ChromiumWebAreaAbsentEditableDoesNotVetoUnknownPrivacyAndUnlocksDocRoles() {
+        let docPolicy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: ["com.apple.mail"],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["notion.so", "docs.google.com", "feishu.cn"],
+            webAreaComposerBundleIds: ["com.apple.mail"],
+            allowAllApps: true
+        )
+        let webArea = ProactivityAXRead<ProactivityRoleRead>.value(.init(role: "AXWebArea", subrole: nil))
+        let values = ProactivityAXRead<ProactivityValueRead>.value(.init(
+            value: "Q3 architecture notes",
+            frame: CGRect(x: 20, y: 80, width: 900, height: 600),
+            markedTextLength: 0,
+            selectedText: "architecture notes",
+            selectionBounds: CGRect(x: 40, y: 120, width: 200, height: 24)
+        ))
+
+        // Chromium AXWebArea where AXValue settable is unsupported/noValue (.missing) must NOT veto .unknownPrivacy.
+        // Without recent keyDown (pure reading/scrolling), `value` MUST be nil while explicit `selectedText` stays.
+        var chromiumReadOnly = FakeElement(roles: webArea, values: values, webAreaEditable: .missing)
+        let chromiumReadOnlyRes = ProactivitySafeReadOrder.sample(
+            context: ProactivitySampleContext(bundleId: "com.google.Chrome", recentKeyDown: false),
+            policy: docPolicy, windowTitle: "Spec", pageOrigin: "https://www.notion.so", reader: &chromiumReadOnly
+        )
+        #expect(chromiumReadOnlyRes.veto == nil)
+        #expect(chromiumReadOnlyRes.element?.value == nil)
+        #expect(chromiumReadOnlyRes.element?.selectedText == "architecture notes")
+
+        // With recent keyDown (active typing within 5s), `value` is emitted alongside `selectedText`.
+        var chromiumWeb = FakeElement(roles: webArea, values: values, webAreaEditable: .missing)
+        let chromiumRes = ProactivitySafeReadOrder.sample(
+            context: ProactivitySampleContext(bundleId: "com.google.Chrome", recentKeyDown: true),
+            policy: docPolicy, windowTitle: "Spec", pageOrigin: "https://www.notion.so", reader: &chromiumWeb
+        )
+        #expect(chromiumRes.veto == nil)
+        #expect(chromiumRes.element?.value == "Q3 architecture notes")
+        #expect(chromiumRes.element?.selectedText == "architecture notes")
+
+        // Real IPC/permission errors (.denied / .failed) on Chromium AXWebArea still fail-closed to .unknownPrivacy.
+        for err in [ProactivityAXRead<Bool>.denied, .failed] {
+            var bad = FakeElement(roles: webArea, values: values, webAreaEditable: err)
+            let badRes = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy, windowTitle: "Spec", pageOrigin: "https://www.notion.so", reader: &bad
+            )
+            #expect(badRes.veto == .unknownPrivacy)
+            #expect(!bad.asked.contains("webAreaValues"))
+        }
+
+        // Apple Mail non-browser AXWebArea with .missing still fails closed to .unknownPrivacy.
+        var mailMissing = FakeElement(roles: webArea, values: values, webAreaEditable: .missing)
+        let mailRes = ProactivitySafeReadOrder.sample(
+            context: ProactivitySampleContext(bundleId: "com.apple.mail"),
+            policy: docPolicy, windowTitle: "Draft", pageOrigin: nil, reader: &mailMissing
+        )
+        #expect(mailRes.veto == .unknownPrivacy)
+        #expect(!mailMissing.asked.contains("webAreaValues"))
+
+        // Allowlisted browser document origin unlocks non-secure, non-search document content roles.
+        for role in ["AXGroup", "AXStaticText", "AXTextField", "AXCell", "AXRow", "AXTable", "AXHeading", "AXList"] {
+            var r = FakeElement(roles: .value(.init(role: role, subrole: nil)), values: values)
+            let res = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy, windowTitle: "Q3 Doc",
+                pageOrigin: "https://acme.feishu.cn", anchorUrl: "https://acme.feishu.cn/docx/abc123",
+                reader: &r
+            )
+            #expect(res.veto == nil, "\(role)")
+            #expect(res.element?.value == "Q3 architecture notes", "\(role)")
+            #expect(res.element?.selectedText == "architecture notes", "\(role)")
+        }
+
+        // AXSecureTextField, AXSearchField, and AXComboBox stay strictly vetoed even on allowlisted doc origins.
+        var secure = FakeElement(roles: .value(.init(role: "AXSecureTextField", subrole: nil)), values: values)
+        #expect(ProactivitySafeReadOrder.sample(
+            context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+            policy: docPolicy, windowTitle: "Q3 Doc", pageOrigin: "https://www.notion.so", reader: &secure
+        ).veto == .secureField)
+        #expect(!secure.asked.contains("values"))
+
+        for blockedRole in [
+            ProactivityRoleRead(role: "AXTextField", subrole: "AXSearchField"),
+            ProactivityRoleRead(role: "AXComboBox", subrole: nil),
+        ] {
+            var r = FakeElement(roles: .value(blockedRole), values: values)
+            #expect(ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy, windowTitle: "Q3 Doc", pageOrigin: "https://www.notion.so", reader: &r
+            ).veto == .notAllowlisted)
+            #expect(!r.asked.contains("values"))
+        }
+    }
+
+    @Test func r1s2BoundedAXTableFormatsMarkdownAndEnforcesRowColByteAndSecureBounds() {
+        final class TNode {
+            let id: String
+            let role: String?
+            let subrole: String?
+            let text: String?
+            weak var parent: TNode?
+            var children: [TNode]
+            init(id: String = "", role: String?, subrole: String? = nil, text: String? = nil, children: [TNode] = []) {
+                self.id = id
+                self.role = role
+                self.subrole = subrole
+                self.text = text
+                self.children = children
+                for c in children { c.parent = self }
+            }
+        }
+        func read(
+            _ node: TNode,
+            maxTotalNodes: Int = ProactivityTableReader.maxTotalNodes,
+            isExpired: () -> Bool = { false }
+        ) -> String? {
+            ProactivityTableReader.readMarkdownTable(
+                from: node,
+                readRole: { ProactivityRoleRead(role: $0.role, subrole: $0.subrole) },
+                readText: { $0.text },
+                parent: { $0.parent },
+                rows: { $0.children.filter { $0.role == "AXRow" } },
+                children: { $0.children },
+                maxTotalNodes: maxTotalNodes,
+                isExpired: isExpired
+            )
+        }
+
+        // P0-2 Recording test: two-phase read makes ZERO readText and ZERO children calls on blocked/unknown subtrees!
+        let focusText = TNode(id: "ok-text", role: "AXStaticText", text: "A|B")
+        let focusCell = TNode(id: "ok-cell", role: "AXCell", children: [focusText])
+        let blockedSecure = TNode(id: "sec", role: "AXSecureTextField", text: "hunter2", children: [TNode(id: "sec-child", role: "AXStaticText", text: "hidden1")])
+        let blockedSearch = TNode(id: "search", role: "AXSearchField", text: "query", children: [TNode(id: "search-child", role: "AXStaticText", text: "hidden2")])
+        let blockedCombo = TNode(id: "combo", role: "AXComboBox", text: "combo", children: [TNode(id: "combo-child", role: "AXStaticText", text: "hidden3")])
+        let blockedPwSub = TNode(id: "pw-sub", role: "AXTextField", subrole: "AXPasswordField", text: "secret4")
+        let blockedUnknown = TNode(id: "unknown", role: "AXWebPlugin", text: "plugin", children: [TNode(id: "unknown-child", role: "AXStaticText", text: "hidden5")])
+        let mixedCell = TNode(id: "mixed-cell", role: "AXCell", children: [
+            blockedSecure, blockedSearch, blockedCombo, blockedPwSub, blockedUnknown,
+            TNode(id: "pub", role: "AXStaticText", text: "public"),
+        ])
+        let table = TNode(id: "tbl", role: "AXTable", children: [
+            TNode(id: "r0", role: "AXRow", children: [
+                TNode(id: "h0", role: "AXCell", text: "Name"),
+                TNode(id: "h1", role: "AXCell", text: "Value"),
+            ]),
+            TNode(id: "r1", role: "AXRow", children: [focusCell, mixedCell]),
+        ])
+        var textReadIds: [String] = []
+        var childrenReadIds: [String] = []
+        let md = ProactivityTableReader.readMarkdownTable(
+            from: focusCell,
+            readRole: { ProactivityRoleRead(role: $0.role, subrole: $0.subrole) },
+            readText: { node in
+                textReadIds.append(node.id)
+                return node.text
+            },
+            parent: { $0.parent },
+            rows: { $0.children.filter { $0.role == "AXRow" } },
+            children: { node in
+                childrenReadIds.append(node.id)
+                return node.children
+            }
+        )
+        #expect(md == "| Name | Value |\n| --- | --- |\n| A\\|B | public |")
+        let forbiddenIds: Set<String> = [
+            "sec", "sec-child", "search", "search-child", "combo", "combo-child", "pw-sub", "unknown", "unknown-child",
+        ]
+        #expect(Set(textReadIds).isDisjoint(with: forbiddenIds))
+        #expect(Set(childrenReadIds).isDisjoint(with: forbiddenIds))
+
+        // Focusing AXStaticText inside AXCell triggers hasTableAncestor(maxDepth: 2) and extracts the full table.
+        #expect(ProactivityTableReader.hasTableAncestor(
+            from: focusText, maxDepth: 2, role: { $0.role }, parent: { $0.parent }
+        ))
+        #expect(read(focusText) == "| Name | Value |\n| --- | --- |\n| A\\|B | public |")
+        let standaloneText = TNode(role: "AXStaticText", text: "not in a table")
+        #expect(!ProactivityTableReader.hasTableAncestor(
+            from: standaloneText, maxDepth: 2, role: { $0.role }, parent: { $0.parent }
+        ))
+
+        // P1-3 Recording test: expired clock triggers ZERO subsequent AX calls in both hasTableAncestor and readMarkdownTable.
+        var postExpiryCalls = 0
+        #expect(!ProactivityTableReader.hasTableAncestor(
+            from: focusText, maxDepth: 2,
+            role: { _ in postExpiryCalls += 1; return "AXStaticText" },
+            parent: { _ in postExpiryCalls += 1; return nil },
+            isExpired: { true }
+        ))
+        #expect(ProactivityTableReader.readMarkdownTable(
+            from: focusCell,
+            readRole: { _ in postExpiryCalls += 1; return ProactivityRoleRead(role: "AXCell", subrole: nil) },
+            readText: { _ in postExpiryCalls += 1; return "x" },
+            parent: { _ in postExpiryCalls += 1; return nil },
+            rows: { _ in postExpiryCalls += 1; return [] },
+            children: { _ in postExpiryCalls += 1; return [] },
+            isExpired: { true }
+        ) == nil)
+        #expect(postExpiryCalls == 0)
+        _ = table
+
+        // P1-2: Fail-closed IME markedRange decoding.
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: false, decodedLength: nil) == .none)
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: true, decodedLength: 0) == .length(0))
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: true, decodedLength: 3) == .length(3))
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: true, decodedLength: nil) == .unknown)
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: true, decodedLength: -1) == .unknown)
+
+        // Enforce 12 rows x 8 cols cap (use generous maxTotalNodes to isolate row/col caps).
+        let manyRows = (0..<20).map { r in
+            TNode(role: "AXRow", children: (0..<12).map { c in
+                TNode(role: "AXCell", text: "r\(r)c\(c)")
+            })
+        }
+        let bigTable = TNode(role: "AXTable", children: manyRows)
+        let capped = read(bigTable, maxTotalNodes: 512) ?? ""
+        let lines = capped.split(separator: "\n")
+        // 1 header + 1 separator + 11 data rows = 13 lines (12 table rows total).
+        #expect(lines.count == 13)
+        #expect(capped.contains("r0c7"))
+        #expect(!capped.contains("r0c8"))
+        #expect(capped.contains("r11c0"))
+        #expect(!capped.contains("r12c0"))
+
+        // Enforce global maxTotalNodes hard cap so single-threaded work queue is never blocked.
+        var roleReads = 0
+        let hardCapped = ProactivityTableReader.readMarkdownTable(
+            from: bigTable,
+            readRole: { n in
+                roleReads += 1
+                return ProactivityRoleRead(role: n.role, subrole: n.subrole)
+            },
+            readText: { $0.text },
+            parent: { $0.parent },
+            rows: { $0.children.filter { $0.role == "AXRow" } },
+            children: { $0.children },
+            maxTotalNodes: 20
+        )
+        #expect(roleReads <= 20)
+        #expect(hardCapped != nil)
+
+        // Enforce 2,000 UTF-8 byte cap with multi-byte CJK characters.
+        let heavyRows = (0..<12).map { r in
+            TNode(role: "AXRow", children: (0..<8).map { _ in
+                TNode(role: "AXCell", text: String(repeating: "测", count: 30) + "\(r)")
+            })
+        }
+        let heavyTable = TNode(role: "AXTable", children: heavyRows)
+        let bounded = read(heavyTable, maxTotalNodes: 512) ?? ""
+        #expect(!bounded.isEmpty)
+        #expect(bounded.utf8.count <= ProactivityTableReader.maxUTF8Bytes)
+    }
+
+    @Test func r1s3TitleChangedNotificationInvalidatesWindowCacheAgainstCrossTabTOCTOU() {
+        // AXTitleChanged must invalidate windowCache immediately even inside the 1s TTL window.
+        #expect(ProactivityWindowCachePolicy.shouldInvalidate(forNotification: "AXTitleChanged"))
+        #expect(ProactivityWindowCachePolicy.shouldInvalidate(forNotification: "AXFocusedWindowChanged"))
+        #expect(ProactivityWindowCachePolicy.shouldInvalidate(forNotification: "AXMainWindowChanged"))
+        #expect(!ProactivityWindowCachePolicy.shouldInvalidate(forNotification: "AXValueChanged"))
+
+        // P0-1: Browsers NEVER reuse windowCache (whether resolved, unresolved, or private);
+        // native non-browser apps still cache complete windows.
+        let frame = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let coldBrowser = ProactivityWindowInfo(
+            windowId: 10, title: "Notion", frame: frame, documentPath: nil, pageOrigin: nil, fullscreen: false
+        )
+        #expect(!ProactivityWindowCachePolicy.shouldCache(coldBrowser, isBrowser: true))
+        #expect(ProactivityWindowCachePolicy.shouldCache(coldBrowser, isBrowser: false))
+
+        let resolvedBrowser = ProactivityWindowInfo(
+            windowId: 10, title: "Notion", frame: frame, documentPath: nil,
+            pageOrigin: "https://www.notion.so", fullscreen: false
+        )
+        #expect(!ProactivityWindowCachePolicy.shouldCache(resolvedBrowser, isBrowser: true))
+
+        let privateBrowser = ProactivityWindowInfo(
+            windowId: 11, title: "New Tab", frame: frame, documentPath: nil,
+            pageOrigin: nil, fullscreen: false, isPrivateWindow: true
+        )
+        #expect(!ProactivityWindowCachePolicy.shouldCache(privateBrowser, isBrowser: true))
+    }
+
+    @Test func r1s4FullscreenBrowserUnlockedOnlyForAllowlistedDocumentOrigins() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: ["com.tinyspeck.slackmacgap"],
+            browserBundleIds: ["com.google.Chrome", "company.thebrowser.Browser"],
+            allowedBrowserOriginHosts: ["notion.so", "docs.google.com", "drive.google.com", "feishu.cn"],
+            allowAllApps: true
+        )
+        let fullChrome = ProactivitySampleContext(bundleId: "com.google.Chrome", windowFullscreen: true)
+
+        // Allowlisted document editing routes pass fullscreen (including Slides /edit, Docs, Sheets, Notion, Feishu docx).
+        for (origin, anchor) in [
+            ("https://www.notion.so", "https://www.notion.so/page-1"),
+            ("https://docs.google.com", "https://docs.google.com/document/d/1/edit"),
+            ("https://docs.google.com", "https://docs.google.com/spreadsheets/d/1/edit"),
+            ("https://docs.google.com", "https://docs.google.com/presentation/d/1/edit"),
+            ("https://acme.feishu.cn", "https://acme.feishu.cn/docx/abc123"),
+        ] {
+            #expect(policy.allowsFullscreen("com.google.Chrome", pageOrigin: origin, anchorUrl: anchor), "\(origin) \(anchor)")
+            var reader = FakeElement()
+            let res = ProactivitySafeReadOrder.sample(
+                context: fullChrome, policy: policy, windowTitle: "Doc",
+                pageOrigin: origin, anchorUrl: anchor, reader: &reader
+            )
+            #expect(res.veto == nil, "\(origin) \(anchor)")
+            #expect(res.element?.value == "send the PDF", "\(origin) \(anchor)")
+        }
+
+        // P1-1 + R1-B alignment: Google Slides /present, /preview, /pub & /embed, Drive media previews,
+        // Feishu /minutes/ playback & IM, mismatched anchor host, video sites, and missing origin stay strictly vetoed.
+        for (origin, anchor) in [
+            ("https://docs.google.com", "https://docs.google.com/presentation/d/1/present" as String?),
+            ("https://docs.google.com", "https://docs.google.com/presentation/d/1/preview"),
+            ("https://docs.google.com", "https://docs.google.com/presentation/d/1/pub"),
+            ("https://docs.google.com", "https://docs.google.com/presentation/d/1/embed"),
+            ("https://docs.google.com", nil),
+            ("https://drive.google.com", "https://drive.google.com/file/d/1/view"),
+            ("https://www.youtube.com", nil),
+            ("https://www.netflix.com", nil),
+            ("https://example.com", nil),
+            ("https://acme.feishu.cn", "https://acme.feishu.cn/messenger/chat/oc_1"),
+            ("https://acme.feishu.cn", "https://acme.feishu.cn/minutes/obcn123"),
+            ("https://acme.feishu.cn", "https://other.feishu.cn/docx/abc123"),
+            ("https://www.notion.so", "https://evil.example.com/page-1"),
+            (nil, nil),
+        ] {
+            #expect(!policy.allowsFullscreen("com.google.Chrome", pageOrigin: origin, anchorUrl: anchor), "\(String(describing: origin)) \(String(describing: anchor))")
+            var reader = FakeElement()
+            let res = ProactivitySafeReadOrder.sample(
+                context: fullChrome, policy: policy, windowTitle: "Video",
+                pageOrigin: origin, anchorUrl: anchor, reader: &reader
+            )
+            #expect(res.veto == .fullscreen, "\(String(describing: origin)) \(String(describing: anchor))")
+            #expect(reader.asked.isEmpty)
+        }
+
+        // Non-fullscreen Feishu /minutes/ remains allowed by isAllowedBrowserOrigin, only excluded in fullscreen.
+        #expect(policy.isAllowedBrowserOrigin("https://acme.feishu.cn", anchorUrl: "https://acme.feishu.cn/minutes/obcn123"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://acme.feishu.cn", anchorUrl: "https://acme.feishu.cn/minutes/obcn123"))
+
+        // Fullscreen incognito on an allowlisted host still vetoes with .unknownPrivacy.
+        var fullPriv = fullChrome
+        fullPriv.isPrivateWindow = true
+        var privReader = FakeElement()
+        #expect(ProactivitySafeReadOrder.sample(
+            context: fullPriv, policy: policy, windowTitle: "Doc",
+            pageOrigin: "https://www.notion.so", reader: &privReader
+        ).veto == .unknownPrivacy)
+        #expect(privReader.asked.isEmpty)
+    }
+
+    @Test func r1AlignmentCleanedSelectedTextPreservesNewlineTabAndWireStaysSingleLine() throws {
+        // Preserves \t and \n, normalizes \r\n and standalone \r to \n, strips other C0/DEL control chars.
+        #expect(
+            ProactivitySafeReadOrder.cleanedSelectedText("  Col1\tCol2\r\nRow1\rRow2\u{0000}\u{0007}\u{007F}\nRow3  ")
+                == "Col1\tCol2\nRow1\nRow2\nRow3"
+        )
+        #expect(ProactivitySafeReadOrder.cleanedSelectedText("\r\n\t \u{0000}") == nil)
+
+        // Wire JSON encoding must serialize to a single NDJSON line with no bare 0x0A / 0x0D bytes inside the payload.
+        let focus = ProactivityFocus(
+            seq: 1,
+            app: ProactivityAppInfo(bundleId: "com.google.Chrome", name: "Google Chrome", pid: 42),
+            window: ProactivityWindowInfo(
+                windowId: 7, title: "Spec", frame: CGRect(x: 0, y: 0, width: 1200, height: 800),
+                documentPath: nil, pageOrigin: "https://www.notion.so", fullscreen: false
+            ),
+            element: ProactivityElementSample(
+                role: "AXWebArea", subrole: nil, editable: true, value: "line1\nline2",
+                selectedText: "Col1\tCol2\r\nRow1\nRow2"
+            ),
+            cjkInputSource: false,
+            veto: nil
+        )
+        let encoded = ProactivitySensorWire.encode(.focus(focus))
+        // Wire JSON payload must be a single line with zero bare LF/CR bytes (escaped as \n in JSON strings).
+        #expect(!encoded.isEmpty)
+        #expect(!encoded.contains(0x0A))
+        #expect(!encoded.contains(0x0D))
+        let rawObj = try JSONSerialization.jsonObject(with: encoded)
+        let json = try #require(rawObj as? [String: Any])
+        let elem = try #require(json["element"] as? [String: Any])
+        #expect(elem["selectedText"] as? String == "Col1\tCol2\nRow1\nRow2")
+    }
+
+    @Test func r1BookmarkBarAndExtensionsDoNotDeadlockPrivateChromeScan() {
+        // Realistic Chrome window: toolbar with 25 bookmarks + 20 extensions (45 buttons, <= 64 maxChildren, <= 128 maxVisited)
+        // plus an AXScrollArea/AXList/AXOutline sidebar containing hundreds of items (skipped roles).
+        struct ChromeNode {
+            let role: String
+            let label: String
+            let children: [ChromeNode]
+        }
+        let bookmarkButtons = (0..<25).map { ChromeNode(role: "AXButton", label: "Bookmark \($0)", children: []) }
+        let extensionButtons = (0..<20).map { ChromeNode(role: "AXButton", label: "Extension \($0)", children: []) }
+        let hugeListItems = (0..<200).map { ChromeNode(role: "AXStaticText", label: "Item \($0)", children: []) }
+        let root = ChromeNode(role: "AXWindow", label: "Q3 Spec - Google Chrome", children: [
+            ChromeNode(role: "AXToolbar", label: "Toolbar", children: bookmarkButtons + extensionButtons),
+            ChromeNode(role: "AXScrollArea", label: "Sidebar", children: hugeListItems),
+            ChromeNode(role: "AXList", label: "Bookmarks List", children: hugeListItems),
+            ChromeNode(role: "AXOutline", label: "Tree", children: hugeListItems),
+        ])
+        let result = ProactivityBrowserPrivacy.detectPrivateChrome(
+            root: root,
+            inspect: { ProactivityBrowserChromeNode(role: $0.role, labels: [$0.label]) },
+            children: { $0.children }
+        )
+        #expect(result == .normal)
+    }
+
+    @Test func r1ArchitectureExclusionEvidenceAndTwoWayIsolation() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["docs.google.com", "notion.so"],
+            blockedWindowPatterns: ["bank.example.com"],
+            allowAllApps: true
+        )
+        let ctx = ProactivitySampleContext(bundleId: "com.google.Chrome")
+
+        // Forward (deny-only preservation): window AXDocument is bank.example.com (excluded),
+        // focused AXWebArea URL is unreadable -> pageOrigin == nil, exclusionOrigins == ["https://bank.example.com"].
+        // Even with allowAllApps == true, ALL gates MUST deny!
+        let bankExclusion = ["https://bank.example.com"]
+        #expect(policy.excludes(windowTitle: "Dashboard", pageOrigin: nil, extraExclusionOrigins: bankExclusion))
+        #expect(policy.preElementVeto(
+            bundleId: "com.google.Chrome", windowTitle: "Dashboard", pageOrigin: nil,
+            extraExclusionOrigins: bankExclusion
+        ) == .blockedWindow)
+        #expect(!ProactivityAXActivationPolicy.shouldActivate(
+            context: ctx, policy: policy, bundleId: "com.google.Chrome",
+            windowTitle: "Dashboard", pageOrigin: nil, extraExclusionOrigins: bankExclusion
+        ))
+        var bankReader = FakeElement(roles: .value(.init(role: "AXTextArea", subrole: nil)))
+        let bankSample = ProactivitySafeReadOrder.sample(
+            context: ctx, policy: policy, windowTitle: "Dashboard", pageOrigin: nil,
+            extraExclusionOrigins: bankExclusion, reader: &bankReader
+        )
+        #expect(bankSample.veto == .blockedWindow)
+        #expect(bankReader.asked.isEmpty)
+        let bankWin = ProactivityWindowInfo(
+            windowId: 1, title: "Dashboard", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            documentPath: nil, pageOrigin: nil, fullscreen: false, metadataTrusted: true,
+            isPrivateWindow: false, exclusionOrigins: bankExclusion
+        )
+        #expect(!ProactivityClipboardScreenshot.canCaptureWindow(
+            bankWin, bundleId: "com.google.Chrome", policy: policy, blockedBundleIds: [],
+            locked: false, sessionActive: true, screenSharing: false, secureEventInput: false
+        ))
+
+        // Reverse (deny evidence NEVER authorizes reads): window AXDocument is docs.google.com,
+        // focused AXWebArea URL is unreadable -> pageOrigin == nil, exclusionOrigins == ["https://docs.google.com"].
+        // Must NOT unlock document roles, selection, or fullscreen!
+        let docsExclusion = ["https://docs.google.com"]
+        #expect(!policy.allowsSelectionRead(bundleId: "com.google.Chrome", pageOrigin: nil, anchorUrl: nil))
+        #expect(!policy.allowsFullscreen("com.google.Chrome", pageOrigin: nil, anchorUrl: nil))
+        var docRoleReader = FakeElement(
+            roles: .value(.init(role: "AXStaticText", subrole: nil)),
+            values: .value(.init(
+                value: "secret", frame: nil, markedTextLength: 0, selectedText: "secret selection"
+            ))
+        )
+        let docRoleSample = ProactivitySafeReadOrder.sample(
+            context: ctx, policy: policy, windowTitle: "Q3 Doc", pageOrigin: nil,
+            extraExclusionOrigins: docsExclusion, reader: &docRoleReader
+        )
+        #expect(docRoleSample.veto == .notAllowlisted)
+        #expect(!docRoleReader.asked.contains("values"))
+    }
+
+    @Test func r1ArchitectureUnifiedSensitiveControlsZeroReadsInFocusAndTable() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["docs.google.com"],
+            allowAllApps: true
+        )
+        let ctx = ProactivitySampleContext(bundleId: "com.google.Chrome")
+        let sensitiveControls: [(role: String, subrole: String?, expectedDirectVeto: ProactivitySensorVeto)] = [
+            ("AXSecureTextField", nil, .secureField),
+            ("AXTextField", "AXPasswordField", .secureField),
+            ("AXTextField", "AXSecureTextField", .secureField),
+            ("AXSearchField", nil, .notAllowlisted),
+            ("AXTextField", "AXSearchField", .notAllowlisted),
+            ("AXComboBox", nil, .notAllowlisted),
+        ]
+
+        // 1) Direct-focus path on an allowlisted document page: ZERO value/selection reads for every sensitive control.
+        for item in sensitiveControls {
+            var reader = FakeElement(
+                roles: .value(.init(role: item.role, subrole: item.subrole)),
+                values: .value(.init(
+                    value: "top-secret-password", frame: nil, markedTextLength: 0, selectedText: "top-secret"
+                ))
+            )
+            let res = ProactivitySafeReadOrder.sample(
+                context: ctx, policy: policy, windowTitle: "Spec",
+                pageOrigin: "https://docs.google.com",
+                anchorUrl: "https://docs.google.com/document/d/1/edit",
+                reader: &reader
+            )
+            #expect(res.veto == item.expectedDirectVeto, "\(item.role) \(String(describing: item.subrole))")
+            #expect(!reader.asked.contains("values") && !reader.asked.contains("webAreaValues"))
+            #expect(res.element?.value == nil)
+            #expect(res.element?.selectedText == nil)
+        }
+
+        // 2) Table traversal path: ZERO readText calls for every sensitive control and its children.
+        final class TNode {
+            let id: String
+            let role: String
+            let subrole: String?
+            let text: String?
+            weak var parent: TNode?
+            var children: [TNode]
+            init(id: String, role: String, subrole: String? = nil, text: String? = nil, children: [TNode] = []) {
+                self.id = id
+                self.role = role
+                self.subrole = subrole
+                self.text = text
+                self.children = children
+                for c in children { c.parent = self }
+            }
+        }
+        let safeCell = TNode(id: "safeCell", role: "AXCell", children: [
+            TNode(id: "safeText", role: "AXStaticText", text: "Public"),
+        ])
+        let sensitiveNodes: [TNode] = sensitiveControls.enumerated().map { idx, item in
+            let child = TNode(id: "secretChild-\(idx)", role: "AXStaticText", text: "NEVER-READ-\(idx)")
+            return TNode(id: "sens-\(idx)", role: item.role, subrole: item.subrole, text: "SECRET-\(idx)", children: [child])
+        }
+        let sensCells = sensitiveNodes.enumerated().map { idx, node in
+            TNode(id: "sensCell-\(idx)", role: "AXCell", children: [node])
+        }
+        let row = TNode(id: "row0", role: "AXRow", children: [safeCell] + sensCells)
+        let table = TNode(id: "table", role: "AXTable", children: [row])
+
+        var textReadIds: [String] = []
+        var childrenReadIds: [String] = []
+        let md = ProactivityTableReader.readMarkdownTable(
+            from: safeCell,
+            readRole: { ProactivityRoleRead(role: $0.role, subrole: $0.subrole) },
+            readText: { node in
+                textReadIds.append(node.id)
+                return node.text
+            },
+            parent: { $0.parent },
+            rows: { $0 === table ? [row] : [] },
+            children: { node in
+                childrenReadIds.append(node.id)
+                return node.children
+            }
+        )
+        #expect(md != nil)
+        #expect(md?.contains("Public") == true)
+        #expect(md?.contains("SECRET") == false)
+        #expect(md?.contains("NEVER-READ") == false)
+        for idx in sensitiveControls.indices {
+            #expect(!textReadIds.contains("sens-\(idx)"))
+            #expect(!textReadIds.contains("secretChild-\(idx)"))
+            #expect(!childrenReadIds.contains("sens-\(idx)"))
+        }
+    }
+
+    @Test func r1BatchDecodeHandlesCFNullAXErrorAndCorruptedMarkedRange() throws {
+        // 1) Real kCFNull -> (.absent, nil) -> decodeMarkedRange(present: false) -> .none (never blocks input!).
+        let nullDecoded = ProactivityAXBatch.decodeBatchValue(kCFNull as Any)
+        #expect(nullDecoded.status == .absent)
+        #expect(nullDecoded.value == nil)
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: nullDecoded.value != nil, decodedLength: nil) == .none)
+
+        // 2) Real AXValue(.axError, kAXErrorAttributeUnsupported) -> (.absent, nil).
+        var unsupported = AXError.attributeUnsupported
+        let unsupportedVal = try #require(AXValueCreate(.axError, &unsupported))
+        let unsupportedDecoded = ProactivityAXBatch.decodeBatchValue(unsupportedVal)
+        #expect(unsupportedDecoded.status == .absent)
+        #expect(unsupportedDecoded.value == nil)
+
+        // 3) Real AXValue(.axError, kAXErrorFailure) -> (.error, nil) -> trustworthy == false.
+        var failure = AXError.failure
+        let failureVal = try #require(AXValueCreate(.axError, &failure))
+        let failureDecoded = ProactivityAXBatch.decodeBatchValue(failureVal)
+        #expect(failureDecoded.status == .error)
+        #expect(failureDecoded.value == nil)
+        #expect(!ProactivityAXBatch.trustworthy([.value, failureDecoded.status]))
+
+        // 4) Non-null corrupted AXMarkedTextRange (e.g. CGPoint AXValue instead of CFRange) -> (.value, non-nil)
+        //    -> decodeMarkedRange(present: true, decodedLength: nil) -> .unknown (strict fail-closed).
+        var pt = CGPoint(x: 1, y: 2)
+        let bogusRange = try #require(AXValueCreate(.cgPoint, &pt))
+        let bogusDecoded = ProactivityAXBatch.decodeBatchValue(bogusRange)
+        #expect(bogusDecoded.status == .value)
+        #expect(bogusDecoded.value != nil)
+        #expect(ProactivitySafeReadOrder.decodeMarkedRange(present: bogusDecoded.value != nil, decodedLength: nil) == .unknown)
+    }
+
+    @Test func r1ExplicitFullscreenBrowserAllowlistRejectsSubNotionAndOtherHosts() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["notion.so", "docs.google.com", "drive.google.com", "feishu.cn", "linear.app"],
+            allowAllApps: true
+        )
+        // Explicit positive cases
+        #expect(policy.isAllowedFullscreenBrowserOrigin("https://notion.so", anchorUrl: "https://notion.so/page"))
+        #expect(policy.isAllowedFullscreenBrowserOrigin("https://www.notion.so", anchorUrl: "https://www.notion.so/page"))
+        #expect(policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/document/d/1/edit"))
+        #expect(policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/spreadsheets/d/1/edit"))
+        #expect(policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/presentation/d/1/edit"))
+        #expect(policy.isAllowedFullscreenBrowserOrigin("https://acme.feishu.cn", anchorUrl: "https://acme.feishu.cn/docx/123"))
+
+        // Explicit negative cases (NO default `return true` fallback!)
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://sub.notion.so", anchorUrl: "https://sub.notion.so/page"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://linear.app", anchorUrl: "https://linear.app/team/issue/1"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://drive.google.com", anchorUrl: "https://drive.google.com/file/d/1/view"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/presentation/d/1/present"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/presentation/d/1/htmlpresent"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/presentation/d/1/preview"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/presentation/d/1/pub"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/presentation/d/1/embed"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/document/d/e/2PACX/pub"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/document/d/1/preview"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/spreadsheets/d/1/htmlview"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: "https://docs.google.com/spreadsheets/d/1/pubhtml"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://acme.feishu.cn", anchorUrl: "https://acme.feishu.cn/minutes/123"))
+        #expect(!policy.isAllowedFullscreenBrowserOrigin("https://www.notion.so", anchorUrl: "https://notion.so/page"))
+    }
+
+    @Test func r1DetectPrivateChromeMidExecutionTimeoutAndMissingRoleReturnIndeterminate() {
+        struct SimpleNode {
+            let role: String?
+            let children: [SimpleNode]
+        }
+        let child = SimpleNode(role: "AXButton", children: [])
+        let root = SimpleNode(role: "AXWindow", children: [child])
+
+        // 1) Timeout triggered inside `inspect` callback -> .indeterminate
+        var expired = false
+        let resAfterInspect = ProactivityBrowserPrivacy.detectPrivateChrome(
+            root: root,
+            inspect: { node in
+                expired = true
+                return ProactivityBrowserChromeNode(role: node.role, labels: [])
+            },
+            children: { $0.children },
+            isExpired: { expired }
+        )
+        #expect(resAfterInspect == .indeterminate)
+
+        // 2) Timeout triggered inside `children` callback -> .indeterminate
+        expired = false
+        let resAfterChildren = ProactivityBrowserPrivacy.detectPrivateChrome(
+            root: root,
+            inspect: { ProactivityBrowserChromeNode(role: $0.role, labels: []) },
+            children: { node in
+                expired = true
+                return node.children
+            },
+            isExpired: { expired }
+        )
+        #expect(resAfterChildren == .indeterminate)
+
+        // 3) Missing (nil) or empty role -> .indeterminate
+        let nilRoleRoot = SimpleNode(role: "AXWindow", children: [SimpleNode(role: nil, children: [])])
+        #expect(ProactivityBrowserPrivacy.detectPrivateChrome(
+            root: nilRoleRoot,
+            inspect: { ProactivityBrowserChromeNode(role: $0.role, labels: []) },
+            children: { $0.children }
+        ) == .indeterminate)
+
+        let emptyRoleRoot = SimpleNode(role: "AXWindow", children: [SimpleNode(role: "", children: [])])
+        #expect(ProactivityBrowserPrivacy.detectPrivateChrome(
+            root: emptyRoleRoot,
+            inspect: { ProactivityBrowserChromeNode(role: $0.role, labels: []) },
+            children: { $0.children }
+        ) == .indeterminate)
+    }
+
+    @Test func r1s5AllowAllAppsBlocksSelectionAndNonTextAreaOnNonAllowlistedBrowserOrigins() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["docs.google.com", "feishu.cn"],
+            blockedWindowPatterns: [],
+            allowAllApps: true
+        )
+        let chrome = ProactivitySampleContext(bundleId: "com.google.Chrome")
+        let selRect = CGRect(x: 10, y: 20, width: 120, height: 18)
+        let withSel = ProactivityAXRead<ProactivityValueRead>.value(.init(
+            value: "attach quarterly report",
+            frame: CGRect(x: 0, y: 0, width: 400, height: 80),
+            markedTextLength: 0,
+            selectedText: "account balance $99,999",
+            selectionBounds: selRect
+        ))
+
+        // Non-allowlisted browser origin (bank.example.com, Feishu IM):
+        // AXTextArea keeps text for Lane F file matching, but selectedText & selectionBounds MUST be nil.
+        for (origin, anchor) in [
+            ("https://bank.example.com", nil as String?),
+            ("https://acme.feishu.cn", "https://acme.feishu.cn/messenger/chat/oc_1"),
+        ] {
+            #expect(!policy.allowsSelectionRead(bundleId: "com.google.Chrome", pageOrigin: origin, anchorUrl: anchor))
+            var area = FakeElement(roles: .value(.init(role: "AXTextArea", subrole: nil)), values: withSel)
+            let areaRes = ProactivitySafeReadOrder.sample(
+                context: chrome, policy: policy, windowTitle: "Account",
+                pageOrigin: origin, anchorUrl: anchor, reader: &area
+            )
+            #expect(areaRes.veto == nil, "\(origin)")
+            #expect(areaRes.element?.value == "attach quarterly report", "\(origin)")
+            #expect(areaRes.element?.selectedText == nil, "\(origin)")
+            #expect(areaRes.element?.selectionBounds == nil, "\(origin)")
+
+            // Non-AXTextArea roles are strictly vetoed on non-allowlisted browser origins.
+            for role in ["AXStaticText", "AXGroup", "AXWebArea", "AXTextField", "AXTable", "AXCell"] {
+                var r = FakeElement(roles: .value(.init(role: role, subrole: nil)), values: withSel)
+                let res = ProactivitySafeReadOrder.sample(
+                    context: chrome, policy: policy, windowTitle: "Account",
+                    pageOrigin: origin, anchorUrl: anchor, reader: &r
+                )
+                #expect(res.veto == .notAllowlisted, "\(origin) \(role)")
+                #expect(!r.asked.contains("values") && !r.asked.contains("webAreaValues"), "\(origin) \(role)")
+            }
+        }
+
+        // Allowlisted document origin retains selection read.
+        #expect(policy.allowsSelectionRead(bundleId: "com.google.Chrome", pageOrigin: "https://docs.google.com"))
+        var docArea = FakeElement(roles: .value(.init(role: "AXTextArea", subrole: nil)), values: withSel)
+        let docRes = ProactivitySafeReadOrder.sample(
+            context: chrome, policy: policy, windowTitle: "Doc",
+            pageOrigin: "https://docs.google.com", reader: &docArea
+        )
+        #expect(docRes.veto == nil)
+        #expect(docRes.element?.selectedText == "account balance $99,999")
+        #expect(docRes.element?.selectionBounds == selRect)
+    }
+
+    @Test func r2s1LargeTextAreaSkipsFullAXValueHardErrorsFailClosedAndTablePhase2StaysBounded() {
+        // 1) Large AXTextArea (5_000_000 chars): ZERO full AXValue reads, bounded range text returned.
+        var fullValueCalls = 0
+        var rangeCalls: [CFRange] = []
+        var lastWin = ProactivityBoundedText.LastRangeWindow()
+        let largeRead = ProactivityBoundedText.readValue(
+            characterCount: { .value(5_000_000) },
+            selectedRangeLocation: { .value(3_000_000) },
+            readFullValue: {
+                fullValueCalls += 1
+                return .value("SHOULD NEVER BE READ")
+            },
+            readRange: { range in
+                rangeCalls.append(range)
+                return .value(String(repeating: "x", count: range.length))
+            },
+            lastWindow: &lastWin,
+            elementKey: AnyHashable("term-1")
+        )
+        #expect(fullValueCalls == 0)
+        #expect(rangeCalls.count == 1)
+        #expect(rangeCalls[0].location == 2_999_400)
+        #expect(rangeCalls[0].length == 600)
+        if case let .value(text) = largeRead {
+            #expect(text?.count == 600)
+        } else {
+            Issue.record("Expected bounded .value result for large text area")
+        }
+
+        // 2) Hard errors (.timedOut / .denied / .failed) on characterCount, selectedRangeLocation, or readRange
+        //    MUST NEVER fall back to readFullValue and MUST propagate the hard error (never downgrade to .value(nil)
+        //    and never leak selectedText).
+        for hardErr in [ProactivityAXRead<Int>.timedOut, .denied, .failed] {
+            var fullCalls = 0
+            var w = ProactivityBoundedText.LastRangeWindow()
+            let countErr = ProactivityBoundedText.readValue(
+                characterCount: { hardErr },
+                selectedRangeLocation: { .value(100) },
+                readFullValue: { fullCalls += 1; return .value("LEAK") },
+                readRange: { _ in .value("LEAK") },
+                lastWindow: &w
+            )
+            #expect(fullCalls == 0)
+            switch (hardErr, countErr) {
+            case (.timedOut, .timedOut), (.denied, .denied), (.failed, .failed): break
+            default: Issue.record("Expected hard error propagation from characterCount")
+            }
+
+            let caretErr = ProactivityBoundedText.readValue(
+                characterCount: { .value(5_000) },
+                selectedRangeLocation: { hardErr },
+                readFullValue: { fullCalls += 1; return .value("LEAK") },
+                readRange: { _ in .value("LEAK") },
+                lastWindow: &w
+            )
+            #expect(fullCalls == 0)
+            switch (hardErr, caretErr) {
+            case (.timedOut, .timedOut), (.denied, .denied), (.failed, .failed): break
+            default: Issue.record("Expected hard error propagation from selectedRangeLocation")
+            }
+        }
+        for rangeErr in [ProactivityAXRead<String?>.timedOut, .denied, .failed] {
+            var fullCalls = 0
+            var w = ProactivityBoundedText.LastRangeWindow()
+            let res = ProactivityBoundedText.readValue(
+                characterCount: { .value(5_000) },
+                selectedRangeLocation: { .value(3_000) },
+                readFullValue: { fullCalls += 1; return .value("LEAK") },
+                readRange: { _ in rangeErr },
+                lastWindow: &w
+            )
+            #expect(fullCalls == 0)
+            switch (rangeErr, res) {
+            case (.timedOut, .timedOut), (.denied, .denied), (.failed, .failed): break
+            default: Issue.record("Expected hard error propagation from readRange")
+            }
+        }
+
+        // End-to-end sample check: when readValues returns .timedOut / .failed, sample vetoes and drops selectedText.
+        let docPolicy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: ["com.tinyspeck.slackmacgap"],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["docs.google.com"],
+            allowAllApps: true
+        )
+        for (err, expectedVeto) in [
+            (ProactivityAXRead<ProactivityValueRead>.timedOut, ProactivitySensorVeto.axTimeout),
+            (.failed, .unknownPrivacy),
+            (.denied, .unknownPrivacy),
+        ] {
+            var failingReader = FakeElement(
+                roles: .value(.init(role: "AXTextArea", subrole: nil, editable: true)),
+                values: err
+            )
+            let res = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.google.Chrome"),
+                policy: docPolicy, windowTitle: "Doc",
+                pageOrigin: "https://docs.google.com", anchorUrl: "https://docs.google.com/document/d/1/edit",
+                reader: &failingReader
+            )
+            #expect(res.veto == expectedVeto)
+            #expect(res.element?.value == nil)
+            #expect(res.element?.selectedText == nil)
+        }
+
+        // 3) Table Phase 2 bounded text read via production `ProactivityBoundedText.readTableCellText`:
+        //    BOTH AXCell (5,000 chars) AND child AXTextArea (5,000 chars) make ZERO full AXValue reads!
+        final class LargeTableNode {
+            let role: String
+            let subrole: String?
+            let charCount: Int
+            let text: String
+            let title: String?
+            weak var parent: LargeTableNode?
+            var children: [LargeTableNode]
+            init(
+                role: String, subrole: String? = nil, text: String = "", charCount: Int? = nil,
+                title: String? = nil, children: [LargeTableNode] = []
+            ) {
+                self.role = role
+                self.subrole = subrole
+                self.text = text
+                self.charCount = charCount ?? text.count
+                self.title = title
+                self.children = children
+                for c in children { c.parent = self }
+            }
+        }
+        let bigCellText = String(repeating: "c", count: 5_000)
+        let bigChildText = String(repeating: "a", count: 5_000)
+        let bigChildArea = LargeTableNode(role: "AXTextArea", text: bigChildText, charCount: 5_000)
+        let bigCell = LargeTableNode(role: "AXCell", text: bigCellText, charCount: 5_000, children: [bigChildArea])
+        let row = LargeTableNode(role: "AXRow", children: [bigCell])
+        let table = LargeTableNode(role: "AXTable", children: [row])
+        var tableFullValueCalls = 0
+        var tableRangeCalls = 0
+        withExtendedLifetime(table) {
+            let md = ProactivityTableReader.readMarkdownTable(
+                from: bigCell,
+                readRole: { ProactivityRoleRead(role: $0.role, subrole: $0.subrole) },
+                readText: { node in
+                    ProactivityBoundedText.readTableCellText(
+                        characterCount: { .value(node.charCount) },
+                        selectedRangeLocation: { .missing },
+                        readFullValue: {
+                            tableFullValueCalls += 1
+                            return .value(node.text)
+                        },
+                        readRange: { range in
+                            tableRangeCalls += 1
+                            return .value(String(node.text.prefix(range.length)))
+                        },
+                        readTitle: { node.title }
+                    )
+                },
+                parent: { $0.parent },
+                rows: { $0 === table ? [row] : [] },
+                children: { $0.children }
+            )
+            #expect(tableFullValueCalls == 0)
+            #expect(tableRangeCalls >= 2)
+            #expect(md != nil)
+            #expect((md?.utf8.count ?? 0) <= ProactivityTableReader.maxUTF8Bytes)
+        }
+
+        // Table Phase 2 hard error MUST fail closed (nil) and NOT fall back to AXTitle.
+        var titleCallsOnHardError = 0
+        #expect(ProactivityBoundedText.readTableCellText(
+            characterCount: { .timedOut },
+            selectedRangeLocation: { .missing },
+            readFullValue: { .value("LEAK") },
+            readRange: { _ in .value("LEAK") },
+            readTitle: { titleCallsOnHardError += 1; return "FALLBACK_TITLE" }
+        ) == nil)
+        #expect(titleCallsOnHardError == 0)
+
+        // 4) Direct production `ProactivityRoleRead.resolve` tests:
+        //    - AXTextArea with nil axEditable probes settable; false -> editable == false.
+        var probeCalls = 0
+        let resolvedReadOnly = ProactivityRoleRead.resolve(
+            role: "AXTextArea", subrole: nil, axEditable: nil,
+            probeValueSettable: { probeCalls += 1; return .value(false) }
+        )
+        #expect(probeCalls == 1)
+        if case let .value(r) = resolvedReadOnly {
+            #expect(r.editable == false)
+        } else {
+            Issue.record("Expected .value with editable == false")
+        }
+
+        //    - Explicit axEditable (true/false) or secure/search controls make ZERO settable probes!
+        probeCalls = 0
+        _ = ProactivityRoleRead.resolve(role: "AXTextArea", subrole: nil, axEditable: true) { probeCalls += 1; return .value(true) }
+        _ = ProactivityRoleRead.resolve(role: "AXTextArea", subrole: nil, axEditable: false) { probeCalls += 1; return .value(true) }
+        _ = ProactivityRoleRead.resolve(role: "AXSecureTextField", subrole: nil, axEditable: nil) { probeCalls += 1; return .value(true) }
+        _ = ProactivityRoleRead.resolve(role: "AXTextField", subrole: "AXPasswordField", axEditable: nil) { probeCalls += 1; return .value(true) }
+        _ = ProactivityRoleRead.resolve(role: "AXSearchField", subrole: nil, axEditable: nil) { probeCalls += 1; return .value(true) }
+        _ = ProactivityRoleRead.resolve(role: "AXTextField", subrole: "AXSearchField", axEditable: nil) { probeCalls += 1; return .value(true) }
+        #expect(probeCalls == 0)
+
+        //    - Hard errors from probeValueSettable propagate verbatim; .missing leaves editable == nil.
+        for err in [ProactivityAXRead<Bool>.timedOut, .denied, .failed] {
+            let res = ProactivityRoleRead.resolve(role: "AXTextArea", subrole: nil, axEditable: nil) { err }
+            switch (err, res) {
+            case (.timedOut, .timedOut), (.denied, .denied), (.failed, .failed): break
+            default: Issue.record("Expected hard error propagation from probeValueSettable")
+            }
+        }
+        if case let .value(r) = ProactivityRoleRead.resolve(role: "AXTextArea", subrole: nil, axEditable: nil, probeValueSettable: { .missing }) {
+            #expect(r.editable == nil)
+        } else {
+            Issue.record("Expected .value with editable == nil on .missing settable")
+        }
+
+        // 4) Read-only AXTextArea (editable: false) in non-browser app: editable == false, ZERO value read.
+        let terminalCtx = ProactivitySampleContext(bundleId: "com.apple.Terminal")
+        var readOnlyArea = FakeElement(
+            roles: .value(.init(role: "AXTextArea", subrole: nil, editable: false)),
+            values: .value(.init(value: "5MB scrollback", frame: nil, markedTextLength: 0))
+        )
+        let readOnlyRes = ProactivitySafeReadOrder.sample(
+            context: terminalCtx, policy: docPolicy, windowTitle: "zsh", reader: &readOnlyArea
+        )
+        #expect(readOnlyRes.veto == nil)
+        #expect(readOnlyRes.element?.editable == false)
+        #expect(readOnlyRes.element?.value == nil)
+        #expect(!readOnlyArea.asked.contains("values"))
+
+        // 5) Writable AXTextArea (editable: true or nil/unknown) continues to read normally (Notes/TextEdit/Slack).
+        for editableFlag: Bool? in [true, nil] {
+            var writableArea = FakeElement(
+                roles: .value(.init(role: "AXTextArea", subrole: nil, editable: editableFlag)),
+                values: .value(.init(value: "draft message", frame: nil, markedTextLength: 0))
+            )
+            let res = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.apple.TextEdit"),
+                policy: docPolicy, windowTitle: "Untitled", reader: &writableArea
+            )
+            #expect(res.veto == nil)
+            #expect(res.element?.editable == true)
+            #expect(res.element?.value == "draft message")
+            #expect(writableArea.asked.contains("values"))
+        }
+
+        // 6) Secure/password controls remain strictly vetoed with zero value read regardless of editable flag.
+        for secRole in [
+            ProactivityRoleRead(role: "AXSecureTextField", subrole: nil, editable: true),
+            ProactivityRoleRead(role: "AXTextField", subrole: "AXPasswordField", editable: true),
+        ] {
+            var sec = FakeElement(roles: .value(secRole))
+            let res = ProactivitySafeReadOrder.sample(
+                context: ProactivitySampleContext(bundleId: "com.apple.TextEdit"),
+                policy: docPolicy, windowTitle: "Login", reader: &sec
+            )
+            #expect(res.veto == .secureField)
+            #expect(!sec.asked.contains("values"))
+        }
+    }
+
+    @Test func r2s2CaretAnchoredChunkedWindowHandlesCJKUTF8BudgetAndSuppressesRightArrowDrift() {
+        // 1) 5000-char Chinese document: typing 17 CJK chars at caret 3000 -> 3017.
+        //    Window stays anchored at start=2400: [2400..3000] (600 chars = 1800B) -> [2400..3017] (617 chars = 1851B <= 2000B).
+        let baseDoc = String(repeating: "汉", count: 5_000)
+        let typedSuffix = "今天下午三点开会同步季度评审方案啊" // 17 Chinese chars
+        #expect(typedSuffix.count == 17)
+        let updatedDoc = String(baseDoc.prefix(3_000)) + typedSuffix + String(baseDoc.dropFirst(3_000))
+
+        var lastWin = ProactivityBoundedText.LastRangeWindow()
+        let key = AnyHashable("cjk-doc")
+        func slice(_ doc: String, _ r: CFRange) -> String {
+            let s = doc.index(doc.startIndex, offsetBy: r.location)
+            let e = doc.index(s, offsetBy: r.length)
+            return String(doc[s..<e])
+        }
+
+        let f1 = ProactivityBoundedText.readValue(
+            characterCount: { .value(baseDoc.count) },
+            selectedRangeLocation: { .value(3_000) },
+            readFullValue: { Issue.record("must not read full value"); return .value(nil) },
+            readRange: { .value(slice(baseDoc, $0)) },
+            lastWindow: &lastWin,
+            elementKey: key
+        )
+        let f2 = ProactivityBoundedText.readValue(
+            characterCount: { .value(updatedDoc.count) },
+            selectedRangeLocation: { .value(3_017) },
+            readFullValue: { Issue.record("must not read full value"); return .value(nil) },
+            readRange: { .value(slice(updatedDoc, $0)) },
+            lastWindow: &lastWin,
+            elementKey: key
+        )
+        guard case let .value(t1?) = f1, case let .value(t2?) = f2 else {
+            Issue.record("Expected both CJK frames to return bounded strings")
+            return
+        }
+        #expect(t1.count == 600 && t1.utf8.count == 1_800 && t1.utf8.count <= ProactivityBoundedText.maxWindowUTF8Bytes)
+        #expect(t2.count == 617 && t2.utf8.count == 1_851 && t2.utf8.count <= ProactivityBoundedText.maxWindowUTF8Bytes)
+        #expect(t2 == t1 + typedSuffix)
+
+        // 2) Pure Right Arrow (caret 3017 -> 3018 with totalCharacters unchanged):
+        //    MUST re-read exact same [2400..3017] window (0 bytes changed -> never false-triggers typing!).
+        let arrowRange = ProactivityBoundedText.resolvedRange(
+            totalCharacters: updatedDoc.count, caretLocation: 3_018, elementKey: key, lastWindow: &lastWin
+        )
+        #expect(arrowRange?.location == 2_400 && arrowRange?.length == 617)
+
+        // 3) Cross-chunk jump (caret jumps to 4200, |4200 - 3017| > 200): updates to new [3600..4200] window.
+        let jumpRange = ProactivityBoundedText.resolvedRange(
+            totalCharacters: updatedDoc.count, caretLocation: 4_200, elementKey: key, lastWindow: &lastWin
+        )
+        #expect(jumpRange?.location == 3_600 && jumpRange?.length == 600)
+
+        // 4) 4-byte emoji overflow (> 2000 UTF-8 bytes): trims from LEFT on valid scalar boundary, preserving caret end.
+        let emojiRun = String(repeating: "🚀", count: 600) + "END"
+        let trimmedEmoji = ProactivityBoundedText.trimLeftToUTF8Budget(emojiRun)
+        #expect(trimmedEmoji.utf8.count <= ProactivityBoundedText.maxWindowUTF8Bytes)
+        #expect(trimmedEmoji.hasSuffix("END"))
+
+        // 5) Missing, zero, negative, and out-of-bounds caret locations.
+        let nilCaret = ProactivityBoundedText.boundedRange(totalCharacters: 5_000, caretLocation: nil)
+        #expect(nilCaret?.location == 0 && nilCaret?.length == ProactivityBoundedText.maxWindowChars)
+        let zeroCaret = ProactivityBoundedText.boundedRange(totalCharacters: 5_000, caretLocation: 0)
+        #expect(zeroCaret?.location == 0 && zeroCaret?.length == ProactivityBoundedText.maxWindowChars)
+        let negCaret = ProactivityBoundedText.boundedRange(totalCharacters: 5_000, caretLocation: -42)
+        #expect(negCaret?.location == 0 && negCaret?.length == ProactivityBoundedText.maxWindowChars)
+        let clampedCaret = ProactivityBoundedText.boundedRange(totalCharacters: 5_000, caretLocation: 9_999)
+        #expect(clampedCaret?.location == 4_400 && clampedCaret?.length == 600)
+
+        // 6) Short document (<= 650 chars): always reads full [0..total].
+        let shortDoc = ProactivityBoundedText.boundedRange(totalCharacters: 200, caretLocation: 50)
+        #expect(shortDoc?.location == 0 && shortDoc?.length == 200)
+
+        // 7) Exact boundary matrix: 650 / 651 / 2000 / 2001 chars when AXStringForRange returns .missing vs hard error!
+        #expect(ProactivityBoundedText.maxWindowChars == 650)
+        #expect(ProactivityBoundedText.maxFullValueChars == 2_000)
+
+        // 650 chars: reads full AXValue directly (0 range calls, 1 full call).
+        do {
+            let doc650 = String(repeating: "a", count: 650)
+            var rangeCalls = 0
+            var fullCalls = 0
+            var w = ProactivityBoundedText.LastRangeWindow()
+            let res = ProactivityBoundedText.readValue(
+                characterCount: { .value(650) },
+                selectedRangeLocation: { .value(650) },
+                readFullValue: { fullCalls += 1; return .value(doc650) },
+                readRange: { _ in rangeCalls += 1; return .missing },
+                lastWindow: &w
+            )
+            #expect(rangeCalls == 0 && fullCalls == 1)
+            if case let .value(s) = res { #expect(s == doc650) } else { Issue.record("Expected 650-char value") }
+        }
+
+        // 651 and 2000 chars with unsupported AXStringForRange (.missing): tries range once, falls back to 1 readFullValue
+        // and slices safely to the exact CFRange (including surrogate pairs and CJK) within 2,000 UTF-8 bytes!
+        for count in [651, 2_000] {
+            let doc = String(repeating: "汉", count: count - 3) + "🚀" + "X" // note: 🚀 is 2 UTF-16 units -> total UTF-16 = count
+            #expect(doc.utf16.count == count)
+            var rangeCalls = 0
+            var fullCalls = 0
+            var w = ProactivityBoundedText.LastRangeWindow()
+            let res = ProactivityBoundedText.readValue(
+                characterCount: { .value(count) },
+                selectedRangeLocation: { .value(count) },
+                readFullValue: { fullCalls += 1; return .value(doc) },
+                readRange: { _ in rangeCalls += 1; return .missing },
+                lastWindow: &w
+            )
+            #expect(rangeCalls == 1 && fullCalls == 1, "count=\(count)")
+            if case let .value(s?) = res {
+                #expect(!s.isEmpty && s.utf8.count <= ProactivityBoundedText.maxWindowUTF8Bytes)
+                #expect(s.hasSuffix("🚀X"))
+            } else {
+                Issue.record("Expected fallback sliced value for count=\(count)")
+            }
+
+            // Hard error from readRange on 651 / 2000 MUST make 0 full calls and propagate error!
+            for err in [ProactivityAXRead<String?>.timedOut, .denied, .failed] {
+                var errFullCalls = 0
+                var ew = ProactivityBoundedText.LastRangeWindow()
+                let errRes = ProactivityBoundedText.readValue(
+                    characterCount: { .value(count) },
+                    selectedRangeLocation: { .value(count) },
+                    readFullValue: { errFullCalls += 1; return .value(doc) },
+                    readRange: { _ in err },
+                    lastWindow: &ew
+                )
+                #expect(errFullCalls == 0)
+                switch (err, errRes) {
+                case (.timedOut, .timedOut), (.denied, .denied), (.failed, .failed): break
+                default: Issue.record("Expected hard error propagation for count=\(count)")
+                }
+            }
+        }
+
+        // 2001 chars with unsupported AXStringForRange (.missing): STRICTLY 0 readFullValue calls -> .value(nil).
+        do {
+            var rangeCalls = 0
+            var fullCalls = 0
+            var w = ProactivityBoundedText.LastRangeWindow()
+            let res = ProactivityBoundedText.readValue(
+                characterCount: { .value(2_001) },
+                selectedRangeLocation: { .value(2_001) },
+                readFullValue: { fullCalls += 1; return .value("NEVER") },
+                readRange: { _ in rangeCalls += 1; return .missing },
+                lastWindow: &w
+            )
+            #expect(rangeCalls == 1 && fullCalls == 0)
+            if case let .value(s) = res { #expect(s == nil) } else { Issue.record("Expected .value(nil) for 2001 chars .missing") }
+        }
+    }
+
+    @Test func r2s3PrivateWindowCacheHandlesColdTreeBypassInvalidationAndCFEqualEquivalence() {
+        final class WinWrapper {
+            let windowKey: Int
+            let children: [ChromeNode]
+            init(windowKey: Int, children: [ChromeNode] = []) {
+                self.windowKey = windowKey
+                self.children = children
+            }
+        }
+        struct ChromeNode {
+            let role: String
+            let label: String
+        }
+
+        // 1) Cold tree (0 children before AX activation) MUST NOT cache .normal:
+        //    once AX activates and exposes an Incognito button on the same window, next scan catches .privateWindow!
+        let coldWin = WinWrapper(windowKey: 1, children: [])
+        let hydratedIncognito = WinWrapper(
+            windowKey: 1,
+            children: [ChromeNode(role: "AXButton", label: "Incognito")]
+        )
+        let normalWinA = WinWrapper(windowKey: 2, children: [ChromeNode(role: "AXButton", label: "Reload")])
+        let normalWinB = WinWrapper(windowKey: 2, children: [ChromeNode(role: "AXButton", label: "Reload")])
+        let sameWin: (WinWrapper, WinWrapper) -> Bool = { $0.windowKey == $1.windowKey }
+
+        func runChromeScan(_ w: WinWrapper) -> (result: ProactivityPrivacyCheckResult, inspectedChildren: Int) {
+            ProactivityBrowserPrivacy.detectPrivateChromeWithEvidence(
+                root: ChromeNode(role: "AXWindow", label: "Chrome"),
+                inspect: { ProactivityBrowserChromeNode(role: $0.role, labels: [$0.label]) },
+                children: { node in node.role == "AXWindow" ? w.children : [] }
+            )
+        }
+
+        withExtendedLifetime((coldWin, hydratedIncognito, normalWinA, normalWinB)) {
+            var cache = ProactivityPrivateWindowCache<WinWrapper>()
+            var scanCount = 0
+
+            let coldRes = cache.check(coldWin, pid: 100, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(coldWin)
+            }
+            #expect(coldRes == .normal)
+            #expect(scanCount == 1)
+            #expect(cache.count == 0) // Cold tree NEVER cached!
+
+            let afterAXRes = cache.check(hydratedIncognito, pid: 100, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(hydratedIncognito)
+            }
+            #expect(afterAXRes == .privateWindow)
+            #expect(scanCount == 2)
+
+            // 2) Distinct wrapper objects with equivalent identity (CFEqual semantics) hit cache across 10 samples.
+            for i in 0..<10 {
+                let target = (i % 2 == 0) ? normalWinA : normalWinB
+                let res = cache.check(target, pid: 100, sameWindow: sameWin) {
+                    scanCount += 1
+                    return runChromeScan(target)
+                }
+                #expect(res == .normal)
+            }
+            #expect(scanCount == 3) // Scanned only once despite alternating wrapper instances!
+
+            // 3) bypassCache: true forces a live scan even when cached.
+            let bypassed = cache.check(normalWinA, pid: 100, bypassCache: true, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(normalWinA)
+            }
+            #expect(bypassed == .normal)
+            #expect(scanCount == 4)
+
+            // 4) Live scan returning .indeterminate invalidates the prior .normal cache entry!
+            let indet = cache.check(normalWinA, pid: 100, bypassCache: true, sameWindow: sameWin) {
+                scanCount += 1
+                return (.indeterminate, 0)
+            }
+            #expect(indet == .indeterminate)
+            #expect(scanCount == 5)
+            // Next non-bypassed sample MUST re-scan because .indeterminate invalidated the old .normal!
+            let afterIndet = cache.check(normalWinA, pid: 100, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(normalWinA)
+            }
+            #expect(afterIndet == .normal)
+            #expect(scanCount == 6)
+
+            // 5) Monotonic privacy invariant: once a window is confirmed .privateWindow, a forced bypassCache rescan
+            //    seeing a cold/empty tree (.normal, 0), ONLY skipped roles (AXWebArea -> inspectedChildren == 0),
+            //    or .indeterminate MUST NEVER downgrade it to .normal — both check() and subsequent cached reads stay .privateWindow!
+            let webAreaOnlyWin = WinWrapper(windowKey: 1, children: [ChromeNode(role: "AXWebArea", label: "Page")])
+            let webAreaScan = runChromeScan(webAreaOnlyWin)
+            #expect(webAreaScan.result == .normal && webAreaScan.inspectedChildren == 0)
+
+            let privBypassEmpty = cache.check(coldWin, pid: 100, bypassCache: true, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(coldWin) // (.normal, 0)
+            }
+            #expect(privBypassEmpty == .privateWindow)
+
+            let privBypassWebArea = cache.check(webAreaOnlyWin, pid: 100, bypassCache: true, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(webAreaOnlyWin) // (.normal, 0) because AXWebArea is skipped
+            }
+            #expect(privBypassWebArea == .privateWindow)
+
+            let privBypassIndet = cache.check(coldWin, pid: 100, bypassCache: true, sameWindow: sameWin) {
+                scanCount += 1
+                return (.indeterminate, 0)
+            }
+            #expect(privBypassIndet == .privateWindow)
+
+            // Subsequent normal cached sample STILL returns .privateWindow and clipboard capture stays rejected.
+            let privCached = cache.check(coldWin, pid: 100, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(coldWin)
+            }
+            #expect(privCached == .privateWindow)
+            let privWindowInfo = ProactivityWindowInfo(
+                windowId: 9, title: "Chrome", frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+                documentPath: nil, pageOrigin: nil, fullscreen: false,
+                metadataTrusted: true, isPrivateWindow: privCached == .privateWindow
+            )
+            let capturePolicy = ProactivityComposerPolicy(
+                configured: true, browserBundleIds: ["com.google.Chrome"], allowAllApps: true
+            )
+            #expect(!ProactivityClipboardScreenshot.canCaptureWindow(
+                privWindowInfo, bundleId: "com.google.Chrome", policy: capturePolicy, blockedBundleIds: [],
+                locked: false, sessionActive: true, screenSharing: false, secureEventInput: false
+            ))
+
+            // 6) Old .normal invalidated by bypassCache cold tree (.normal, 0): next non-empty scan seeing Incognito flips to .privateWindow!
+            let normalCold = WinWrapper(windowKey: 2, children: [])
+            let normalTurnedPriv = WinWrapper(windowKey: 2, children: [ChromeNode(role: "AXButton", label: "Incognito")])
+            let coldInvalidateRes = cache.check(normalCold, pid: 100, bypassCache: true, sameWindow: sameWin) {
+                return runChromeScan(normalCold) // (.normal, 0) -> invalidates old .normal!
+            }
+            #expect(coldInvalidateRes == .normal)
+            let flippedPriv = cache.check(normalTurnedPriv, pid: 100, sameWindow: sameWin) {
+                return runChromeScan(normalTurnedPriv)
+            }
+            #expect(flippedPriv == .privateWindow)
+
+            // 7) PID switch clears cache; bounded capacity caps at 16 entries.
+            let scansBeforePid = scanCount
+            let afterPid = cache.check(normalWinA, pid: 200, sameWindow: sameWin) {
+                scanCount += 1
+                return runChromeScan(normalWinA)
+            }
+            #expect(afterPid == .normal)
+            #expect(scanCount == scansBeforePid + 1)
+
+            let manyWins = (10..<30).map { WinWrapper(windowKey: $0, children: [ChromeNode(role: "AXButton", label: "Back")]) }
+            withExtendedLifetime(manyWins) {
+                for w in manyWins {
+                    _ = cache.check(w, pid: 200, sameWindow: sameWin) { runChromeScan(w) }
+                }
+                #expect(cache.count == ProactivityPrivateWindowCache<WinWrapper>.maxEntries)
+            }
+        }
+    }
+
+    @Test func r2s4RawPercentEncodedPathTraversalAndNormalizationChainFailClosed() {
+        let policy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["feishu.cn", "docs.google.com", "notion.so"],
+            blockedWindowPatterns: ["notion.so"],
+            allowAllApps: true
+        )
+        let allowPolicy = ProactivityComposerPolicy(
+            configured: true,
+            allowedBundleIds: [],
+            browserBundleIds: ["com.google.Chrome"],
+            allowedBrowserOriginHosts: ["feishu.cn", "docs.google.com", "notion.so"],
+            allowAllApps: true
+        )
+
+        // 1) Encoded slash (%2F/%2f), encoded dot (%2e/%2E), NUL (%00), standalone `..` segments, and pre%73ent fail closed.
+        let blockedFeishu = [
+            "https://acme.feishu.cn/docx%2F..",
+            "https://acme.feishu.cn/docx%2f..",
+            "https://acme.feishu.cn/docs/%2e%2e/x",
+            "https://acme.feishu.cn/docs/%2E%2E/messenger",
+            "https://acme.feishu.cn/docs/../messenger",
+            "https://acme.feishu.cn/docx/..",
+            "https://acme.feishu.cn/docx/abc%00def",
+        ]
+        for url in blockedFeishu {
+            #expect(!allowPolicy.isAllowedBrowserOrigin("https://acme.feishu.cn", anchorUrl: url), "\(url)")
+            #expect(!allowPolicy.isAllowedFullscreenBrowserOrigin("https://acme.feishu.cn", anchorUrl: url), "\(url)")
+        }
+
+        let blockedGoogleFullscreen = [
+            "https://docs.google.com/document/d/x/pre%73ent",
+            "https://docs.google.com/document/d/x/%2e%2e/present",
+            "https://docs.google.com/document/d/x/../present",
+            "https://docs.google.com/document/d/x/edit%2F..",
+            "https://docs.google.com/document/d/x/edit%00",
+        ]
+        for url in blockedGoogleFullscreen {
+            #expect(!allowPolicy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: url), "\(url)")
+        }
+
+        // 2) Full normalization chain (ProactivityWindowDocument.readWithExclusion):
+        //    explicit port or overlong URL (>2048B) with forbidden path MUST NOT downgrade to authorized origin + nil anchor,
+        //    while still preserving exclusionOrigin for deny-only site exclusion!
+        let explicitPortTraversal = "https://www.notion.so:443/page%2F.."
+        let parsedPort = ProactivityWindowDocument.readWithExclusion(explicitPortTraversal, isBrowser: true)
+        #expect(parsedPort.pageOrigin == nil)
+        #expect(parsedPort.anchorUrl == nil)
+        #expect(parsedPort.exclusionOrigin == "https://www.notion.so:443")
+        #expect(!allowPolicy.isAllowedBrowserOrigin(parsedPort.pageOrigin, anchorUrl: parsedPort.anchorUrl))
+        #expect(!allowPolicy.isAllowedFullscreenBrowserOrigin(parsedPort.pageOrigin, anchorUrl: parsedPort.anchorUrl))
+        #expect(policy.excludes(windowTitle: "Doc", pageOrigin: nil, extraExclusionOrigins: [parsedPort.exclusionOrigin!]))
+
+        let overlongTraversal = "https://www.notion.so/page/../" + String(repeating: "a", count: 2_100)
+        let parsedOverlong = ProactivityWindowDocument.readWithExclusion(overlongTraversal, isBrowser: true)
+        #expect(parsedOverlong.pageOrigin == nil)
+        #expect(parsedOverlong.anchorUrl == nil)
+        #expect(parsedOverlong.exclusionOrigin == "https://www.notion.so")
+        #expect(!allowPolicy.isAllowedBrowserOrigin(parsedOverlong.pageOrigin, anchorUrl: parsedOverlong.anchorUrl))
+        #expect(!allowPolicy.isAllowedFullscreenBrowserOrigin(parsedOverlong.pageOrigin, anchorUrl: parsedOverlong.anchorUrl))
+
+        // 3) Valid query string containing `%2F` (NOT in path) MUST remain allowed!
+        let queryEncodedSlash = "https://docs.google.com/document/d/1/edit?next=a%2Fb"
+        let parsedQuery = ProactivityWindowDocument.readWithExclusion(queryEncodedSlash, isBrowser: true)
+        #expect(parsedQuery.pageOrigin == "https://docs.google.com")
+        #expect(parsedQuery.anchorUrl == queryEncodedSlash)
+        #expect(allowPolicy.isAllowedBrowserOrigin(parsedQuery.pageOrigin, anchorUrl: parsedQuery.anchorUrl))
+        #expect(allowPolicy.isAllowedFullscreenBrowserOrigin(parsedQuery.pageOrigin, anchorUrl: parsedQuery.anchorUrl))
+
+        let notionQuery = "https://www.notion.so/page-1?redirect=%2Fworkspace"
+        let parsedNotion = ProactivityWindowDocument.readWithExclusion(notionQuery, isBrowser: true)
+        #expect(parsedNotion.pageOrigin == "https://www.notion.so")
+        #expect(allowPolicy.isAllowedBrowserOrigin(parsedNotion.pageOrigin, anchorUrl: parsedNotion.anchorUrl))
+        #expect(allowPolicy.isAllowedFullscreenBrowserOrigin(parsedNotion.pageOrigin, anchorUrl: parsedNotion.anchorUrl))
+
+        // 4) Query containing `@` (e.g. `?owner=lin@example.com`) MUST be allowed while authority userinfo `@` stays rejected!
+        let feishuEmailQuery = "https://acme.feishu.cn/docx/abc?owner=lin@example.com"
+        let docsEmailQuery = "https://docs.google.com/document/d/abc/edit?owner=lin@example.com"
+        #expect(allowPolicy.isAllowedBrowserOrigin("https://acme.feishu.cn", anchorUrl: feishuEmailQuery))
+        #expect(allowPolicy.isAllowedFullscreenBrowserOrigin("https://acme.feishu.cn", anchorUrl: feishuEmailQuery))
+        #expect(allowPolicy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: docsEmailQuery))
+
+        let userinfoFeishu = "https://user@acme.feishu.cn/docx/abc"
+        let userinfoDocs = "https://docs.google.com@evil.example/document/d/abc/edit"
+        #expect(!allowPolicy.isAllowedBrowserOrigin("https://acme.feishu.cn", anchorUrl: userinfoFeishu))
+        #expect(!allowPolicy.isAllowedFullscreenBrowserOrigin("https://acme.feishu.cn", anchorUrl: userinfoFeishu))
+        #expect(!allowPolicy.isAllowedFullscreenBrowserOrigin("https://docs.google.com", anchorUrl: userinfoDocs))
+    }
+
+    @Test func r2s5RecentKeyDownHandlesSamePidReactivationDeactivationAndNotificationLag() {
+        var tracker = ProactivityRecentKeyDown()
+        let sec: UInt64 = 1_000_000_000
+
+        // 1) Initial uninitialized state -> false.
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 0.1, nowUptimeNs: 1 * sec) == false)
+
+        // 2) Activated at t=1s, exact activation instant (0.0s elapsed, 0.0s keyDown) -> true.
+        tracker.noteActivated(pid: 100, nowUptimeNs: 1 * sec)
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 0.0, nowUptimeNs: 1 * sec) == true)
+
+        // 3) Exact 5.0s boundary when app has been active >= 5s -> true; 5.001s -> false.
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 5.0, nowUptimeNs: 10 * sec) == true)
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 5.001, nowUptimeNs: 10 * sec) == false)
+
+        // 4) Same-PID deactivate -> typing in sheet/panel -> reactivate SAME PID 100 at t=12s:
+        //    secondsSinceKeyDown = 1.0 <= 5.0 at t=12.2s, but lastKeyDownAt (11.2s) < reactivatedAt (12.0s) -> FALSE!
+        tracker.noteDeactivated(pid: 100)
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 0.1, nowUptimeNs: 11 * sec) == false)
+        tracker.noteActivated(pid: 100, nowUptimeNs: 12 * sec)
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 1.0, nowUptimeNs: 12 * sec + 200_000_000) == false)
+        // Typing AFTER reactivation -> true.
+        #expect(tracker.evaluate(pid: 100, secondsSinceKeyDown: 0.3, nowUptimeNs: 12 * sec + 800_000_000) == true)
+
+        // 5) Notification lag: frontmost PID is 200 in sample, but tracker only confirmed activation for PID 100 -> FALSE!
+        #expect(tracker.evaluate(pid: 200, secondsSinceKeyDown: 0.2, nowUptimeNs: 13 * sec) == false)
+
+        // 6) noteObserved preserves existing timestamp for same PID, resets on PID change.
+        tracker.noteObserved(pid: 100, nowUptimeNs: 15 * sec)
+        #expect(tracker.frontmostActivatedAtNs == 12 * sec)
+        tracker.noteObserved(pid: 200, nowUptimeNs: 15 * sec)
+        #expect(tracker.frontmostActivatedAtNs == 15 * sec)
+        #expect(tracker.evaluate(pid: 200, secondsSinceKeyDown: 1.0, nowUptimeNs: 15 * sec + 200_000_000) == false)
+        #expect(tracker.evaluate(pid: 200, secondsSinceKeyDown: 0.1, nowUptimeNs: 15 * sec + 200_000_000) == true)
+
+        // 7) Invalid / clock-skew inputs -> false.
+        #expect(tracker.evaluate(pid: 200, secondsSinceKeyDown: -0.1, nowUptimeNs: 20 * sec) == false)
+        #expect(tracker.evaluate(pid: 200, secondsSinceKeyDown: .nan, nowUptimeNs: 20 * sec) == false)
+        #expect(tracker.evaluate(pid: 200, secondsSinceKeyDown: 0.1, nowUptimeNs: 14 * sec) == false)
     }
 }

@@ -67,30 +67,6 @@ RUN set -eu; for tool in /usr/local/lib/erlang/bin/* /usr/local/lib/elixir/bin/*
       ln -s "$tool" "/usr/local/bin/$(basename "$tool")"; \
     done
 
-# The locked elan, for the verified kernel (systems/native/verified_kernel). Its
-# lake and lean commands install the Lean toolchain that the project's
-# lean-toolchain file names in the user's ~/.elan on first use (about 570 MB
-# download, 2.9 GB on disk), so the image does not carry it.
-# The builder's cache keeps the verified tarball, so a rebuild does not depend
-# on GitHub release downloads.
-ARG ELAN_TARBALL
-ARG ELAN_INTEGRITY
-RUN --mount=type=cache,target=/var/cache/comma-downloads,sharing=locked set -eu; \
-    cached="/var/cache/comma-downloads/$(basename "${ELAN_TARBALL}")"; \
-    printf '%s' "${ELAN_INTEGRITY#sha512-}" | base64 --decode >/tmp/elan.expected; \
-    if [ -f "$cached" ] && openssl dgst -sha512 -binary "$cached" | cmp -s /tmp/elan.expected -; then \
-      cp "$cached" /tmp/elan.tgz; \
-    else \
-      curl --fail --location --silent --show-error --retry 5 --retry-delay 10 "${ELAN_TARBALL}" --output /tmp/elan.tgz; \
-    fi \
-    && openssl dgst -sha512 -binary /tmp/elan.tgz >/tmp/elan.actual && cmp /tmp/elan.expected /tmp/elan.actual \
-    && cp /tmp/elan.tgz "$cached" \
-    && tar -xzf /tmp/elan.tgz -C /tmp \
-    && ELAN_HOME=/opt/elan /tmp/elan-init -y --no-modify-path --default-toolchain none \
-    && rm -rf /tmp/elan.tgz /tmp/elan.expected /tmp/elan.actual /tmp/elan-init /opt/elan/toolchains \
-    && for tool in /opt/elan/bin/*; do ln -s "$tool" "/usr/local/bin/$(basename "$tool")"; done \
-    && elan --version
-
 # Match package.json's packageManager. Install globally for every sandbox user.
 RUN npm install --global pnpm@10.25.0 \
     && npm cache clean --force \

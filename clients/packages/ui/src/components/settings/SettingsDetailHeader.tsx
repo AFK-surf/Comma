@@ -57,7 +57,7 @@ export const SettingsStatusText = ({
 
 /** A subject's mark on its own page: the list row's mark, one size up. */
 export const settingsDetailIconClassName =
-  "inline-flex size-5xl shrink-0 items-center justify-center rounded-lg border-[0.5px] border-primary bg-secondary text-fg-secondary [&_svg]:size-5 [&>span]:size-5";
+  "inline-flex size-5xl shrink-0 items-center justify-center rounded-lg border-[0.5px] border-primary bg-secondary text-fg-secondary [&_svg]:size-4 [&>span]:size-4";
 
 /** A subject's mark in a list row: 32px, the same tile on every settings list. */
 export const settingsListIconClassName =
@@ -100,7 +100,7 @@ export const SettingsDetailHeader = ({
       <div className="-ml-xs flex" data-slot="settings-detail-back">
         <Button
           hierarchy="link-gray"
-          size="sm"
+          size="medium"
           iconLeading={<ChevronLeftSmallIcon />}
           onPress={onBack}
         >
@@ -181,7 +181,7 @@ export const SettingsBanner = ({
   >
     <ExclamationTriangleIcon
       aria-hidden="true"
-      className="size-5 shrink-0 text-fg-warning-primary"
+      className="size-4 shrink-0 text-fg-warning-primary"
     />
     {/* On a narrow card the action moves under the words, at their edge rather than the mark's. */}
     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-lg gap-y-md">

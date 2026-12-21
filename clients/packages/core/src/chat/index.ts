@@ -1569,19 +1569,30 @@ export class Chat {
         !inlineImageMediaTypeOf({ fileName: input.fileName })
       )
         return yield* Effect.fail(CoreError.invalid("not an image"));
-      const file = yield* readFile(ctx, hosted, {
-        source: "attachment",
-        group: input.groupId,
-        conversation: input.conversationId,
-        message: input.messageId,
-        index: input.index,
-      });
+      const fromStation = hosted?.owns(input.conversationId) === true;
+      const file = yield* readFile(
+        ctx,
+        hosted,
+        {
+          source: "attachment",
+          group: input.groupId,
+          conversation: input.conversationId,
+          message: input.messageId,
+          index: input.index,
+        },
+        undefined,
+        { thumb: true }
+      );
       if (file.bytes.byteLength === 0)
         return yield* Effect.fail(CoreError.invalid("not an image"));
-      const mediaType = inlineImageMediaTypeOf({
-        fileName: input.fileName,
-        mimeType: file.type,
-      });
+      // Station thumbnails may transcode opaque `.png`/`.webp` sources to `image/jpeg`.
+      const mediaType =
+        fromStation && file.type.trim() !== ""
+          ? inlineImageMediaTypeOf({ mimeType: file.type })
+          : inlineImageMediaTypeOf({
+              fileName: input.fileName,
+              mimeType: file.type,
+            });
       if (!mediaType) return yield* Effect.fail(CoreError.invalid("not an image"));
       const preview = yield* host
         .renderImagePreview({ bytes: file.bytes, mediaType })

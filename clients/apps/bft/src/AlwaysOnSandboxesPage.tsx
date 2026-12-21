@@ -72,7 +72,7 @@ export function AlwaysOnSandboxesPage({ org }: { org: string }) {
                       <Button
                         hierarchy="secondary-gray"
                         onPress={() => release(row, label)}
-                        size="xs"
+                        size="small"
                       >
                         {t.release}
                       </Button>

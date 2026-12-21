@@ -33,6 +33,7 @@ const receipt = (action_id: unknown, outcome: string, reason: string) => ({
 const text = (value: unknown): value is string => typeof value === "string" && !!value.trim();
 const record = (value: unknown): value is Message => !!value && typeof value === "object" && !Array.isArray(value);
 const nonNegInt = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const keyRepeat = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 20;
 
 export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, desktopControl }: Deps) {
   let active: Session | undefined;
@@ -196,7 +197,21 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
           Effect.onExit((exit) => Exit.isFailure(exit) ? Effect.sync(() => close(next)) : Effect.void),
         );
       }
-      if (op === "act" && (!record(action) || !text(action.type))) return invalid("action.type");
+      if (op === "act") {
+        if (!record(action) || !text(action.type)) return invalid("action.type");
+        if (action.type === "key" && action.repeat !== undefined && !keyRepeat(action.repeat)) return invalid("action.repeat");
+        if (action.type === "batch") {
+          const steps = action.steps;
+          if (
+            !Array.isArray(steps) || steps.length < 1 || steps.length > 6 ||
+            steps.some((step, idx) => !record(step) || !text(step.type) || step.type === "batch" || step.type === "point" ||
+              ((step.type === "open_app" || step.type === "open_url") && idx < steps.length - 1) ||
+              (step.type === "key" && step.repeat !== undefined && !keyRepeat(step.repeat)))
+          ) {
+            return invalid("action.steps");
+          }
+        }
+      }
       if (!s?.ready) return lost();
       if (op === "heartbeat") return yield* request(s, { op });
       if (op === "frame_req") {
@@ -206,10 +221,11 @@ export function makeLiveControl({ socketPath, macOS, ensureDaemon, authToken, de
       const { expected_frame_seq, expected_geom_gen, anchor_window_id, return_frame_after_ms: delay } = p;
       if (delay !== undefined && !nonNegInt(delay)) return invalid("return_frame_after_ms");
       const return_frame_after_ms = delay === undefined ? undefined : Math.min(300, delay);
+      const actTimeoutMs = record(action) && action.type === "batch" ? 15_000 : 8_000;
       const start = yield* Clock.monotonicTimeNanos;
       const reply = yield* request(s, {
         op, action_id, expected_frame_seq, expected_geom_gen, anchor_window_id, action, return_frame_after_ms, ax_base_seq,
-      });
+      }, actTimeoutMs);
       if (reply.type === "act_receipt" && !("id" in reply)) {
         return { ...reply, elapsed_ms: Number(((yield* Clock.monotonicTimeNanos) - start) / 1_000_000n) };
       }

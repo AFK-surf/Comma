@@ -859,7 +859,7 @@ export function AssignExistingAccountDialog({
                 onClose();
                 onSwitchToAdd();
               }}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cmft_assign_existing_empty_action()}
             </Button>
@@ -923,7 +923,7 @@ export function AssignExistingAccountDialog({
                     onClose();
                     onSwitchToAdd();
                   }}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.admin_cmft_assign_existing_empty_action()}
                 </Button>
@@ -1191,7 +1191,7 @@ export function ManagePoolsDialog({
                     hierarchy="tertiary-gray"
                     isDisabled={count > 0}
                     onPress={() => run(model.requestDeletePool(pool))}
-                    size="sm"
+                    size="medium"
                   >
                     {messages.admin_cmft_delete_pool()}
                   </Button>
@@ -1255,11 +1255,11 @@ export function ManagePoolsDialog({
               <Button
                 hierarchy="secondary-gray"
                 onPress={() => setShowCreate(false)}
-                size="sm"
+                size="medium"
               >
                 {messages.admin_cancel()}
               </Button>
-              <Button isDisabled={!name.trim()} size="sm" type="submit">
+              <Button isDisabled={!name.trim()} size="medium" type="submit">
                 {messages.admin_cmft_create_pool_submit()}
               </Button>
             </div>
@@ -1270,7 +1270,7 @@ export function ManagePoolsDialog({
               hierarchy="secondary-gray"
               iconLeading={<PlusIcon />}
               onPress={() => setShowCreate(true)}
-              size="sm"
+              size="medium"
             >
               {messages.admin_cmft_new_pool()}
             </Button>

@@ -275,6 +275,17 @@ export interface ProviderRequest {
   maxBytes: number;
 }
 
+/** `HostError.message` a `Host.readMediaUrl` implementation fails with when the response exceeds `maxBytes`. */
+export const MEDIA_TOO_LARGE_ERROR = "media_too_large";
+
+/** A credential-free GET of a signed media URL (`Host.readMediaUrl`), bounded to `maxBytes`. */
+export interface MediaReadRequest {
+  url: string;
+  headers: [string, string][];
+  /** The most bytes its answer may have: a longer one fails with `HostError(MEDIA_TOO_LARGE_ERROR)`. */
+  maxBytes: number;
+}
+
 /** The desktop app's own updates (Electron: Main's Velopack feed). The core decides when to use them. */
 export interface AppUpdatePorts {
   readonly status: Effect.Effect<AppUpdateStatus, HostError>;
@@ -765,6 +776,12 @@ export interface Host {
   readonly deviceSetup?: DeviceSetupPort;
   /** A request to the Comma API, with the session's credential added by the host. */
   fetch(request: ApiRequest): Effect.Effect<ApiResponse, HostError>;
+  /**
+   * A direct credential-free GET of a blob-store signed media URL (`files.read` / `files.readRange`), so attachment
+   * bytes stream from object storage instead of passing through the Comma API server. Absent on hosts that cannot read
+   * external signed URLs directly.
+   */
+  readMediaUrl?(request: MediaReadRequest): Effect.Effect<ApiResponse, HostError>;
   /**
    * Picks upload as they reach a draft, in parts read with `readLocalFile` (Electron, whose picks leave files with
    * Main; the phone apps, whose picks stay with the provider that gave them). `fetch` also sends a request's

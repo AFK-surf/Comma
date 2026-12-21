@@ -215,7 +215,7 @@ fn team_general_edit_name_page(page : view::View, m : comma_app_state::AppModel)
       })
       let _ = box.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md))
-        let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_cancel") }, back, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_cancel") }, back, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         let in_flight = fn() { team_admin_now(m).write("general:name") == "busy" }
         let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_save") }, fn() {
           let v = signals::untracked(trimmed)
@@ -225,7 +225,7 @@ fn team_general_edit_name_page(page : view::View, m : comma_app_state::AppModel)
           error.set("")
           submitted.set(true)
           act_do(m, comma_app_state::SettingsCmd::SaveTeamName(v))
-        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { submitted.get() || in_flight() || invalid() || trimmed() == current })
+        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { submitted.get() || in_flight() || invalid() || trimmed() == current })
       })
     })
   })
@@ -292,7 +292,7 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
       let _ = words_node(box, fn() { hint_text().0 }, comma_tokens::type_mini, fn() { if hint_text().1 { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
       let _ = box.box(fn(acts : view::View) -> Unit {
         let _ = acts.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md))
-        let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_cancel") }, back, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+        let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_cancel") }, back, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         let in_flight = fn() { team_admin_now(m).write("general:slug") == "busy" }
         let _ = comma_ui::button_node(acts, fn() { msg("settings_profile_save") }, fn() {
           let v : String = signals::untracked(normalized)
@@ -302,7 +302,7 @@ fn team_general_edit_slug_page(page : view::View, m : comma_app_state::AppModel)
           error.set("")
           submitted.set(true)
           act_do(m, comma_app_state::SettingsCmd::SaveTeamSlug(v))
-        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() {
+        }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() {
           let s = normalized()
           submitted.get() || in_flight() || s == current || !slug_ok(s) || hint_text().1
         })
@@ -435,7 +435,7 @@ fn org_general_category(c : view::View, f : Frame) -> Unit {
           x.show(fn() { team_admin_now(m).has_icon }, fn(mo : view::View) -> Unit {
             let trig = comma_ui::icon_button_node(mo, ic("MoreHorizontalIcon"), fn() { msg("team_settings_icon_actions") }, fn() {
               comma_ui::cause(fn() { icon_menu_open.set(!signals::untracked(fn() { icon_menu_open.get() })) })
-            }, size=comma_ui::Size::Sm, disabled=fn() { team_admin_now(m).write("icon") == "busy" })
+            }, size=comma_ui::Size::Medium, disabled=fn() { team_admin_now(m).write("icon") == "busy" })
             menu_of(f.layer, trig, icon_menu_open, msg("team_settings_icon_actions"), fn() { [("remove", msg("settings_profile_remove_avatar"))] }, fn() { "" }, fn(id : String) {
               if id == "remove" {
                 act_do(m, comma_app_state::SettingsCmd::SaveTeamIcon(None))
@@ -635,9 +635,9 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                 if head {
                   let _ = words_node(x, fn() { words }, comma_tokens::type_mini, fn() { if own { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=if own { comma_tokens::weight_medium } else { comma_tokens::weight_regular })
                 } else if on {
-                  let _ = comma_ui::icon_node(x, ic("CheckIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_success_primary }, label=msg("team_settings_allowed"))
+                  let _ = comma_ui::icon_node(x, ic("CheckIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_success_primary }, label=msg("team_settings_allowed"))
                 } else {
-                  let _ = comma_ui::icon_node(x, ic("MinusIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_quaternary }, label=msg("team_settings_not_allowed"))
+                  let _ = comma_ui::icon_node(x, ic("MinusIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary }, label=msg("team_settings_not_allowed"))
                 }
               })
             }
@@ -697,7 +697,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                 if o.paid {
                   let _ = comma_ui::badge_node(x, fn() { msg("team_settings_model_paid") }, tone=comma_ui::Tone::Gray, kind=comma_ui::BadgeKind::Status)
                 }
-              }, dense=true, leading=fn(g : view::View) { let _ = comma_ui::model_vendor_icon_node(g, "other", side=comma_tokens::space_2xl) })
+              }, dense=true, leading=fn(g : view::View) { let _ = comma_ui::model_vendor_icon_node(g, "other", side=comma_tokens::space_xl) })
             }
             row(card, msg("team_settings_default_router_model"), "", fn(x : view::View) { row_value(x, fn() { team_model_label(stored_router) }) })
             row(card, msg("team_settings_default_task_model"), "", fn(x : view::View) { row_value(x, fn() { team_model_label(stored_task) }) }, last=true)
@@ -883,7 +883,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                   }
                   let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("team_settings_model_actions", args=[("model", label)]) }, fn() {
                     comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) })
-                  }, size=comma_ui::Size::Sm)
+                  }, size=comma_ui::Size::Medium)
                   comma_ui::menu_node(f.layer, trig, menu_open, fn() {
                     let rows : Array[comma_ui::MenuRow] = []
                     if o.model != "" {
@@ -898,7 +898,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                     }, danger=true, divided=rows.length() > 0))
                     rows
                   }, label=msg("team_settings_model_actions", args=[("model", label)]), width=comma_ui::tw(56.0), ground_first=true)
-                }, dense=true, last=i == allowed_list.length() - 1, leading=fn(g : view::View) { team_model_mark(g, m, Some(if o.model != "" { o.model } else { "other" }), side=comma_tokens::space_2xl) })
+                }, dense=true, last=i == allowed_list.length() - 1, leading=fn(g : view::View) { team_model_mark(g, m, Some(if o.model != "" { o.model } else { "other" }), side=comma_tokens::space_xl) })
               }
             })
           }, note_of=fn() { if draft.get().all { msg("team_settings_models_scope_all_hint") } else { msg("team_settings_models_scope_list_hint") } })
@@ -1001,7 +1001,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
             let _ = comma_ui::button_node(bar, fn() { msg("team_settings_reset") }, fn() {
               save_error.set("")
               comma_ui::cause(fn() { draft.set(comma_app_state::team_draft_of(stored_allowed, stored_router, stored_task)) })
-            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { submitted.get() })
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { submitted.get() })
             let _ = comma_ui::button_node(bar, fn() { msg("settings_profile_save") }, fn() {
               let d = signals::untracked(fn() { draft.get() })
               let (ca, cr, ct) = comma_app_state::team_policy_changes(stored_allowed, stored_router, stored_task, d)
@@ -1016,7 +1016,7 @@ fn org_permissions_category(c : view::View, f : Frame) -> Unit {
                 if cr { Some(d.router) } else { None },
                 if ct { Some(d.task) } else { None },
               ))
-            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { submitted.get() || blocked() })
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { submitted.get() || blocked() })
           })
         }
       }
@@ -1064,7 +1064,7 @@ fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> 
                   fn() { msg("plugins_colab_uninstall_revoke_link") },
                   fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal("https://myaccount.google.com/permissions"))) },
                   hierarchy=comma_ui::Hierarchy::LinkColor,
-                  size=comma_ui::Size::Sm,
+                  size=comma_ui::Size::Medium,
                 )
               }
             },
@@ -1084,7 +1084,7 @@ fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> 
         if !p.locked {
           let _ = comma_ui::button_node(a, fn() { msg("plugins_uninstall") }, fn() {
             comma_ui::cause(fn() { confirm_uninstall.set(true) })
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
         }
       })
       if p.tools.length() > 0 {
@@ -1114,10 +1114,6 @@ fn team_plugin_detail_page(page : view::View, f : Frame, plugin_id : String) -> 
             row_button(x, fn() { msg("plugins_credentials_update") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(p.id, "plugins", team_admin_now(m).workspace)) })
           }, last=true)
         })
-      }
-      // (TeamPluginConfiguration: Feishu's and Lark's personal IM settings, in the team's workspace)
-      if p.id == "feishu" || p.id == "lark" || p.id == "slack" {
-        personal_im_settings_section(page, m, p.id, signals::untracked(fn() { team_admin_now(m).workspace }), Some(f.layer))
       }
     }
   }
@@ -1199,10 +1195,10 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
             let _ = card.box(fn(r : view::View) -> Unit {
               let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_md, comma_tokens::space_xl, comma_tokens::space_md + (if i == ps.length() - 1 { 0.0 } else { comma_tokens::border_width_0_5 }))))
               let _ = r.box(fn(lg : view::View) -> Unit {
-                let _ = lg.width(view::Live::Is(Some(comma_tokens::space_2xl))).height(view::Live::Is(Some(comma_tokens::space_2xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-                let drawn = match comma_ui::brand_logo_node(lg, brand_export_for(p), comma_tokens::space_2xl) { Some(_) => true; None => false }
+                let _ = lg.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                let drawn = match comma_ui::brand_logo_node(lg, brand_export_for(p), comma_tokens::space_xl) { Some(_) => true; None => false }
                 if !drawn {
-                  let _ = plugin_artwork(lg, p.icon, comma_tokens::space_2xl, comma_tokens::space_lg)
+                  let _ = plugin_artwork(lg, p.icon, comma_tokens::space_xl, comma_tokens::space_lg)
                 }
               })
               let _ = r.box(fn(w : view::View) -> Unit {
@@ -1212,9 +1208,9 @@ fn org_plugins_category(c : view::View, f : Frame) -> Unit {
                 let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true, max_lines=2)
               })
               if install {
-                let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_admin_now(m).workspace)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                let _ = comma_ui::button_node(r, fn() { msg("team_settings_plugins_install") }, fn() { m.act(comma_app_state::AppAction::InstallPlugin(id, "plugins", team_admin_now(m).workspace)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
               } else {
-                let _ = comma_ui::button_node(r, fn() { msg("plugins_manage") }, fn() { open_detail(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+                let _ = comma_ui::button_node(r, fn() { msg("plugins_manage") }, fn() { open_detail(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
               }
               if i < ps.length() - 1 {
                 let _ = r.box(fn(rule : view::View) -> Unit {
@@ -1257,8 +1253,8 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
       add_made[0] = true
       comma_ui::dialog_node(f.layer, add_open, fn() { msg("team_settings_mcp_add_organization") }, description=fn() { msg("team_settings_mcp_add_organization_description") }, body=fn(b : view::View) {
         let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
-        let _ = comma_ui::input_field_node(b, add_name, label=msg("team_settings_name"), placeholder="GitHub MCP", width=wide)
-        let _ = comma_ui::input_field_node(b, add_url, label="URL", placeholder="https://mcp.example.com/sse", width=wide)
+        let _ = comma_ui::input_field_node(b, add_name, label=msg("team_settings_name"), placeholder=msg("team_settings_mcp_example"), width=wide)
+        let _ = comma_ui::input_field_node(b, add_url, label=msg("plugins_mcp_url"), placeholder="https://mcp.example.com/sse", width=wide)
       }, actions=fn(a : view::View) {
         let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { add_open.set(false) }) })
         let _ = comma_ui::dialog_action_node(a, fn() { msg("team_settings_mcp_add") }, fn() {
@@ -1282,7 +1278,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
       comma_ui::dialog_node(f.layer, edit_open, fn() { msg("team_settings_mcp_edit_organization") }, description=fn() { msg("team_settings_mcp_edit_organization_description") }, body=fn(b : view::View) {
         let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
         let _ = comma_ui::input_field_node(b, edit_name, label=msg("team_settings_name"), width=wide)
-        let _ = comma_ui::input_field_node(b, edit_url, label="URL", width=wide)
+        let _ = comma_ui::input_field_node(b, edit_url, label=msg("plugins_mcp_url"), width=wide)
         let _ = choice(b, f.layer, msg("team_settings_mcp_transport"), fn() { [("streamable-http", "Streamable HTTP"), ("sse", "SSE")] }, fn() { edit_transport.get() }, fn(id : String) { edit_transport.set(id) }, width=wide)
       }, actions=fn(a : view::View) {
         let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { edit_open.set(false) }) })
@@ -1365,7 +1361,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
 
       // (TeamSettingsMcpTab.tsx `cubeIcon`: CubeIcon `text-fg-tertiary` in a dense row's `size-2xl` icon slot)
       let mcp_cube = fn(g : view::View) {
-        let _ = comma_ui::icon_node(g, ic("CubeIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_tertiary })
+        let _ = comma_ui::icon_node(g, ic("CubeIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_tertiary })
       }
       // Organization MCP definitions section
       let org_note = if can_manage { "" } else { msg("team_settings_mcp_organization_read_only") }
@@ -1375,7 +1371,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
             add_name.set("")
             add_url.set("")
             comma_ui::cause(fn() { add_open.set(true) })
-          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("PlusIcon"))
+          }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small, leading=ic("PlusIcon"))
         }
       }, fn(card : view::View) {
         if defs.length() == 0 {
@@ -1393,7 +1389,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
             if can_manage {
               let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("team_settings_mcp_definition_actions", args=[("name", d.name)]) }, fn() {
                 comma_ui::cause(fn() { row_menu_open.set(!signals::untracked(fn() { row_menu_open.get() })) })
-              }, size=comma_ui::Size::Sm)
+              }, size=comma_ui::Size::Medium)
               let items = fn() -> Array[(String, String)] {
                 let out : Array[(String, String)] = []
                 if remote {
@@ -1448,7 +1444,7 @@ fn org_mcp_category(c : view::View, f : Frame) -> Unit {
             // (TeamSettingsMcpTab.tsx: Disconnect in the row's ⋯ menu)
             let trig = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]) }, fn() {
               comma_ui::cause(fn() { conn_menu_open.set(!signals::untracked(fn() { conn_menu_open.get() })) })
-            }, size=comma_ui::Size::Sm)
+            }, size=comma_ui::Size::Medium)
             menu_of(f.layer, trig, conn_menu_open, msg("team_settings_mcp_connection_actions", args=[("name", sv.name)]), fn() { [("disconnect", msg("team_settings_mcp_disconnect"))] }, fn() { "" }, fn(_id : String) {
               more(comma_app_state::MoreCmd::RemoveMcp(sv.id))
             })

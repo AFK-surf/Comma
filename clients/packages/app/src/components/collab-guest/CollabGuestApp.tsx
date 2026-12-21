@@ -485,7 +485,7 @@ export function CollabGuestApp({
                 data-testid="collab-guest-use-full-comma"
                 hierarchy="secondary-gray"
                 onPress={() => window.location.assign(FULL_COMMA_HREF)}
-                size="xs"
+                size="small"
               >
                 {messages.collab_guest_use_full_comma()}
               </Button>

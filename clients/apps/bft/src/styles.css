@@ -3191,13 +3191,13 @@ p.bft-health-reasons {
 
 .bft-vendor-logo {
   display: flex;
-  width: 20px;
+  width: 16px;
   justify-content: center;
 }
 
 .bft-vendor-logo > * {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
 }
 
 .bft-vendor-name {
@@ -3395,16 +3395,16 @@ p.bft-health-reasons {
 
 .bft-account-start-icon {
   display: flex;
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   align-items: center;
   justify-content: center;
   color: var(--bft-text-2);
 }
 
 .bft-account-start-icon > * {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
 }
 
 .bft-account-start-models {
@@ -3549,8 +3549,8 @@ p.bft-health-reasons {
   }
 
   .bft-nav-icon {
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
   }
 
   .bft-nav-label,
@@ -5137,22 +5137,22 @@ p.bft-health-reasons {
 
 .bft-td-status-glyph {
   display: inline-flex;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   flex: none;
   align-items: center;
   justify-content: center;
 }
 
 .bft-td-status-glyph svg {
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
 }
 
 .bft-td-status-glyph-md,
 .bft-td-status-glyph-md svg {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
 }
 
 .bft-td-title {
@@ -5836,8 +5836,8 @@ p.bft-health-reasons {
 }
 
 .bft-td-prop-icon {
-  width: 20px;
-  height: 20px;
+  width: 16px;
+  height: 16px;
   flex: none;
   color: var(--color-fg-quaternary);
 }

@@ -111,7 +111,7 @@ export function TaskPanelReport({
         <Button
           hierarchy="secondary-gray"
           onPress={() => setRetry((current) => current + 1)}
-          size="sm"
+          size="medium"
         >
           {messages.common_retry()}
         </Button>

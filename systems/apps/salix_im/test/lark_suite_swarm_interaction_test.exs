@@ -494,6 +494,73 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
       assert origin["provider_context"]["app_authored"] == true
     end
 
+    test "#{provider}: foreign-only mention in a left thread or under a left root skips triage with one marker read",
+         ctx do
+      connect = ctx.connects[@provider]
+      left_thread = "omt_left_elsewhere"
+      left_root = "om_left_root_elsewhere"
+      thread_key = participation_key(@provider, connect, @chat, left_thread)
+      root_key = participation_key(@provider, connect, @chat, left_root)
+
+      assert :ok = leave_thread(@provider, connect, @chat, left_thread)
+      assert :ok = leave_thread(@provider, connect, @chat, left_root)
+
+      :ok = SalixStore.S3.Fake.reset_read_log()
+
+      assert {:ok, _ack} =
+               deliver(
+                 @provider,
+                 connect,
+                 envelope("om_left_elsewhere",
+                   thread_id: left_thread,
+                   text: "@_user_2 please check",
+                   mentions: [peer_mention()]
+                 )
+               )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_left_elsewhere") == []
+      refute "om_left_elsewhere" in triage_message_ids()
+
+      # One routing read; Feishu's inbound diagnostic (`thread_marker_hit`) reads the marker once more.
+      marker_reads = if @provider == "feishu", do: 2, else: 1
+
+      assert Enum.count(SalixStore.S3.Fake.read_log(), &(&1 == {:get, thread_key})) ==
+               marker_reads
+
+      :ok = SalixStore.S3.Fake.reset_read_log()
+
+      assert {:ok, _ack} =
+               deliver(
+                 @provider,
+                 connect,
+                 envelope("om_left_root_reply",
+                   root_id: left_root,
+                   parent_id: left_root,
+                   text: "@_user_2 please check",
+                   mentions: [peer_mention()]
+                 )
+               )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_left_root_reply") == []
+      refute "om_left_root_reply" in triage_message_ids()
+      assert Enum.count(SalixStore.S3.Fake.read_log(), &(&1 == {:get, root_key})) == 1
+
+      # A thread the bot never joined or left still feeds triage.
+      assert {:ok, _ack} =
+               deliver(
+                 @provider,
+                 connect,
+                 envelope("om_none_elsewhere",
+                   thread_id: "omt_none_elsewhere",
+                   text: "@_user_2 please check",
+                   mentions: [peer_mention()]
+                 )
+               )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_none_elsewhere") == []
+      assert "om_none_elsewhere" in triage_message_ids()
+    end
+
     test "#{provider}: leaving a thread blocks peer bots even with @self, while humans can still re-invoke",
          ctx do
       connect = ctx.connects[@provider]
@@ -795,7 +862,18 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
       assert [_input] = router_inputs(ctx.group_id, @provider, connect, "om_flat_cmd")
       refute_received {:open_api, "POST", ["im", "v1", "messages", "om_flat_cmd", "reply"], _body}
 
-      # The Router leaves the group's talk: it needs a mention again.
+      # Watch `oc_created` in triage so we verify leaving the created group keeps triage quiet too.
+      {:ok, _watched} =
+        TriageStore.add_or_enable_chat(%{
+          tenant_id: ctx.tenant_id,
+          provider: @provider,
+          connect_id: connect["connect_id"],
+          group_id: ctx.group_id,
+          chat_id: chat,
+          chat_name: "Created Group"
+        })
+
+      # The Router leaves the group's talk: it needs a mention again and triage stays quiet.
       assert {:ok, %{"status" => "left"}} =
                tool(@provider, ctx, connect, "leave_thread", %{
                  "chat_id" => chat,
@@ -804,6 +882,7 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
 
       _ = deliver(@provider, connect, envelope("om_after_leave", chat_id: chat, text: "还在吗"))
       assert router_inputs(ctx.group_id, @provider, connect, "om_after_leave") == []
+      refute "om_after_leave" in triage_message_ids()
 
       _ =
         deliver(
@@ -882,6 +961,7 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
         )
 
       assert router_inputs(ctx.group_id, @provider, connect, "om_thread_after") == []
+      refute "om_thread_after" in triage_message_ids()
       assert thread_status(@provider, connect, @chat, sent) in [:participating, :joined]
     end
 
@@ -920,6 +1000,175 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
 
       assert router_inputs(ctx.group_id, @provider, connect, "om_other_topic") == []
     end
+
+    test "#{provider}: absent leave, no read renewal, derived join vs left, current?/3, privacy/errors, and peer child thread lookback",
+         ctx do
+      connect = ctx.connects[@provider]
+
+      # 1. Absent chat==thread leave does not create `:left`; absent normal thread does.
+      assert :ok = leave_thread(@provider, connect, "oc_never_created", "oc_never_created")
+      assert thread_status(@provider, connect, "oc_never_created", "oc_never_created") == :none
+
+      assert :ok = leave_thread(@provider, connect, @chat, "omt_absent_leave")
+      assert thread_status(@provider, connect, @chat, "omt_absent_leave") == :left
+      first_left_rec = read_participation_record(@provider, connect, @chat, "omt_absent_leave")
+      assert :ok = leave_thread(@provider, connect, @chat, "omt_absent_leave")
+
+      assert read_participation_record(@provider, connect, @chat, "omt_absent_leave") ==
+               first_left_rec
+
+      # 2. Read hits never renew expires_at.
+      assert :ok = join_thread(@provider, connect, @chat, "omt_no_renew")
+      short_expiry = SystemsClock.system_time(:millisecond) + 60_000
+      set_participation_expiry(@provider, connect, @chat, "omt_no_renew", short_expiry)
+
+      assert thread_participating?(@provider, connect, @chat, "omt_no_renew")
+      after_read = read_participation_record(@provider, connect, @chat, "omt_no_renew")
+      assert after_read["expires_at"] == short_expiry
+
+      # 3. Derived join never overwrites `:left`, and unmentioned message skips triage too.
+      assert :ok = join_thread(@provider, connect, @chat, "om_root_live")
+      assert :ok = leave_thread(@provider, connect, @chat, "omt_derived_left")
+
+      assert {:error, :thread_left} =
+               join_if_not_left(@provider, connect, @chat, "omt_derived_left")
+
+      _ =
+        deliver(
+          @provider,
+          connect,
+          envelope("om_derived_left_msg",
+            text: "跟进一下",
+            thread_id: "omt_derived_left",
+            root_id: "om_root_live"
+          )
+        )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_derived_left_msg") == []
+      refute "om_derived_left_msg" in triage_message_ids()
+
+      # 4. GroupTriage.LarkSuite.current?/3 blocks an already-batched thread once left.
+      batch = %{
+        id: "bat_left_check",
+        provider: @provider,
+        router_agent_id: ctx.router_id,
+        chat_id: @chat,
+        thread_key: "omt_batched",
+        target_message_id: "om_batched_1",
+        message_ids: ["om_batched_1"]
+      }
+
+      provider_call = fn _p, _r, _c, "get_thread_replies", _params ->
+        {:ok,
+         %{
+           "messages" => [
+             %{
+               "message_id" => "om_batched_1",
+               "thread_id" => "omt_batched",
+               "create_time" => "1795080000000",
+               "sender" => %{"sender_type" => "user"}
+             }
+           ]
+         }}
+      end
+
+      assert SalixIM.GroupTriage.LarkSuite.current?(batch, connect, provider_call: provider_call)
+      assert :ok = leave_thread(@provider, connect, @chat, "omt_batched")
+      refute SalixIM.GroupTriage.LarkSuite.current?(batch, connect, provider_call: provider_call)
+
+      # 5. Privacy connect skips writing `:left` and derived marks; missing group errors on leave.
+      privacy_group_id = Ids.new_group_id(ctx.tenant_id)
+
+      SalixAgent.TestSupport.create_control_group!(privacy_group_id, %{
+        "project_kind" => "privacy"
+      })
+
+      privacy_connect = Map.put(connect, "group_id", privacy_group_id)
+
+      assert :ok = leave_thread(@provider, privacy_connect, @chat, "omt_privacy")
+      assert thread_status(@provider, privacy_connect, @chat, "omt_privacy") == :none
+      assert :ok = join_if_not_left(@provider, privacy_connect, @chat, "omt_privacy_join")
+      assert thread_status(@provider, privacy_connect, @chat, "omt_privacy_join") == :none
+
+      missing_connect = Map.put(connect, "group_id", Ids.new_group_id(ctx.tenant_id))
+      assert {:error, :not_found} = leave_thread(@provider, missing_connect, @chat, "omt_err")
+
+      # 6. Peer bot mentioning self in a new child thread under a left root is ignored as `:thread_left`.
+      assert :ok = leave_thread(@provider, connect, @chat, "om_left_root")
+
+      _ =
+        deliver(
+          @provider,
+          connect,
+          envelope("om_peer_child",
+            text: "@_user_1 来看看",
+            sender_open_id: @peer_bot,
+            sender_type: "app",
+            thread_id: "omt_new_child_under_left_root",
+            root_id: "om_left_root",
+            mentions: [self_mention()]
+          )
+        )
+
+      assert router_inputs(ctx.group_id, @provider, connect, "om_peer_child") == []
+    end
+  end
+
+  defp join_if_not_left("feishu", connect, chat_id, thread_id),
+    do:
+      ProviderConnects.record_feishu_thread_participation_if_not_left(connect, chat_id, thread_id)
+
+  defp join_if_not_left("lark", connect, chat_id, thread_id),
+    do: LarkThreads.join_if_not_left(connect, chat_id, thread_id)
+
+  defp thread_participating?("feishu", connect, chat_id, thread_id),
+    do: ProviderConnects.feishu_thread_participating?(connect, chat_id, thread_id)
+
+  defp thread_participating?("lark", connect, chat_id, thread_id),
+    do: LarkThreads.joined?(connect, chat_id, thread_id)
+
+  defp participation_key("feishu", connect, chat_id, thread_id),
+    do:
+      Keys.ctl_im_feishu_thread_participation(
+        connect["group_id"],
+        connect["connect_id"],
+        chat_id,
+        thread_id
+      )
+
+  defp participation_key("lark", connect, chat_id, thread_id),
+    do: Keys.ctl_im_lark_thread(connect["group_id"], connect["connect_id"], chat_id, thread_id)
+
+  defp set_participation_expiry(provider, connect, chat_id, thread_id, expires_at) do
+    key = participation_key(provider, connect, chat_id, thread_id)
+    {:ok, _updated} = CasRecord.update(key, &Map.put(&1, "expires_at", expires_at))
+    :ok
+  end
+
+  defp read_participation_record("feishu", connect, chat_id, thread_id) do
+    key =
+      Keys.ctl_im_feishu_thread_participation(
+        connect["group_id"],
+        connect["connect_id"],
+        chat_id,
+        thread_id
+      )
+
+    {:ok, rec} = CasRecord.get(key)
+    rec
+  end
+
+  defp read_participation_record("lark", connect, chat_id, thread_id) do
+    key =
+      Keys.ctl_im_lark_thread(
+        connect["group_id"],
+        connect["connect_id"],
+        chat_id,
+        thread_id
+      )
+
+    {:ok, rec} = CasRecord.get(key)
+    rec
   end
 
   defp tool(provider, ctx, connect, op, params, origin \\ nil) do

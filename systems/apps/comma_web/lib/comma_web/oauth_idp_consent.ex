@@ -692,9 +692,9 @@ defmodule CommaWeb.OauthIdpConsent do
 
   defp error_copy(:expired, _brand) do
     %{
-      title: "This sign-in request expired",
+      title: "This sign-in request is no longer valid",
       body:
-        "Sign-in requests only stay valid for a few minutes. Go back to the app and start signing in again.",
+        "This sign-in request expired or was already used. Go back to the app and start signing in again.",
       error_code: "authorization_request_expired",
       status: 400
     }

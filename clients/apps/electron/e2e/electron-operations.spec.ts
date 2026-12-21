@@ -24,14 +24,18 @@ process.on("exit", () => require("node:fs").writeSync(1, ${JSON.stringify(`${MAI
 app.on("window-all-closed", () => {});
 app.whenReady().then(async () => {
   globalThis.startOrder = [...(globalThis.startOrder ?? []), "app"];
+  await globalThis.openTestWindow();
+});
+globalThis.openTestWindow = async () => {
   const window = new BrowserWindow({ show: false, width: 800, height: 600 });
   await window.loadURL("data:text/html,<html><body></body></html>");
   window.showInactive();
-});
+};
 `;
 
 let directory: string;
 let app: ElectronApplication;
+let sharedApp: ElectronApplication | undefined;
 let page: Page;
 
 test.beforeAll(async () => {
@@ -39,14 +43,35 @@ test.beforeAll(async () => {
   await writeFile(join(directory, "main.cjs"), bareMain);
 });
 test.afterAll(async () => {
-  await rm(directory, { force: true, recursive: true });
+  try {
+    if (sharedApp) await closeElectronTestApp(sharedApp);
+  } finally {
+    await rm(directory, { force: true, recursive: true });
+  }
 });
 test.afterEach(async () => {
-  await closeElectronTestApp(app);
+  if (app !== sharedApp) return closeElectronTestApp(app);
+  if (!page.isClosed()) await destroyElectronWindow(app, await app.browserWindow(page));
 });
 
 async function launch<Arg = undefined>(options: ElectronLaunchOptions<Arg> = {}) {
-  app = await electron.launch({ ...options, args: [join(directory, "main.cjs")] });
+  // Only the first test changes startup. The other tests get new native
+  // windows in one process, which stays alive with no windows open.
+  if (sharedApp) {
+    const opened = sharedApp.waitForEvent("window");
+    await sharedApp.evaluate(() =>
+      (globalThis as unknown as { openTestWindow(): Promise<void> }).openTestWindow()
+    );
+    page = await opened;
+    await page.waitForLoadState("load");
+    return;
+  }
+  const shared = !options.main;
+  app = await electron.launch(
+    { ...options, args: [join(directory, "main.cjs")] },
+    { shared }
+  );
+  if (shared) sharedApp = app;
   page = await app.firstWindow();
   await page.waitForLoadState("load");
 }
@@ -121,11 +146,13 @@ test("Main's listeners have seen the theme when the theme operation returns", as
       );
     paint();
     nativeTheme.on("updated", paint);
+    window.once("closed", () => nativeTheme.off("updated", paint));
   });
   // Every launch pins Main to the renderers' light scheme, whatever the machine's appearance.
   expect(await backing()).toBe("#f4f4f5");
   await setElectronNativeTheme(app, "dark");
   expect(await backing()).toBe("#0f0f10");
+  await setElectronNativeTheme(app, "light");
 });
 
 // The window server can report a hide after the window is gone. Electron's own
@@ -165,6 +192,7 @@ test("a close reports whether the app kept its window", async () => {
   expect(
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)
   ).toBe(0);
+  await app.evaluate(() => Reflect.deleteProperty(globalThis, "keep"));
 });
 
 // A page reached through Main changes by a navigation in another process: the

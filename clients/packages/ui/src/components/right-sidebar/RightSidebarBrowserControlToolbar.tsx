@@ -95,7 +95,7 @@ export const RightSidebarAgentControlToolbar = ({
           hierarchy={action.hierarchy}
           isDisabled={disabled}
           onPress={action.onPress}
-          size="xs"
+          size="small"
         >
           {action.label}
         </Button>

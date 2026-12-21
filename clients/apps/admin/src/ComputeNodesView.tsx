@@ -38,7 +38,7 @@ export function ComputeNodesView({ model }: { model: ComputeNodesModel }) {
           <Button
             hierarchy="secondary-gray"
             onPress={() => run(model.refresh)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_refresh()}
           </Button>
@@ -63,7 +63,7 @@ export function ComputeNodesView({ model }: { model: ComputeNodesModel }) {
             value={tenantDraft}
           />
         </label>
-        <Button hierarchy="secondary-gray" size="sm" type="submit">
+        <Button hierarchy="secondary-gray" size="medium" type="submit">
           {messages.admin_load_tenant()}
         </Button>
       </form>

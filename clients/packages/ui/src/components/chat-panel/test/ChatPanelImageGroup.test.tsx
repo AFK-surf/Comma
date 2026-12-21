@@ -1,5 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { fireEvent, render, screen, waitFor, within } from "@comma/test-utils/render";
+import { stubProperty } from "@comma/test-utils/stub-property";
 import { describe, expect, it, vi } from "vitest";
 import { ChatPanelImageGroup, stackSlotForDistance } from "../ChatPanelImageGroup";
 import type { ChatPanelMediaDownloadCapability } from "../ChatPanelMediaDownload";
@@ -225,5 +226,314 @@ describe("ChatPanelImageGroup", () => {
       within(dialog).getByRole("button", { name: /copy image|image copied/i })
     );
     await waitFor(() => expect(onCopy).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps thumbnail src on cards, upgrades filmstrip img via loadFullImage, and revokes on close", async () => {
+    const user = userEvent.setup();
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:full-resolution-photo-1");
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const fullBlob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "image/png" });
+    const loadFullImage = vi.fn(async () => fullBlob);
+    const thumbSrc = svgSource(0);
+    try {
+      const { container } = render(
+        <ChatPanelImageGroup
+          images={[{ alt: "Photo 1", loadFullImage, src: thumbSrc }]}
+        />
+      );
+
+      const cardImg = container.querySelector("img");
+      expect(cardImg).toHaveAttribute("src", thumbSrc);
+      expect(loadFullImage).not.toHaveBeenCalled();
+
+      await user.click(stackCards(container)[0]!);
+      const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+      await waitFor(() => expect(loadFullImage).toHaveBeenCalledTimes(1));
+      await waitFor(() =>
+        expect(within(dialog).getByRole("img", { name: "Photo 1" })).toHaveAttribute(
+          "src",
+          "blob:full-resolution-photo-1"
+        )
+      );
+      expect(cardImg).toHaveAttribute("src", thumbSrc);
+
+      const previewBackdrop = document.querySelector(".chat-panel-media-preview-modal");
+      fireEvent.click(previewBackdrop!);
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:full-resolution-photo-1");
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it("renders loading slots as non-interactive placeholders and skips them in preview navigation", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ChatPanelImageGroup
+        images={[
+          { alt: "Photo 1", src: svgSource(0) },
+          { alt: "Photo 2", loading: true, src: "" },
+          { alt: "Photo 3", src: svgSource(80) },
+        ]}
+      />
+    );
+
+    const allSlots = container.querySelectorAll(".chat-panel-image-group-card");
+    expect(allSlots).toHaveLength(3);
+    expect(allSlots[1]?.tagName).toBe("DIV");
+    expect(allSlots[1]?.querySelector("img")).toBeNull();
+    expect(allSlots[0]?.tagName).toBe("BUTTON");
+    expect(allSlots[2]?.tagName).toBe("BUTTON");
+
+    await user.click(allSlots[0]!);
+    const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+    const preview = within(dialog);
+    expect(preview.getByRole("img", { name: "Photo 1" })).toBeInTheDocument();
+    expect(preview.getByRole("status")).toHaveTextContent("Image 1 of 2: Photo 1");
+
+    await user.click(preview.getByRole("button", { name: "Show next image" }));
+    expect(preview.getByRole("img", { name: "Photo 3" })).toBeInTheDocument();
+    expect(preview.getByRole("status")).toHaveTextContent("Image 2 of 2: Photo 3");
+  });
+
+  it("brings the first ready image to the front in a collapsed 5-image stack and skips loading slots on deck rotation", async () => {
+    const user = userEvent.setup();
+    const { container, rerender } = render(
+      <ChatPanelImageGroup
+        images={[
+          { alt: "Photo 1", id: "m:0", loading: true, src: "" },
+          { alt: "Photo 2", id: "m:1", loading: true, src: "" },
+          { alt: "Photo 3", id: "m:2", loading: true, src: "" },
+          { alt: "Photo 4", id: "m:3", loading: true, src: "" },
+          { alt: "Photo 5", id: "m:4", src: svgSource(160) },
+        ]}
+      />
+    );
+
+    const frontCard =
+      container.querySelector<HTMLButtonElement>('[data-stack-pos="0"]');
+    expect(frontCard?.tagName).toBe("BUTTON");
+    expect(frontCard?.querySelector("img")).toHaveAttribute("alt", "Photo 5");
+
+    // Once Photo 2 also becomes ready, rotating the deck moves between Photo 5 and Photo 2, skipping loading slots.
+    rerender(
+      <ChatPanelImageGroup
+        images={[
+          { alt: "Photo 1", id: "m:0", loading: true, src: "" },
+          { alt: "Photo 2", id: "m:1", src: svgSource(40) },
+          { alt: "Photo 3", id: "m:2", loading: true, src: "" },
+          { alt: "Photo 4", id: "m:3", loading: true, src: "" },
+          { alt: "Photo 5", id: "m:4", src: svgSource(160) },
+        ]}
+      />
+    );
+    await user.click(screen.getByRole("button", { name: "Show next image" }));
+    expect(
+      container.querySelector('[data-stack-pos="0"]')?.querySelector("img")
+    ).toHaveAttribute("alt", "Photo 5");
+
+    await user.click(screen.getByRole("button", { name: "Show previous image" }));
+    expect(
+      container.querySelector('[data-stack-pos="0"]')?.querySelector("img")
+    ).toHaveAttribute("alt", "Photo 2");
+  });
+
+  it("anchors the open viewer and copy target by stable id when an earlier loading slot is removed", async () => {
+    const user = userEvent.setup();
+    const copyB = vi.fn().mockResolvedValue(undefined);
+    const copyC = vi.fn().mockResolvedValue(undefined);
+    const imageB = { alt: "Photo B", id: "m:1", onCopy: copyB, src: svgSource(40) };
+    const imageC = { alt: "Photo C", id: "m:2", onCopy: copyC, src: svgSource(80) };
+
+    const { container, rerender } = render(
+      <ChatPanelImageGroup
+        images={[{ alt: "Photo A", id: "m:0", loading: true, src: "" }, imageB, imageC]}
+      />
+    );
+
+    const buttons = container.querySelectorAll<HTMLButtonElement>(
+      "button.chat-panel-image-group-card"
+    );
+    await user.click(buttons[0]!);
+    const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+    expect(within(dialog).getByRole("img", { name: "Photo B" })).toBeInTheDocument();
+
+    // Earlier loading slot A times out and is removed.
+    rerender(<ChatPanelImageGroup images={[imageB, imageC]} />);
+
+    expect(within(dialog).getByRole("img", { name: "Photo B" })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Copy image" }));
+    await waitFor(() => expect(copyB).toHaveBeenCalledTimes(1));
+    expect(copyC).not.toHaveBeenCalled();
+  });
+
+  it("does not restart loadFullImage on callback identity change and falls back to thumbnail on decode error", async () => {
+    const user = userEvent.setup();
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:corrupt-full-image");
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const thumbSrc = svgSource(0);
+    let resolveFull!: (blob: Blob) => void;
+    const fullPromise = new Promise<Blob>((resolve) => {
+      resolveFull = resolve;
+    });
+    const load1 = vi.fn(() => fullPromise);
+    const load2 = vi.fn(() => fullPromise);
+
+    try {
+      const { container, rerender } = render(
+        <ChatPanelImageGroup
+          images={[{ alt: "Photo 1", id: "m:0", loadFullImage: load1, src: thumbSrc }]}
+        />
+      );
+
+      await user.click(stackCards(container)[0]!);
+      const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+      await waitFor(() => expect(load1).toHaveBeenCalledTimes(1));
+
+      // Parent rerenders with a new callback reference for the same image src.
+      rerender(
+        <ChatPanelImageGroup
+          images={[{ alt: "Photo 1", id: "m:0", loadFullImage: load2, src: thumbSrc }]}
+        />
+      );
+      expect(load2).not.toHaveBeenCalled();
+
+      resolveFull(new Blob([new Uint8Array([0, 1, 2])], { type: "image/png" }));
+      const viewerImg = within(dialog).getByRole("img", { name: "Photo 1" });
+      await waitFor(() =>
+        expect(viewerImg).toHaveAttribute("src", "blob:corrupt-full-image")
+      );
+
+      // Simulate decode failure of the full image -> revokes object URL and falls back to thumbnail.
+      fireEvent.error(viewerImg);
+      await waitFor(() => expect(viewerImg).toHaveAttribute("src", thumbSrc));
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:corrupt-full-image");
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it("restores filmstrip data-ready after resize during full-image upgrade on both load and error fallback", async () => {
+    const user = userEvent.setup();
+    let seq = 0;
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockImplementation(() => `blob:resize-upgrade-${++seq}`);
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const thumbSrc = svgSource(0);
+    let resolveLoad!: (blob: Blob) => void;
+    const loadFull1 = vi.fn(
+      () =>
+        new Promise<Blob>((resolve) => {
+          resolveLoad = resolve;
+        })
+    );
+
+    try {
+      // Case 1: resize during full-image load -> load event restores data-ready="true" without another resize.
+      const first = render(
+        <ChatPanelImageGroup
+          images={[
+            { alt: "Photo 1", id: "m:0", loadFullImage: loadFull1, src: thumbSrc },
+          ]}
+        />
+      );
+      await user.click(stackCards(first.container)[0]!);
+      const dialog = await screen.findByRole("dialog", { name: "Preview image" });
+      const stage = dialog.querySelector<HTMLElement>(".chat-panel-image-filmstrip")!;
+      const bounds = dialog.querySelector<HTMLElement>(
+        ".chat-panel-image-filmstrip-bounds"
+      )!;
+      const viewerImg = within(dialog).getByRole("img", { name: "Photo 1" });
+
+      stubProperty(stage, "clientWidth", { value: 800 });
+      stubProperty(stage, "clientHeight", { value: 600 });
+      stubProperty(bounds, "clientWidth", { value: 720 });
+      stubProperty(viewerImg, "naturalWidth", { value: 800 });
+      stubProperty(viewerImg, "naturalHeight", { value: 600 });
+      stubProperty(viewerImg, "complete", { value: true });
+
+      fireEvent(window, new Event("resize"));
+      expect(stage).toHaveAttribute("data-ready", "true");
+
+      resolveLoad(new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }));
+      await waitFor(() =>
+        expect(viewerImg).toHaveAttribute("src", "blob:resize-upgrade-1")
+      );
+
+      // Resize fires while upgraded src is still loading (complete=false).
+      stubProperty(viewerImg, "complete", { value: false });
+      fireEvent(window, new Event("resize"));
+      expect(stage).toHaveAttribute("data-ready", "false");
+
+      // Full image finishes loading -> data-ready recovers to "true" without another resize.
+      stubProperty(viewerImg, "complete", { value: true });
+      fireEvent.load(viewerImg);
+      expect(stage).toHaveAttribute("data-ready", "true");
+      first.unmount();
+
+      // Case 2: resize during full-image load -> error fallback to thumbnail also restores data-ready="true".
+      let resolveFail!: (blob: Blob) => void;
+      const loadFull2 = vi.fn(
+        () =>
+          new Promise<Blob>((resolve) => {
+            resolveFail = resolve;
+          })
+      );
+      const second = render(
+        <ChatPanelImageGroup
+          images={[
+            { alt: "Photo 2", id: "m:1", loadFullImage: loadFull2, src: thumbSrc },
+          ]}
+        />
+      );
+      await user.click(stackCards(second.container)[0]!);
+      const dialog2 = await screen.findByRole("dialog", { name: "Preview image" });
+      const stage2 = dialog2.querySelector<HTMLElement>(".chat-panel-image-filmstrip")!;
+      const bounds2 = dialog2.querySelector<HTMLElement>(
+        ".chat-panel-image-filmstrip-bounds"
+      )!;
+      const viewerImg2 = within(dialog2).getByRole("img", { name: "Photo 2" });
+
+      stubProperty(stage2, "clientWidth", { value: 800 });
+      stubProperty(stage2, "clientHeight", { value: 600 });
+      stubProperty(bounds2, "clientWidth", { value: 720 });
+      stubProperty(viewerImg2, "naturalWidth", { value: 800 });
+      stubProperty(viewerImg2, "naturalHeight", { value: 600 });
+      stubProperty(viewerImg2, "complete", { value: true });
+
+      fireEvent(window, new Event("resize"));
+      expect(stage2).toHaveAttribute("data-ready", "true");
+
+      resolveFail(new Blob([new Uint8Array([0, 0, 0])], { type: "image/png" }));
+      await waitFor(() =>
+        expect(viewerImg2).toHaveAttribute("src", "blob:resize-upgrade-2")
+      );
+
+      stubProperty(viewerImg2, "complete", { value: false });
+      fireEvent(window, new Event("resize"));
+      expect(stage2).toHaveAttribute("data-ready", "false");
+
+      // Full image fails to decode and reverts to already-loaded thumbnail.
+      stubProperty(viewerImg2, "complete", { value: true });
+      fireEvent.error(viewerImg2);
+      await waitFor(() => expect(viewerImg2).toHaveAttribute("src", thumbSrc));
+      expect(stage2).toHaveAttribute("data-ready", "true");
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
   });
 });

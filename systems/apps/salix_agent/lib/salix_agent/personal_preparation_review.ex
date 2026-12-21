@@ -11,6 +11,17 @@ defmodule SalixAgent.PersonalPreparationReview do
 
   @max_sources 32
   @max_evidence_bytes 512_000
+
+  def max_evidence_bytes, do: @max_evidence_bytes
+
+  @doc false
+  def evidence_entry(tool_name, content) when is_binary(tool_name) and is_binary(content),
+    do: %{"tool" => tool_name, "content" => content}
+
+  @doc false
+  def evidence_bytes(tool_name, content) when is_binary(tool_name) and is_binary(content),
+    do: tool_name |> evidence_entry(content) |> Jason.encode!() |> byte_size()
+
   @instruction """
   Review one teammate's meeting preparation against the complete original evidence.
   Identify this meeting's purpose and the person's supported follow-ups and new progress.
@@ -411,11 +422,13 @@ defmodule SalixAgent.PersonalPreparationReview do
 
   defp public_sources(session, refs, ctx)
        when is_list(refs) and length(refs) in 1..@max_sources do
-    Enum.reduce_while(refs, {:ok, [], [], [], 0, MapSet.new()}, fn
-      ref, {:ok, acc, labels, files, bytes, seen} ->
+    messages = InternalSession.get(session, :messages)
+
+    Enum.reduce_while(refs, {:ok, [], [], [], 0, MapSet.new(), %{}}, fn
+      ref, {:ok, acc, labels, files, bytes, seen, cache} ->
         with true <- is_binary(ref) and ref != "",
-             {:ok, result, evidence} <-
-               original_source(InternalSession.get(session, :messages), ref, ctx),
+             {:ok, result, evidence, cache} <-
+               original_source(messages, session, ref, ctx, cache),
              true <-
                evidence["tool"] in ~w(meeting.preparation.read_recipient meeting.preparation.read_shared_source),
              {:ok, label} <- public_source_label(result),
@@ -423,14 +436,14 @@ defmodule SalixAgent.PersonalPreparationReview do
           dedup_key = {evidence["tool"], :crypto.hash(:sha256, evidence["content"])}
 
           if MapSet.member?(seen, dedup_key) do
-            {:cont, {:ok, acc, label ++ labels, source_files ++ files, bytes, seen}}
+            {:cont, {:ok, acc, label ++ labels, source_files ++ files, bytes, seen, cache}}
           else
-            size = byte_size(Jason.encode!(evidence))
+            size = evidence_bytes(evidence["tool"], evidence["content"])
 
             if bytes + size <= @max_evidence_bytes do
               {:cont,
                {:ok, [Map.put(evidence, "ref", ref) | acc], label ++ labels,
-                source_files ++ files, bytes + size, MapSet.put(seen, dedup_key)}}
+                source_files ++ files, bytes + size, MapSet.put(seen, dedup_key), cache}}
             else
               {:halt, {:error, :personal_review_source_unavailable}}
             end
@@ -440,7 +453,7 @@ defmodule SalixAgent.PersonalPreparationReview do
         end
     end)
     |> case do
-      {:ok, sources, labels, files, _bytes, _seen} ->
+      {:ok, sources, labels, files, _bytes, _seen, _cache} ->
         evidence = %{
           "sources_label" => labels |> Enum.uniq() |> Enum.sort(),
           "source_files" => files |> Enum.reverse() |> Enum.uniq(),
@@ -500,30 +513,30 @@ defmodule SalixAgent.PersonalPreparationReview do
   # A source is the id of the tool call that read it, with `#<index>` for one
   # message of a page. Its result is read back from this session: the stored
   # result of an async or large call, else the call's own tool message.
-  defp original_source(messages, ref, ctx) do
+  defp original_source(messages, session, ref, ctx, cache) do
     [id | index] = String.split(ref, "#", parts: 2)
 
-    with {:ok, result} <- original_result(messages, id, ctx),
-         {:ok, result} <- full_result(result, ctx, 0),
+    with {:ok, result, cache} <- original_result(messages, session, id, ctx, cache),
+         {:ok, result, cache} <- full_result(result, session, ctx, 0, cache),
          false <- field(result, :error) == true,
          name when is_binary(name) <- field(result, :name),
          content when is_binary(content) <- field(result, :content),
          {:ok, content} <- select_content(content, index) do
-      {:ok, result, %{"tool" => name, "content" => content}}
+      {:ok, result, evidence_entry(name, content), cache}
     else
       _ -> {:error, :personal_review_source_unavailable}
     end
   end
 
-  defp original_result(messages, id, ctx) do
-    case stored_result(id, ctx) do
-      {:ok, result} ->
-        {:ok, result}
+  defp original_result(messages, session, id, ctx, cache) do
+    case stored_result(id, session, ctx, cache) do
+      {:ok, result, cache} ->
+        {:ok, result, cache}
 
-      {:error, _} ->
+      {:error, _, cache} ->
         case Enum.find(messages, &tool_message?(&1, id)) do
           nil -> {:error, :personal_review_source_unavailable}
-          message -> {:ok, message}
+          message -> {:ok, message, cache}
         end
     end
   end
@@ -531,34 +544,52 @@ defmodule SalixAgent.PersonalPreparationReview do
   defp tool_message?(message, id),
     do: field(message, :role) in [:tool, "tool"] and field(message, :tool_call_id) == id
 
-  defp stored_result(id, ctx) do
-    with {:ok, record} <- InternalSessionStore.fetch_result(ctx.agent_id, ctx.session_id, id),
-         json = AsyncToolResults.canonical_result_json(record),
-         true <- byte_size(json) <= @max_evidence_bytes,
-         {:ok, result} <- Jason.decode(json) do
-      if is_binary(result),
-        do: {:ok, %{"name" => field(record, :tool_name), "content" => result}},
-        else: {:ok, result}
-    else
-      _ -> {:error, :personal_review_source_unavailable}
+  defp stored_result(id, session, ctx, cache) do
+    case Map.fetch(cache, id) do
+      {:ok, {:ok, result}} ->
+        {:ok, result, cache}
+
+      {:ok, :error} ->
+        {:error, :personal_review_source_unavailable, cache}
+
+      :error ->
+        with {:ok, record} <-
+               InternalSessionStore.fetch_result_from_session(
+                 ctx.agent_id,
+                 ctx.session_id,
+                 session,
+                 id
+               ),
+             json = AsyncToolResults.canonical_result_json(record),
+             true <- byte_size(json) <= @max_evidence_bytes,
+             {:ok, result} <- Jason.decode(json) do
+          decoded =
+            if is_binary(result),
+              do: %{"name" => field(record, :tool_name), "content" => result},
+              else: result
+
+          {:ok, decoded, Map.put(cache, id, {:ok, decoded})}
+        else
+          _ -> {:error, :personal_review_source_unavailable, Map.put(cache, id, :error)}
+        end
     end
   end
 
-  defp full_result(_result, _ctx, depth) when depth > 2,
+  defp full_result(_result, _session, _ctx, depth, _cache) when depth > 2,
     do: {:error, :personal_review_source_unavailable}
 
-  defp full_result(result, ctx, depth) when is_map(result) do
+  defp full_result(result, session, ctx, depth, cache) when is_map(result) do
     if field(result, :name) == "tool_call.get_result" do
       with {:ok, input} <- Jason.decode(field(result, :input) || "{}"),
            ref when is_binary(ref) <- input["result_ref"] || input["tool_call_id"],
-           {:ok, stored} <- stored_result(ref, ctx),
-           do: full_result(stored, ctx, depth + 1)
+           {:ok, stored, cache} <- stored_result(ref, session, ctx, cache),
+           do: full_result(stored, session, ctx, depth + 1, cache)
     else
-      {:ok, result}
+      {:ok, result, cache}
     end
   end
 
-  defp full_result(_, _, _), do: {:error, :personal_review_source_unavailable}
+  defp full_result(_, _, _, _, _), do: {:error, :personal_review_source_unavailable}
 
   defp select_content(content, []), do: {:ok, content}
 

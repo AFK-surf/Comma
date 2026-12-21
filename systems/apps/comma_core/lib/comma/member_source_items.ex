@@ -2509,7 +2509,8 @@ defmodule Comma.MemberSourceItems do
           set: [
             attention:
               fragment(
-                "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until')) || ?::jsonb",
+                "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until', 'prep_deferred_reason', ?->'prep_deferred_reason')) || ?::jsonb",
+                i.attention,
                 i.attention,
                 i.attention,
                 i.attention,
@@ -2560,7 +2561,8 @@ defmodule Comma.MemberSourceItems do
             set: [
               attention:
                 fragment(
-                  "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until')) || ?::jsonb",
+                  "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until', 'prep_deferred_reason', ?->'prep_deferred_reason')) || ?::jsonb",
+                  i.attention,
                   i.attention,
                   i.attention,
                   i.attention,

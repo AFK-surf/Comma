@@ -113,6 +113,7 @@ export interface ElectronE2eHooks {
   systemNotificationsStatus?: SystemNotificationsStatus;
   fallbackUserDataPath?: string;
   computeNodeLifecyclePath?: string;
+  computeNodeHome?: string;
   connectorMode?: ElectronE2eConnectorMode;
   synchronicityMode?: ElectronE2eSynchronicityMode;
   /**
@@ -178,6 +179,7 @@ interface ElectronE2eHookEnv {
   COMMA_ELECTRON_E2E_STATUS_TRAY_MENU_FILE_PATH?: string | undefined;
   COMMA_ELECTRON_E2E_STATUS_TRAY_OPEN_MAIN_RELEASE_FILE_PATH?: string | undefined;
   COMMA_ELECTRON_E2E_SYSTEM_NOTIFICATIONS_STATUS?: string | undefined;
+  COMMA_ELECTRON_E2E_COMPUTE_NODE_HOME?: string | undefined;
   COMMA_ELECTRON_E2E_COMPUTE_NODE_LIFECYCLE_PATH?: string | undefined;
   COMMA_ELECTRON_E2E_CONNECTOR_MODE?: string | undefined;
   COMMA_ELECTRON_E2E_BACKGROUND_WINDOWS?: string | undefined;
@@ -453,6 +455,8 @@ export function resolveElectronE2eHooks({
     };
   }
 
+  const computeNodeHome = env.COMMA_ELECTRON_E2E_COMPUTE_NODE_HOME?.trim();
+  if (computeNodeHome) hooks.computeNodeHome = computeNodeHome;
   if (computeNodeLifecyclePath)
     hooks.computeNodeLifecyclePath = computeNodeLifecyclePath;
 
@@ -785,7 +789,11 @@ const startHookKeys = [
   "browserImportKeychainPassword",
   "cablePhoneOrigin",
   "computeNodeLifecyclePath",
+  "computeNodeHome",
+  "googleIdToken",
+  "localRun",
   "testClock",
+  "proactivePreview",
   "stationPeers",
   "synchronicityMode",
   "updateFeed",

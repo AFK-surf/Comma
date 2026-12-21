@@ -44,6 +44,25 @@ defmodule Comma.ProactiveText do
 
   def slice_utf8(_text, _max_bytes), do: ""
 
+  @doc "Clips `text` to at most `max_bytes` UTF-8 bytes on a valid character boundary."
+  @spec clip_utf8_bytes(term(), pos_integer()) :: String.t()
+  def clip_utf8_bytes(text, max_bytes \\ 160)
+
+  def clip_utf8_bytes(text, max_bytes)
+      when is_binary(text) and is_integer(max_bytes) and max_bytes > 0 do
+    if String.valid?(text) do
+      slice_utf8(text, max_bytes)
+    else
+      case :unicode.characters_to_binary(text, :utf8, :utf8) do
+        bin when is_binary(bin) -> slice_utf8(bin, max_bytes)
+        {:incomplete, valid, _} -> slice_utf8(valid, max_bytes)
+        {:error, valid, _} -> slice_utf8(valid, max_bytes)
+      end
+    end
+  end
+
+  def clip_utf8_bytes(_text, _max_bytes), do: ""
+
   @doc """
   Returns whether `term` appears in `text`. ASCII/Latin single- or multi-word
   terms require letter/digit/underscore word boundaries; CJK and mixed-script

@@ -1172,9 +1172,14 @@ export function runtimeBootstrap(
                 fig.append(cap);
               }
               const plot = el("div", "dv-plot");
-              const widest = Math.max(1, ...ticks.map((t) => fmtNum(t).length));
               const yAxis = el("div", "dv-y");
-              yAxis.style.width = `calc(${widest * 0.62}em + var(--spacing-sm))`;
+              const tickLabels = ticks.length > 0 ? ticks.map((t) => fmtNum(t)) : ["0"];
+              for (const tl of tickLabels) {
+                const ySizer = el("span", "dv-y-sizer");
+                ySizer.setAttribute("aria-hidden", "true");
+                ySizer.textContent = tl;
+                yAxis.append(ySizer);
+              }
               const yBand = el("div", "dv-band");
               for (const t of ticks) {
                 const lab = el("span");
@@ -1322,20 +1327,65 @@ export function runtimeBootstrap(
                 band.append(lab);
               }
               canvas.append(band, el("i", "dv-base"));
-              const xAxis = el("div", isLine ? "dv-x dv-inset" : "dv-x");
-              const stride = Math.max(1, Math.ceil(pointCount / 8));
-              labels.forEach((label, i) => {
-                const shown = isLine
-                  ? (pointCount - 1 - i) % stride === 0
-                  : stride === 1 || i % stride === 0 || i === peak;
-                if (!shown) return;
-                const lab = el("span");
-                lab.textContent = label;
-                if (isLine ? i === last : single && i === peak)
-                  lab.className = "dv-hot";
-                place(lab, xAt(i));
-                xAxis.append(lab);
-              });
+              // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
+              const canWrapLabel = (s: string) =>
+                /[\s/\-·\u2E80-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(s);
+              // eslint-disable-next-line unicorn/consistent-function-scoping -- This helper must travel with the serialized iframe bootstrap.
+              const displayWidth = (s: string) => {
+                let w = 0;
+                for (const ch of s) w += (ch.codePointAt(0) ?? 0) >= 0x1100 ? 2 : 1;
+                return w;
+              };
+              const barGrid = !isLine && pointCount <= 8;
+              const xAxis = el(
+                "div",
+                barGrid ? "dv-x-grid" : isLine ? "dv-x dv-inset" : "dv-x"
+              );
+              if (barGrid) {
+                xAxis.style.gridTemplateColumns = `repeat(${pointCount}, minmax(0, 1fr))`;
+                labels.forEach((label, i) => {
+                  const lab = el("span");
+                  lab.textContent = label;
+                  lab.title = label;
+                  const cls: string[] = [];
+                  if (!canWrapLabel(label)) cls.push("dv-x-single");
+                  if (single && i === peak) cls.push("dv-hot");
+                  if (cls.length > 0) lab.className = cls.join(" ");
+                  xAxis.append(lab);
+                });
+              } else {
+                const maxDispW = Math.max(0, ...labels.map(displayWidth));
+                const maxSlots = maxDispW > 12 ? 3 : maxDispW > 7 ? 4 : 5;
+                const stride = Math.max(1, Math.ceil(pointCount / maxSlots));
+                const stepPct = isLine
+                  ? pointCount === 1
+                    ? 100
+                    : (stride / (pointCount - 1)) * 100
+                  : (stride / pointCount) * 100;
+                labels.forEach((label, i) => {
+                  const shown = isLine
+                    ? (pointCount - 1 - i) % stride === 0
+                    : i % stride === 0;
+                  if (!shown) return;
+                  const lab = el("span");
+                  lab.textContent = label;
+                  lab.title = label;
+                  if (isLine ? i === last : single && i === peak)
+                    lab.className = "dv-hot";
+                  const pct = xAt(i);
+                  const isLeftEdge = pct <= 8;
+                  const isRightEdge = pct >= 92;
+                  const isEdge = isLeftEdge || isRightEdge;
+                  const anchorPct =
+                    !isLine && isLeftEdge ? 0 : !isLine && isRightEdge ? 100 : pct;
+                  lab.style.maxWidth =
+                    pointCount === 1
+                      ? "100%"
+                      : `calc(${(isEdge ? 0.64 : 0.72) * stepPct}% - 4px)`;
+                  place(lab, anchorPct);
+                  xAxis.append(lab);
+                });
+              }
               area.append(canvas, xAxis);
               plot.append(yAxis, area);
               fig.append(plot);
@@ -2530,11 +2580,11 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{f
 .dv-metric-foot{gap:var(--spacing-sm);padding-top:var(--spacing-xxs)}.dv-delta{border-radius:999px;padding-inline:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums;background:color-mix(in srgb,currentColor 10%,transparent)}
 .dv-with-badge:not(td){display:inline-flex;align-items:center;gap:var(--spacing-sm)}td.dv-with-badge>.badge{margin-inline-start:var(--spacing-sm)}.dv-kv strong{font-weight:var(--font-weight-medium);font-variant-numeric:tabular-nums}
 .dv-chart{display:flex;flex-direction:column;gap:var(--spacing-lg);min-height:0}.dv-chart-title{font-weight:var(--font-weight-medium)}.dv-plot{display:flex;min-width:0;font-size:var(--text-micro);line-height:var(--text-micro--line-height);font-variant-numeric:tabular-nums}
-.dv-y{position:relative;flex-shrink:0;height:calc(var(--spacing-10xl) + var(--spacing-xl));text-align:end;color:var(--color-text-quaternary)}.dv-band{position:absolute;inset:calc(var(--text-xs--line-height) + var(--spacing-xs)) 0 0 0}.dv-y .dv-band>span{position:absolute;right:var(--spacing-sm);transform:translateY(-50%)}
+.dv-y{position:relative;flex-shrink:0;max-width:35%;height:calc(var(--spacing-10xl) + var(--spacing-xl));text-align:end;color:var(--color-text-quaternary)}.dv-y-sizer{visibility:hidden;display:block;height:0;overflow:hidden;padding-inline-end:var(--spacing-sm);white-space:nowrap}.dv-band{position:absolute;inset:calc(var(--text-xs--line-height) + var(--spacing-xs)) 0 0 0}.dv-y .dv-band>span{position:absolute;right:var(--spacing-sm);transform:translateY(-50%);white-space:nowrap}
 .dv-area{position:relative;flex:1;min-width:0}.dv-canvas{position:relative;height:calc(var(--spacing-10xl) + var(--spacing-xl))}.dv-inset{margin-inline-end:var(--spacing-md)}.dv-grid-line{position:absolute;inset-inline:0;border-top:.75px dashed color-mix(in srgb,var(--color-text-primary) 10%,transparent)}.dv-base{position:absolute;inset-inline:0;bottom:0;border-top:1px solid color-mix(in srgb,var(--color-text-primary) 10%,transparent)}
 .dv-line{position:absolute;inset:0;width:100%;height:100%;overflow:visible}.dv-dot{position:absolute;width:1.125rem;height:1.125rem;transform:translate(-50%,-50%);border-radius:999px;background:color-mix(in srgb,var(--wc-accent) 18%,transparent)}.dv-dot::after{content:"";position:absolute;inset:.3125rem;border-radius:999px;background:var(--wc-accent);box-shadow:0 0 0 2px var(--color-bg-popup-secondary)}
 .dv-bars{position:absolute;inset-block:0;display:flex;align-items:flex-end;justify-content:center;gap:var(--spacing-xxs)}.dv-bar{display:block;border-radius:999px;background:var(--color-text-primary)}.dv-bar-quiet{background:transparent;box-shadow:inset 0 0 0 1.25px color-mix(in srgb,var(--color-text-primary) 22%,transparent)}
-.dv-mark{position:absolute;translate:0 -100%;padding-bottom:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary);white-space:nowrap}.dv-x{position:relative;height:var(--text-micro--line-height);margin-top:var(--spacing-sm);color:var(--color-text-tertiary)}.dv-x>span{position:absolute;top:0;white-space:nowrap}.dv-hot{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-key::before{background:var(--wc-key)}
+.dv-mark{position:absolute;translate:0 -100%;padding-bottom:var(--spacing-sm);font-size:var(--text-xs);line-height:var(--text-xs--line-height);font-weight:var(--font-weight-semibold);color:var(--color-text-primary);white-space:nowrap}.dv-x{position:relative;height:var(--text-micro--line-height);margin-top:var(--spacing-sm);color:var(--color-text-tertiary)}.dv-x>span{position:absolute;top:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.dv-x-grid{display:grid;align-items:start;gap:0 var(--spacing-xxs);margin-top:var(--spacing-sm);text-align:center;color:var(--color-text-tertiary)}.dv-x-grid>span{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis}.dv-x-grid>span.dv-x-single{display:block;white-space:nowrap}.dv-hot{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-key::before{background:var(--wc-key)}
 .dv-toggle{gap:var(--spacing-md)}.dv-switch{appearance:none;-webkit-appearance:none;position:relative;flex-shrink:0;width:calc(var(--spacing-4xl) + var(--spacing-xs));height:var(--spacing-2xl);margin:0;border-radius:999px;background:var(--color-bg-quaternary);cursor:pointer;transition:background var(--motion-duration-state-change) var(--motion-easing-smooth-out)}.dv-switch::after{content:"";position:absolute;top:var(--spacing-xxs);left:var(--spacing-xxs);width:var(--spacing-xl);height:var(--spacing-xl);border-radius:999px;background:var(--color-bg-popup-secondary);box-shadow:var(--shadow-xs);transition:transform var(--motion-duration-state-change) var(--motion-easing-smooth-out)}.dv-switch:checked{background:var(--color-text-primary)}.dv-switch:checked::after{transform:translateX(var(--spacing-xl))}
 .dv-link{min-height:var(--spacing-5xl)}.dv-head-text{display:flex;flex-direction:column;gap:var(--spacing-xxs);min-width:0}.dv-title{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height);letter-spacing:-0.01em;font-weight:var(--font-weight-semibold);color:var(--color-text-primary)}
 .dv-region{min-width:0}.dv-body{gap:var(--spacing-lg)}.dv-tight{gap:var(--spacing-sm)}
@@ -2545,7 +2595,7 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th{f
 .dv-stepper{flex-wrap:nowrap;gap:var(--spacing-xs)}.dv-stepper>button{width:var(--spacing-4xl);min-width:0;height:var(--spacing-4xl);min-height:0;padding:0;border:0;border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 6%,transparent);color:var(--color-text-primary)}.dv-stepper>button:last-child{background:var(--color-text-primary);color:var(--color-bg-popup-secondary)}.dv-stepper>button:disabled{opacity:.4}.dv-stepper>strong{font-size:var(--text-title-3);line-height:var(--text-title-3--line-height)}.dv-stepper>strong{min-width:var(--spacing-6xl);text-align:center;font-variant-numeric:tabular-nums}
 .dv-tabs>button[aria-checked=true]{background:var(--color-bg-popup-secondary);color:var(--color-text-primary);box-shadow:var(--shadow-xs)}
 .dv-diff{white-space:pre-wrap;line-height:1.5rem;color:var(--color-text-secondary)}.dv-diff ins{text-decoration:none;color:var(--color-text-primary);background:color-mix(in srgb,var(--color-fg-success-primary) 13%,transparent);border-radius:var(--radius-xs);box-decoration-break:clone}.dv-diff del{color:color-mix(in srgb,var(--color-text-error-primary) 72%,var(--color-text-tertiary));background:color-mix(in srgb,var(--color-fg-error-primary) 8%,transparent);border-radius:var(--radius-xs);box-decoration-break:clone}
-.dv-legend{display:flex;gap:var(--spacing-lg)}.dv-legend>small{display:inline-flex;align-items:center;gap:var(--spacing-xs)}.dv-legend>small::before{content:"";width:var(--spacing-sm);height:var(--spacing-sm);border-radius:999px}.dv-del-dot::before{background:var(--color-fg-error-primary)}.dv-add-dot::before{background:var(--color-fg-success-primary)}
+.dv-legend{display:flex;flex-wrap:wrap;gap:var(--spacing-xs) var(--spacing-lg)}.dv-legend>small{display:inline-flex;align-items:center;gap:var(--spacing-xs)}.dv-legend>small::before{content:"";width:var(--spacing-sm);height:var(--spacing-sm);border-radius:999px}.dv-del-dot::before{background:var(--color-fg-error-primary)}.dv-add-dot::before{background:var(--color-fg-success-primary)}
 .dv-lanes{--wc-lane-x:calc(var(--spacing-9xl) + var(--spacing-md));position:relative;display:flex;flex-direction:column;gap:var(--spacing-md)}.dv-rule{position:absolute;inset-block:0;width:.5px;background:color-mix(in srgb,var(--color-text-primary) 10%,transparent)}.dv-band-on{position:absolute;inset-block:calc(var(--spacing-xs) * -1);border-radius:var(--radius-xs);background:color-mix(in srgb,var(--wc-accent) 10%,transparent)}.dv-lane-on{color:var(--color-text-primary);font-weight:var(--font-weight-medium)}.dv-lanes.dv-unlabelled{--wc-lane-x:0px}.dv-lanes.dv-unlabelled>.dv-range{grid-template-columns:minmax(0,1fr)}.dv-ticks{--wc-lane-x:calc(var(--spacing-9xl) + var(--spacing-md));position:relative;height:var(--text-xs--line-height)}.dv-ticks.dv-unlabelled{--wc-lane-x:0px}.dv-ticks>small{position:absolute;top:0;white-space:nowrap}
 .dv-range{position:relative;display:grid;grid-template-columns:minmax(0,var(--spacing-9xl)) minmax(0,1fr);align-items:center;gap:var(--spacing-md)}.dv-ticks{font-variant-numeric:tabular-nums}.dv-track{position:relative;height:var(--spacing-lg);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 5%,transparent)}.dv-fill{position:absolute;inset-block:0;min-width:var(--spacing-lg);border-radius:999px;background:color-mix(in srgb,var(--color-text-primary) 86%,transparent)}[data-comma-scheme=dark] .dv-fill{background:color-mix(in srgb,var(--color-text-primary) 80%,transparent)}.dv-fill.brand{background:var(--wc-accent)}
 :root{--wc-accent:color-mix(in srgb,var(--color-fg-error-primary) 60%,var(--color-fg-warning-primary))}.dv-fill.success{background:var(--color-fg-success-primary)}.dv-fill.warning{background:var(--color-fg-warning-primary)}.dv-fill.error{background:var(--color-fg-error-primary)}

@@ -75,6 +75,7 @@ function setup({
   fileDecide,
   resolveSlack,
   stored,
+  skipInitialAuth,
   realpath,
   load,
   holdStop,
@@ -110,6 +111,7 @@ function setup({
   fileDecide?: ProactivityServiceDeps["fileDecide"];
   resolveSlack?: ProactivityServiceDeps["resolveSlack"];
   stored?: PersistedGovernance;
+  skipInitialAuth?: boolean;
 } = {}) {
   const clock = testClock();
   const serviceClock = monotonic
@@ -240,7 +242,9 @@ function setup({
     },
     publish: (state) => states.push(state),
   });
-  service.setAuthorization({ sessionId: "s1", workspaceId: "w1" });
+  if (!skipInitialAuth) {
+    service.setAuthorization({ sessionId: "s1", workspaceId: "w1" });
+  }
   void service.setFeatureEnabled(feature);
   const on: ProactivitySettings = {
     ...defaultProactivitySettings,
@@ -4477,5 +4481,127 @@ describe("the sensor's configuration, as the Swift sensor reads it", () => {
     expect(sensorConfigureFixture.webAreaComposerBundleIds).toEqual(
       expect.arrayContaining(["com.apple.mail", "com.apple.Notes"])
     );
+  });
+});
+
+describe("staging parity: owner-scoped pause/site-mute persistence and readonly AXWebArea isolation", () => {
+  it("persists and restores owner-scoped mutedSiteHosts and pausedUntilMs (capped at 24h), clears on owner switch, and gates Lane F", async () => {
+    const t = setup();
+    await t.enable();
+    t.service.setAuthorization({ sessionId: "sess-a", workspaceId: "ws-a" });
+    t.service.addMutedSiteHost("acme.feishu.cn");
+    t.service.pauseForMs(30 * 60 * 1000);
+
+    expect(t.service.isSiteMuted("acme.feishu.cn")).toBe(true);
+    expect(t.service.isSiteMuted("beta.feishu.cn")).toBe(false);
+    expect(t.service.isTimedPaused()).toBe(true);
+    const stored = t.saved.at(-1);
+    expect(stored?.ownerKey).toBeTruthy();
+    expect(stored?.mutedSiteHosts).toEqual(["acme.feishu.cn"]);
+    expect(stored?.pausedUntilMs).toBeGreaterThan(t.clock.now());
+
+    // Restore on a fresh service for the same owner (with >24h persisted pause capped at 24h)
+    const t2 = setup({
+      skipInitialAuth: true,
+      stored: {
+        ...stored!,
+        pausedUntilMs: t.clock.now() + 72 * 60 * 60 * 1000,
+      },
+    });
+    await t2.enable();
+    // Deferred until complete owner identity arrives
+    expect(t2.service.isSiteMuted("acme.feishu.cn")).toBe(false);
+    t2.service.setAuthorization({ sessionId: "sess-a", workspaceId: "ws-a" });
+    expect(t2.service.isSiteMuted("acme.feishu.cn")).toBe(true);
+    expect(t2.service.isTimedPaused()).toBe(true);
+    // Advance 24h + 1ms -> capped timed pause expires automatically
+    await t2.clock.advanceTo(t2.clock.now() + 24 * 60 * 60 * 1000 + 1);
+    expect(t2.service.isTimedPaused()).toBe(false);
+
+    // Real owner switch clears muted sites and persists
+    t2.service.setAuthorization({ sessionId: "sess-b", workspaceId: "ws-b" });
+    expect(t2.service.isSiteMuted("acme.feishu.cn")).toBe(false);
+    expect(t2.saved.at(-1)?.mutedSiteHosts).toBeUndefined();
+  });
+
+  it("isolates readonly AXWebArea text from Lane F while forwarding readonlyWebArea to AnchorObserver and notifying focusMoved", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    const observed: Array<
+      Parameters<
+        NonNullable<Parameters<ProactivityService["setAnchorObserver"]>[0]>["focus"]
+      >[0]
+    > = [];
+    const movedEpochs: number[] = [];
+    t.service.setAnchorObserver({
+      focus: (obs) => observed.push(obs),
+      focusMoved: (epoch) => movedEpochs.push(epoch),
+      privacyVeto: () => undefined,
+      clipboard: () => undefined,
+      sensorRunning: () => undefined,
+    });
+
+    const raw = focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", {
+      bundleId: "com.google.Chrome",
+      title: "Q4 Spec",
+      pageOrigin: "https://acme.feishu.cn",
+      role: "AXWebArea",
+    });
+    const readonlyFocus: SensorFocus = {
+      ...raw,
+      window: { ...raw.window!, anchorUrl: "https://acme.feishu.cn/docx/doxcn123" },
+      element: { ...raw.element!, editable: false },
+    };
+    t.events().focus(readonlyFocus);
+    await t.clock.advanceTo(t.clock.now() + 1_000);
+    // Lane F must NEVER read or trigger on readonly AXWebArea text
+    expect(t.service.heldTextLength).toBe(0);
+    expect(t.shown).toHaveLength(0);
+    // AnchorObserver receives readonlyWebArea: true
+    expect(observed.at(-1)?.localWriting?.readonlyWebArea).toBe(true);
+    expect(observed.at(-1)?.localWriting?.text).toContain("Screenshot");
+
+    t.events().focusMoved?.({ type: "focus_moved", focusChangeEpoch: 7 });
+    expect(movedEpochs).toEqual([7]);
+  });
+
+  it("preserves pending persisted owner preferences across pre-signin governance saves and stops Lane F on optimistic onPendingSiteMute", async () => {
+    const t0 = setup();
+    await t0.enable();
+    t0.service.setAuthorization({ sessionId: "sess-a", workspaceId: "ws-a" });
+    t0.service.addMutedSiteHost("acme.feishu.cn");
+    t0.service.pauseForMs(30 * 60 * 1000);
+    const persisted = t0.saved.at(-1)!;
+
+    // Fresh service with no auth yet: trigger a pre-signin save (e.g. pause/day rollover)
+    const tPre = setup({
+      skipInitialAuth: true,
+      stored: persisted,
+    });
+    await tPre.enable();
+    // Force a save before sign-in via pauseForMs(0) no-op? Use recordDismissed/governance save via setAuthorization(null) + another day or pause
+    // Advancing clock + triggering a governance save via day rollover or pause:
+    tPre.service.pauseForMs(5 * 60 * 1000);
+    const savedBeforeAuth = tPre.saved.at(-1);
+    expect(savedBeforeAuth?.ownerKey).toBe(persisted.ownerKey);
+    expect(savedBeforeAuth?.mutedSiteHosts).toEqual(["acme.feishu.cn"]);
+    expect(savedBeforeAuth?.pausedUntilMs).toBeGreaterThan(tPre.clock.now());
+
+    // Optimistic site mute immediately hides an active Lane F card on that host
+    const tLaneF = setup();
+    await withScreenshot(tLaneF);
+    await type(
+      tLaneF,
+      focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", {
+        bundleId: "com.google.Chrome",
+        title: "Q4 Spec",
+        pageOrigin: "https://acme.feishu.cn",
+      })
+    );
+    expect(tLaneF.shown.length).toBeGreaterThanOrEqual(1);
+    const hidesBefore = tLaneF.host.filter((m) => m.startsWith("hide:")).length;
+    tLaneF.service.onPendingSiteMute("acme.feishu.cn");
+    const hidesAfter = tLaneF.host.filter((m) => m.startsWith("hide:")).length;
+    expect(hidesAfter).toBeGreaterThan(hidesBefore);
   });
 });

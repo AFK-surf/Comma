@@ -988,7 +988,7 @@ export function OnboardingOverlay({
                     iconOnly
                     isDisabled={!introducing && !talking && !keying}
                     onPress={close}
-                    size="md"
+                    size="normal"
                   />
                 </Tooltip>
               ) : null}

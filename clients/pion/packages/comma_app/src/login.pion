@@ -96,7 +96,7 @@ fn email_step(parent : view::View, m : comma_app_state::AppModel, cooldown : () 
         let pending = fn() { m.login.get() == comma_app_state::LoginStage::GooglePending }
         let label = fn() { if m.google_retry.get() { msg("auth_google_retry") } else { msg("auth_sign_in_google") } }
         let _ = plain_button(g, label, fn() { if !signals::untracked(pending) { m.act(comma_app_state::AppAction::ContinueWithGoogle) } }, disabled=busy, fn(b : view::View) {
-          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(comma_ui::Size::Lg.height()))).padding(view::Live::Is((comma_ui::Size::Lg.pad(), 0.0, comma_ui::Size::Lg.pad(), 0.0)))
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_lg)).height(view::Live::Is(Some(comma_ui::Size::Large.height()))).padding(view::Live::Is((comma_ui::Size::Large.pad(), 0.0, comma_ui::Size::Large.pad(), 0.0)))
           let live = fn() { !busy() && !pending() }
           let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, live) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
           let off = comma_ui::eased_by(b, busy, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
@@ -152,7 +152,7 @@ fn email_step(parent : view::View, m : comma_app_state::AppModel, cooldown : () 
         })
       })
       let words = fn() { if blocked() { msg("auth_retry_countdown", args=[("seconds", cooldown().1.to_string())]) } else { msg("auth_continue_email") } }
-      let b = comma_ui::button_node(form, words, fn() { m.act(comma_app_state::AppAction::SubmitEmail) }, size=comma_ui::Size::Md, disabled=fn() { busy() || blocked() || m.email.get().trim(" ").to_string() == "" })
+      let b = comma_ui::button_node(form, words, fn() { m.act(comma_app_state::AppAction::SubmitEmail) }, size=comma_ui::Size::Normal, disabled=fn() { busy() || blocked() || m.email.get().trim(" ").to_string() == "" })
       let _ = b.lies_along(view::Live::Is(view::Lies::Middle))
     })
   })
@@ -393,7 +393,7 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
     step.show(rejected, fn(e : view::View) -> Unit {
       let _ = e.width(view::Live::Is(Some(360.0))).gap(view::Live::Is(comma_tokens::space_md))
       let _ = words_node(e, fn() { match m.trouble.get() { comma_app_state::LoginTrouble::CodeRejected(w) => w; _ => "" } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-      let _ = comma_ui::button_node(e, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetryCode) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, disabled=busy)
+      let _ = comma_ui::button_node(e, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetryCode) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled=busy)
     })
     // (Didn't receive the code? then the countdown till another can be asked, or Resend: link-gray sm)
     let _ = step.box(fn(r : view::View) -> Unit {
@@ -418,7 +418,7 @@ fn code_step(parent : view::View, m : comma_app_state::AppModel, resend_left : (
         })
       })
     })
-    let _ = comma_ui::button_node(step, fn() { msg("auth_use_different_email") }, fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, disabled=busy)
+    let _ = comma_ui::button_node(step, fn() { msg("auth_use_different_email") }, fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, disabled=busy)
   })
 }
 
@@ -553,14 +553,14 @@ fn web_sign_in_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit 
               m.act(comma_app_state::AppAction::TypeEmail(email.text()))
               m.act(comma_app_state::AppAction::SubmitEmail)
             }
-          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Lg, disabled=fn() { coded() && !code_retryable() })
+          }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Large, disabled=fn() { coded() && !code_retryable() })
           let _ = send.min_height(view::Live::Is(Some(44.0))).radius(view::Live::Is(16.0)).lies_along(view::Live::Is(view::Lies::Middle))
           acts.show(coded, fn(o : view::View) -> Unit {
-            let b = comma_ui::button_node(o, fn() { msg("auth_use_different_email") }, fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) }, size=comma_ui::Size::Lg)
+            let b = comma_ui::button_node(o, fn() { msg("auth_use_different_email") }, fn() { m.act(comma_app_state::AppAction::UseDifferentEmail) }, size=comma_ui::Size::Large)
             let _ = b.min_height(view::Live::Is(Some(44.0))).radius(view::Live::Is(16.0)).lies_along(view::Live::Is(view::Lies::Middle))
           })
           acts.show(fn() { !coded() && m.more.guest_available.get() }, at_once=true, fn(g : view::View) -> Unit {
-            let b = comma_ui::button_node(g, fn() { msg("auth_guest_try") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StartGuest))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Lg, disabled=fn() { m.login_busy.get() })
+            let b = comma_ui::button_node(g, fn() { msg("auth_guest_try") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StartGuest))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Large, disabled=fn() { m.login_busy.get() })
             let _ = b.min_height(view::Live::Is(Some(44.0))).radius(view::Live::Is(16.0)).lies_along(view::Live::Is(view::Lies::Middle))
           })
         })
@@ -707,7 +707,7 @@ fn session_gate_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit
         let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=words())) }))
         let _ = words_node(e, words, comma_tokens::TypeRole::{ size: 12.0, line: 12.0 * 1.45, tracking: 0.0 }, fn() { comma_ui::colors().text_tertiary }, wrap=true)
       })
-      let b = comma_ui::button_node(form, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetrySession) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Lg, full_width=true)
+      let b = comma_ui::button_node(form, fn() { msg("auth_try_again") }, fn() { m.act(comma_app_state::AppAction::RetrySession) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Large, full_width=true)
       let _ = b.min_height(view::Live::Is(Some(44.0))).radius(view::Live::Is(16.0))
     })
   })
@@ -814,7 +814,7 @@ fn staged_stage(shell : view::View, m : comma_app_state::AppModel, local_compute
             comma_ui::cause(fn() { local_compute_open.set(true) })
           },
           hierarchy=comma_ui::Hierarchy::TertiaryGray,
-          size=comma_ui::Size::Sm,
+          size=comma_ui::Size::Medium,
         )
       })
   })
@@ -888,7 +888,7 @@ fn kept_accounts_section(parent : view::View, m : comma_app_state::AppModel) -> 
           ic("XIcon"),
           fn() { msg("nav_sign_out") + " " + email },
           fn() { m.act(comma_app_state::AppAction::ForgetKeptAccount(uid)) },
-          size=comma_ui::Size::Xs,
+          size=comma_ui::Size::Small,
           disabled=busy,
         )
       })
@@ -1083,7 +1083,7 @@ fn local_compute_login_modal(layer : comma_ui::Layer, m : comma_app_state::AppMo
             .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
             .radius(view::Live::Is(comma_tokens::radius_lg))
             .ground(view::Live::By(fn() { comma_ui::colors().sidebar_bg_item }))
-            let _ = comma_ui::icon_node(r, ic("DevicesIcon"), comma_ui::tw(4.5), fn() { comma_ui::colors().sidebar_icon_primary })
+            let _ = comma_ui::icon_node(r, ic("DevicesIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().sidebar_icon_primary })
             let _ = words_node(r, fn() { msg("compute_local_manage") }, comma_ui::with_tracking(comma_tokens::type_small, -0.14 / 13.0), fn() { comma_ui::colors().sidebar_text_highlight })
           })
         })

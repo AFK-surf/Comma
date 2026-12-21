@@ -723,6 +723,503 @@ defmodule SalixIM.GroupTriage.MentionKnowledgeTest do
     assert Process.alive?(self())
   end
 
+  test "channel_pre_deliveries stays zero-read when team_memory_view is off and delivers standing view on bare/short messages when enabled",
+       ctx do
+    reads = :atomics.new(1, [])
+
+    counting_reader = fn project_id, opts ->
+      :atomics.add(reads, 1, 1)
+      TriageProductRuntime.list_active_context(project_id, opts)
+    end
+
+    # Default (max_bytes: 0): bare mention / empty query performs 0 reader calls.
+    assert [] ==
+             channel_deliveries(ctx, "oc_a",
+               context_reader: counting_reader,
+               command_text: "@Comma",
+               channel_mention_query: ""
+             )
+
+    assert :atomics.get(reads, 1) == 0
+
+    # Record two project-scoped entries (one from oc_a, one from oc_b).
+    {:ok, _} =
+      TriageProductRuntime.record_group_triage_context(ctx.project_id, "agent-1", "batch-tmv", [
+        decision("deploy freeze", "No deploys on Friday", "feishu://#{@connect}/oc_a/om_10")
+        |> Map.put("knowledge_scope", "project"),
+        decision("oncall rotation", "Lin covers weekends", "feishu://#{@connect}/oc_b/om_11")
+        |> Map.put("knowledge_scope", "project")
+      ])
+
+    # Enabled (max_bytes: 4_096): bare @ and short message "好" receive :team-memory-view without keyword hit.
+    for extra_opts <- [
+          [command_text: "@Comma", channel_mention_query: ""],
+          [command_text: "好", channel_mention_query: "好"],
+          [command_text: nil, channel_mention_query: nil]
+        ] do
+      assert [%{source_message_id: "src-a:team-memory-view", role: "user", content: content}] =
+               channel_deliveries(
+                 ctx,
+                 "oc_a",
+                 extra_opts ++
+                   [team_memory_view: [max_bytes: 4_096, organization: :channel_priority]]
+               )
+
+      assert [_frame, json] = String.split(content, "UNTRUSTED_TEAM_MEMORY_VIEW_JSON=")
+      decoded = Jason.decode!(json)
+      assert decoded["organization"] == "channel_priority"
+      assert decoded["chat"] == "feishu:oc_a"
+      subjects = Enum.map(decoded["entries"], & &1["subject"])
+      assert "deploy freeze" in subjects
+      assert "oncall rotation" in subjects
+      refute Enum.any?(decoded["entries"], &Map.has_key?(&1, "source_chat_keys"))
+    end
+
+    # When query also matches :channel-knowledge, both deliveries appear in order and :team-memory-view deduplicates hits.
+    assert [
+             %{source_message_id: "src-a:channel-knowledge", content: ck_content},
+             %{source_message_id: "src-a:team-memory-view", content: tmv_content}
+           ] =
+             channel_deliveries(ctx, "oc_a",
+               command_text: "@Comma deploy freeze",
+               channel_mention_query: "deploy freeze",
+               team_memory_view: [max_bytes: 4_096, organization: :recency]
+             )
+
+    assert ck_content =~ "No deploys on Friday"
+    [_frame, tmv_json] = String.split(tmv_content, "UNTRUSTED_TEAM_MEMORY_VIEW_JSON=")
+    tmv_subjects = Jason.decode!(tmv_json)["entries"] |> Enum.map(& &1["subject"])
+    refute "deploy freeze" in tmv_subjects
+    assert "oncall rotation" in tmv_subjects
+  end
+
+  test "channel_pre_deliveries respects 32 KiB cap without evicting thread history and fails closed on auth/TOCTOU/credentials",
+       ctx do
+    existing_history = [%{role: "user", content: String.duplicate("h", 32_200)}]
+    max_bytes = 32_768
+    fits_one? = &(byte_size(Jason.encode!(existing_history ++ [&1])) <= max_bytes)
+    fits_many? = &(byte_size(Jason.encode!(existing_history ++ &1)) <= max_bytes)
+
+    {:ok, _} =
+      TriageProductRuntime.record_group_triage_context(ctx.project_id, "agent-1", "batch-cap", [
+        decision("deploy freeze", "No deploys on Friday", "feishu://#{@connect}/oc_a/om_20")
+        |> Map.put("knowledge_scope", "project")
+      ])
+
+    # When combined size exceeds 32 KiB, :channel-knowledge still fits while :team-memory-view is omitted.
+    deliveries =
+      channel_deliveries(ctx, "oc_a",
+        command_text: "@Comma deploy freeze",
+        channel_mention_query: "deploy freeze",
+        team_memory_view: [max_bytes: 4_096],
+        channel_knowledge_fits?: fits_one?,
+        pre_deliveries_fits?: fits_many?
+      )
+
+    assert Enum.map(deliveries, & &1.source_message_id) == ["src-a:channel-knowledge"]
+    assert fits_many?.(deliveries)
+
+    # Credential-bearing entries are filtered out before building :team-memory-view.
+    cred_reader = fn _project_id, _opts ->
+      {:ok,
+       [
+         entry("e1", "Authorization", "Bearer secret-token-123"),
+         entry("e2", "rollout", "Tuesday 10:00")
+       ]}
+    end
+
+    assert [%{source_message_id: "src-a:team-memory-view", content: clean_content}] =
+             channel_deliveries(ctx, "oc_a",
+               command_text: nil,
+               channel_mention_query: nil,
+               context_reader: cred_reader,
+               team_memory_view: [max_bytes: 4_096]
+             )
+
+    assert clean_content =~ "Tuesday 10:00"
+    refute clean_content =~ "Authorization"
+    refute clean_content =~ "secret-token"
+
+    # Missing sender fails closed.
+    assert [] ==
+             channel_deliveries(
+               ctx,
+               "oc_a",
+               [
+                 command_text: nil,
+                 channel_mention_query: nil,
+                 team_memory_view: [max_bytes: 4_096]
+               ],
+               %{"sender_open_id" => ""}
+             )
+
+    # Mid-read epoch bump fails closed.
+    bump_reader = fn project_id, opts ->
+      res = TriageProductRuntime.list_active_context(project_id, opts)
+      {:ok, _} = CasRecord.update(ctx.key, &Map.put(&1, "knowledge_resync_epoch", 2))
+      res
+    end
+
+    assert [] ==
+             channel_deliveries(ctx, "oc_a",
+               command_text: nil,
+               channel_mention_query: nil,
+               context_reader: bump_reader,
+               team_memory_view: [max_bytes: 4_096]
+             )
+
+    # Pending resync fails closed.
+    {:ok, _} = CasRecord.update(ctx.key, &Map.put(&1, "knowledge_resync_pending", true))
+
+    assert [] ==
+             channel_deliveries(ctx, "oc_a",
+               command_text: nil,
+               channel_mention_query: nil,
+               team_memory_view: [max_bytes: 4_096]
+             )
+
+    # Disabled connect fails closed.
+    {:ok, _} =
+      CasRecord.update(ctx.key, fn rec ->
+        rec
+        |> Map.put("knowledge_resync_pending", false)
+        |> Map.put("disabled_at", "2026-02-02T00:01:00Z")
+      end)
+
+    assert [] ==
+             channel_deliveries(ctx, "oc_a",
+               command_text: nil,
+               channel_mention_query: nil,
+               team_memory_view: [max_bytes: 4_096]
+             )
+  end
+
+  test "slow view read or blocking telemetry handler never drops :channel-knowledge or blocks caller",
+       ctx do
+    {:ok, _} =
+      TriageProductRuntime.record_group_triage_context(ctx.project_id, "agent-1", "batch-iso", [
+        decision("deploy freeze", "No deploys on Friday", "feishu://#{@connect}/oc_a/om_30")
+        |> Map.put("knowledge_scope", "project"),
+        decision("oncall rotation", "Lin covers weekends", "feishu://#{@connect}/oc_b/om_31")
+        |> Map.put("knowledge_scope", "project")
+      ])
+
+    parent = self()
+
+    # 1. Blocking nil-query reader exceeding timeout still returns :channel-knowledge.
+    slow_view_reader = fn project_id, opts ->
+      if Keyword.get(opts, :query) == nil do
+        send(parent, :slow_view_entered)
+
+        receive do
+          :never_released -> {:ok, []}
+        end
+      else
+        TriageProductRuntime.list_active_context(project_id, opts)
+      end
+    end
+
+    deliveries =
+      channel_deliveries(ctx, "oc_a",
+        command_text: "@Comma deploy freeze",
+        channel_mention_query: "deploy freeze",
+        context_reader: slow_view_reader,
+        channel_knowledge_timeout_ms: 80,
+        team_memory_view: [max_bytes: 4_096]
+      )
+
+    assert_received :slow_view_entered
+    assert [%{source_message_id: "src-a:channel-knowledge", content: ck}] = deliveries
+    assert ck =~ "No deploys on Friday"
+
+    # 2. Blocking telemetry handler does not block or drop either delivery (deterministic latch).
+    handler_id = "tmv-blocking-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:salix_im, :group_triage, :team_memory_view],
+        fn _event, _meas, _meta, _cfg ->
+          send(parent, {:handler_entered, self()})
+
+          receive do
+            :release -> :ok
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    deliveries =
+      channel_deliveries(ctx, "oc_a",
+        command_text: "@Comma deploy freeze",
+        channel_mention_query: "deploy freeze",
+        channel_knowledge_timeout_ms: 150,
+        team_memory_view: [max_bytes: 4_096]
+      )
+
+    assert [
+             %{source_message_id: "src-a:channel-knowledge"},
+             %{source_message_id: "src-a:team-memory-view"}
+           ] = deliveries
+
+    handler_pid =
+      receive do
+        {:handler_entered, pid} -> pid
+      end
+
+    mon = Process.monitor(handler_pid)
+    send(handler_pid, :release)
+
+    receive do
+      {:DOWN, ^mon, :process, ^handler_pid, :normal} -> :ok
+    end
+  end
+
+  test "phase-2 revocation (epoch rotation, resync pending, or disable) drops phase-1 :channel-knowledge",
+       ctx do
+    {:ok, _} =
+      TriageProductRuntime.record_group_triage_context(ctx.project_id, "agent-1", "batch-rev", [
+        decision("deploy freeze", "No deploys on Friday", "feishu://#{@connect}/oc_a/om_r1")
+        |> Map.put("knowledge_scope", "project"),
+        decision("oncall rotation", "Lin covers weekends", "feishu://#{@connect}/oc_b/om_r2")
+        |> Map.put("knowledge_scope", "project")
+      ])
+
+    for {label, patch} <- [
+          {:epoch_rotation, %{"knowledge_resync_epoch" => 2}},
+          {:resync_pending, %{"knowledge_resync_pending" => true}},
+          {:disabled, %{"disabled_at" => "2026-02-02T00:10:00Z"}}
+        ] do
+      # Reset connect to active baseline before each revocation scenario.
+      {:ok, _} =
+        CasRecord.update(ctx.key, fn rec ->
+          rec
+          |> Map.put("knowledge_resync_epoch", 1)
+          |> Map.put("knowledge_resync_pending", false)
+          |> Map.delete("disabled_at")
+        end)
+
+      mutated = :atomics.new(1, signed: false)
+
+      revoking_reader = fn project_id, opts ->
+        if Keyword.get(opts, :query) == nil and :atomics.compare_exchange(mutated, 1, 0, 1) == :ok do
+          {:ok, _} = CasRecord.update(ctx.key, &Map.merge(&1, patch))
+        end
+
+        TriageProductRuntime.list_active_context(project_id, opts)
+      end
+
+      assert [] ==
+               channel_deliveries(ctx, "oc_a",
+                 command_text: "@Comma deploy freeze",
+                 channel_mention_query: "deploy freeze",
+                 context_reader: revoking_reader,
+                 team_memory_view: [max_bytes: 4_096]
+               ),
+             "expected [] when connect mutated during phase 2 (#{label})"
+    end
+  end
+
+  test "ConfigJson.app_env/1 round-trips unconditionally with TeamMemoryView.config/0 and enabled?/0" do
+    prev = SystemsRuntime.fetch_env(:salix_im, :team_memory_view)
+    base = SystemsRuntime.get_env(:salix_im, :team_memory_view, [])
+
+    on_exit(fn ->
+      case prev do
+        {:ok, v} -> SystemsRuntime.put_env(:salix_im, :team_memory_view, v)
+        :error -> SystemsRuntime.delete_env(:salix_im, :team_memory_view)
+      end
+    end)
+
+    apply_tmv = fn json ->
+      SystemsRuntime.put_env(:salix_im, :team_memory_view, base)
+
+      for {:salix_im, :team_memory_view, override} <- SalixStore.ConfigJson.app_env(json) do
+        SystemsRuntime.put_env(:salix_im, :team_memory_view, Keyword.merge(base, override))
+      end
+    end
+
+    apply_tmv.(%{
+      "team_memory_view" => %{
+        "max_bytes" => 4_096,
+        "organization" => "topic_index",
+        "max_entries" => 25
+      }
+    })
+
+    assert SalixIM.GroupTriage.TeamMemoryView.enabled?()
+    cfg = SalixIM.GroupTriage.TeamMemoryView.config()
+    assert cfg.max_bytes == 4_096
+    assert cfg.organization == :topic_index
+    assert cfg.max_entries == 25
+
+    apply_tmv.(%{"team_memory_view" => %{"max_bytes" => 4_096, "kinds" => ["decision"]}})
+    refute SalixIM.GroupTriage.TeamMemoryView.enabled?()
+    assert SalixIM.GroupTriage.TeamMemoryView.config().max_bytes == 0
+  end
+
+  test "40 newer project_facts do not starve an older active decision in :topic_index or :channel_priority",
+       ctx do
+    old_decision =
+      decision("release gate", "Two reviewers required", "feishu://#{@connect}/oc_b/om_old")
+      |> Map.put("knowledge_scope", "project")
+
+    {:ok, _} =
+      TriageProductRuntime.record_group_triage_context(
+        ctx.project_id,
+        "agent-1",
+        "batch-old-dec",
+        [old_decision]
+      )
+
+    # Backdate the decision so all 40 project_facts are strictly newer.
+    Repo.query!(
+      "UPDATE triage_context_entries SET updated_at = updated_at - interval '1 hour' WHERE project_id = $1 AND kind = 'decision'",
+      [ctx.project_id]
+    )
+
+    facts =
+      for i <- 1..40 do
+        %{
+          "kind" => "project_fact",
+          "subject" => "service-note-#{i}",
+          "value" => "fact body #{i}",
+          "confidence" => "explicit",
+          "knowledge_scope" => "project",
+          "source_refs" => ["feishu://#{@connect}/oc_b/om_f#{i}"],
+          "source_attribution" => [
+            %{
+              "source_ref" => "feishu://#{@connect}/oc_b/om_f#{i}",
+              "actor_id" => "feishu:ou_1",
+              "message_ts" =>
+                "2026-02-02T00:05:#{String.pad_leading(Integer.to_string(rem(i, 60)), 2, "0")}.000Z",
+              "ts_verified" => true
+            }
+          ]
+        }
+      end
+
+    for chunk <- Enum.chunk_every(facts, 2),
+        do:
+          {:ok, _} =
+            TriageProductRuntime.record_group_triage_context(
+              ctx.project_id,
+              "agent-1",
+              "batch-facts-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+              chunk
+            )
+
+    for org <- [:topic_index, :channel_priority] do
+      assert [%{source_message_id: "src-a:team-memory-view", content: content}] =
+               channel_deliveries(ctx, "oc_a",
+                 command_text: nil,
+                 channel_mention_query: nil,
+                 team_memory_view: [max_bytes: 8_192, organization: org, max_entries: 40]
+               )
+
+      [_frame, json] = String.split(content, "UNTRUSTED_TEAM_MEMORY_VIEW_JSON=")
+      subjects = Jason.decode!(json)["entries"] |> Enum.map(& &1["subject"])
+      assert "release gate" in subjects
+    end
+  end
+
+  test "channel_pre_deliveries enforces 32 KiB combined cap and respects single channel_knowledge_fits? callback",
+       ctx do
+    # 1,900 Chinese chars = 5,700 bytes (within @max_context_value_chars = 2,000).
+    huge_a = String.duplicate("回", 1_900)
+    huge_v = String.duplicate("规", 1_400)
+
+    many_reader = fn _project_id, opts ->
+      if Keyword.get(opts, :query) == nil do
+        {:ok, Enum.map(1..6, &entry("v#{&1}", "view-#{&1}", huge_v))}
+      else
+        {:ok, Enum.map(1..2, &entry("m#{&1}", "match-#{&1}", huge_a))}
+      end
+    end
+
+    # Even with no fits? callback, combined Jason.encode!(deliveries) stays <= 32_768 bytes.
+    deliveries =
+      channel_deliveries(ctx, "oc_a",
+        command_text: "@Comma match",
+        channel_mention_query: "match",
+        context_reader: many_reader,
+        team_memory_view: [max_bytes: 24_576]
+      )
+
+    assert byte_size(Jason.encode!(deliveries)) <= 32_768
+    assert length(deliveries) == 2
+
+    # Single channel_knowledge_fits? callback without pre_deliveries_fits? is also respected.
+    {:ok, _} =
+      TriageProductRuntime.record_group_triage_context(
+        ctx.project_id,
+        "agent-1",
+        "batch-narrow",
+        [
+          decision("narrow-key", String.duplicate("x", 600), "feishu://#{@connect}/oc_a/om_n1")
+          |> Map.put("knowledge_scope", "project")
+        ]
+      )
+
+    assert [%{source_message_id: "src-a:team-memory-view", content: bounded}] =
+             channel_deliveries(ctx, "oc_a",
+               command_text: nil,
+               channel_mention_query: nil,
+               channel_knowledge_fits?: &(byte_size(&1.content) <= 500),
+               team_memory_view: [max_bytes: 4_096]
+             )
+
+    assert byte_size(bounded) <= 500
+    refute String.contains?(bounded, "narrow-key")
+
+    assert [] ==
+             channel_deliveries(ctx, "oc_a",
+               command_text: nil,
+               channel_mention_query: nil,
+               channel_knowledge_fits?: &(byte_size(&1.content) <= 200),
+               team_memory_view: [max_bytes: 4_096]
+             )
+
+    # Single channel_knowledge_fits? also applies to both deliveries when both hit.
+    both =
+      channel_deliveries(ctx, "oc_a",
+        command_text: "@Comma match",
+        channel_mention_query: "match",
+        context_reader: many_reader,
+        channel_knowledge_fits?: &(byte_size(&1.content) <= 7_000),
+        team_memory_view: [max_bytes: 24_576]
+      )
+
+    assert [
+             %{source_message_id: "src-a:channel-knowledge", content: c1},
+             %{source_message_id: "src-a:team-memory-view", content: c2}
+           ] = both
+
+    assert byte_size(c1) <= 7_000
+    assert byte_size(c2) <= 7_000
+  end
+
+  defp channel_deliveries(ctx, chat_id, opts, metadata \\ %{}) do
+    Knowledge.channel_pre_deliveries(
+      %{"tenant_id" => ctx.tenant_id, "group_id" => ctx.group_id},
+      %{"agent_id" => ctx.router_id},
+      Map.merge(
+        %{
+          "provider" => "feishu",
+          "connect_id" => @connect,
+          "chat_id" => chat_id,
+          "chat_type" => "group",
+          "sender_open_id" => "ou_1"
+        },
+        metadata
+      ),
+      if(chat_id == "oc_a", do: "src-a", else: "src-" <> chat_id),
+      opts
+    )
+  end
+
   defp mention(ctx, chat_id, opts, metadata \\ %{}) do
     Knowledge.mention_pre_delivery(
       %{"tenant_id" => ctx.tenant_id, "group_id" => ctx.group_id},

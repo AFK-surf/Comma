@@ -2,7 +2,9 @@
 // DocumentColorChoices.tsx over documentEditorModel.ts): each block its own field in the page's type (a heading's size,
 // a list's marker, a task's box, a quote's bar, code in the code face), its handle's menu turning it into another
 // kind, colouring its text or its ground from the document's palette, moving or removing it; `/` in an empty block
-// opens that menu; Enter in a line of text starts the next block. A table's cells are fields, its rows and columns
+// opens that menu, its blocks also a block equation, a link and today's date (`document_slash_blocks`); Enter in a line
+// of text starts the next block. Pictures dropped on the page or pasted into a block are kept by the host
+// (`set_document_pictures`) and put in as blocks of their own; a picture's side dragged sets its width. A table's cells are fields, its rows and columns
 // inserted, duplicated, cleared, aligned and removed from each one's options. The format bar sets the focused field's
 // selection bold, italic, struck, as code or as a link (its Markdown written around it) and moves a list item in or
 // out. What it holds is written as the document's Markdown (`comma_app_state::document_markdown`), its front matter
@@ -108,6 +110,8 @@ pub struct DocEditing {
   shape : signals::Signal[Int]
   changed : signals::Signal[Int]
   baseline : String
+  mut current : String
+  mut modified : Bool
   mut etag : String
   saving : signals::Signal[Bool]
   // (the block whose field takes the caret once the page is made again; -1 none)
@@ -116,6 +120,8 @@ pub struct DocEditing {
   focused : signals::Ref[Option[(Int, Int, Int, ui::Field)]]
   // (told the document after each edit: a chat's document saves the person's edits as they are made)
   edited : (String) -> Unit
+  // (the page drawn, while it is: how wide a picture may be)
+  page : signals::Ref[Option[view::View]]
 }
 
 let doc_editings : signals::Ref[Map[String, DocEditing]] = signals::ref_new(Map::new())
@@ -128,18 +134,22 @@ pub let doc_editing_files : signals::Signal[Array[String]] = signals::signal([])
 /// File `id` opened for editing from its Markdown, at its version `etag`.
 pub fn doc_editing_open(id : String, markdown : String, etag : String, edited~ : (String) -> Unit = fn(_m : String) { () }) -> DocEditing {
   let (front, blocks) = comma_app_state::document_blocks(markdown)
+  let baseline = comma_app_state::document_markdown(front, blocks)
   let e = DocEditing::{
     file: id,
     front,
     blocks: signals::ref_new(blocks),
     shape: signals::signal(0),
     changed: signals::signal(0),
-    baseline: comma_app_state::document_markdown(front, blocks),
+    baseline,
+    current: baseline,
+    modified: false,
     etag,
     saving: signals::signal(false),
     focus_at: signals::ref_new(-1),
     focused: signals::ref_new(None),
     edited,
+    page: signals::ref_new(None),
   }
   doc_editings.v.set(id, e)
   let now = signals::untracked(fn() { doc_editing_files.get() }).copy()
@@ -172,19 +182,30 @@ pub fn doc_editing_close(id : String) -> Unit {
 ///|
 /// The document as it is now.
 pub fn DocEditing::markdown(self : DocEditing) -> String {
-  comma_app_state::document_markdown(self.front, self.blocks.v)
+  self.current
+}
+
+// Publish the same snapshot to synchronous signal readers and the edit callback.
+fn DocEditing::refresh_markdown(self : DocEditing) -> Unit {
+  self.current = comma_app_state::document_markdown(self.front, self.blocks.v)
+  self.modified = self.current != self.baseline
 }
 
 ///|
 /// Whether the page differs from the file it was opened from (followed through `changed`).
 pub fn DocEditing::dirty(self : DocEditing) -> Bool {
   let _ = self.changed.get()
-  self.markdown() != self.baseline
+  self.modified
 }
 
 // (the blocks after a change of their structure: the page made again)
 fn DocEditing::reshape(self : DocEditing, blocks : Array[comma_app_state::DocBlock], focus~ : Int = -1) -> Unit {
+  // (no change while it is being saved: what is saved is what the page holds)
+  if signals::untracked(fn() { self.saving.get() }) {
+    return
+  }
   self.blocks.v = blocks
+  self.refresh_markdown()
   self.focus_at.v = focus
   comma_ui::cause(fn() {
     self.shape.set(signals::untracked(fn() { self.shape.get() }) + 1)
@@ -195,7 +216,14 @@ fn DocEditing::reshape(self : DocEditing, blocks : Array[comma_app_state::DocBlo
 
 // (a block's words typed: the page stays as made)
 fn DocEditing::retext(self : DocEditing, at : Int, b : comma_app_state::DocBlock) -> Unit {
-  self.blocks.v = comma_app_state::doc_put(self.blocks.v, at, b)
+  if signals::untracked(fn() { self.saving.get() }) {
+    return
+  }
+  let blocks = self.blocks.v
+  if at >= 0 && at < blocks.length() {
+    blocks[at] = b
+  }
+  self.refresh_markdown()
   self.changed.set(signals::untracked(fn() { self.changed.get() }) + 1)
   (self.edited)(self.markdown())
 }
@@ -292,8 +320,8 @@ pub fn document_edit_tools(parent : view::View, m : comma_app_state::AppModel, f
     }
     match doc_editing(id) {
       Some(e) => {
-        let _ = comma_ui::button_node(slot, fn() { msg("drive_editor_cancel") }, fn() { doc_editing_close(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { e.saving.get() })
-        let _ = comma_ui::button_node(slot, fn() { msg("drive_editor_save") }, fn() { document_save(m, fl) }, size=comma_ui::Size::Xs, disabled=fn() { e.saving.get() || !e.dirty() })
+        let _ = comma_ui::button_node(slot, fn() { msg("drive_editor_cancel") }, fn() { doc_editing_close(id) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, disabled=fn() { e.saving.get() })
+        let _ = comma_ui::button_node(slot, fn() { msg("drive_editor_save") }, fn() { document_save(m, fl) }, size=comma_ui::Size::Small, disabled=fn() { e.saving.get() || !e.dirty() })
       }
       None => ()
     }
@@ -357,26 +385,39 @@ pub fn document_block_kinds() -> Array[(comma_app_state::DocKind, String, String
 
 // (a colour's name in the language spoken)
 fn color_name(c : String) -> String {
-  if c == "" { msg("file_preview_document_color_default") } else { msg("file_preview_document_color_" + c) }
+  msg_or("file_preview_document_color_" + c, msg("file_preview_document_color_default"))
 }
 
 // (a block's menu (DocumentEditor's block menu over its handle): turn it into another kind, its text's colour and its
 // ground's (DocumentColorChoices), move it, remove it; a table's Delete table)
-fn block_menu_rows(e : DocEditing, at : Int) -> Array[comma_ui::MenuRow] {
+fn block_menu_rows(e : DocEditing, at : Int, by_slash~ : Bool = false) -> Array[comma_ui::MenuRow] {
   let blocks = e.blocks.v
   if at < 0 || at >= blocks.length() {
     return []
   }
   let b = blocks[at]
   let rows : Array[comma_ui::MenuRow] = []
-  for k in document_block_kinds() {
-    let (kind, icon, name) = k
-    let same = match (b.kind, kind) {
-      (comma_app_state::DocKind::DocCode(_), comma_app_state::DocKind::DocCode(_)) => true
-      (comma_app_state::DocKind::DocTodo(_), comma_app_state::DocKind::DocTodo(_)) => true
-      _ => b.kind == kind
+  // (the handle's menu turns the block into a kind; the `/` menu puts in an equation, a link and a date too)
+  for k in document_slash_blocks() {
+    let (which, icon, name) = k
+    if !by_slash && !(which is SlashBlock::SlashTurn(_)) {
+      continue
     }
-    rows.push(comma_ui::menu_item(name, fn() { e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, comma_app_state::doc_turn_into(b, kind)), focus=at) }, icon=ic(icon), checked=same, section=if rows.length() == 0 { msg("file_preview_document_blocks") } else { "" }))
+    match which {
+      SlashBlock::SlashTurn(kind) => {
+        let same = match (b.kind, kind) {
+          (comma_app_state::DocKind::DocCode(_), comma_app_state::DocKind::DocCode(_)) => true
+          (comma_app_state::DocKind::DocTodo(_), comma_app_state::DocKind::DocTodo(_)) => true
+          _ => b.kind == kind
+        }
+        rows.push(comma_ui::menu_item(name, fn() { e.reshape(comma_app_state::doc_put(signals::untracked(fn() { e.blocks.v }), at, comma_app_state::doc_turn_into(b, kind)), focus=at) }, icon=ic(icon), checked=same, section=if rows.length() == 0 { msg("file_preview_document_blocks") } else { "" }))
+      }
+      // (an equation, a link or today's date: put in where the block is (DocumentEditor's `/` blocks))
+      _ => rows.push(comma_ui::menu_item(name, fn() {
+        let (next, focus) = doc_slash_put(signals::untracked(fn() { e.blocks.v }), at, which, msg("file_preview_document_block_link"), doc_today(ui::wall_ms()))
+        e.reshape(next, focus~)
+      }, icon=ic(icon)))
+    }
   }
   let colours = fn(ground : Bool) -> Array[comma_ui::MenuRow] {
     let out : Array[comma_ui::MenuRow] = []
@@ -425,14 +466,38 @@ fn color_swatch(v : view::View, ink : String, wash : String) -> Unit {
 pub fn document_editor_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing) -> Unit {
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.gap(view::Live::Is(comma_tokens::space_lg)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("file_preview_document_editor")))))
+    e.page.v = Some(page)
+    // (pictures dropped on the page from outside it: each a block of its own after the block being written, or at the
+    // end, kept as a file of the document where the host keeps them (DocumentEditor's `handleDrop`))
+    let held = signals::signal(false)
+    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) {
+      let taken = signals::ref_new(false)
+      let _ = page.reacts(fn() { pick.files() is Some(_) }, fn(here : Bool) -> Unit {
+        if !here {
+          return
+        }
+        if taken.v {
+          return
+        }
+        match signals::untracked(fn() { pick.files() }) {
+          Some(got) => {
+            taken.v = true
+            let (files, _too_large) = dropped_files(got)
+            let at = match e.focused.v { Some((a, _, _, _)) => a; None => e.blocks.v.length() - 1 }
+            take_pictures(e, at, files)
+          }
+          None => ()
+        }
+      })
+    }, takes=fn() { document_pictures.v is Some(_) })
     format_bar(page, e)
     page.switch_by(fn() { e.shape.get() }, fn(col : view::View, _s : Int) -> Unit {
       let blocks = signals::untracked(fn() { e.blocks.v })
       let mut prev : Option[comma_app_state::DocKind] = None
-      let mut number = 0
+      // (each numbered item's number as its save and its copy count them: a parent's 3 goes on to 4 over its children's)
+      let numbers = comma_app_state::doc_list_numbers(blocks)
       for i, b in blocks {
-        number = match b.kind { comma_app_state::DocKind::DocNumbered => match prev { Some(comma_app_state::DocKind::DocNumbered) => number + 1; _ => 1 }; _ => 0 }
-        block_node(col, layer, e, i, b, block_gap(prev, b.kind), number)
+        block_node(col, layer, e, i, b, block_gap(prev, b.kind), numbers[i])
         prev = Some(b.kind)
       }
     })
@@ -492,6 +557,22 @@ fn format_bar(parent : view::View, e : DocEditing) -> Unit {
   })
 }
 
+// (a field's words as the page holds them: block `at`'s, or its table's cell `cell`'s)
+fn field_words(e : DocEditing, at : Int, cell : Int) -> String {
+  let blocks = e.blocks.v
+  if at < 0 || at >= blocks.length() {
+    return ""
+  }
+  let b = blocks[at]
+  if cell >= 0 {
+    let r = cell / 1000
+    let c = cell % 1000
+    if r < b.cells.length() && c < b.cells[r].length() { b.cells[r][c] } else { "" }
+  } else {
+    b.text
+  }
+}
+
 // (a field's words typed: block `at`'s words, or its table's cell `cell` (row × 1000 + column))
 fn field_typed(e : DocEditing, at : Int, cell : Int, now : String) -> Unit {
   let blocks = e.blocks.v
@@ -527,6 +608,11 @@ fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words :
     },
     edited=fn(now : String) {
       e.focused.v = Some((at, cell, gen, f))
+      // (while the document is being saved its words are its own: what is typed is taken back, nothing lost after)
+      if signals::untracked(fn() { e.saving.get() }) {
+        f.set(field_words(e, at, cell))
+        return
+      }
       // (`/` alone in an empty block opens its menu, as the editor's slash menu does)
       match slash {
         Some(open) if now == "/" => {
@@ -543,6 +629,9 @@ fn page_field(parent : view::View, e : DocEditing, at : Int, cell : Int, words :
         None => ()
       }
     },
+    // (pictures pasted in: each a block of its own after this one, kept as a file of the document, where the host
+    // keeps them (`set_document_pictures`))
+    files?=match document_pictures.v { Some(_) if cell < 0 => Some(fn(fs : Array[(String, Bytes)]) { take_pictures(e, at, fs) }); _ => None },
   )
   let _ = weight
   if !mono {
@@ -710,21 +799,23 @@ fn block_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at :
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((0.0, gap, 0.0, 0.0)))
     let hov = row_hovered(row)
     let open = signals::signal(false)
+    // (whether the menu was opened by `/`, not by the handle)
+    let by_slash = signals::ref_new(false)
     let (role, weight) = block_type(b.kind)
     let _ = row.box(fn(g : view::View) -> Unit {
       let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl + comma_tokens::space_xs))).height(view::Live::Is(Some(role.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       // (seen with the pointer over its block or while its menu is open, pressable always, as `opacity-0` is)
       let seen = fn() { hov() || open.get() || ui::pointing() != ui::Pointing::Mouse }
-      let handle = headless::button(g, fn() { msg("file_preview_document_blocks") }, fn(_v : view::View) { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
+      let handle = headless::button(g, fn() { msg("file_preview_document_blocks") }, fn(_v : view::View) { by_slash.v = false; comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(h : view::View, _b : headless::Button) -> Unit {
         let _ = h.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).cursor(view::Live::Is(Some(view::Cursor::Grab)))
         let hh = row_hovered(h)
         let _ = h.ground(view::Live::By(fn() { if hh() || open.get() { comma_ui::colors().bg_secondary_hover } else { 0L } }))
         let _ = comma_ui::icon_node(h, ic("DragHandleIcon"), comma_tokens::space_lg, fn() { comma_ui::alpha(comma_ui::colors().fg_quaternary, if seen() { 1.0 } else { 0.0 }) })
         comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
       })
-      comma_ui::menu_node(layer, handle, open, fn() { block_menu_rows(e, at) }, label=msg("file_preview_document_blocks"), width=comma_ui::tw(56.0))
+      comma_ui::menu_node(layer, handle, open, fn() { block_menu_rows(e, at, by_slash=by_slash.v) }, label=msg("file_preview_document_blocks"), width=comma_ui::tw(56.0))
     })
-    let slash = fn() { comma_ui::cause(fn() { open.set(true) }) }
+    let slash = fn() { by_slash.v = true; comma_ui::cause(fn() { open.set(true) }) }
     let ink = fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_primary } }
     // (Enter in a line of text: the next block, a list's next item, a task unchecked)
     let next_block = fn(_now : String) {
@@ -774,6 +865,12 @@ fn block_node(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at :
           })
           words_box(content, fn(w) { let _ = page_field(w, e, at, -1, b.text, role, weight, fn() { if b.color != "" { document_ink(b.color) } else { comma_ui::colors().markdown_text_secondary } }, msg("file_preview_document_block_quote"), multiline=true, slash~) })
         }
+        // (a picture of the document's own: drawn, its side dragged to size it)
+        comma_app_state::DocKind::DocRaw if doc_picture_of(b.text) is Some(_) =>
+          match doc_picture_of(b.text) {
+            Some(pic) => picture_block(content, e, at, pic)
+            None => ()
+          }
         comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => {
           let raw = b.kind == comma_app_state::DocKind::DocRaw
           let _ = content.box(fn(code : view::View) -> Unit {
@@ -879,7 +976,7 @@ fn table_editor(parent : view::View, layer : comma_ui::Layer, e : DocEditing, at
     })
     let _ = wrap.box(fn(foot : view::View) -> Unit {
       let _ = foot.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-      let _ = comma_ui::button_node(foot, fn() { msg("file_preview_document_table_add_row") }, fn() { act(comma_app_state::TableAct::AddRow) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs)
+      let _ = comma_ui::button_node(foot, fn() { msg("file_preview_document_table_add_row") }, fn() { act(comma_app_state::TableAct::AddRow) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small)
     })
   })
 }
@@ -896,4 +993,453 @@ fn table_options(parent : view::View, layer : comma_ui::Layer, label : String, r
     comma_ui::ring_node(h, ink=comma_ui::focus_ink_gray())
   })
   comma_ui::menu_node(layer, b, open, rows, label~, width=comma_ui::tw(52.0))
+}
+
+// --- The `/` menu's blocks ---------------------------------------------------------------------------------------
+
+///|
+/// What a block of the `/` menu does: turn the block into a kind, or put in a block equation, a link or today's date
+/// (DocumentEditor.tsx `blocks`: the last two go in a line of text).
+#derive(Eq)
+pub enum SlashBlock {
+  SlashTurn(comma_app_state::DocKind)
+  SlashEquation
+  SlashLink
+  SlashDate
+}
+
+///|
+/// The `/` menu's blocks, each with its glyph and name: the kinds a block turns into (`document_block_kinds`), then a
+/// block equation, a link and today's date.
+pub fn document_slash_blocks() -> Array[(SlashBlock, String, String)] {
+  let out : Array[(SlashBlock, String, String)] = []
+  for k in document_block_kinds() {
+    out.push((SlashBlock::SlashTurn(k.0), k.1, k.2))
+  }
+  out.push((SlashBlock::SlashEquation, "FormulaIcon", msg("file_preview_document_block_equation")))
+  out.push((SlashBlock::SlashLink, "ChainLinkIcon", msg("file_preview_document_block_link")))
+  out.push((SlashBlock::SlashDate, "CalendarIcon", msg("file_preview_document_block_date")))
+  out
+}
+
+// (whether a block holds a line of words a link or a date goes into)
+fn takes_inline(k : comma_app_state::DocKind) -> Bool {
+  match k {
+    comma_app_state::DocKind::DocDivider | comma_app_state::DocKind::DocTable | comma_app_state::DocKind::DocCode(_) | comma_app_state::DocKind::DocRaw => false
+    _ => true
+  }
+}
+
+///|
+/// `blocks` with `which` put in at block `at` (a `/` in an empty block, or its handle's menu), and the block to take the
+/// caret: a block equation (`$$` … `$$`) in place of an empty block, else after it; a link (`[words](https://)`, its
+/// address to be written) or today's date (`today`, YYYY-MM-DD) at the end of a block's words, or as a paragraph of its
+/// own after a block that holds none. A kind is `doc_turn_into`'s.
+pub fn doc_slash_put(blocks : Array[comma_app_state::DocBlock], at : Int, which : SlashBlock, link_words : String, today : String) -> (Array[comma_app_state::DocBlock], Int) {
+  if at < 0 || at >= blocks.length() {
+    return (blocks, -1)
+  }
+  let b = blocks[at]
+  let empty = b.text.trim(" \t\n").to_string() == "" && takes_inline(b.kind)
+  match which {
+    SlashBlock::SlashTurn(kind) => (comma_app_state::doc_put(blocks, at, comma_app_state::doc_turn_into(b, kind)), at)
+    SlashBlock::SlashEquation => {
+      let eq = comma_app_state::doc_block(comma_app_state::DocKind::DocRaw, "$$\n\n$$")
+      if empty { (comma_app_state::doc_put(blocks, at, eq), at) } else { (comma_app_state::doc_insert_after(blocks, at, eq), at + 1) }
+    }
+    SlashBlock::SlashLink | SlashBlock::SlashDate => {
+      let words = if which == SlashBlock::SlashLink { "[" + link_words + "](https://)" } else { today }
+      if takes_inline(b.kind) {
+        let sep = if b.text == "" || b.text.ends_with(" ") { "" } else { " " }
+        (comma_app_state::doc_put(blocks, at, comma_app_state::DocBlock::{ ..b, text: b.text + sep + words }), at)
+      } else {
+        (comma_app_state::doc_insert_after(blocks, at, comma_app_state::doc_block(comma_app_state::DocKind::DocParagraph, words)), at + 1)
+      }
+    }
+  }
+}
+
+///|
+/// The date at `ms` (UTC) on this machine's calendar, as YYYY-MM-DD.
+pub fn doc_today(ms : Double) -> String {
+  let local = ms.to_int64() + ui::utc_offset_min(ms).to_int64() * 60000L
+  let days = (if local >= 0L { local } else { local - 86399999L }) / 86400000L
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
+  let two = fn(n : Int64) { if n < 10L { "0\{n}" } else { "\{n}" } }
+  "\{y}-" + two(m) + "-" + two(d)
+}
+
+// --- Pictures ----------------------------------------------------------------------------------------------------
+
+///|
+/// A picture of the document's own (documentEditorModel.ts `DocumentPicture`): its file's name, its words, its side
+/// ("" left) and its width (0 its own).
+#derive(Eq)
+pub struct DocPicture {
+  src : String
+  alt : String
+  align : String
+  width : Int
+}
+
+///|
+/// The least width a picture is dragged to (`pictureMinWidth`).
+pub let doc_picture_min_width : Int = 80
+
+///|
+/// Whether `src` names a picture or a video by a file name alone (`documentImageName`): a file that goes with the
+/// document, not an address the page would load.
+pub fn document_image_name(src : String) -> Bool {
+  if src == "" {
+    return false
+  }
+  for i in 0..<src.length() {
+    let c = src.code_unit_at(i)
+    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x2F || c == 0x5C || c == 0x3F || c == 0x23 || c == 0x3A {
+      return false
+    }
+  }
+  let dot = {
+    let mut k = src.length() - 1
+    while k > 0 && src.code_unit_at(k) != 0x2E {
+      k -= 1
+    }
+    k
+  }
+  if dot <= 0 {
+    return false
+  }
+  let ext = ascii_lower(src.slice(dot + 1, src.length()).to_string())
+  ["png", "jpg", "jpeg", "gif", "webp", "svg", "webm", "mp4", "mov"].contains(ext)
+}
+
+// (an attribute's value in a tag, "" none; its entities read)
+fn tag_attr(tag : String, name : String) -> Option[String] {
+  let key = " " + name + "=\""
+  let at = tag.index_of(key)
+  if at < 0 {
+    return None
+  }
+  let from = at + key.length()
+  let mut end = from
+  while end < tag.length() && tag.code_unit_at(end) != 0x22 {
+    end += 1
+  }
+  if end >= tag.length() {
+    return None
+  }
+  Some(tag.slice(from, end).to_string().replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"))
+}
+
+// (a picture's file name as Markdown's own picture may hold it: no spaces, brackets, parentheses, quotes or angle
+// brackets, so it reads back whole)
+fn markdown_safe_name(src : String) -> Bool {
+  for i in 0..<src.length() {
+    let c = src.code_unit_at(i)
+    if c <= 0x20 || c == 0x28 || c == 0x29 || c == 0x5B || c == 0x5D || c == 0x3C || c == 0x3E || c == 0x22 || c == 0x27 || c == 0x26 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The document's own picture a raw block is (`documentPictureOf`): the block one Markdown picture alone
+/// (`![words](name)`), or one line of HTML of one picture or video set to a side or given a width
+/// (`<p align="center"><img src="name" alt="words" width="320"></p>`, as `doc_picture_markdown` writes it); None where
+/// it names no file that goes with the document, or holds anything more (two pictures, words beside one), which stays
+/// as written.
+pub fn doc_picture_of(raw : String) -> Option[DocPicture] {
+  let t = raw.trim(" \t\n").to_string()
+  if t.contains("\n") {
+    return None
+  }
+  if t.starts_with("![") && t.ends_with(")") {
+    // (its words to the first `]` not escaped, then `(` at once, the name to the last `)`)
+    let mut k = 2
+    while k < t.length() && t.code_unit_at(k) != 0x5D {
+      k += if t.code_unit_at(k) == 0x5C { 2 } else { 1 }
+    }
+    if k + 1 >= t.length() || t.code_unit_at(k + 1) != 0x28 {
+      return None
+    }
+    let src = t.slice(k + 2, t.length() - 1).to_string()
+    if !markdown_safe_name(src) || !document_image_name(src) {
+      return None
+    }
+    let alt = t.slice(2, k).to_string().replace("\\[", "[").replace("\\]", "]").replace("\\\\", "\\")
+    return Some(DocPicture::{ src, alt, align: "", width: 0 })
+  }
+  if !(t.starts_with("<p") && t.ends_with("</p>")) {
+    return None
+  }
+  let head_end = t.index_of(">")
+  if head_end < 0 {
+    return None
+  }
+  let head = t.slice(0, head_end + 1).to_string()
+  let align = match tag_attr(head, "align") { Some(a) if a == "left" || a == "center" || a == "right" => a; Some(_) => return None; None => "" }
+  let rest = t.slice(head_end + 1, t.length() - 4).trim(" ").to_string()
+  if !(rest.starts_with("<img ") || rest.starts_with("<video ")) {
+    return None
+  }
+  let src = match tag_attr(rest, "src") { Some(x) => x; None => return None }
+  if !document_image_name(src) {
+    return None
+  }
+  let width = match tag_attr(rest, "width") {
+    Some(w) => match int_of(w) { Some(n) if n > 0 && n < 100000 => n; _ => return None }
+    None => 0
+  }
+  let p = DocPicture::{ src, alt: tag_attr(rest, "alt").unwrap_or(""), align: if align == "left" { "" } else { align }, width }
+  // (one picture or video alone, nothing else in the line: the line as this writes it, `align="left"` and a closing
+  // `/>` as written)
+  let canon = doc_picture_html(DocPicture::{ ..p, align })
+  let seen = t.replace(" />", ">").replace("/>", ">")
+  if seen == canon { Some(p) } else { None }
+}
+
+fn attr_text(v : String) -> String {
+  v.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// (a picture as its line of HTML: its side one of three, its name and words escaped)
+fn doc_picture_html(p : DocPicture) -> String {
+  let align = if p.align == "left" || p.align == "center" || p.align == "right" { p.align } else { "" }
+  let size = if p.width > 0 { " width=\"\{p.width}\"" } else { "" }
+  let video = { let l = ascii_lower(p.src); l.ends_with(".webm") || l.ends_with(".mp4") || l.ends_with(".mov") }
+  let words = if p.alt != "" { " alt=\"" + attr_text(p.alt) + "\"" } else { "" }
+  let src = attr_text(p.src)
+  "<p" + (if align != "" { " align=\"" + align + "\"" } else { "" }) + ">" + (if video { "<video src=\"" + src + "\"" + size + " controls></video>" } else { "<img src=\"" + src + "\"" + words + size + ">" }) + "</p>"
+}
+
+///|
+/// A picture written back (documentEditorModel.ts `documentImage`): Markdown's own picture where it is neither set to a
+/// side nor given a width and its name reads back whole in Markdown, else the line of HTML that says them (its name and
+/// words escaped, its side one of left, center and right).
+pub fn doc_picture_markdown(p : DocPicture) -> String {
+  let side = p.align == "center" || p.align == "right"
+  if !side && p.width <= 0 && markdown_safe_name(p.src) {
+    let alt = p.alt.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]").replace("\n", " ")
+    return "![" + alt + "](" + p.src + ")"
+  }
+  doc_picture_html(DocPicture::{ ..p, align: if side { p.align } else { "" } })
+}
+
+///|
+/// A picture's width as one of its sides is dragged `by` points from `start` (DocumentEditor's `resize`): a picture in
+/// the middle grows on both sides at once, the end side right, the start side left; never under
+/// `doc_picture_min_width` nor wider than the page (`most`).
+pub fn doc_picture_dragged(start : Double, by : Double, most : Double, align : String, end_side~ : Bool = true) -> Int {
+  let rate = (if end_side { 1.0 } else { -1.0 }) * (if align == "center" { 2.0 } else { 1.0 })
+  let least = doc_picture_min_width.to_double()
+  let w = start + by * rate
+  let top = if most < least { least } else { most }
+  (if w < least { least } else if w > top { top } else { w }).round().to_int()
+}
+
+///|
+/// The name a file put in the document is kept by: a picture's or a video's by its extension (`png`, `jpg`, `jpeg`,
+/// `gif`, `webp`, `svg`, `webm`, `mp4`, `mov`, any case), the folder it came from left off, anything but letters,
+/// digits, `.`, `_` and `-` made `-`; "" for any other file.
+pub fn doc_picture_file_name(name : String) -> String {
+  let mut from = 0
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      from = i + 1
+    }
+  }
+  let base = name.slice(from, name.length()).to_string()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < base.length() {
+    let c = base.code_unit_at(i)
+    if c >= 0x80 {
+      // (a letter outside ASCII as it is: its whole UTF-8)
+      let mut j = i + 1
+      while j < base.length() && (base.code_unit_at(j) & 0xC0) == 0x80 {
+        j += 1
+      }
+      sb.write_string(base.slice(i, j))
+      i = j
+      continue
+    }
+    let keep = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2E || c == 0x5F || c == 0x2D
+    sb.write_string(if keep { base.slice(i, i + 1) } else { "-" })
+    i += 1
+  }
+  let out = sb.to_string()
+  if document_image_name(out) && !out.starts_with(".") { out } else { "" }
+}
+
+///|
+/// How the host keeps a document's pictures (DocumentImagesContext): `add` keeps the files put in the document `file`
+/// and says the names it keeps them by (none where it takes none); `read` a kept one's bytes where it holds them, `ask`
+/// it for them where not, `seen` moving as they come.
+pub struct DocumentPictures {
+  add : (String, Array[(String, Bytes)]) -> Array[String]
+  read : (String, String) -> Option[Bytes]
+  // (asks for a kept picture's bytes it does not hold yet; told on through `seen`)
+  ask : (String, String) -> Unit
+  // (followed: moves as the host's reads come in, so a picture asked for is drawn once it is here)
+  seen : () -> Int
+}
+
+let document_pictures : signals::Ref[Option[DocumentPictures]] = signals::ref_new(None)
+
+///|
+/// The host's keeping of documents' pictures now.
+pub fn document_pictures_host() -> Option[DocumentPictures] {
+  document_pictures.v
+}
+
+///|
+/// The host's keeping of documents' pictures (None: the page takes none in).
+pub fn set_document_pictures(p : Option[DocumentPictures]) -> Unit {
+  document_pictures.v = p
+}
+
+///|
+/// Files put in the document `e` at block `at` (dropped or pasted): its pictures (by their names) kept by the host, each
+/// then a block of its own after block `at`, its words its file's name without its extension; anything else left out;
+/// none while the document is being saved.
+pub fn take_pictures(e : DocEditing, at : Int, files : Array[(String, Bytes)]) -> Unit {
+  let host = match document_pictures.v { Some(h) => h; None => return }
+  // (none taken while the document is being saved)
+  if signals::untracked(fn() { e.saving.get() }) {
+    return
+  }
+  let pictures : Array[(String, Bytes)] = []
+  for f in files {
+    let name = doc_picture_file_name(f.0)
+    if name != "" {
+      pictures.push((name, f.1))
+    }
+  }
+  if pictures.length() == 0 {
+    return
+  }
+  let names = (host.add)(e.file, pictures)
+  if names.length() == 0 {
+    return
+  }
+  let mut blocks = signals::untracked(fn() { e.blocks.v })
+  let mut after = if at < 0 || at >= blocks.length() { blocks.length() - 1 } else { at }
+  for n in names {
+    // (a name the host keeps it by that is no picture's of the document's: not put in)
+    if !document_image_name(n) {
+      continue
+    }
+    let dot = { let mut k = n.length() - 1; while k > 0 && n.code_unit_at(k) != 0x2E { k -= 1 }; k }
+    let alt = if dot > 0 { n.slice(0, dot).to_string() } else { n }
+    blocks = comma_app_state::doc_insert_after(blocks, after, comma_app_state::doc_block(comma_app_state::DocKind::DocRaw, doc_picture_markdown(DocPicture::{ src: n, alt, align: "", width: 0 })))
+    after += 1
+  }
+  e.reshape(blocks)
+}
+
+// (a picture of the document drawn as wide as it was set (the page's width at most) or as the page, at its own
+// ratio, set to its side; its end side's grip dragged sizes it, written back as it is let go)
+fn picture_block(parent : view::View, e : DocEditing, at : Int, p : DocPicture) -> Unit {
+  let host = document_pictures.v
+  let read = fn() { match host { Some(h) => (h.read)(e.file, p.src); None => None } }
+  // (its bytes asked for once where the host does not hold them; drawn as they come)
+  if signals::untracked(read) is None {
+    match host {
+      // (asked once the page is made, never while it is being made)
+      Some(h) => { let _ = ui::after(parent, 1.0, fn() { (h.ask)(e.file, p.src) }) }
+      None => ()
+    }
+  }
+  parent.switch_by(fn() { match host { Some(h) => { let _ = (h.seen)(); () }; None => () }; read() is Some(_) }, fn(slot : view::View, _here : Bool) -> Unit {
+    let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
+    picture_frame(slot, e, at, p, signals::untracked(read))
+  })
+}
+
+fn picture_frame(parent : view::View, e : DocEditing, at : Int, p : DocPicture, bytes : Option[Bytes]) -> Unit {
+  let ratio = match bytes {
+    Some(b) => match picture_sides(b) { Some((w, h)) if w > 0 && h > 0 => w.to_double() / h.to_double(); _ => 4.0 / 3.0 }
+    None => 4.0 / 3.0
+  }
+  let dragged : signals::Signal[Option[Double]] = signals::signal(None)
+  let from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  let _ = parent.box(fn(lane : view::View) -> Unit {
+    let _ = lane.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true))
+    .lies_along(view::Live::Is(if p.align == "center" { view::Lies::Middle } else if p.align == "right" { view::Lies::End } else { view::Lies::Start }))
+    // (the page's width less the block's handle: as wide as the page's column is drawn)
+    let most = fn() {
+      let (_x, _y, w, _h) = match e.page.v { Some(pg) => pg.rect(); None => (0.0, 0.0, 0.0, 0.0) }
+      // (not laid out yet: a default; laid out, the page less the block's handle, 80 at least)
+      if w <= 0.0 {
+        return comma_ui::tw(160.0)
+      }
+      let room = w - comma_tokens::space_xl - comma_tokens::space_xs * 2.0
+      if room > doc_picture_min_width.to_double() { room } else { doc_picture_min_width.to_double() }
+    }
+    let _ = lane.box(fn(frame : view::View) -> Unit {
+      let _ = frame.width(view::Live::By(fn() {
+        let w = match dragged.get() { Some(d) => d; None => if p.width > 0 { p.width.to_double() } else { 0.0 } }
+        if w > 0.0 { Some(w) } else { None }
+      })).grow(view::Live::By(fn() { if dragged.get() is None && p.width <= 0 { 1.0 } else { 0.0 } })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(doc_picture_min_width.to_double())))
+      .aspect(view::Live::Is(ratio)).radius(view::Live::Is(comma_tokens::radius_lg)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      .says(view::Live::Is(Some(view::said(view::Role::Image, label=if p.alt != "" { p.alt } else { p.src }))))
+      match bytes {
+        Some(b) => {
+          let key = "mem:comma-document/" + e.file + "/" + p.src
+          ui::add_image(key, b)
+          let _ = frame.owns(fn() { ui::forget_image(key) })
+          let _ = frame.image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+        }
+        None => {
+          // (not here (yet): the picture's glyph in its place)
+          let _ = frame.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = frame.box(fn(g : view::View) -> Unit {
+            let _ = g.says(view::Live::Is(Some(view::said(view::Role::Status, label="picture-missing:" + p.src))))
+            let _ = comma_ui::icon_node(g, ic("ImageIcon"), comma_tokens::space_4xl, fn() { comma_ui::colors().fg_quaternary })
+          })
+        }
+      }
+      // (its end side's grip: dragged, the picture's width; let go, written)
+      let _ = frame.box(fn(grip : view::View) -> Unit {
+        let _ = grip.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).width(view::Live::Is(Some(comma_tokens::space_md))).cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+        .says(view::Live::Is(Some(view::said(view::Role::Separator, label="picture-width:" + p.src))))
+        .on_drag(fn(d : view::Drag) {
+          match d.kind {
+            view::DragIs::Down => {
+              let (w, _) = frame.laid_size()
+              from.v = (d.wx, w)
+              dragged.set(Some(w))
+            }
+            view::DragIs::Moved => {
+              let (x0, w0) = from.v
+              dragged.set(Some(doc_picture_dragged(w0, d.wx - x0, most(), p.align).to_double()))
+            }
+            _ => {
+              match dragged.get() {
+                Some(w) => {
+                  let width = w.round().to_int()
+                  let (_, w0) = from.v
+                  if width != w0.round().to_int() {
+                    let blocks = signals::untracked(fn() { e.blocks.v })
+                    e.retext(at, comma_app_state::DocBlock::{ ..blocks[at], text: doc_picture_markdown(DocPicture::{ ..p, width }) })
+                  }
+                }
+                None => ()
+              }
+            }
+          }
+        })
+      })
+    })
+  })
 }

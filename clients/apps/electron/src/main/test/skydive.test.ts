@@ -52,6 +52,9 @@ function makeFakeChild() {
     on(event, listener) {
       if (event === "exit") exitListeners.push(listener);
     },
+    once(event, listener) {
+      if (event === "exit") exitListeners.push(listener);
+    },
     kill() {
       killed = true;
     },
@@ -520,10 +523,11 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     }
   );
 
-  function listeningClient() {
+  function listeningClient(clock = new ManualMainClock()) {
     const first = makeFakeChild();
     const second = makeFakeChild();
     const host = new SkydiveHost({
+      clock,
       path: () => "/bin/SkydiveHost",
       store: {
         load: async () => ({
@@ -549,6 +553,24 @@ describe("SkydiveClient and QuickCuaRouter", () => {
     });
     return { client, host, commands, first, second };
   }
+  it.each([true, false])("shutdown grace period with helper exit=%s", async (exits) => {
+    const clock = new ManualMainClock(0);
+    const { client, host, first } = listeningClient(clock);
+    client.listen(1);
+    await settle();
+    host.close();
+    expect(first.ended).toBe(true);
+    expect(first.written.at(-1)).toEqual({ type: "shutdown" });
+    await clock.advanceTo(2999);
+    expect(first.killed).toBe(false);
+    if (exits) {
+      first.emitExit();
+      expect(clock.nextDue()).toBeUndefined();
+    }
+    await clock.advanceTo(3000);
+    expect(first.killed).toBe(!exits);
+  });
+
   it("distinguishes rejected writes, accepted messages and lost receipts", async () => {
     const { client, host, first, commands } = listeningClient();
     const events: unknown[] = [];
@@ -1361,6 +1383,7 @@ describe("SkydiveHost crash recovery snapshot", () => {
       on: (event, listener) => {
         if (event === "exit") exitHandler = listener;
       },
+      once: vi.fn(),
       kill: vi.fn(),
     };
     const host = new SkydiveHost({

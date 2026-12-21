@@ -150,7 +150,7 @@ export function TaskKeepaliveSection({
       ) : (
         <div className="bft-quiet-row bft-quiet-row-flush">
           <p className="bft-td-muted-note">{t.unavailable}</p>
-          <Button hierarchy="secondary-gray" onPress={retry} size="xs">
+          <Button hierarchy="secondary-gray" onPress={retry} size="small">
             {messages.states.retry}
           </Button>
         </div>

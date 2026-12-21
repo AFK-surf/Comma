@@ -48,7 +48,6 @@ done
 "$engine" build --platform linux/amd64 -f systems/runtime-images/coding-sandbox/Dockerfile \
   --build-arg STATION_RUNTIME_IMAGE=comma-station-runtime:amd64 \
   --build-arg "PACKAGE_SNAPSHOT=$(lock_value packageSnapshot)" \
-  --build-arg "ELAN_TARBALL=$(lock_value elanAmd64.tarball)" --build-arg "ELAN_INTEGRITY=$(lock_value elanAmd64.integrity)" \
   --build-arg "PLAYWRIGHT_MCP_TARBALL=$(lock_value playwrightMcp.tarball)" \
   --build-arg "PLAYWRIGHT_MCP_INTEGRITY=$(lock_value playwrightMcp.integrity)" \
   --build-arg "STILLFAIL_STATION_TARBALL=$(lock_value stillfailStation.tarball)" \

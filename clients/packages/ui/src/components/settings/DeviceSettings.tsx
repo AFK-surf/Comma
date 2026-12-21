@@ -245,11 +245,11 @@ function agentRows(agents: readonly DeviceSettingsAgent[]) {
 const deviceIcon = (device: DeviceSettingsItem) =>
   device.mark ??
   (device.cloud ? (
-    <CloudIcon className="size-5" />
+    <CloudIcon className="size-4" />
   ) : device.commaDevice ? (
-    <CubeIcon className="size-5" />
+    <CubeIcon className="size-4" />
   ) : (
-    <MacbookIcon className="size-5" />
+    <MacbookIcon className="size-4" />
   ));
 
 /**
@@ -337,7 +337,7 @@ const workloadRow = (
 ) => (
   <ListRow
     key={`workload:${workload.id}`}
-    icon={<CodeIcon className="size-5" />}
+    icon={<CodeIcon className="size-4" />}
     name={workload.name}
     detail={workload.detail}
     status={workload.status}
@@ -447,7 +447,7 @@ function DevicePage({
                 key={action.id}
                 className={deviceSettingsButtonClassName}
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 onPress={action.onAction}
               >
                 {action.label}
@@ -508,7 +508,7 @@ function DevicePage({
                 // It keeps the header's 24px line: the 28px button hangs 2px past it each way.
                 className={cx(deviceSettingsButtonClassName, "-my-xxs")}
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 iconLeading={<ReloadIcon className="size-3.5" />}
                 onPress={check.onCheck}
               >

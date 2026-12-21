@@ -5,6 +5,7 @@ defmodule SalixWeb.LiveControl.SocketTest do
   alias SalixAgent.AccountPool
   alias SalixWeb.LiveControl.{AdapterB, DeviceAdapter, Socket}
   alias SystemsRuntime.Proc
+  require Proc
 
   defmodule Meter do
     @behaviour SalixAgent.LLMMetering
@@ -2501,5 +2502,179 @@ defmodule SalixWeb.LiveControl.SocketTest do
 
     assert Jason.decode!(bad)["code"] == "invalid_frame"
     Socket.terminate(:normal, s)
+  end
+
+  test "AdapterB incremental JSON scanner handles chunk splits, escapes, UTF-8, fences, and malformed prefixes" do
+    feed_all = fn chunks ->
+      Enum.reduce_while(chunks, AdapterB.json_scanner_new(), fn chunk, scanner ->
+        case AdapterB.json_scanner_feed(scanner, chunk) do
+          {_next, {:complete, candidate}} -> {:halt, {:complete, candidate}}
+          {next, :cont} -> {:cont, next}
+        end
+      end)
+    end
+
+    # 1) Arbitrary chunk boundaries with escaped quotes, backslashes, braces inside strings, and multi-byte UTF-8 split mid-rune
+    payload = ~s({"type":"type","text":"hello \\"world\\" \\\\ {not_end} 你好","submit":true})
+
+    <<part1::binary-size(15), part2::binary-size(18), utf8_head::binary-size(12), rest::binary>> =
+      payload
+
+    assert {:complete, ^payload} = feed_all.([part1, part2, utf8_head, rest, " trailing"])
+
+    # 2) Leading whitespace and markdown fence
+    assert {:complete, ~s({"type":"click","x":12,"y":34})} =
+             feed_all.(["  ```json\n", "{\"type\":\"click\",", "\"x\":12,\"y\":34}\n```"])
+
+    # 3) Leading '[' or unbalanced '}' before '{' aborts early-stop cleanly
+    assert %{state: :aborted} = feed_all.(["[{\"type\":\"click\",\"x\":1,\"y\":2}]"])
+    assert %{state: :aborted} = feed_all.(["} {\"type\":\"click\",\"x\":1,\"y\":2}"])
+  end
+
+  test "AdapterB early-dispatch returns on JSON close while background drain settles full usage or times out cleanly" do
+    prev = SystemsRuntime.fetch_env(:salix_agent, :llm_metering_mod)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, Meter)
+
+    on_exit(fn ->
+      case prev do
+        {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, mod)
+        :error -> SystemsRuntime.delete_env(:salix_agent, :llm_metering_mod)
+      end
+    end)
+
+    test_pid = Proc.self()
+
+    # 1) Anthropic & OpenAI Responses shapes: caller gets action immediately on '}', background finishes and reports full usage
+    for {protocol, llm, usage} <- [
+          {"anthropic", %{"protocol" => "anthropic", "model" => "claude-haiku-5-5"},
+           %{"input_tokens" => 120, "output_tokens" => 18}},
+          {"responses", %{"protocol" => "responses", "model" => "gpt-6.1-terra"},
+           %{"input_tokens" => 240, "output_tokens" => 42, "total_tokens" => 282}}
+        ] do
+      ctx = %{billing_account_id: "allowed", protocol: protocol, test: test_pid}
+
+      call = fn _admit, delta ->
+        stream_pid = Proc.self()
+        delta.("{\"type\":\"click\",")
+        delta.("\"x\":100,\"y\":200}")
+        Proc.send(test_pid, {:stream_holding, stream_pid})
+
+        Proc.receive do
+          :finish_stream ->
+            delta.(" trailing commentary")
+
+            {:final, "{\"type\":\"click\",\"x\":100,\"y\":200} trailing commentary",
+             %{"model" => llm["model"], "usage" => usage}}
+        end
+      end
+
+      assert {:ok, %{"type" => "click", "x" => 100, "y" => 200}, meta} =
+               AdapterB.metered(ctx, llm, call, drain_timeout_ms: 2_000)
+
+      assert is_integer(meta.ttft_ms)
+      assert is_integer(meta.elapsed_ms)
+      settle_receive({:stream_holding, stream_pid})
+      refute_received {:metered, _}
+
+      Proc.send(stream_pid, :finish_stream)
+      settle_receive({:metered, %{status: "ok", usage: ^usage}})
+    end
+
+    # 2) Runaway trailing stream exceeds drain_timeout -> guard kills stream_pid and settles usage_reported: false
+    ctx = %{billing_account_id: "allowed", protocol: "responses", test: test_pid}
+    llm = %{"protocol" => "responses", "model" => "gpt-6.1-terra"}
+
+    hanging_call = fn _admit, delta ->
+      stream_pid = Proc.self()
+      delta.("{\"type\":\"done\",\"say\":\"OK\"}")
+      Proc.send(test_pid, {:hanging_stream, stream_pid})
+
+      Proc.receive do
+        :never -> {:final, "{\"type\":\"done\",\"say\":\"OK\"}", %{}}
+      end
+    end
+
+    assert {:ok, %{"type" => "done", "say" => "OK"}, _} =
+             AdapterB.metered(ctx, llm, hanging_call, drain_timeout_ms: 500)
+
+    settle_receive({:hanging_stream, hanging_pid})
+    ref = Proc.monitor(hanging_pid)
+    settle_after(500)
+    settle_receive({:DOWN, ^ref, :process, ^hanging_pid, :killed})
+
+    settle_receive(
+      {:metered,
+       %{
+         status: "ok",
+         provider_model: "gpt-6.1-terra",
+         usage: %{"usage_reported" => false}
+       }}
+    )
+  end
+
+  test "AdapterB streaming early-dispatch handles nested batch steps without premature brace closure" do
+    prev = SystemsRuntime.fetch_env(:salix_agent, :llm_metering_mod)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, Meter)
+
+    on_exit(fn ->
+      case prev do
+        {:ok, mod} -> SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, mod)
+        :error -> SystemsRuntime.delete_env(:salix_agent, :llm_metering_mod)
+      end
+    end)
+
+    test_pid = Proc.self()
+    ctx = %{billing_account_id: "allowed", protocol: "anthropic", test: test_pid}
+    llm = %{"protocol" => "anthropic", "model" => "claude-haiku-5-5"}
+    usage = %{"input_tokens" => 100, "output_tokens" => 30}
+
+    full_json =
+      ~s({"type":"batch","steps":[{"type":"click","x":120,"y":240},{"type":"wait","until":"screen_changed","timeout_ms":500},{"type":"key","key":"down","repeat":2}]})
+
+    call = fn _admit, delta ->
+      stream_pid = Proc.self()
+      # Split right across nested step closing braces so premature depth-1 closure would fail
+      delta.(~s({"type":"batch","steps":[{"type":"click","x":120,"y":240},))
+      delta.(~s({"type":"wait","until":"screen_changed","timeout_ms":500},))
+      delta.(~s({"type":"key","key":"down","repeat":2}]}))
+      Proc.send(test_pid, {:batch_stream_holding, stream_pid})
+
+      Proc.receive do
+        :finish_batch_stream ->
+          {:final, full_json, %{"model" => llm["model"], "usage" => usage}}
+      end
+    end
+
+    assert {:ok,
+            %{
+              "type" => "batch",
+              "steps" => [
+                %{"type" => "click", "x" => 120, "y" => 240},
+                %{"type" => "wait", "until" => "screen_changed", "timeout_ms" => 500},
+                %{"type" => "key", "key" => "down", "repeat" => 2}
+              ]
+            }, _meta} = AdapterB.metered(ctx, llm, call, drain_timeout_ms: 2_000)
+
+    settle_receive({:batch_stream_holding, stream_pid})
+    Proc.send(stream_pid, :finish_batch_stream)
+    settle_receive({:metered, %{status: "ok", usage: ^usage}})
+  end
+
+  test "EnvDispatch live_control_timeout grants 16s for batch act, 9s for single act, and 1.8s for close/heartbeat" do
+    assert SalixWeb.EnvDispatch.live_control_timeout(%{op: "close"}) == 1_800
+    assert SalixWeb.EnvDispatch.live_control_timeout(%{op: "heartbeat"}) == 1_800
+
+    assert SalixWeb.EnvDispatch.live_control_timeout(%{op: "act", action: %{"type" => "click"}}) ==
+             9_000
+
+    assert SalixWeb.EnvDispatch.live_control_timeout(%{
+             op: "act",
+             action: %{"type" => "batch", "steps" => []}
+           }) == 16_000
+
+    assert SalixWeb.EnvDispatch.live_control_timeout(%{
+             "op" => "act",
+             "action" => %{type: :batch}
+           }) == 16_000
   end
 end

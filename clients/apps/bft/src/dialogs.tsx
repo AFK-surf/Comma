@@ -116,7 +116,7 @@ export function CopyButton({
 
   return (
     <span className="bft-copy">
-      <Button aria-label={label} hierarchy="secondary-gray" onPress={copy} size="xs">
+      <Button aria-label={label} hierarchy="secondary-gray" onPress={copy} size="small">
         {state === "copied" ? t.copied : children}
       </Button>
       {state === "failed" ? (

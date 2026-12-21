@@ -26,73 +26,80 @@ pub enum Hierarchy {
 }
 
 ///|
-/// A button's size (types.ts ButtonSize): Xs 32 high (a row's action in a panel), Sm 36, Md 40, Lg 44.
+/// A button's size (types.ts ButtonSize): Small 24, Medium 28, Normal 32 (default), Large 44.
 #derive(Eq)
 pub enum Size {
-  Xs
-  Sm
-  Md
-  Lg
+  Small
+  Medium
+  Normal
+  Large
 }
 
 ///|
-/// styles.ts sizeClasses height: xs `h-4xl`, sm `h-9`, md `h-10`, lg `h-11`.
+/// styles.ts sizeClasses height: small `h-6` (24), medium `h-7` (28), normal `h-8` (32), large `h-9` (36).
 pub fn Size::height(self : Size) -> Double {
   match self {
-    Size::Xs => comma_tokens::space_4xl
-    Size::Sm => tw(9.0)
-    Size::Md => tw(10.0)
-    Size::Lg => tw(11.0)
+    Size::Small => tw(6.0)
+    Size::Medium => tw(7.0)
+    Size::Normal => tw(8.0)
+    Size::Large => tw(9.0)
   }
 }
 
 ///|
-/// styles.ts sizeClasses padding x: xs `px-md`, sm `px-3`, md `px-[14px]`, lg `px-4`.
+/// styles.ts sizeClasses padding x: small `px-2` (8), medium `px-2.5` (10), normal `px-3` (12), large `px-3.5` (14).
 pub fn Size::pad(self : Size) -> Double {
   match self {
-    Size::Xs => comma_tokens::space_md
-    Size::Sm => tw(3.0)
-    Size::Md => 14.0
-    Size::Lg => tw(4.0)
+    Size::Small => tw(2.0)
+    Size::Medium => tw(2.5)
+    Size::Normal => tw(3.0)
+    Size::Large => tw(3.5)
   }
 }
 
 ///|
-/// styles.ts: text-sm (compact small) for xs–md, text-md (compact regular) for lg.
+/// styles.ts leading/trailingIconPaddingClasses: small 6, medium 8, normal 10, large 12.
+pub fn Size::icon_pad(self : Size) -> Double {
+  match self {
+    Size::Small => comma_tokens::space_sm
+    Size::Medium => comma_tokens::space_md
+    Size::Normal => tw(2.5)
+    Size::Large => comma_tokens::space_lg
+  }
+}
+
+///|
+/// styles.ts: text-xs (compact mini, 12px) for small/medium, text-sm (compact small, 13px) for normal/large.
 pub fn Size::type_role(self : Size) -> comma_tokens::TypeRole {
   match self {
-    Size::Lg => comma_tokens::type_regular
-    _ => comma_tokens::type_small
+    Size::Small | Size::Medium => comma_tokens::type_mini
+    Size::Normal | Size::Large => comma_tokens::type_small
   }
 }
 
 ///|
-/// styles.ts iconSlotClasses: `size-4` for xs and sm, `size-5` for md and lg.
+/// styles.ts iconSlotClasses: `size-[14px]` for small/medium, `size-4` (16) for normal/large.
 pub fn Size::icon(self : Size) -> Double {
   match self {
-    Size::Xs | Size::Sm => tw(4.0)
-    Size::Md | Size::Lg => tw(5.0)
+    Size::Small | Size::Medium => 14.0 // `size-[14px]`
+    Size::Normal | Size::Large => tw(4.0)
   }
 }
 
 ///|
-/// styles.ts iconOnlySizeClasses padding: xs `p-sm`, sm `p-2`, md `p-2.5`, lg `p-3`.
+/// styles.ts iconOnlySizeClasses padding: `p-0` (centered inside square box with no overflow).
 fn Size::icon_only_pad(self : Size) -> Double {
-  match self {
-    Size::Xs => comma_tokens::space_sm
-    Size::Sm => tw(2.0)
-    Size::Md => tw(2.5)
-    Size::Lg => tw(3.0)
-  }
+  let _ = self
+  0.0
 }
 
 ///|
-/// The held scale (`--button-press-scale`): 0.97 xs/sm, 0.98 md/lg; icon-only 0.94 xs/sm, 0.95 md/lg.
+/// The held scale (`--button-press-scale`): 0.97 small/medium, 0.98 normal/large; icon-only 0.94 small/medium, 0.95 normal/large.
 fn Size::press(self : Size, icon_only : Bool) -> Double {
   match (self, icon_only) {
-    (Size::Xs, false) | (Size::Sm, false) => 0.97
+    (Size::Small, false) | (Size::Medium, false) => 0.97
     (_, false) => comma_tokens::css_button_press_scale
-    (Size::Xs, true) | (Size::Sm, true) => comma_tokens::motion_scale_action_pressed
+    (Size::Small, true) | (Size::Medium, true) => comma_tokens::motion_scale_action_pressed
     (_, true) => 0.95
   }
 }
@@ -225,7 +232,7 @@ pub fn button_node(
   label : () -> String,
   press : () -> Unit,
   hierarchy~ : Hierarchy = Hierarchy::Primary,
-  size~ : Size = Size::Md,
+  size~ : Size = Size::Normal,
   leading? : comma_icons::Icon,
   trailing? : comma_icons::Icon,
   trailing_made~ : (view::View) -> Unit = fn(_v : view::View) { () },
@@ -374,9 +381,9 @@ pub fn button_node(
           }
           None => {
             let _ = v.height(view::Live::Is(Some(height.unwrap_or(size.height()))))
-            // (optical horizontal padding: trim 2px on leading/trailing icon sides to match Button.tsx)
-            let pad_l = if !icon_only && !dot && leading is Some(_) { pad - comma_tokens::space_xxs } else { pad }
-            let pad_r = if !icon_only && trailing is Some(_) { pad - comma_tokens::space_xxs } else { pad }
+            // (optical horizontal padding: 6/8/10/14px on icon sides to match Button.tsx)
+            let pad_l = if !icon_only && !dot && leading is Some(_) { size.icon_pad() } else { pad }
+            let pad_r = if !icon_only && trailing is Some(_) { size.icon_pad() } else { pad }
             let _ = v.padding(view::Live::Is((pad_l, 0.0, pad_r, 0.0)))
           }
         }
@@ -412,9 +419,9 @@ pub fn button_node(
       }
       let words_ink = fn() { now().2 }
       if dot {
-        // (dotSizeClasses: size-1.5 xs/sm, size-2 md/lg; bg-fg-success-primary)
+        // (dotSizeClasses: size-1.5 small/medium, size-2 normal/large; bg-fg-success-primary)
         let side = match size {
-          Size::Xs | Size::Sm => tw(1.5)
+          Size::Small | Size::Medium => tw(1.5)
           _ => tw(2.0)
         }
         let _ = v.box(fn(d : view::View) -> Unit {
@@ -487,7 +494,7 @@ pub fn icon_button_node(
   label : () -> String,
   press : () -> Unit,
   hierarchy~ : Hierarchy = Hierarchy::TertiaryGray,
-  size~ : Size = Size::Sm,
+  size~ : Size = Size::Medium,
   disabled? : () -> Bool,
 ) -> view::View {
   if hierarchy == Hierarchy::TertiaryGray {
@@ -512,9 +519,9 @@ pub enum CloseSize {
 /// (`rounded-xs` sm); closeButtonIconClasses: `size-5` / `size-4` / `size-4`).
 pub fn CloseSize::metrics(self : CloseSize) -> (Double, Double, Double) {
   match self {
-    CloseSize::CloseLg => (tw(7.0), tw(5.0), comma_tokens::radius_sm)
-    CloseSize::CloseMd => (tw(6.0), tw(4.0), comma_tokens::radius_sm)
-    CloseSize::CloseSm => (tw(5.0), tw(4.0), comma_tokens::radius_xs)
+    CloseSize::CloseLg => (tw(7.0), tw(4.0), comma_tokens::radius_sm)
+    CloseSize::CloseMd => (tw(6.0), tw(3.5), comma_tokens::radius_sm)
+    CloseSize::CloseSm => (tw(5.0), tw(3.5), comma_tokens::radius_xs)
   }
 }
 
@@ -525,9 +532,9 @@ pub fn CloseSize::metrics(self : CloseSize) -> (Double, Double, Double) {
 /// `hover_ground` another.
 pub fn close_button_node(parent : view::View, label : () -> String, press : () -> Unit, size~ : CloseSize = CloseSize::CloseLg, hover_ground? : () -> Int64, disabled? : () -> Bool, rest_ink? : () -> Int64) -> view::View {
   let (side, glyph, corner) = size.metrics()
-  // (`Size::Xs` for its 0.94 press: CloseButton's `[--button-press-scale:0.94]`; `compact` for its `p-0`; `rest_ink`
+  // (`Size::Small` for its 0.94 press: CloseButton's `[--button-press-scale:0.94]`; `compact` for its `p-0`; `rest_ink`
   // a caller's `className` text colour at rest, its hierarchy's under the hand)
-  button_node(parent, label, press, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, leading=comma_icons::outlined_cross_small, icon_only=true, disabled?=disabled, compact=(0.0, 0.0), height=side, icon_side=glyph, corner=corner, hover_ground=hover_ground.unwrap_or(fn() { colors().sidebar_bg_item }), rest_ink?=rest_ink)
+  button_node(parent, label, press, hierarchy=Hierarchy::TertiaryGray, size=Size::Small, leading=comma_icons::outlined_cross_small, icon_only=true, disabled?=disabled, compact=(0.0, 0.0), height=side, icon_side=glyph, corner=corner, hover_ground=hover_ground.unwrap_or(fn() { colors().sidebar_bg_item }), rest_ink?=rest_ink)
 }
 
 ///|
@@ -644,8 +651,8 @@ pub fn button_group_node(parent : view::View, labels : Array[String], chosen : s
           .lines_up(view::Live::Is(Some(view::Along::Middle)))
           .lies_along(view::Live::Is(view::Lies::Middle))
           .gap(view::Live::Is(tw(2.0)))
-          .min_height(view::Live::Is(Some(tw(10.0))))
-          .padding(view::Live::Is((tw(4.0), tw(2.0), tw(4.0), tw(2.0))))
+          .min_height(view::Live::Is(Some(tw(8.0))))
+          .padding(view::Live::Is((tw(3.0), tw(1.5), tw(3.0), tw(1.5))))
           .cursor(view::Live::By(fn() { interactive_cursor() }))
           .ground(view::Live::By(fn() {
             let c = colors()
@@ -670,7 +677,7 @@ pub fn button_group_node(parent : view::View, labels : Array[String], chosen : s
             let _ = b.box(fn(d : view::View) -> Unit {
               let _ = d
               .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
-              .width(view::Live::Is(Some(comma_tokens::border_width_default)))
+              .width(view::Live::By(fn() { Some(default_border_width(d)) }))
               .points(view::Live::Is(false))
               .ground(view::Live::By(fn() { colors().border_primary }))
             })

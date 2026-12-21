@@ -1400,3 +1400,11 @@ test "remote screen: the core's way asks the device's station once, hands on its
   hooks[0]()
   debug_assert(told == ["android:emu-5554", "http_503 adb is not running"], "refused: its code and words \{told.join("|")}")
 }
+
+test "remote screen: an unmounted look is unavailable and cannot control" {
+  let look = screen_look(fn() { None })
+  debug_assert((look.now)() == comma_app::ScreenNow::ScreenFailed("unavailable"), "missing screen")
+  debug_assert((look.ratio)() == 0.0 && (look.gone)(), "no picture")
+  debug_assert(!(look.control)() && !(look.choose)(true) && !(look.choose)(false), "cannot choose")
+  debug_assert((look.refused)() == "" && !(look.can)() && (look.listed)() is None, "no station")
+}

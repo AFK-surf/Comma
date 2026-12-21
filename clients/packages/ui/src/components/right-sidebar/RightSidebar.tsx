@@ -818,7 +818,7 @@ export const RightSidebar = <TabId extends string = string>({
                       type="button"
                     >
                       {tab.icon ? (
-                        <span className="inline-flex size-5 shrink-0 items-center justify-center [&_svg]:size-5">
+                        <span className="inline-flex size-4 shrink-0 items-center justify-center [&_svg]:size-4">
                           {tab.icon}
                         </span>
                       ) : null}
@@ -848,7 +848,7 @@ export const RightSidebar = <TabId extends string = string>({
                       >
                         <XIcon
                           aria-hidden
-                          className="comma-right-sidebar-tab-close-icon size-5 text-tertiary opacity-0"
+                          className="comma-right-sidebar-tab-close-icon size-3.5 text-tertiary opacity-0"
                         />
                       </button>
                     ) : null}
@@ -880,7 +880,7 @@ export const RightSidebar = <TabId extends string = string>({
                 ref={addTabRef}
                 type="button"
               >
-                <PlusSmallIcon className="size-5" />
+                <PlusSmallIcon className="size-3.5" />
               </button>
             ) : null}
           </div>

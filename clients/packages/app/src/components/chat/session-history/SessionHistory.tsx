@@ -511,7 +511,7 @@ export function SessionHistoryPage({
                   </p>
                   <Button
                     hierarchy="secondary-gray"
-                    size="sm"
+                    size="medium"
                     onPress={() =>
                       snapshot?.loaded === "detail" ? loadOlder() : load("latest")
                     }

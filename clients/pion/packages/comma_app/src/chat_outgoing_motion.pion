@@ -1,0 +1,217 @@
+// A message the person sends here flying from the composer into its place (outgoingBubbleMotion.ts on
+// tokens/motion.ts `motionMessageSend`, the spring arithmetic onboarding.pion's `onboarding_bubble_flight` ports, shared
+// from there): its bubble's material fades in over the first 150ms (`materialKeyframes`) and springs from the column's
+// width (the composer's) to its own (width: response 0.34, damping 0.86, initial velocity 3.4, no overshoot), the
+// message's words standing where they land throughout (one content node owns its text through the morph, never words
+// over words); it rises from the composer's line to its row (position: response 0.44, damping 0.99, 20ms late, 8px of
+// overshoot at most) while the column glides up under the followed turn; at rest after `chat_send_duration_ms`. Only a
+// send made in this conversation since it was made flies, once: the row given way to the server's message, or made
+// again as the list brings it back, stands where it is. With motion reduced it is in its place at once. The surface's
+// pulse (`surfacePulse`, a squeeze and a rebound of the whole bubble) is left out: its words going there and back twice
+// is what the chat's steadiness gate (Invar's sizes_steady) holds no row's words may do.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Where a flight starts: the line in the window the bubble's foot rises from (the composer's top: the conversation's
+/// foot), as it is now.
+pub struct OutgoingLaunch {
+  foot : () -> Double
+}
+
+///|
+/// The sends that flew in one conversation's thread as it is shown (its own: a thread made again starts its own), by
+/// their order among this device's sends (Core::sent_order, one order a send whichever row carries it): every order up
+/// to `floor` flew or never will here (made before the thread was), and those past it that flew in `seen`. The floor
+/// moves up only over orders that flew, one after another: one not yet come (another thread's, or this one's still on
+/// its way) holds it; past FLOWN_SEEN_MOST above it, the lowest is let go to it.
+pub struct FlownOrders {
+  mut floor : Int
+  seen : Array[Int]
+}
+
+///|
+/// How many flown orders above the floor a thread's table holds at most.
+pub let FLOWN_SEEN_MOST : Int = 256
+
+///|
+/// A thread's table, every order up to `before` (this device's sends as the thread was made) taken as never flying.
+pub fn FlownOrders::new(before : Int) -> FlownOrders {
+  FlownOrders::{ floor: before, seen: [] }
+}
+
+///|
+/// Takes order `n` as flown: false where it flew already (or is at or under the floor), true where it flies now.
+pub fn FlownOrders::take(self : FlownOrders, n : Int) -> Bool {
+  if n <= self.floor || self.seen.contains(n) {
+    return false
+  }
+  self.seen.push(n)
+  // (the floor up over each order that flew, one after another)
+  while self.seen.contains(self.floor + 1) {
+    self.floor = self.floor + 1
+    let rest : Array[Int] = []
+    for x in self.seen {
+      if x != self.floor {
+        rest.push(x)
+      }
+    }
+    self.seen.clear()
+    self.seen.extend(rest)
+  }
+  // (past the most held, the lowest let go to the floor)
+  while self.seen.length() > FLOWN_SEEN_MOST {
+    let mut low = self.seen[0]
+    for x in self.seen {
+      if x < low {
+        low = x
+      }
+    }
+    self.floor = low
+    let rest : Array[Int] = []
+    for x in self.seen {
+      if x > low {
+        rest.push(x)
+      }
+    }
+    self.seen.clear()
+    self.seen.extend(rest)
+  }
+  true
+}
+
+///|
+/// When the width spring comes to rest (`motionMessageSend.width`).
+pub let chat_send_w_end_ms : Double = send_channel_end_ms(0.34, 0.86, 3.4, 0.0)
+
+///|
+/// When the position spring comes to rest (`motionMessageSend.position`).
+pub let chat_send_p_end_ms : Double = send_channel_end_ms(0.44, 0.99, 0.0, 20.0)
+
+///|
+/// How long a send's flight lasts: till its last spring is at rest.
+pub let chat_send_duration_ms : Double = if chat_send_w_end_ms > chat_send_p_end_ms { chat_send_w_end_ms } else { chat_send_p_end_ms }
+
+///|
+/// Whether the person's row `message` of `thread` is a send this device made that has not flown yet in this thread's
+/// table `flown` (AppModel::sent_rows_of): its `client_request_id`, now taken as flown, or None.
+pub fn outgoing_takes_off(m : comma_app_state::AppModel, thread : String, message : String, flown : FlownOrders) -> Option[String] {
+  if message == "" {
+    return None
+  }
+  for r in signals::untracked(fn() { m.sent_rows_of(thread) }) {
+    let (id, crid, n) = r
+    if id == message && crid != "" {
+      return if flown.take(n) { Some(crid) } else { None }
+    }
+  }
+  None
+}
+
+///|
+/// Whether a flight `elapsed_ms` in is over.
+pub fn outgoing_at_rest(elapsed_ms : Double) -> Bool {
+  elapsed_ms >= chat_send_duration_ms
+}
+
+///|
+/// The material's share at `elapsed_ms`: 0 to 1 over the first 150ms, linear (`materialKeyframes`).
+pub fn outgoing_material(elapsed_ms : Double) -> Double {
+  if elapsed_ms >= comma_tokens::ms_state_change {
+    1.0
+  } else if elapsed_ms <= 0.0 {
+    0.0
+  } else {
+    elapsed_ms / comma_tokens::ms_state_change
+  }
+}
+
+///|
+/// The material's width at `elapsed_ms`, from `start` (the column's) to `target` (the bubble's own) on the width
+/// spring, never past its own.
+pub fn outgoing_width(start : Double, target : Double, elapsed_ms : Double) -> Double {
+  if elapsed_ms >= chat_send_w_end_ms {
+    return target
+  }
+  let p = send_channel_at(0.34, 0.86, 3.4, 0.0, chat_send_w_end_ms, 0.0, target - start, elapsed_ms)
+  start + (target - start) * p
+}
+
+///|
+/// How far under its place the bubble is at `elapsed_ms`, risen from `dy` on the position spring.
+pub fn outgoing_rise(dy : Double, elapsed_ms : Double) -> Double {
+  if elapsed_ms >= chat_send_p_end_ms {
+    return 0.0
+  }
+  dy * (1.0 - send_channel_at(0.44, 0.99, 0.0, 20.0, chat_send_p_end_ms, 8.0, dy, elapsed_ms))
+}
+
+///|
+/// Flies bubble `b` (rounded `radius`, in its row `row`, `most` wide at most) from `launch`: its rise set on it, its
+/// material a box of its own under its words, as wide as the column at first, ending where the bubble does. Returns
+/// the bubble's own ground (none while the material flies, `ground` at rest) and the material's for its tail.
+pub fn outgoing_flight(b : view::View, row : view::View, radius : Double, most : Double, launch : OutgoingLaunch, ground : () -> Int64) -> (() -> Int64, () -> Int64) {
+  if signals::untracked(fn() { ui::reduced_motion() }) {
+    return (ground, ground)
+  }
+  let clock = comma_ui::Eased::new(0.0)
+  b.reacts(fn() { true }, fn(_ : Bool) { clock.go(b, 1.0, chat_send_duration_ms, send_linear_ease) })
+  let elapsed = fn() { clock.shown(b) * chat_send_duration_ms }
+  let resting = fn() { ui::reduced_motion() || outgoing_at_rest(elapsed()) }
+  let material = fn() {
+    let base = ground()
+    if resting() {
+      return base
+    }
+    let share = outgoing_material(elapsed())
+    if share >= 1.0 {
+      base
+    } else {
+      with_alpha(base, (base & 0xFFL).to_double() / 255.0 * share)
+    }
+  }
+  // (the column's width as it set off, and how far under its place it set off, each read once as they are, never
+  // followed)
+  let start_w : signals::Ref[Double] = signals::ref_new(-1.0)
+  let dy : signals::Ref[Double] = signals::ref_new(-1.0)
+  let _ = b.box(fn(mat : view::View) -> Unit {
+    let _ = mat
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(radius))
+    .ground(view::Live::By(fn() { if resting() { 0L } else { material() } }))
+    .over_at(view::Live::By(fn() {
+      if resting() {
+        return (Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+      }
+      let own = match signals::untracked(fn() { b.laid_size_told() }) { Some((w, _)) => w; None => 0.0 }
+      if start_w.v < 0.0 {
+        match signals::untracked(fn() { row.laid_size_told() }) {
+          Some((w, _)) if w > 0.0 && own > 0.0 => start_w.v = if w > most { most } else { w }
+          _ => ()
+        }
+      }
+      let extra = if start_w.v > own && own > 0.0 { outgoing_width(start_w.v, own, elapsed()) - own } else { 0.0 }
+      (Some(-(if extra > 0.0 { extra } else { 0.0 })), Some(0.0), Some(0.0), Some(0.0))
+    }))
+  })
+  let _ = b.offset(view::Live::By(fn() {
+    if resting() {
+      return (0.0, 0.0)
+    }
+    if dy.v < 0.0 {
+      let (_, by, _, bh) = signals::untracked(fn() { b.rect() })
+      if bh <= 0.0 {
+        return (0.0, 0.0)
+      }
+      let d = signals::untracked(launch.foot) - (by + bh)
+      dy.v = if d > 0.0 { d } else { 0.0 }
+    }
+    (0.0, outgoing_rise(dy.v, elapsed()))
+  }))
+  (fn() { if resting() { ground() } else { 0L } }, material)
+}

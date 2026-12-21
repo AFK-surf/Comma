@@ -108,7 +108,7 @@ defmodule Salix.Control.TenantErasure do
   (`phase == "complete"` and `failed == 0` on `#{@blob_backfill_marker}`).
   """
   @spec blob_backfill_complete?() :: boolean()
-  def blob_backfill_complete?, do: CutoverMarkers.completed_cleanly?(@blob_backfill_marker)
+  def blob_backfill_complete?, do: CutoverMarkers.forwarded_blob_isolation_complete?()
 
   @doc """
   Executes one bounded erasure step for `tenant_id`.

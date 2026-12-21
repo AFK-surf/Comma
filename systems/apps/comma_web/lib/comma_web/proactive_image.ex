@@ -76,7 +76,7 @@ defmodule CommaWeb.ProactiveImage do
     end
   end
 
-  def dispatch_image_gen(prompt, cfg, scope) do
+  def dispatch_image_gen(prompt, cfg, scope, gen_opts \\ []) do
     tid = scope.workspace["salix_tenant_id"]
 
     with :ok <- check_image_dispatch(scope.owner_id),
@@ -104,12 +104,20 @@ defmodule CommaWeb.ProactiveImage do
         receive_timeout: 60_000
       ]
 
-      LLM.generate_image(prompt, opts,
-        agent_id: scope.workspace["router_agent_id"],
-        tenant_id: tid,
-        round_id: "proactive_image:" <> SystemsRuntime.Proc.uuid(),
-        billing_context: billing
-      )
+      identity =
+        [
+          agent_id: scope.workspace["router_agent_id"],
+          tenant_id: tid,
+          round_id: "proactive_image:" <> SystemsRuntime.Proc.uuid(),
+          billing_context: billing
+        ]
+        |> then(fn id ->
+          if is_function(gen_opts[:on_dispatch], 0),
+            do: Keyword.put(id, :on_dispatch, gen_opts[:on_dispatch]),
+            else: id
+        end)
+
+      LLM.generate_image(prompt, opts, identity)
     else
       {:error, :proactivity_unavailable} -> {:error, :proactivity_unavailable}
       _ -> {:error, :image_unconfigured}
@@ -155,7 +163,7 @@ defmodule CommaWeb.ProactiveImage do
               else: read["title"] || "Image"
             )
             |> String.trim()
-            |> String.slice(0, 160)
+            |> Comma.ProactiveText.clip_utf8_bytes(160)
 
           {:ok, t, c, p}
         else

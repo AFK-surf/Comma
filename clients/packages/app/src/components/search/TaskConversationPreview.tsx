@@ -102,7 +102,7 @@ export function TaskConversationPreview({
             <Button
               hierarchy="tertiary-gray"
               onPress={() => setRetry((value) => value + 1)}
-              size="sm"
+              size="medium"
             >
               {messages.common_retry()}
             </Button>

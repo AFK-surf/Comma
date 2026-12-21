@@ -167,6 +167,10 @@ pub enum Effect {
   LocalComputeRefresh
   OpenSearch
   SendMessage(String, String)
+  // Words sent on their own into a thread, its composer, draft, staged files and reply target untouched (thread,
+  // words, key: AppAction::DirectSendSaid tells how it went; the key of a failed send of the same question it takes
+  // over, "" none).
+  SendDirect(String, String, String, String)
   // A message sent while its files upload: its thread, its words, its files (name, the upload's key); it goes once
   // they are all in (comma_core queued_send.pion).
   SendAfterUploads(String, String, Array[(String, String)])
@@ -397,6 +401,11 @@ pub enum AppAction {
   TasksLoaded(Array[TaskItem])
   // Send explicitly to a target thread ("home" for the Router chat, or a specific task/conversation id).
   SendTo(String, String)
+  // Words sent on their own into a thread under `key` (Effect::SendDirect), apart from its composer; the key of a failed
+  // send of the same question it takes over, "" none.
+  SendDirect(String, String, String, String)
+  // How the send under a key went: 0 going, 1 taken, 2 failed, with why.
+  DirectSendSaid(String, Int, String)
   SignOut
   AccountLoaded(Account)
   ChatLoaded(String, Array[Message])
@@ -866,6 +875,9 @@ pub struct AppModel {
   sent_rows : signals::Signal[Array[(String, Array[(String, String, Int)])]]
   // This device's sends so far (AppAction::SendsMade).
   sends_made : signals::Signal[Int]
+  // The sends made apart from a composer (AppAction::SendDirect) as they stand: (key, 0 going / 1 taken / 2 failed,
+  // why): every one going, and the newest 16 ended.
+  direct_sends : signals::Signal[Array[(String, Int, String)]]
   // This device's sends made when the floating Router was last opened (AppModel::set_router_open): the send that opens
   // it, made after, is the one it keeps in view; one made before is not.
   router_opened_at : signals::Signal[Int]
@@ -1117,6 +1129,7 @@ pub fn AppModel::new(
     chat_sync_paused: signals::signal([]),
     sent_rows: signals::signal([]),
     sends_made: signals::signal(0),
+    direct_sends: signals::signal([]),
     router_opened_at: signals::signal(0),
     new_task_devices: signals::signal([]),
     new_task_roster: signals::signal(None),
@@ -2392,6 +2405,18 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
+    AppAction::SendDirect(thread, words, key, replaces) => {
+      if words.trim(" \t\r\n").to_string() == "" {
+        self.direct_send_set(key, 2, "refused")
+        return []
+      }
+      self.direct_send_set(key, 0, "")
+      [Effect::SendDirect(thread, words, key, replaces)]
+    }
+    AppAction::DirectSendSaid(key, state, why) => {
+      self.direct_send_set(key, state, why)
+      none
+    }
     AppAction::SignOut => [Effect::SignOut]
     AppAction::AccountLoaded(a) => {
       let prev = signals::untracked(fn() { self.account.get() })
@@ -3588,7 +3613,6 @@ fn AppModel::ask(self : AppModel, act : AskAct) -> Array[Effect] {
     AskAct::AskTaskBind(a) => if open(a) { self.bind_task_card(a) } else { none }
     AskAct::AskTaskRelease(id) => self.release_task_card(id)
     AskAct::AskTaskCreate(a, target, model, remember) => if open(a) && !a.busy { self.create_from_card(a, target, model, remember) } else { none }
-    AskAct::AskImSend(a, approved, trust) => self.decide_personal_im(a, approved, trust, now)
   }
 }
 
@@ -3742,12 +3766,14 @@ pub fn home_view_route(pref : String, view : TasksView) -> Route {
 }
 
 ///|
-/// The words scale this device's Appearance › Font size (`fontSize`) sets: small 0.90, default 1.00, large 1.10
-/// (1:1 with React `commaAppearance.css` 90% / 100% / 110%).
+/// The words scale this device's Appearance › Font size (`fontSize`) sets: smaller 0.875, small 0.9375, default 1.00,
+/// large 1.125, larger 1.25 (1:1 with React `commaAppearance.css` 87.5% / 93.75% / 100% / 112.5% / 125%).
 pub fn font_scale_for(size : String) -> Double {
   match size {
-    "small" => 0.9
-    "large" => 1.1
+    "smaller" => 0.875
+    "small" => 0.9375
+    "large" => 1.125
+    "larger" => 1.25
     _ => 1.0
   }
 }

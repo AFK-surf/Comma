@@ -997,13 +997,14 @@ export class StationConversations
     conversation: string,
     message: string,
     index: number,
-    max: number
+    max: number,
+    options?: { thumb?: boolean }
   ): Effect.Effect<{ bytes: Uint8Array; type: string }, CoreError> {
     return this.#fromUploads(group, conversation, message, index, (at, session, name) =>
       this.#stations.file(
         at.workspace,
         at.station,
-        `${route`/sessions/${session}/files`}?name=${encodeURIComponent(name)}`,
+        `${route`/sessions/${session}/files`}?name=${encodeURIComponent(name)}${options?.thumb ? "&thumb=1" : ""}`,
         max
       )
     ).pipe(Effect.map(({ bytes, type }) => ({ bytes, type })));

@@ -143,6 +143,9 @@ pub struct Bridge {
   sent_given : Map[String, Array[(String, String, Int)]]
   // The core's count of this device's sends last given the model (AppAction::SendsMade).
   mut sends_given : Int
+  // The sends made apart from a composer (Effect::SendDirect) whose end the model is not yet told, each with how it
+  // stood when last told and how many times the core said it knew none such: (key, state, unknown).
+  mut direct_told : Array[(String, Int, Int)]
   mut home_unread_seen : Int64
   mut home_read_for : String
   mut home_read_focus_req : Int
@@ -302,6 +305,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     home_seen: [],
     sent_given: Map::new(),
     sends_given: 0,
+    direct_told: [],
     home_unread_seen: 0L,
     home_read_for: "",
     home_read_focus_req: 0,
@@ -429,6 +433,14 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
         Some(ask) => ask(true)
         None => self.model_do(comma_app_state::AppAction::LocationSharingLoaded(false, true))
       }
+    }
+    // (words on their own, the composer's draft, files and reply target untouched: the core sends them apart)
+    comma_app_state::Effect::SendDirect(thread, words, key, replaces) => {
+      let asked = self.analytics_send_asked(thread)
+      send(comma_core::CoreCmd::SendDirect(thread, words, key, replaces))
+      self.direct_told.push((key, -1, 0))
+      self.analytics_send_dispatched(asked)
+      self.direct_to_model()
     }
     comma_app_state::Effect::SendMessage(thread, words) => {
     let asked = self.analytics_send_asked(thread)
@@ -795,6 +807,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.sends_given = made
     self.model_do(comma_app_state::AppAction::SendsMade(made))
   }
+  self.direct_to_model()
   let now = self.ports.core.now_ms()
   if now > 0L {
     let cur = signals::untracked(fn() { m.clock.get() })
@@ -1172,6 +1185,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.committed_local_files_from_core()
     self.inbox_from_core()
     self.drive_from_core()
+    // (documents waiting on their pictures' uploads: each sync, a refused upload moving no listing)
+    self.doc_saves_after_pictures()
     self.watch_agent_browser()
     self.agent_browser_from_core()
     self.plugins_from_core()
@@ -2046,4 +2061,34 @@ fn Bridge::sent_rows_to_model(self : Bridge, key : String, conv : String) -> Uni
     self.sent_given.set(key, out)
     self.model_do(comma_app_state::AppAction::SentRows(key, out))
   }
+}
+
+///|
+/// How the sends made apart from a composer stand, told the model as each changes (AppAction::DirectSendSaid); one that
+/// ended (taken or failed) told once and let go. One the core says it never knew, three times over, failed `lost`: the
+/// model is never left waiting on it.
+fn Bridge::direct_to_model(self : Bridge) -> Unit {
+  if self.direct_told.length() == 0 {
+    return
+  }
+  let keep : Array[(String, Int, Int)] = []
+  for d in self.direct_told {
+    let (key, was, unknown) = d
+    let (state, why) = self.ports.core.direct_send_status(key)
+    if state < 0 {
+      if unknown + 1 >= 3 {
+        self.model_do(comma_app_state::AppAction::DirectSendSaid(key, 2, "lost"))
+      } else {
+        keep.push((key, was, unknown + 1))
+      }
+      continue
+    }
+    if state != was {
+      self.model_do(comma_app_state::AppAction::DirectSendSaid(key, state, why))
+    }
+    if state == 0 {
+      keep.push((key, state, 0))
+    }
+  }
+  self.direct_told = keep
 }

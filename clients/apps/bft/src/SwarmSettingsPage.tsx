@@ -408,7 +408,11 @@ function Access({
     <FormSection
       action={
         manage ? (
-          <Button hierarchy="secondary-gray" onPress={() => setAdding(true)} size="xs">
+          <Button
+            hierarchy="secondary-gray"
+            onPress={() => setAdding(true)}
+            size="small"
+          >
             {t.addUser}
           </Button>
         ) : undefined
@@ -479,7 +483,7 @@ function Access({
                               .then(onChange),
                         })
                       }
-                      size="xs"
+                      size="small"
                     >
                       {t.remove}
                     </Button>
@@ -510,7 +514,7 @@ function Access({
             disabled={more.loading}
             hierarchy="secondary-gray"
             onPress={more.load}
-            size="xs"
+            size="small"
           >
             {more.loading ? t.loadingMoreGrants : t.loadMoreGrants}
           </Button>
@@ -801,7 +805,7 @@ function DangerZone({
                   }),
               })
             }
-            size="sm"
+            size="medium"
           >
             {t.archive}
           </Button>

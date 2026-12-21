@@ -1,3 +1,4 @@
+import { useWebShell } from "./fixtures/web-shell";
 import { expect, test, type Locator } from "@playwright/test";
 import { installCoreWorkerClock } from "../../../e2e/helpers/core-worker-clock";
 import { installBrowserTestSession } from "../../../e2e/helpers/browser-auth";
@@ -23,31 +24,27 @@ const glyph = (icon: Locator) =>
     paths: svg.innerHTML,
   }));
 
-test("task details show where the Task runs and its model, not its Worker", async ({
-  page,
-}) => {
-  const stub = await startChatSmokeStub({ includeTaskInInbox: true });
-  const worker = {
-    participant_id: "ptc_bound_worker",
-    actor_id: "actor_bound_worker",
-    actor_role: "worker" as const,
-    name: "Research Worker",
-    state: "stopped" as const,
-    status: "idle",
-    updated_at: 1,
-  };
-  stub.setTaskParticipants([], worker);
-  stub.setTaskRun({
-    place: { kind: "station", device_id: "dev_studio", name: "Mac Studio" },
-    model: { kind: "catalog", name: "Claude Sonnet" },
-  });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-worker@comma.local",
-      token: "comma_sess_task_worker",
+test.describe("task sessions", () => {
+  const shell = useWebShell();
+  test("task details show where the Task runs and its model, not its Worker", async ({
+    page,
+  }) => {
+    const stub = await shell.start({ includeTaskInInbox: true });
+    const worker = {
+      participant_id: "ptc_bound_worker",
+      actor_id: "actor_bound_worker",
+      actor_role: "worker" as const,
+      name: "Research Worker",
+      state: "stopped" as const,
+      status: "idle",
+      updated_at: 1,
+    };
+    stub.setTaskParticipants([], worker);
+    stub.setTaskRun({
+      place: { kind: "station", device_id: "dev_studio", name: "Mac Studio" },
+      model: { kind: "catalog", name: "Claude Sonnet" },
     });
-    await page.goto("/");
+    await shell.open("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
     await page.locator('[data-slot="task-view-action"]').click();
     await page.getByRole("menuitemradio", { name: "Board", exact: true }).click();
@@ -81,29 +78,20 @@ test("task details show where the Task runs and its model, not its Worker", asyn
     stub.setTaskRun(null);
     await expect(narrowPlace).toHaveCount(0);
     await expect(narrowModel).toHaveCount(0);
-  } finally {
-    await stub.close();
-  }
-});
-
-test("an Agent-only task mounts recent messages and expands upward without moving the reading anchor", async ({
-  page,
-}) => {
-  const replies = Array.from(
-    { length: 96 },
-    (_, index) => `Task update ${index}: ${"A detailed progress report. ".repeat(30)}`
-  );
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskAssistantMessages: replies,
   });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-history@comma.local",
-      token: "comma_sess_task_history",
+
+  test("an Agent-only task mounts recent messages and expands upward without moving the reading anchor", async ({
+    page,
+  }) => {
+    const replies = Array.from(
+      { length: 96 },
+      (_, index) => `Task update ${index}: ${"A detailed progress report. ".repeat(30)}`
+    );
+    await shell.start({
+      includeTaskInInbox: true,
+      taskAssistantMessages: replies,
     });
-    await page.goto("/");
+    await shell.open("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
     await page
       .getByRole("region", { name: "Tasks", exact: true })
@@ -226,28 +214,19 @@ test("an Agent-only task mounts recent messages and expands upward without movin
       )
     ).toBeLessThan(2);
     await expect(rows.filter({ hasText: "Task update 95:" })).toHaveCount(1);
-  } finally {
-    await stub.close();
-  }
-});
-
-test("a failed preparation leaves known properties usable while history loads", async ({
-  page,
-}) => {
-  const history = "The task history has now loaded.";
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskPreparationUnavailable: true,
-    taskStatus: "ready_for_review",
-    taskAssistantMessages: [history],
   });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-card-loading@comma.local",
-      token: "comma_sess_task_card_loading",
+
+  test("a failed preparation leaves known properties usable while history loads", async ({
+    page,
+  }) => {
+    const history = "The task history has now loaded.";
+    const stub = await shell.start({
+      includeTaskInInbox: true,
+      taskPreparationUnavailable: true,
+      taskStatus: "ready_for_review",
+      taskAssistantMessages: [history],
     });
-    await page.goto("/");
+    await shell.open("/");
     await page.getByRole("link", { name: "Tasks", exact: true }).click();
     const card = page
       .getByRole("region", { name: "Tasks", exact: true })
@@ -289,27 +268,18 @@ test("a failed preparation leaves known properties usable while history loads", 
     await expect(
       page.getByRole("status", { name: "Loading task history…" })
     ).toHaveCount(0);
-  } finally {
-    await stub.close();
-  }
-});
-
-test("Properties keeps the Inbox status when a stale task detail arrives later", async ({
-  page,
-}) => {
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskStatus: "in_progress",
-    taskDetailStatus: "in_progress",
   });
 
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-properties@comma.local",
-      token: "comma_sess_task_properties",
+  test("Properties keeps the Inbox status when a stale task detail arrives later", async ({
+    page,
+  }) => {
+    const stub = await shell.start({
+      includeTaskInInbox: true,
+      taskStatus: "in_progress",
+      taskDetailStatus: "in_progress",
     });
-    await page.goto("/#/inbox");
+
+    await shell.open("/#/inbox");
     const row = page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title });
@@ -335,35 +305,23 @@ test("Properties keeps the Inbox status when a stale task detail arrives later",
     stub.releaseDelayedTaskDetail();
     const properties = page.getByTestId("task-panel-properties");
     await expect(properties).toBeVisible();
+    const statusButton = properties.getByTestId("task-conversation-status");
+    // Summary-first properties stay disabled until the released task detail renders.
+    await expect(statusButton).toBeEnabled();
     // Check the first rendered detail, not a later conversation poll.
-    expect(
-      await properties
-        .getByTestId("task-conversation-status")
-        .getAttribute("data-status")
-    ).toBe("needs_review");
-    await expect(properties.getByTestId("task-conversation-status")).toHaveText(
-      "Needs Review"
-    );
-  } finally {
-    await stub.close();
-  }
-});
-
-test("the Inbox row reflects the task status badge alongside Properties", async ({
-  page,
-}) => {
-  // `active` is a raw server status that both surfaces show as In progress.
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskStatus: "active",
+    expect(await statusButton.getAttribute("data-status")).toBe("needs_review");
+    await expect(statusButton).toHaveText("Needs Review");
   });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-status-glyph@comma.local",
-      token: "comma_sess_task_status_glyph",
+
+  test("the Inbox row reflects the task status badge alongside Properties", async ({
+    page,
+  }) => {
+    // `active` is a raw server status that both surfaces show as In progress.
+    const stub = await shell.start({
+      includeTaskInInbox: true,
+      taskStatus: "active",
     });
-    await page.goto("/");
+    await shell.open("/");
     await page.getByRole("link", { name: "Inbox" }).click();
     await expect(page).toHaveURL(/#\/inbox/);
     const row = page
@@ -393,59 +351,46 @@ test("the Inbox row reflects the task status badge alongside Properties", async 
     await expect(status).toHaveText("Needs Review");
     await expect(rowBadge).toHaveAttribute("data-tone", "warning");
     expect(await glyph(rowIcon)).not.toEqual(inProgressGlyph);
-  } finally {
-    await stub.close();
-  }
-});
-
-test("Done from the status menu uses the ended task while the next detail read is held", async ({
-  page,
-}) => {
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskStatus: "ready_for_review",
   });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-done@comma.local",
-      token: "comma_sess_task_done",
-    });
-    await page.goto("/#/inbox");
-    await page
-      .getByTestId("inbox-item")
-      .filter({ hasText: chatSmokeTaskConversation.title })
-      .click();
-    const properties = page.getByTestId("task-panel-properties");
-    await expectManualDoneChoice(properties, true);
-    stub.holdNextTaskDetail();
-    await chooseTaskStatus(properties, "Done");
-    // The detail read after the change is held: the ended Task shows meanwhile.
-    await stub.waitForDelayedTaskDetail();
-    await expect(properties.getByTestId("task-conversation-status")).toHaveText("Done");
-    expect(stub.taskStatusRequestCount).toBe(1);
-  } finally {
-    stub.releaseDelayedTaskDetail();
-    await stub.close();
-  }
-});
 
-test("a Loop Task's Properties state its schedule, and Done ends the Loop with it", async ({
-  page,
-}) => {
-  // The stub's Loop: every day at 09:00 in Shanghai, 3 of 10 runs made.
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskLoop: chatSmokeTaskLoop,
-    taskStatus: "active",
-  });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "task-loop@comma.local",
-      token: "comma_sess_task_loop",
+  test("Done from the status menu uses the ended task while the next detail read is held", async ({
+    page,
+  }) => {
+    const stub = await shell.start({
+      includeTaskInInbox: true,
+      taskStatus: "ready_for_review",
     });
-    await page.goto("/#/inbox");
+    try {
+      await shell.open("/#/inbox");
+      await page
+        .getByTestId("inbox-item")
+        .filter({ hasText: chatSmokeTaskConversation.title })
+        .click();
+      const properties = page.getByTestId("task-panel-properties");
+      await expectManualDoneChoice(properties, true);
+      stub.holdNextTaskDetail();
+      await chooseTaskStatus(properties, "Done");
+      // The detail read after the change is held: the ended Task shows meanwhile.
+      await stub.waitForDelayedTaskDetail();
+      await expect(properties.getByTestId("task-conversation-status")).toHaveText(
+        "Done"
+      );
+      expect(stub.taskStatusRequestCount).toBe(1);
+    } finally {
+      stub.releaseDelayedTaskDetail();
+    }
+  });
+
+  test("a Loop Task's Properties state its schedule, and Done ends the Loop with it", async ({
+    page,
+  }) => {
+    // The stub's Loop: every day at 09:00 in Shanghai, 3 of 10 runs made.
+    const stub = await shell.start({
+      includeTaskInInbox: true,
+      taskLoop: chatSmokeTaskLoop,
+      taskStatus: "active",
+    });
+    await shell.open("/#/inbox");
     await page
       .getByTestId("inbox-item")
       .filter({ hasText: chatSmokeTaskConversation.title })
@@ -479,11 +424,75 @@ test("a Loop Task's Properties state its schedule, and Done ends the Loop with i
     await expect(schedule.locator("[title]")).toHaveCount(0);
     await expect(schedule.getByRole("button")).toHaveCount(0);
     expect(stub.taskStatusRequestCount).toBe(1);
-  } finally {
-    await stub.close();
-  }
-});
+  });
 
+  test("a prepared task shows recent content immediately while the runtime detail is held", async ({
+    page,
+  }) => {
+    const history = Array.from(
+      { length: 96 },
+      (_, i) => `Prepared task update ${i + 1}`
+    );
+    const stub = await shell.start({
+      includeTaskInInbox: true,
+      taskAssistantMessages: history,
+      taskStatus: "ready_for_review",
+    });
+    await shell.open("/");
+    const preparation = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        response.request().method() === "GET" &&
+        url.origin === stub.baseUrl &&
+        url.pathname.endsWith("/conversations/" + chatSmokeTaskConversation.id) &&
+        url.searchParams.has("message_limit")
+      );
+    });
+    await page.getByRole("link", { name: "Tasks", exact: true }).click();
+    const card = page
+      .getByRole("region", { name: "Tasks", exact: true })
+      .locator('[data-slot="task-card"]')
+      .filter({ hasText: chatSmokeTaskConversation.title });
+    await stub.waitForTaskPreparationRequestCount(1);
+    expect(stub.taskPreparationRequestCount).toBe(1);
+    // Wait for the whole preparation response before timing the click.
+    await (await preparation).finished();
+    await expect(card).toBeVisible();
+    // Preparing the Task is not viewing it: it still needs review in the Inbox.
+    await expect(
+      page
+        .getByRole("complementary", { name: "App sidebar" })
+        .getByRole("link", { name: "Inbox" })
+        .locator('[data-slot="left-rail-item-badge"]')
+    ).toBeVisible();
+    expect(stub.taskDetailRequestCount).toBe(0);
+    stub.holdNextTaskDetail();
+    const clickedAt = Date.now();
+    await card.click();
+    await stub.waitForDelayedTaskDetail();
+    const latestTurn = page.getByTestId("chat-latest-turn");
+    await expect(
+      latestTurn.getByText("Prepared task update 96", { exact: true })
+    ).toBeVisible();
+    const clickToContentMs = Date.now() - clickedAt;
+    expect(clickToContentMs).toBeLessThan(500);
+    await test.info().attach("click-to-content", {
+      body: JSON.stringify({ clickToContentMs, detailResponseHeld: true }),
+      contentType: "application/json",
+    });
+    await expect(
+      page.getByRole("status", { name: "Loading task history…" })
+    ).toHaveCount(0);
+    await expect(page.getByText("Prepared task update 1", { exact: true })).toHaveCount(
+      0
+    );
+    stub.releaseDelayedTaskDetail();
+    await expect(
+      latestTurn.getByText("Prepared task update 96", { exact: true })
+    ).toBeVisible();
+    expect(stub.taskPreparationRequestCount).toBe(1);
+  });
+});
 test("a Loop Task opened from a link, in no list the app read, states its schedule once its summary is read", async ({
   page,
 }) => {
@@ -558,69 +567,6 @@ test("revisiting a released task paints its history before the fresh detail arri
   }
 });
 
-test("a prepared task shows recent content immediately while the runtime detail is held", async ({
-  page,
-}) => {
-  const history = Array.from({ length: 96 }, (_, i) => `Prepared task update ${i + 1}`);
-  const stub = await startChatSmokeStub({
-    includeTaskInInbox: true,
-    taskAssistantMessages: history,
-    taskStatus: "ready_for_review",
-  });
-  try {
-    await installBrowserTestSession(page, {
-      apiBaseUrl: stub.baseUrl,
-      email: "prepared-task@comma.local",
-      token: "comma_sess_prepared_task",
-    });
-    await page.goto("/");
-    await page.getByRole("link", { name: "Tasks", exact: true }).click();
-    const card = page
-      .getByRole("region", { name: "Tasks", exact: true })
-      .locator('[data-slot="task-card"]')
-      .filter({ hasText: chatSmokeTaskConversation.title });
-    await stub.waitForTaskPreparationRequestCount(1);
-    expect(stub.taskPreparationRequestCount).toBe(1);
-    // Let the preparation response cross the existing session cache boundary.
-    await page.waitForTimeout(150);
-    // Preparing the Task is not viewing it: it still needs review in the Inbox.
-    await expect(
-      page
-        .getByRole("complementary", { name: "App sidebar" })
-        .getByRole("link", { name: "Inbox" })
-        .locator('[data-slot="left-rail-item-badge"]')
-    ).toBeVisible();
-    expect(stub.taskDetailRequestCount).toBe(0);
-    stub.holdNextTaskDetail();
-    const clickedAt = Date.now();
-    await card.click();
-    await stub.waitForDelayedTaskDetail();
-    const latestTurn = page.getByTestId("chat-latest-turn");
-    await expect(
-      latestTurn.getByText("Prepared task update 96", { exact: true })
-    ).toBeVisible();
-    const clickToContentMs = Date.now() - clickedAt;
-    expect(clickToContentMs).toBeLessThan(500);
-    await test.info().attach("click-to-content", {
-      body: JSON.stringify({ clickToContentMs, detailResponseHeld: true }),
-      contentType: "application/json",
-    });
-    await expect(
-      page.getByRole("status", { name: "Loading task history…" })
-    ).toHaveCount(0);
-    await expect(page.getByText("Prepared task update 1", { exact: true })).toHaveCount(
-      0
-    );
-    stub.releaseDelayedTaskDetail();
-    await expect(
-      latestTurn.getByText("Prepared task update 96", { exact: true })
-    ).toBeVisible();
-    expect(stub.taskPreparationRequestCount).toBe(1);
-  } finally {
-    await stub.close();
-  }
-});
-
 test("leaving a task during edge transitions releases its detached transcript", async ({
   page,
   browserName,
@@ -668,10 +614,11 @@ test("leaving a task during edge transitions releases its detached transcript", 
       exact: true,
     });
     for (let index = 0; index < 6; index++) {
-      await page.waitForTimeout(50);
+      await expect(viewport).toHaveCount(0);
       await card.click();
       await viewport.waitFor();
-      await page.waitForTimeout(80);
+      // The scroll area arms its mask only after the overflow settles.
+      await expect(viewport).toHaveAttribute("data-edge-transition", "true");
       await viewport.evaluate((node) => {
         const probes = (
           window as unknown as {
@@ -685,10 +632,26 @@ test("leaving a task during edge transitions releases its detached transcript", 
       await page.getByRole("link", { name: "Tasks", exact: true }).click();
       await expect(card).toBeVisible();
     }
-    await page.waitForTimeout(500);
+    await expect(viewport).toHaveCount(0);
+    await page.evaluate(async () => {
+      const transitions = document
+        .getAnimations()
+        .filter((animation) => animation instanceof CSSTransition);
+      await Promise.allSettled(transitions.map((animation) => animation.finished));
+    });
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("HeapProfiler.collectGarbage");
-    await page.waitForTimeout(50);
+    // Wait for the next layout between collections.
+    await page.evaluate(
+      () =>
+        new Promise<void>((done) => {
+          const observer = new ResizeObserver(() => {
+            observer.disconnect();
+            done();
+          });
+          observer.observe(document.documentElement);
+        })
+    );
     await cdp.send("HeapProfiler.collectGarbage");
     const retained = await page.evaluate(
       () =>

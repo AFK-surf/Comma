@@ -12,7 +12,11 @@ import {
 } from "react";
 import { MediaMenuContext } from "../../../../file-preview/useMediaContextMenu";
 import { copyImageBlob } from "../../../../../runtime-files/imageClipboard";
-import type { ChatAttachment, ChatImagePreviewRef } from "@comma/core/chat";
+import {
+  isGroupImagePreviewPath,
+  type ChatAttachment,
+  type ChatImagePreviewRef,
+} from "@comma/core/chat";
 import {
   useLocalFilePreviews,
   type LocalFilePreviewLoader,
@@ -121,16 +125,27 @@ export function useImagePreviews({
         const preview = shownPreview(previewImage.key, position);
         if (preview?.status !== "ready") return [];
         const key = previewImage?.key ?? `${messageId}:${position}`;
-        // The whole image, not its preview: what copying and the menu hand over.
+        // The whole image, not its preview: what copying, the menu, and the full-screen viewer hand over.
         const read = (signal?: AbortSignal) =>
           readAttachmentImage(
             { attachment, call, messageId, previewUrl: preview.url, sourceContext },
             signal
           );
+        const hasRemoteSource = Boolean(
+          sourceContext &&
+          (attachment.attachmentIndex !== undefined ||
+            (attachment.agentId && attachment.blobRef) ||
+            (attachment.workspacePath &&
+              isGroupImagePreviewPath(attachment.workspacePath)))
+        );
         return [
           {
             image: {
               alt: attachmentLabel(attachment, messagesApi),
+              id: `${messageId}:${position}`,
+              ...(hasRemoteSource && preview.isThumbnail
+                ? { loadFullImage: read }
+                : {}),
               // The desktop renderer may not write the clipboard itself.
               onCopy: async () => copyImageBlob(await read()),
               src: preview.url,

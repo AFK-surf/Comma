@@ -58,7 +58,7 @@ export const MessageMacAppItemCards = memo(function MessageMacAppItemCards({
                     })
                     .catch(() => undefined)
                 }
-                size="sm"
+                size="medium"
               >
                 {messages.chat_mac_item_open({ app: appName(messages, item.app) })}
               </Button>

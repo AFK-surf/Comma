@@ -4,6 +4,7 @@ import {
   ChatPanelImageComparisons,
   ChatPanelImageGroup,
   type ChatPanelImageCompareImage,
+  type ChatPanelImageGroupImage,
 } from "@comma/ui/components/chat-panel";
 import { useContext, useState } from "react";
 import type {
@@ -79,7 +80,9 @@ export function MessageAttachments({
     sourceContext,
     targets,
   });
-  const { groupedPreviews, handlePreviewImageError } = images;
+  const { groupedPreviews, handlePreviewImageError, pendingPreviewKeys } = images;
+  const { imageGroupSettled, placeholderImageCount, unavailableImageAttachments } =
+    useImageGroupReveal({ attachments, images, showImages, targets });
   // A pair is compared once both its images show. Until then, and when one
   // cannot be shown, each is an image or a file card like any other.
   const comparisons = (imagePairs ?? []).flatMap((pair) => {
@@ -90,11 +93,40 @@ export function MessageAttachments({
   const comparedPositions = new Set(
     comparisons.flatMap(({ after, before }) => [before.position, after.position])
   );
-  const groupedImages = groupedPreviews.flatMap(({ image, position }) =>
-    comparedPositions.has(position) ? [] : [image]
+  const pendingPairPositions = imageGroupSettled
+    ? new Set<number>()
+    : new Set((imagePairs ?? []).flatMap((pair) => [pair.before, pair.after]));
+  const groupedPreviewByPosition = new Map(
+    groupedPreviews.map((item) => [item.position, item] as const)
   );
-  const { imageGroupSettled, placeholderImageCount, unavailableImageAttachments } =
-    useImageGroupReveal({ attachments, images, showImages, targets });
+  const previewImageByPosition = new Map(
+    targets.previewImages.map((item) => [item.position, item] as const)
+  );
+  const pendingPreviewKeySet = new Set(pendingPreviewKeys);
+  const readyGroupImages = groupedPreviews.flatMap(({ image, position }) =>
+    comparedPositions.has(position) || pendingPairPositions.has(position) ? [] : [image]
+  );
+  const showProgressiveGroup = imageGroupSettled || readyGroupImages.length > 0;
+  const displayImages: ChatPanelImageGroupImage[] = showProgressiveGroup
+    ? attachments.flatMap<ChatPanelImageGroupImage>((attachment, position) => {
+        if (!showImages || !targets.imagePositions.has(position)) return [];
+        if (comparedPositions.has(position) || pendingPairPositions.has(position))
+          return [];
+        const ready = groupedPreviewByPosition.get(position);
+        if (ready) return [ready.image];
+        if (imageGroupSettled) return [];
+        const previewImage = previewImageByPosition.get(position);
+        if (!previewImage || !pendingPreviewKeySet.has(previewImage.key)) return [];
+        return [
+          {
+            alt: attachmentLabel(attachment, messagesApi),
+            id: `${messageId}:${position}`,
+            loading: true,
+            src: "",
+          },
+        ];
+      })
+    : [];
   const nonImageAttachments =
     section === "images"
       ? []
@@ -124,7 +156,7 @@ export function MessageAttachments({
       onErrorCapture={handlePreviewImageError}
       ref={previewElementRef}
     >
-      {imageGroupActivated && imageGroupSettled && comparisons.length > 0 ? (
+      {imageGroupActivated && comparisons.length > 0 ? (
         <div className="comma-chat-image-comparisons">
           <ChatPanelImageComparisons
             comparisons={comparisons.map(({ after, before }) => ({
@@ -138,14 +170,14 @@ export function MessageAttachments({
           />
         </div>
       ) : null}
-      {imageGroupActivated && imageGroupSettled ? (
-        groupedImages.length > 0 ? (
+      {imageGroupActivated && showProgressiveGroup ? (
+        displayImages.length > 0 ? (
           inlineMediaSection ? (
             <div className="comma-chat-inline-images">
               <ChatPanelImageGroup
                 align="start"
                 defaultExpanded={imageGroupExpanded}
-                images={groupedImages}
+                images={displayImages}
                 onExpandedChange={setImageGroupExpanded}
               />
             </div>
@@ -153,7 +185,7 @@ export function MessageAttachments({
             <ChatPanelImageGroup
               align="end"
               defaultExpanded={imageGroupExpanded}
-              images={groupedImages}
+              images={displayImages}
               onExpandedChange={setImageGroupExpanded}
             />
           )
@@ -250,7 +282,7 @@ function comparedImage(
   const size = attachments[position]?.size ?? attachments[position]?.blobRef?.size;
   return {
     alt: image.alt,
-    read,
+    ...(image.loadFullImage ? { loadFullImage: read, read } : {}),
     src: image.src,
     ...(size === undefined ? {} : { fileSize: size }),
     ...(image.onContextMenu ? { onContextMenu: image.onContextMenu } : {}),

@@ -14,13 +14,13 @@ export function DriveFileIcon({
   size = "md",
 }: {
   file: DriveFile;
-  /** `md` is the 24px list row; `sm` the 16px inline use in a dialog row. */
+  /** `md` is the 16px list row; `sm` the 16px inline use in a dialog row. */
   size?: "md" | "sm";
 }) {
   const thumbnailBlob =
     file.thumbnail ?? (driveFileKind(file) === "image" ? file.blob : undefined);
   const thumbnailUrl = useDriveObjectUrl(thumbnailBlob);
-  const box = size === "sm" ? "size-4" : "size-6";
+  const box = size === "sm" ? "size-4" : "size-4";
   if (thumbnailUrl) {
     return (
       <img

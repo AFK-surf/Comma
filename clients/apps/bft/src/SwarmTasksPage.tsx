@@ -458,7 +458,7 @@ function Schedules({ org, project }: { org: string; project: string }) {
                           })
                       )
                     }
-                    size="xs"
+                    size="small"
                   >
                     {t.loadMore}
                   </Button>

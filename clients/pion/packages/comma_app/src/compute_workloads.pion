@@ -664,11 +664,11 @@ fn cw_head(page : view::View, back : String, title : String, sub : String, mark 
     let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
     let _ = h.box(fn(b : view::View) -> Unit {
       let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-      let _ = comma_ui::button_node(b, fn() { back }, cw_close, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+      let _ = comma_ui::button_node(b, fn() { back }, cw_close, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
     })
     let _ = h.box(fn(t : view::View) -> Unit {
       let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-      if mark != "" { device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, ink : () -> Int64) { let _ = comma_ui::icon_node(v, ic(mark), comma_ui::tw(5.0), ink) }) }
+      if mark != "" { device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, ink : () -> Int64) { let _ = comma_ui::icon_node(v, ic(mark), comma_ui::tw(4.0), ink) }) }
       let _ = t.box(fn(w : view::View) -> Unit {
         let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
         let _ = w.box(fn(n : view::View) -> Unit {
@@ -689,7 +689,7 @@ fn cw_banner(page : view::View, title : String, about : String, action : (view::
   let _ = page.box(fn(bn : view::View) -> Unit {
     let _ = bn.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Status, label=title))))
     comma_ui::face(bn, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::css_comma_badge_warning_border(comma_ui::is_dark())) })
-    let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_warning_primary })
+    let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_warning_primary })
     let _ = bn.box(fn(w : view::View) -> Unit {
       let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
       let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
@@ -766,7 +766,7 @@ fn cw_create_screen(page : view::View, f : Frame, k : CwKey) -> Unit {
   let _ = page.box(fn(b : view::View) -> Unit {
     let _ = b.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md))
     compute_act(b, msg("settings_profile_cancel"), cw_close)
-    let _ = comma_ui::button_node(b, fn() { msg("compute_confirm_create") }, fn() { cw_create() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { cw_pending.get() || cw_name.text().trim(" \t\r\n").to_string() == "" }, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+    let _ = comma_ui::button_node(b, fn() { msg("compute_confirm_create") }, fn() { cw_create() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, disabled=fn() { cw_pending.get() || cw_name.text().trim(" \t\r\n").to_string() == "" }, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
   })
 }
 
@@ -784,7 +784,7 @@ fn cw_workload_screen(page : view::View, m : comma_app_state::AppModel, k : CwKe
       let label = if v.deletion.4 { msg("compute_continue_deletion") } else if reconfirm { msg("compute_reconfirm_deletion") } else { msg("compute_check_status") }
       compute_act(a, label, fn() { if v.deletion.4 { cw_resume_deletion(v) } else if reconfirm { cw_open_dialog("delete", item) } else { cw_check_deletion(v) } }, disabled=k.pending)
     } else if k.errors.1 != "" {
-      let _ = comma_ui::button_node(a, fn() { msg("compute_check_status") }, fn() { cw_open_workload(item) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("ReloadIcon"), disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+      let _ = comma_ui::button_node(a, fn() { msg("compute_check_status") }, fn() { cw_open_workload(item) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("ReloadIcon"), disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
     }
   })
   if problem != "" || retry {
@@ -817,7 +817,7 @@ fn cw_workload_screen(page : view::View, m : comma_app_state::AppModel, k : CwKe
         if can_delete {
           let words = if item.kind == "shell" { msg("compute_delete_shell") } else { msg("compute_ui_delete_section") }
           row(card, words, msg("compute_ui_delete_note"), fn(x : view::View) {
-            let _ = comma_ui::button_node(x, fn() { words }, fn() { cw_open_dialog("delete", item) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let _ = comma_ui::button_node(x, fn() { words }, fn() { cw_open_dialog("delete", item) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Medium, disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
           }, last=true)
         }
       })

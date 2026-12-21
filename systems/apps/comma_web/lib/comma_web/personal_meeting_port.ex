@@ -6,8 +6,9 @@ defmodule CommaWeb.PersonalMeetingPort do
   - `Comma.PersonalMeetings` per-workspace bot settings
   - Canonical personal Meeting Tasks (`kind: "task"`, `metadata.cloud_meeting`)
   - Real-time `Comma.LiveStatuses` status projection
-  - Zero-copy audio + transcript + summary artifact publishing into the Router
-    agent's workspace so attachments bind cleanly into the Meeting Task
+  - Isolated audio + transcript + summary artifact publishing into the Router
+    agent's workspace (`AgentWorkspace.prepare_isolated_copy_entry/4`, no
+    cross-agent blob ref sharing) so attachments bind cleanly into the Meeting Task
   """
 
   @behaviour SalixMeet.Ports.CommaChat
@@ -248,50 +249,65 @@ defmodule CommaWeb.PersonalMeetingPort do
           artifacts["transcript_json"]
         )
 
-      with {:ok, prepared_events, prepared_paths} <- prepare_writes(router_id, writes),
-           {audio_events, audio_paths} <-
-             maybe_prepare_audio_copy(
-               meeting_agent_id,
-               state,
-               artifacts["retain_audio"] == true,
-               dir <> "/" <> stem <> ".ogg"
-             ),
-           all_events = prepared_events ++ audio_events,
-           all_paths = prepared_paths ++ audio_paths do
-        case all_events do
-          [] ->
-            {:ok, []}
+      case prepare_writes(router_id, writes) do
+        {:ok, prepared_events, prepared_paths} ->
+          case maybe_prepare_audio_copy(
+                 meeting_agent_id,
+                 router_id,
+                 state,
+                 artifacts["retain_audio"] == true,
+                 dir <> "/" <> stem <> ".ogg"
+               ) do
+            {:ok, audio_events, audio_paths} ->
+              all_events = prepared_events ++ audio_events
+              all_paths = prepared_paths ++ audio_paths
 
-          events ->
-            case AgentActor.commit_workspace_operation(
-                   router_id,
-                   "cloud-meeting-artifacts:" <> meeting_id,
-                   %{"meeting_id" => meeting_id},
-                   events
-                 ) do
-              {:ok, _} ->
-                {:ok,
-                 Enum.map(all_paths, fn path ->
-                   %{"type" => "file", "path" => path, "file_name" => Path.basename(path)}
-                 end)}
+              case all_events do
+                [] ->
+                  {:ok, []}
 
-              {:error, reason} ->
-                Enum.each(prepared_events, &AgentWorkspace.discard_prepared_write/1)
+                events ->
+                  case AgentActor.commit_workspace_operation(
+                         router_id,
+                         "cloud-meeting-artifacts:" <> meeting_id,
+                         %{"meeting_id" => meeting_id},
+                         events
+                       ) do
+                    {:ok, _} ->
+                      {:ok,
+                       Enum.map(all_paths, fn path ->
+                         %{"type" => "file", "path" => path, "file_name" => Path.basename(path)}
+                       end)}
 
-                Logger.warning(
-                  "personal meeting artifact commit failed #{meeting_id}: #{inspect(reason)}"
-                )
+                    {:error, reason} ->
+                      if provably_uncommitted_commit_error?(reason) do
+                        Enum.each(all_events, &AgentWorkspace.discard_prepared_write/1)
+                      end
 
-                {:ok, []}
-            end
-        end
-      else
+                      Logger.warning(
+                        "personal meeting artifact commit failed #{meeting_id}: #{inspect(reason)}"
+                      )
+
+                      {:error, reason}
+                  end
+              end
+
+            {:error, reason} ->
+              Enum.each(prepared_events, &AgentWorkspace.discard_prepared_write/1)
+
+              Logger.warning(
+                "personal meeting audio copy failed #{meeting_id}: #{inspect(reason)}"
+              )
+
+              {:error, reason}
+          end
+
         {:error, reason} ->
           Logger.warning(
             "personal meeting artifact prepare failed #{meeting_id}: #{inspect(reason)}"
           )
 
-          {:ok, []}
+          {:error, reason}
       end
     end
   rescue
@@ -300,7 +316,7 @@ defmodule CommaWeb.PersonalMeetingPort do
         "personal meeting artifact publish exception #{meeting_id}: #{Exception.message(exception)}"
       )
 
-      {:ok, []}
+      {:error, {:publish_artifacts_exception, Exception.message(exception)}}
   end
 
   defp maybe_add_text_write(writes, path, body) when is_binary(body) do
@@ -311,7 +327,7 @@ defmodule CommaWeb.PersonalMeetingPort do
 
   defp prepare_writes(agent_id, writes) do
     Enum.reduce_while(writes, {:ok, [], []}, fn {path, body}, {:ok, events, paths} ->
-      case AgentWorkspace.prepare_write(agent_id, path, body) do
+      case AgentWorkspace.prepare_managed_write(agent_id, path, body) do
         {:ok, event} ->
           {:cont, {:ok, events ++ [event], paths ++ [path]}}
 
@@ -322,19 +338,45 @@ defmodule CommaWeb.PersonalMeetingPort do
     end)
   end
 
-  defp maybe_prepare_audio_copy(meeting_agent_id, state, true, dst_path)
-       when is_binary(meeting_agent_id) do
-    with audio_path when is_binary(audio_path) and audio_path != "" <-
-           get_in(state, ["artifacts", "audio", "path"]),
-         {:ok, entry} <- AgentWorkspace.entry(meeting_agent_id, audio_path),
-         {:ok, event} <- AgentWorkspace.prepare_copy_entry(dst_path, entry) do
-      {[event], [dst_path]}
-    else
-      _ -> {[], []}
+  defp provably_uncommitted_commit_error?(:uuid_mismatch), do: true
+  defp provably_uncommitted_commit_error?(:hash_mismatch), do: true
+  defp provably_uncommitted_commit_error?(:destination_exists), do: true
+  defp provably_uncommitted_commit_error?(:precondition_failed), do: true
+  defp provably_uncommitted_commit_error?({:bad_request, _}), do: true
+  defp provably_uncommitted_commit_error?(:missing_source), do: true
+  defp provably_uncommitted_commit_error?(_reason), do: false
+
+  defp maybe_prepare_audio_copy(meeting_agent_id, router_id, state, true, dst_path)
+       when is_binary(meeting_agent_id) and is_binary(router_id) do
+    case present(get_in(state, ["artifacts", "audio", "path"])) do
+      nil ->
+        {:ok, [], []}
+
+      audio_path ->
+        case AgentWorkspace.entry(meeting_agent_id, audio_path) do
+          {:error, :not_found} ->
+            {:ok, [], []}
+
+          {:ok, entry} ->
+            case AgentWorkspace.prepare_isolated_copy_entry(
+                   meeting_agent_id,
+                   router_id,
+                   dst_path,
+                   entry
+                 ) do
+              {:ok, event} -> {:ok, [event], [dst_path]}
+              {:error, :not_found} -> {:ok, [], []}
+              {:error, reason} -> {:error, reason}
+            end
+
+          {:error, reason} ->
+            {:error, reason}
+        end
     end
   end
 
-  defp maybe_prepare_audio_copy(_meeting_agent_id, _state, _retain, _dst_path), do: {[], []}
+  defp maybe_prepare_audio_copy(_meeting_agent_id, _router_id, _state, _retain, _dst_path),
+    do: {:ok, [], []}
 
   defp artifact_stem(state, meeting_id) do
     raw =

@@ -336,7 +336,10 @@ pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAs
         }
       }
     })
-    .on_key_first(fn(ev) { if ev.code == ui::key_escape { on_cancel(); true } else { false } })
+    // The input panel is a separate window. Only it can see its preedit or dictation state.
+    .on_key_first(fn(ev) {
+      if ev.code == ui::key_escape && state.untracked().input_top.is_none() { on_cancel(); true } else { false }
+    })
   let _ = root.show(fn() { shown_bounds().is_some() || state.get().protected_target || point_region_notice_text(state.get().region_notice) != "" }, fn(host) {
     let is_dragging = fn() { active_drag().is_some() }
     let stroke = fn() {
@@ -644,7 +647,7 @@ fn point_assistant_bubble_actions(
                 }
               },
               hierarchy=comma_ui::Hierarchy::SecondaryGray,
-              size=comma_ui::Size::Xs,
+              size=comma_ui::Size::Small,
               leading=lead,
               disabled=fn() { state.get().awaiting || is_filling() },
               compact=(comma_ui::tw(2.5), 0.0),
@@ -836,7 +839,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       }
       close_wrapped()
       true
-    } else if ev.code == ui::key_enter && signals::untracked(voice_busy) {
+    } else if ev.code == ui::key_enter && !field.composing() && signals::untracked(voice_busy) {
       match model {
         Some(m) =>
           if signals::untracked(fn() { dictation_face(m) }) == 1 {
@@ -1061,7 +1064,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         })
         let _ = notice.box(fn(action) {
           point_row(action)
-          let _ = comma_ui::button_node(action,fn() { msg("point_to_ask_open") },open_main_wrapped,size=.Sm,hierarchy=.LinkColor)
+          let _ = comma_ui::button_node(action,fn() { msg("point_to_ask_open") },open_main_wrapped,size=.Medium,hierarchy=.LinkColor)
         })
       })
     })

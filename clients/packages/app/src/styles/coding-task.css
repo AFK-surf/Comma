@@ -341,11 +341,11 @@ button.comma-task-panel-pill:focus-visible .comma-task-coding-affordance {
   justify-content: flex-start;
 }
 
-/* The glyph keeps the rows' 20px icon column, so the title lines up with the
-   other rows' text, but draws at 16px to sit at the 14px title's weight. */
+/* The glyph keeps the rows' 16px icon column, so the title lines up with the
+   other rows' text. */
 .comma-task-coding-pr-title .comma-task-coding-pr-glyph {
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   align-items: center;
   justify-content: center;
 }

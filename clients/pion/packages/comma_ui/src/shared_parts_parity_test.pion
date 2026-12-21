@@ -135,11 +135,11 @@ test "dropdown: open, the trigger keeps its 1px border-primary, the list is bg-p
     t.run_shown(400.0)
     let c = colors()
     let trig = sp_drawn_at(t, rect_of(t, view::Role::Button, "Theme: Light"), fn(d : view::Drawn) { d.ground == c.bg_primary })
-    debug_assert(match trig { Some(d) => d.edge == (comma_tokens::border_width_default, c.border_primary); None => false }, "the open trigger keeps 1px border-primary (dark=\{dark})")
+    debug_assert(match trig { Some(d) => d.edge == (comma_tokens::border_width_0_5, c.border_primary); None => false }, "the open trigger keeps 0.5px retina border-primary (dark=\{dark})")
     let (ox, oy, ow, oh) = rect_of(t, view::Role::MenuItemRadio, "Dark")
     let mut panel = false
     for d in t.drawn() {
-      if d.ground == c.bg_primary && d.edge == (comma_tokens::border_width_default, c.border_primary) && d.x <= ox && d.y <= oy && d.x + d.w >= ox + ow && d.y + d.h >= oy + oh {
+      if d.ground == c.bg_primary && d.edge == (comma_tokens::border_width_0_5, c.border_primary) && d.x <= ox && d.y <= oy && d.x + d.w >= ox + ow && d.y + d.h >= oy + oh {
         panel = true
       }
     }

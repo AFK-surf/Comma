@@ -595,7 +595,7 @@ test "model picker: its trigger's ring stays 1 while open, hovered on bg-seconda
   let c = colors()
   let trig = rect_of(t, view::Role::Button, "Agent model")
   match mp_edge_at(t, trig) {
-    Some((w, ink, g)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary && g == c.bg_primary, "trigger at rest: 1px border-primary on bg-primary: \{w}")
+    Some((w, ink, g)) => debug_assert(w == comma_tokens::border_width_0_5 && ink == c.border_primary && g == c.bg_primary, "trigger at rest: 0.5px retina border-primary on bg-primary: \{w}")
     None => debug_assert(false, "the trigger's ring")
   }
   t.move_to(trig.0 + trig.2 * 0.5, trig.1 + trig.3 * 0.5)
@@ -607,17 +607,17 @@ test "model picker: its trigger's ring stays 1 while open, hovered on bg-seconda
   t.click(view::Role::Button, label="Agent model")
   t.run_shown(400.0)
   match mp_edge_at(t, trig) {
-    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary, "open, the trigger's ring stays 1: \{w}")
+    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_0_5 && ink == c.border_primary, "open, the trigger's ring stays 0.5px retina: \{w}")
     None => debug_assert(false, "the open trigger's ring")
   }
   match mp_edge_at(t, rect_of(t, view::Role::Dialog, "Agent model")) {
-    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary, "the panel ringed 1: \{w}")
+    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_0_5 && ink == c.border_primary, "the panel ringed 0.5px retina: \{w}")
     None => debug_assert(false, "the panel's ring")
   }
   t.click(view::Role::Button, label="Account")
   t.run_shown(400.0)
   match mp_edge_at(t, rect_of(t, view::Role::Dialog, "Account")) {
-    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_default && ink == c.border_primary, "the accounts panel ringed 1: \{w}")
+    Some((w, ink, _)) => debug_assert(w == comma_tokens::border_width_0_5 && ink == c.border_primary, "the accounts panel ringed 0.5px retina: \{w}")
     None => debug_assert(false, "the accounts panel's ring")
   }
   t.dispose()

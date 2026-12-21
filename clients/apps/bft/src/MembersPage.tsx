@@ -754,7 +754,7 @@ function MemberRow({
               aria-label={t.removeFor(name)}
               hierarchy="tertiary-gray"
               onPress={() => onRemove(member)}
-              size="xs"
+              size="small"
             >
               {t.remove}
             </Button>

@@ -539,7 +539,7 @@ function BuildDetails({
           <p className="m-0 text-pretty text-sm text-secondary">
             {messages.asc_tf_needs_review()}
           </p>
-          <Button hierarchy="primary-gray" onPress={submit} size="sm">
+          <Button hierarchy="primary-gray" onPress={submit} size="medium">
             {messages.asc_tf_submit()}
           </Button>
         </AscWell>

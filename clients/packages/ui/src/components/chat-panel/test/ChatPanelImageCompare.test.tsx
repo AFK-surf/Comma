@@ -1,7 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import { fireEvent, render, screen, within } from "@comma/test-utils/render";
 import { stubProperty } from "@comma/test-utils/stub-property";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ChatPanelImageCompare,
   ChatPanelImageComparisons,
@@ -178,5 +178,114 @@ describe("ChatPanelImageCompare", () => {
     second.getByRole("button", { name: "Show previous comparison" }).focus();
     await user.keyboard("{ArrowLeft}");
     await shown("login", "1");
+  });
+
+  it("upgrades before and after images via read when the compare modal opens and revokes on close", async () => {
+    const user = userEvent.setup();
+    let seq = 0;
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockImplementation(() => `blob:compare-full-${++seq}`);
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const readBefore = vi.fn(
+      async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" })
+    );
+    const readAfter = vi.fn(
+      async () => new Blob([new Uint8Array([3, 4])], { type: "image/png" })
+    );
+    try {
+      render(
+        <ChatPanelImageCompare
+          after={{ ...pair.after, read: readAfter }}
+          before={{ ...pair.before, read: readBefore }}
+          title="checkout.png"
+        />
+      );
+      expect(readBefore).not.toHaveBeenCalled();
+      expect(readAfter).not.toHaveBeenCalled();
+
+      await user.click(
+        screen.getByRole("button", {
+          name: "Compare before and after: checkout.png",
+        })
+      );
+      const viewer = within(
+        await screen.findByRole("dialog", { name: "checkout.png" })
+      );
+      await vi.waitFor(() => {
+        expect(viewer.getByAltText("checkout-before.png")).toHaveAttribute(
+          "src",
+          "blob:compare-full-1"
+        );
+        expect(viewer.getByAltText("checkout.png")).toHaveAttribute(
+          "src",
+          "blob:compare-full-2"
+        );
+      });
+
+      await user.keyboard("{Escape}");
+      await vi.waitFor(() => {
+        expect(revokeObjectURL).toHaveBeenCalledWith("blob:compare-full-1");
+        expect(revokeObjectURL).toHaveBeenCalledWith("blob:compare-full-2");
+      });
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it("shares the full-image read between compare modal display and Difference mode", async () => {
+    const user = userEvent.setup();
+    let seq = 0;
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockImplementation(() => `blob:shared-compare-${++seq}`);
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const readBefore = vi.fn(
+      async () => new Blob([new Uint8Array([1, 2])], { type: "image/png" })
+    );
+    const readAfter = vi.fn(
+      async () => new Blob([new Uint8Array([3, 4])], { type: "image/png" })
+    );
+    try {
+      render(
+        <ChatPanelImageCompare
+          after={{ ...pair.after, read: readAfter }}
+          before={{ ...pair.before, read: readBefore }}
+          title="checkout.png"
+        />
+      );
+      await user.click(
+        screen.getByRole("button", {
+          name: "Compare before and after: checkout.png",
+        })
+      );
+      const viewer = within(
+        await screen.findByRole("dialog", { name: "checkout.png" })
+      );
+      await vi.waitFor(() => {
+        expect(readBefore).toHaveBeenCalledTimes(1);
+        expect(readAfter).toHaveBeenCalledTimes(1);
+      });
+
+      await user.click(viewer.getByRole("button", { name: "Difference" }));
+      await vi.waitFor(() =>
+        expect(viewer.getByRole("button", { name: "Difference" })).toHaveAttribute(
+          "aria-pressed",
+          "true"
+        )
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(readBefore).toHaveBeenCalledTimes(1);
+      expect(readAfter).toHaveBeenCalledTimes(1);
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
   });
 });

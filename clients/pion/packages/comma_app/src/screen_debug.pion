@@ -400,7 +400,7 @@ fn screen_stage_choice(stage : view::View, shown : () -> Bool, control : () -> B
       let seg = comma_ui::segmented_indicator_node(g, fn() { if control() { "control" } else { "watch" } }, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().sidebar_bg_item })
       for one in [("watch", false), ("control", true)] {
         let (key, on) = one
-        let b = comma_ui::button_node(g, fn() { msg(if on { "remote_screen_control" } else { "remote_screen_watch" }) }, fn() { if shown() { choose(on) } }, disabled=fn() { on && !can() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_md, 0.0), height=comma_tokens::space_3xl, words=comma_tokens::type_mini, corner=comma_tokens::radius_full, hover_ground=fn() { comma_ui::colors().sidebar_bg_item }, rest_ink=fn() { if control() == on { comma_ui::colors().text_primary } else { comma_ui::colors().button_tertiary_fg } })
+        let b = comma_ui::button_node(g, fn() { msg(if on { "remote_screen_control" } else { "remote_screen_watch" }) }, fn() { if shown() { choose(on) } }, disabled=fn() { on && !can() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Small, compact=(comma_tokens::space_md, 0.0), height=comma_tokens::space_3xl, words=comma_tokens::type_mini, corner=comma_tokens::radius_full, hover_ground=fn() { comma_ui::colors().sidebar_bg_item }, rest_ink=fn() { if control() == on { comma_ui::colors().text_primary } else { comma_ui::colors().button_tertiary_fg } })
         // (`aria-pressed` on the one chosen)
         let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg(if on { "remote_screen_control" } else { "remote_screen_watch" }), pressed=control() == on)) }))
         seg.register(key, b)

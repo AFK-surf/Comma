@@ -3,10 +3,14 @@ import type { ChatImagePreviewRef, LocalFilePreview } from "@comma/core/chat";
 const MAX_CONCURRENT_LOCAL_FILE_PREVIEW_LOADS = 4;
 const MAX_PENDING_LOCAL_FILE_PREVIEWS = 50;
 
+export type LocalFilePreviewLoadResult =
+  | Uint8Array
+  | { bytes: Uint8Array; isThumbnail?: boolean };
+
 type LocalFilePreviewLoader = (
   previewRef: ChatImagePreviewRef,
   signal: AbortSignal
-) => Promise<Uint8Array | undefined>;
+) => Promise<LocalFilePreviewLoadResult | undefined>;
 
 type PreviewWaiter = {
   onAbort: () => void;
@@ -19,6 +23,7 @@ type PreviewEntry = {
   aliases: Set<string>;
   /** Stops its load once nobody waits for it, so its slot goes to the next. */
   controller: AbortController | undefined;
+  isThumbnail: boolean;
   key: string;
   leaseCount: number;
   previewRef: ChatImagePreviewRef;
@@ -97,6 +102,7 @@ export class LocalFilePreviewCache {
     const entry: PreviewEntry = {
       aliases: new Set(),
       controller: undefined,
+      isThumbnail: false,
       key,
       leaseCount: 0,
       previewRef,
@@ -152,6 +158,7 @@ export class LocalFilePreviewCache {
       entry.aliases.clear();
       entry.retirement += 1;
       if (entry.url) this.#revoke(entry.url);
+      entry.isThumbnail = false;
       entry.url = undefined;
       entry.state = "retired";
       this.#resolveWaiters(entry, undefined);
@@ -166,6 +173,7 @@ export class LocalFilePreviewCache {
     entry.leaseCount += 1;
     let released = false;
     return {
+      ...(entry.isThumbnail ? { isThumbnail: true } : {}),
       release: () => {
         if (released) return;
         released = true;
@@ -175,7 +183,7 @@ export class LocalFilePreviewCache {
     };
   }
 
-  #finishLoad(entry: PreviewEntry, bytes: Uint8Array | undefined) {
+  #finishLoad(entry: PreviewEntry, loaded: LocalFilePreviewLoadResult | undefined) {
     this.#activeLoads = Math.max(0, this.#activeLoads - 1);
 
     if (
@@ -187,6 +195,9 @@ export class LocalFilePreviewCache {
       this.#pump();
       return;
     }
+
+    const bytes = loaded instanceof Uint8Array ? loaded : loaded?.bytes;
+    const isThumbnail = !(loaded instanceof Uint8Array) && loaded?.isThumbnail === true;
 
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
       this.#retireUnavailable(entry);
@@ -215,6 +226,7 @@ export class LocalFilePreviewCache {
 
     this.#pendingEntries -= 1;
     entry.state = "ready";
+    entry.isThumbnail = isThumbnail;
     entry.url = url;
     const waiters = [...entry.waiters];
     entry.waiters.clear();
@@ -245,7 +257,7 @@ export class LocalFilePreviewCache {
       entry.state = "loading";
       this.#activeLoads += 1;
       entry.controller = new AbortController();
-      let result: Promise<Uint8Array | undefined>;
+      let result: Promise<LocalFilePreviewLoadResult | undefined>;
       try {
         result = Promise.resolve(this.#load(entry.previewRef, entry.controller.signal));
       } catch {

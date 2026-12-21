@@ -91,25 +91,27 @@ test "Tasks P1-027: the List groups In progress, Needs review and Done under tin
     debug_assert(t.query(view::Role::Button, label=status_of(h.0).label(comma_i18n::Locale::En)) is Some(_) && shows(t, h.1), "the group's header and its count: \{tlf_said(t)}")
   }
   let head = t.get(view::Role::Button, label=status_of(comma_app_state::TaskState::InProgress).label(comma_i18n::Locale::En)).rect
-  // (each row's checkbox stands where the header's glyph is: the row's 18 slot under the header's chevron before it)
+  // (each row's checkbox stands where the header's glyph is: the row's 14 slot under the header's chevron before it)
   let cb = t.get(view::Role::Checkbox, label=msg("tasks_select_task", args=[("title", "Alpha")])).rect
-  debug_assert((cb.0 - (head.0 + comma_tokens::space_lg + 18.0 + comma_tokens::space_md)).abs() <= 1.0, "the row's slot lines up under the chevron: \{cb.0} vs \{head.0}")
-  // (TaskListItem `layout="content"`: the row's status glyph past the 18 handle and the checkbox's `size-4`, each
-  // `gap-md` on, 50 right of the header's chevron)
+  debug_assert((cb.0 - (head.0 + comma_tokens::space_lg + comma_ui::tw(3.5) + comma_tokens::space_md)).abs() <= 1.0, "the row's slot lines up under the chevron: \{cb.0} vs \{head.0}")
+  // (TaskListItem `layout="content"`: the row's status glyph past the 14 handle and the checkbox's `size-4`, each
+  // `gap-md` on, 46 right of the header's chevron)
   let row = t.get(view::Role::Button, label="Alpha").rect
   let mut chevron_x = -1.0
   let mut glyph_x = -1.0
   for d in t.drawn() {
-    if (d.w - 18.0).abs() < 0.5 && (d.h - 18.0).abs() < 0.5 {
+    if (d.w - comma_ui::tw(3.5)).abs() < 0.5 && (d.h - comma_ui::tw(3.5)).abs() < 0.5 {
       if d.y >= head.1 - 1.0 && d.y + d.h <= head.1 + head.3 + 1.0 && chevron_x < 0.0 {
         chevron_x = d.x
       }
-      if d.y >= row.1 - 1.0 && d.y + d.h <= row.1 + row.3 + 1.0 && glyph_x < 0.0 {
+    }
+    if (d.w - comma_tokens::space_xl).abs() < 0.5 && (d.h - comma_tokens::space_xl).abs() < 0.5 {
+      if d.x >= row.0 && d.y >= row.1 - 1.0 && d.y + d.h <= row.1 + row.3 + 1.0 && glyph_x < 0.0 {
         glyph_x = d.x
       }
     }
   }
-  debug_assert((chevron_x - (head.0 + comma_tokens::space_lg)).abs() <= 1.0 && (glyph_x - chevron_x - (18.0 + comma_tokens::space_md + comma_tokens::space_xl + comma_tokens::space_md)).abs() <= 1.0, "the row's glyph 50 right of the chevron: \{glyph_x} - \{chevron_x}")
+  debug_assert((chevron_x - (head.0 + comma_tokens::space_lg)).abs() <= 1.0 && (glyph_x - chevron_x - (comma_ui::tw(3.5) + comma_tokens::space_md + comma_tokens::space_xl + comma_tokens::space_md)).abs() <= 1.0, "the row's glyph 46 right of the chevron: \{glyph_x} - \{chevron_x}")
   let rest_y = tlf_at(t, "Bravo").1
   let charlie_y = tlf_at(t, "Charlie").1
   t.click(view::Role::Button, label=status_of(comma_app_state::TaskState::InProgress).label(comma_i18n::Locale::En))
@@ -130,7 +132,7 @@ test "Tasks P1-027: the List groups In progress, Needs review and Done under tin
   t.run_shown(400.0)
   debug_assert(tlf_at(t, "Alpha").0 < 0.0 && tlf_at(t, "Bravo").0 < 0.0, "folded: the rows gone: \{tlf_said(t)}")
   let folded_y = tlf_at(t, "Charlie").1
-  debug_assert(charlie_y - folded_y > 80.0 && charlie_y - folded_y < 100.0, "the two rows' room given back, the next group right under the folded header: \{charlie_y} -> \{folded_y}")
+  debug_assert(charlie_y - folded_y > 68.0 && charlie_y - folded_y < 84.0, "the two rows' room given back, the next group right under the folded header: \{charlie_y} -> \{folded_y}")
   t.click(view::Role::Button, label=status_of(comma_app_state::TaskState::InProgress).label(comma_i18n::Locale::En))
   t.run_shown(500.0)
   debug_assert((tlf_at(t, "Bravo").1 - rest_y).abs() <= 0.5 && (tlf_at(t, "Charlie").1 - charlie_y).abs() <= 0.5, "unfolded: every row back where it was")

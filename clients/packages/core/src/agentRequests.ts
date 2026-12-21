@@ -35,8 +35,6 @@ const decidePath = (group: string, conversation: string, request: string) =>
   route`/v1/comma/groups/${group}/conversations/${conversation}/requests/${request}/decision`;
 const taskCreatePath = (group: string, conversation: string, request: string) =>
   route`/v1/comma/groups/${group}/conversations/${conversation}/requests/${request}/task-create`;
-const personalImSendPath = (group: string, conversation: string, request: string) =>
-  route`/v1/comma/groups/${group}/conversations/${conversation}/requests/${request}/personal-im-send`;
 
 const LOCATION_EVENTS_PATH = route`/v1/comma/location-requests/events`;
 
@@ -198,44 +196,6 @@ const taskCreateSchema = lazySchema(() =>
   })
 );
 
-/** A Router's ask to send a Feishu or Lark message as the sole owner's personal account. */
-const personalImSendSchema = lazySchema(() =>
-  z.object({
-    id: z.string().min(1).max(512),
-    type: z.literal("personal_im_send"),
-    status: z.enum([
-      "pending",
-      "executing",
-      "completed",
-      "expired",
-      "cancelled",
-      "failed",
-    ]),
-    outcome: z.enum(["sent", "declined", "failed"]).nullish(),
-    expires_at: z.number().int().nullish(),
-    created_at: z.number().int().nullish(),
-    source_message_id: z.string().max(512).nullish(),
-    personal_im_send: z.object({
-      provider: z.enum(["feishu", "lark", "slack"]),
-      sender_open_id: text.nullish(),
-      sender_name: text.nullish(),
-      target_type: z.enum(["chat_id", "open_id"]),
-      target_id: text,
-      target_label: text.nullish(),
-      target_label_verified: z.boolean().default(false),
-      reply_to_message_id: text.nullish(),
-      reply_in_thread: z.boolean().default(false),
-      text: z.string().max(64_000),
-      text_preview: text.nullish(),
-      content_sha256: z.string().min(1).max(128),
-      attribution_applied: z.boolean().default(false),
-      attribution_text: text.nullish(),
-      message_id: text.nullish(),
-      error: text.nullish(),
-    }),
-  })
-);
-
 const snapshotSchema = lazySchema(() =>
   z.object({ data: z.array(z.unknown()).max(500) })
 );
@@ -346,38 +306,6 @@ function decode(raw: unknown): AgentRequest | undefined {
               ...(res.model_label ? { modelLabel: res.model_label } : {}),
             }
           : null,
-      },
-    };
-  }
-  const personalImSend = personalImSendSchema.safeParse(raw);
-  if (personalImSend.success) {
-    const r = personalImSend.data;
-    const spec = r.personal_im_send;
-    return {
-      id: r.id,
-      type: r.type,
-      status: r.status,
-      outcome: r.outcome ?? null,
-      expiresAt: r.expires_at == null ? null : r.expires_at * 1000,
-      createdAt: r.created_at == null ? null : r.created_at * 1000,
-      sourceMessageId: r.source_message_id ?? null,
-      personalImSend: {
-        provider: spec.provider,
-        senderOpenId: spec.sender_open_id ?? null,
-        senderName: spec.sender_name ?? null,
-        targetType: spec.target_type,
-        targetId: spec.target_id,
-        targetLabel: spec.target_label ?? null,
-        targetLabelVerified: spec.target_label_verified,
-        replyToMessageId: spec.reply_to_message_id ?? null,
-        replyInThread: spec.reply_in_thread,
-        text: spec.text,
-        textPreview: spec.text_preview ?? null,
-        contentSha256: spec.content_sha256,
-        attributionApplied: spec.attribution_applied,
-        attributionText: spec.attribution_text ?? null,
-        ...(spec.message_id ? { messageId: spec.message_id } : {}),
-        ...(spec.error ? { error: spec.error } : {}),
       },
     };
   }
@@ -525,51 +453,6 @@ export class AgentRequests {
               Effect.sync(() => {
                 const decided = decode(raw);
                 if (decided) this.#upsert(group, conversation, decided);
-              })
-            ),
-            Effect.as(null)
-          );
-        },
-      },
-      "agentRequests.decidePersonalImSend": {
-        doing: true,
-        run: (p) => {
-          const group = param(p, "group");
-          const conversation = param(p, "conversation");
-          const request = param(p, "request");
-          const body = p as {
-            approved?: unknown;
-            trustTarget?: unknown;
-            contentSha256?: unknown;
-          };
-          if (typeof body.approved !== "boolean") {
-            throw CoreError.invalid("approved is required");
-          }
-          const trustTarget = body.trustTarget === true;
-          const contentSha256 =
-            typeof body.contentSha256 === "string" ? body.contentSha256.trim() : "";
-          if (body.approved && contentSha256 === "") {
-            throw CoreError.invalid("contentSha256 is required when approving");
-          }
-          const payload: Record<string, unknown> = {
-            approved: body.approved,
-            trust_target: trustTarget,
-            ...(contentSha256 ? { content_sha256: contentSha256 } : {}),
-          };
-          return ctx.session.account().pipe(
-            Effect.flatMap((account) =>
-              ctx.api.request(
-                account,
-                "POST",
-                personalImSendPath(group, conversation, request),
-                z.unknown(),
-                payload
-              )
-            ),
-            Effect.tap((raw) =>
-              Effect.sync(() => {
-                const settled = decode(raw);
-                if (settled) this.#upsert(group, conversation, settled);
               })
             ),
             Effect.as(null)

@@ -298,4 +298,21 @@ defmodule CommaWeb.ProactiveLocalDocsTest do
     assert :ok = ProactiveLocalDocs.delete_intent(owner, ws, draft_id)
     assert :not_found = ProactiveLocalDocs.get_intent(owner, ws, draft_id)
   end
+
+  test "R2-E5: stage_writing and pop_writing honor explicit now_ms under clock skew" do
+    manual_clock!()
+    base = %{"root_key" => "rk1:clock_skew", "evidence_rev" => "rev_skew_1"}
+    read = %{"anchor_type" => "desktop_note", "title" => "Skew Note", "messages" => []}
+    port_now = SystemsClock.system_time(:millisecond) + 300_000
+
+    # Stage with port_now (300s ahead of SystemsClock) and 60s TTL
+    args = ProactiveLocalDocs.stage_writing(base, read, ttl_ms: 60_000, now_ms: port_now)
+    assert is_binary(args["context_token"])
+
+    # Reading at port_now + 30s succeeds; reading at port_now + 60_001 fails as expired
+    assert {:ok, ^read} = ProactiveLocalDocs.pop_writing(args, now_ms: port_now + 30_000)
+
+    args2 = ProactiveLocalDocs.stage_writing(base, read, ttl_ms: 60_000, now_ms: port_now)
+    assert :error = ProactiveLocalDocs.pop_writing(args2, now_ms: port_now + 60_001)
+  end
 end

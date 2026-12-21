@@ -1082,7 +1082,7 @@ pub fn mermaid_node(parent : view::View, source : String, label~ : String = "Mer
       let copy = icon_button_node(head, comma_icons::outlined_square_behind_square_6, fn() { comma_i18n::format(loc, if copied.get() { comma_i18n::require_key("markdown_mermaid_copied") } else { comma_i18n::require_key("markdown_copy_mermaid") }, []) }, fn() {
         ui::clipboard_set(source, label="Mermaid source")
         cause(fn() { copied.set(true); copies.set(signals::untracked(fn() { copies.get() }) + 1) })
-      }, size=Size::Xs)
+      }, size=Size::Small)
       // (each copy says Copied for 1,400ms from itself: a copy again restarts it, as uiClock.after's reset does)
       copy.reacts(fn() { copies.get() }, fn(n : Int) {
         if n > 0 {

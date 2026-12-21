@@ -597,7 +597,7 @@ function RenderNode(props: NodeProps) {
           <div className="flex shrink-0 items-center gap-xs">
             <Button
               hierarchy="secondary-gray"
-              size="sm"
+              size="medium"
               iconOnly
               className={cx(
                 keyShape,
@@ -619,7 +619,7 @@ function RenderNode(props: NodeProps) {
             </output>
             <Button
               hierarchy="secondary-gray"
-              size="sm"
+              size="medium"
               iconOnly
               className={cx(keyShape, PILL.primary, "px-0")}
               iconLeading={<PlusIcon aria-hidden />}
@@ -643,7 +643,7 @@ function RenderNode(props: NodeProps) {
         <ButtonGroup
           variant="segmented"
           shape="pill"
-          size="sm"
+          size="medium"
           aria-label={node.label ? text(node.label) : key}
           items={node.options.map((o) => ({ id: o.value, label: text(o.label) }))}
           value={value}
@@ -760,7 +760,7 @@ function RenderNode(props: NodeProps) {
       return (
         <Button
           hierarchy="secondary-gray"
-          size="sm"
+          size="medium"
           className={PILL[node.variant ?? "secondary"] ?? PILL.secondary!}
           onPress={() => {
             const outcome = applyViewAction(node.action, state);
@@ -926,7 +926,7 @@ function DeclarativeTabs(
     <div className="flex min-w-0 flex-col gap-lg">
       <ButtonGroup
         variant="segmented"
-        size="sm"
+        size="medium"
         aria-label={node.id}
         className="self-start"
         items={node.items.map((item) => ({
@@ -1230,6 +1230,19 @@ function DeclarativeRangeBar({
   );
 }
 
+/** Whether a bar-chart x-axis label has natural break opportunities (spaces, hyphens, slashes, or CJK). */
+const canWrapChartLabel = (label: string) =>
+  /[\s/\-·\u2E80-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(label);
+
+/** Approximate display column width (CJK / wide characters count as 2, ASCII as 1). */
+const chartLabelDisplayWidth = (label: string) => {
+  let width = 0;
+  for (const ch of label) {
+    width += (ch.codePointAt(0) ?? 0) >= 0x1100 ? 2 : 1;
+  }
+  return width;
+};
+
 /**
  * A chart in a well: its title and unit, then the plot. A line is a smooth
  * curve over a soft wash with its points, the last one ringed and its figure
@@ -1262,15 +1275,20 @@ function DeclarativeChart({ node }: { node: Extract<ViewNode, { type: "chart" }>
   const y = (v: number) => (1 - (Math.max(base, v) - base) / (top - base)) * 100;
   const x = (i: number) =>
     isLine ? (n === 1 ? 50 : (i / (n - 1)) * 100) : ((i + 0.5) / n) * 100;
-  const widest = Math.max(1, ...ticks.map((t) => formatFiniteNumber(t).length));
+  const tickLabels = ticks.map((t) => formatFiniteNumber(t));
   const groups = series.length;
   const mark = isLine ? last : single ? peak : -1;
-  // As many labels as fit about 3rem apart, counted back from the last.
-  const stride = Math.max(1, Math.ceil(n / 8));
+  const barGrid = !isLine && n <= 8;
+  const maxDisplayWidth = Math.max(0, ...node.labels.map(chartLabelDisplayWidth));
+  const maxSlots = maxDisplayWidth > 12 ? 3 : maxDisplayWidth > 7 ? 4 : 5;
+  const stride = Math.max(1, Math.ceil(n / maxSlots));
+  const stepPct = isLine
+    ? n === 1
+      ? 100
+      : (stride / (n - 1)) * 100
+    : (stride / n) * 100;
   const labelShown = (i: number) =>
-    isLine
-      ? (n - 1 - i) % stride === 0
-      : stride === 1 || i % stride === 0 || i === peak;
+    isLine ? (n - 1 - i) % stride === 0 : i % stride === 0;
 
   return (
     <figure className="m-0 flex min-w-0 flex-col gap-lg">
@@ -1283,16 +1301,22 @@ function DeclarativeChart({ node }: { node: Extract<ViewNode, { type: "chart" }>
         </figcaption>
       ) : null}
       <div className="flex min-w-0 text-micro tabular-nums">
-        {/* The values' gutter, as wide as the widest of them. */}
-        <div
-          className="relative h-36 shrink-0 text-right text-quaternary"
-          style={{ width: `calc(${widest * 0.62}em + var(--spacing-sm))` }}
-        >
+        {/* The values' gutter, sized to the widest rendered tick in the active font. */}
+        <div className="relative h-36 max-w-[35%] shrink-0 text-right text-quaternary">
+          {(tickLabels.length > 0 ? tickLabels : ["0"]).map((text, idx) => (
+            <span
+              key={idx}
+              aria-hidden
+              className="invisible block h-0 overflow-hidden pr-sm whitespace-nowrap"
+            >
+              {text}
+            </span>
+          ))}
           <div className="absolute inset-x-0 top-[calc(var(--text-xs--line-height)+var(--spacing-xs))] bottom-0">
             {ticks.map((t) => (
               <span
                 key={t}
-                className="absolute right-sm -translate-y-1/2"
+                className="absolute right-sm -translate-y-1/2 whitespace-nowrap"
                 style={{ top: `${y(t)}%` }}
               >
                 {formatFiniteNumber(t)}
@@ -1430,25 +1454,56 @@ function DeclarativeChart({ node }: { node: Extract<ViewNode, { type: "chart" }>
               style={{ borderColor: ink(16) }}
             />
           </div>
-          <div className={cx("relative mt-sm h-4", isLine && "mr-md")}>
-            {node.labels.map((label, i) =>
-              labelShown(i) ? (
+          {barGrid ? (
+            <div
+              className="mt-sm grid items-start gap-x-xxs text-center"
+              style={{ gridTemplateColumns: `repeat(${n}, minmax(0, 1fr))` }}
+            >
+              {node.labels.map((label, i) => (
                 <span
                   key={i}
+                  title={label}
                   className={cx(
-                    "absolute top-0 truncate whitespace-nowrap",
-                    edgeClass(x(i)),
-                    (isLine ? i === last : single && i === peak)
-                      ? "font-medium text-primary"
-                      : "text-tertiary"
+                    "min-w-0",
+                    canWrapChartLabel(label) ? "line-clamp-2" : "truncate",
+                    single && i === peak ? "font-medium text-primary" : "text-tertiary"
                   )}
-                  style={{ left: `${x(i)}%` }}
                 >
                   {label}
                 </span>
-              ) : null
-            )}
-          </div>
+              ))}
+            </div>
+          ) : (
+            <div className={cx("relative mt-sm h-4", isLine && "mr-md")}>
+              {node.labels.map((label, i) => {
+                if (!labelShown(i)) return null;
+                const pct = x(i);
+                const isLeftEdge = pct <= 8;
+                const isRightEdge = pct >= 92;
+                const isEdge = isLeftEdge || isRightEdge;
+                const anchorPct =
+                  !isLine && isLeftEdge ? 0 : !isLine && isRightEdge ? 100 : pct;
+                const maxW =
+                  n === 1 ? "100%" : `calc(${(isEdge ? 0.64 : 0.72) * stepPct}% - 4px)`;
+                return (
+                  <span
+                    key={i}
+                    title={label}
+                    className={cx(
+                      "absolute top-0 truncate whitespace-nowrap",
+                      edgeClass(anchorPct),
+                      (isLine ? i === last : single && i === peak)
+                        ? "font-medium text-primary"
+                        : "text-tertiary"
+                    )}
+                    style={{ left: `${anchorPct}%`, maxWidth: maxW }}
+                  >
+                    {label}
+                  </span>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
       {series.length > 1 ? (

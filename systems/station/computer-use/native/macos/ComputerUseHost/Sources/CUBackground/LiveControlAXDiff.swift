@@ -18,7 +18,12 @@ public struct LiveControlAXNode: Sendable, Equatable {
     }
 }
 public struct LiveControlAXPayload: Sendable, Equatable {
-    public var v: Int = 1; public let mode: LiveControlAXPayloadMode, baseSeq: UInt64?, upsert: [LiveControlAXNode], remove: [Int], truncated: Bool
+    public var v: Int = 1
+    public let mode: LiveControlAXPayloadMode, baseSeq: UInt64?, upsert: [LiveControlAXNode], remove: [Int], truncated: Bool
+    public let isOCRFallback: Bool
+    public init(v: Int = 1, mode: LiveControlAXPayloadMode, baseSeq: UInt64?, upsert: [LiveControlAXNode], remove: [Int], truncated: Bool, isOCRFallback: Bool = false) {
+        self.v = v; self.mode = mode; self.baseSeq = baseSeq; self.upsert = upsert; self.remove = remove; self.truncated = truncated; self.isOCRFallback = isOCRFallback
+    }
     public func jsonObject() -> [String: Any] {
         ["v": v, "mode": mode.rawValue, "base_seq": baseSeq.map { NSNumber(value: $0) } ?? NSNull(), "upsert": upsert.map { $0.jsonObject() }, "remove": remove, "truncated": truncated]
     }
@@ -28,8 +33,22 @@ public struct LiveControlAXRawElement: Sendable, Equatable {
     public let key: LiveControlAXElementKey, role: String; public var subrole: String?; public let frame: CGRect; public var enabled = true, focused = false, label: String?
 }
 public enum LiveControlAXScanResult: Sendable, Equatable { case elements([LiveControlAXRawElement], truncated: Bool), timedOut, unavailable }
+public struct LiveControlAXLabelScan: Sendable, Equatable {
+    public let labels: [String]
+    public let complete: Bool
+    public init(labels: [String], complete: Bool) {
+        self.labels = labels
+        self.complete = complete
+    }
+}
 public protocol LiveControlAXProvider: Sendable {
     func scanWindow(_ window: LiveControlWindowInfo, cropRect: CGRect, deadlineMs: Int64, clock: LiveControlClock, isCancelled: @escaping @Sendable () -> Bool) -> LiveControlAXScanResult
+    func scanWaitLabels(_ window: LiveControlWindowInfo, cropRect: CGRect, deadlineMs: Int64, clock: LiveControlClock, isCancelled: @escaping @Sendable () -> Bool) -> LiveControlAXScanResult
+}
+public extension LiveControlAXProvider {
+    func scanWaitLabels(_ window: LiveControlWindowInfo, cropRect: CGRect, deadlineMs: Int64, clock: LiveControlClock, isCancelled: @escaping @Sendable () -> Bool) -> LiveControlAXScanResult {
+        scanWindow(window, cropRect: cropRect, deadlineMs: deadlineMs, clock: clock, isCancelled: isCancelled)
+    }
 }
 public struct LiveControlAppEntry: Sendable, Equatable { public let name: String?, bundleID: String?, isRegular: Bool }
 public struct LiveControlDeviceContext: Sendable, Equatable {
@@ -75,6 +94,10 @@ public final class LiveControlDeviceContextCache: @unchecked Sendable {
 public final class LiveControlAXDiff: @unchecked Sendable {
     public static let maxDepth = 12, maxVisited = 320, maxChildrenPerParent = 24, maxOutputNodes = 50, maxLabelBytes = 48, maxJSONBytes = 3_000, budgetMs: Int64 = 45, cooldownMs: Int64 = 5_000
     private static let axQueue = DispatchQueue(label: "CommaComputerUse.LiveControlAX", qos: .userInitiated), noLabelRoles: Set<String> = ["text_field", "search_field"]
+    internal static let waitExcludedRawRoles: Set<String> = [
+        "AXSecureTextField", "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "AXWebArea",
+        "text_field", "text_area", "search_field", "combo_box", "web_area",
+    ]
     private static let roleMap: [String: String] = [
         "AXButton": "button", "button": "button", "AXTextField": "text_field", "AXTextArea": "text_field", "text_field": "text_field",
         "AXSearchField": "search_field", "search_field": "search_field", "AXLink": "link", "link": "link", "AXTab": "tab", "tab": "tab",
@@ -85,13 +108,14 @@ public final class LiveControlAXDiff: @unchecked Sendable {
     private struct Baseline { let winID: Int, pid: pid_t, geomGen: Int, zoom: CGRect?, seq: UInt64, entries: [LiveControlAXElementKey: LiveControlAXNode] }
     public final class PendingScan: @unchecked Sendable {
         enum Outcome { case clear, empty, scan(LiveControlAXScanResult) }
-        private let lock = NSLock(), diff: LiveControlAXDiff, window: LiveControlWindowInfo?, cropRect: CGRect, gen: UInt64; private var cancelled = false, waited = false, outcome: Outcome?
+        private let lock = NSLock(), diff: LiveControlAXDiff, window: LiveControlWindowInfo?, cropRect: CGRect, gen: UInt64; private var cancelled = false, waited = false, cleanEmpty = false, outcome: Outcome?
         private let ready = DispatchSemaphore(value: 0), deadlineMs: Int64
         fileprivate init(diff: LiveControlAXDiff, window: LiveControlWindowInfo?, cropRect: CGRect, gen: UInt64, deadlineMs: Int64 = 0, immediate: Outcome? = nil) {
             (self.diff, self.window, self.cropRect, self.gen, self.outcome) = (diff, window, cropRect, gen, immediate)
             self.deadlineMs = deadlineMs
         }
         var waitedForScan: Bool { lock.withLock { waited } }
+        public var isCleanEmpty: Bool { lock.withLock { cleanEmpty } }
         fileprivate func isCancelled() -> Bool { lock.withLock { cancelled } }
         fileprivate func complete(_ v: Outcome) {
             lock.withLock { if !cancelled { outcome = v } }; ready.signal()
@@ -110,7 +134,9 @@ public final class LiveControlAXDiff: @unchecked Sendable {
                 if outcome == nil { cancelled = true }
                 return outcome
             }
-            return diff.finalize(outcome: result, gen: gen, mode: mode, window: window, cropRect: cropRect, geomGen: geomGen, zoomRect: zoomRect, frameSeq: frameSeq, axBaseSeq: axBaseSeq)
+            let (payload, isClean) = diff.finalize(outcome: result, gen: gen, mode: mode, window: window, cropRect: cropRect, geomGen: geomGen, zoomRect: zoomRect, frameSeq: frameSeq, axBaseSeq: axBaseSeq)
+            lock.withLock { cleanEmpty = isClean }
+            return payload
         }
     }
     private let provider: LiveControlAXProvider, clock: LiveControlClock, schedule: @Sendable (@escaping @Sendable () -> Void) -> Void, lock = NSLock()
@@ -123,6 +149,47 @@ public final class LiveControlAXDiff: @unchecked Sendable {
         lock.withLock { activeScan?.cancel(); generation &+= 1; baseline = nil; nextID = 1; return generation }
     }
     public func prewarm(pid: pid_t) { (provider as? LiveControlMacAXProvider)?.prewarmActivation(pid: pid) }
+    public func scanLabels(
+        window: LiveControlWindowInfo,
+        cropRect: CGRect,
+        deadlineMs: Int64,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) -> LiveControlAXLabelScan? {
+        guard !LiveControlPrivacyPolicy.shouldExclude(bundleID: window.bundleID, appName: window.appName) else {
+            return nil
+        }
+        let scan = provider.scanWaitLabels(window, cropRect: cropRect, deadlineMs: deadlineMs, clock: clock, isCancelled: isCancelled)
+        guard case let .elements(raw, truncated) = scan else { return nil }
+        var labels: [String] = []
+        for item in raw {
+            if item.role == "AXSecureTextField" || item.subrole == "AXSecureTextField" { continue }
+            if Self.waitExcludedRawRoles.contains(item.role) { continue }
+            if item.role != "AXStaticText" {
+                guard let role = Self.normalizeRole(item.role, subrole: item.subrole) else { continue }
+                guard !Self.noLabelRoles.contains(role) else { continue }
+            }
+            if let lbl = item.label?.trimmingCharacters(in: .whitespacesAndNewlines), !lbl.isEmpty {
+                labels.append(lbl)
+            }
+        }
+        let complete = !truncated && clock.nowMs() < deadlineMs
+        return LiveControlAXLabelScan(labels: labels, complete: complete)
+    }
+    public func scanLabelsAsync(
+        window: LiveControlWindowInfo,
+        cropRect: CGRect,
+        deadlineMs: Int64,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> LiveControlAXLabelScan? {
+        await withCheckedContinuation { continuation in
+            schedule { [weak self] in
+                let scan = self?.scanLabels(
+                    window: window, cropRect: cropRect, deadlineMs: deadlineMs, isCancelled: isCancelled
+                )
+                continuation.resume(returning: scan)
+            }
+        }
+    }
     public static func normalizeRole(_ role: String, subrole: String? = nil) -> String? {
         if role == "AXSecureTextField" || subrole == "AXSecureTextField" { return nil }
         return subrole == "AXSearchField" ? "search_field" : (role == "AXRadioButton" && subrole == "AXTabButton") ? "tab" : roleMap[role]
@@ -167,16 +234,16 @@ public final class LiveControlAXDiff: @unchecked Sendable {
         }
     }
     private func finalize(outcome: PendingScan.Outcome?, gen: UInt64, mode: LiveControlAXMode, window: LiveControlWindowInfo?, cropRect: CGRect,
-                          geomGen: Int, zoomRect: CGRect?, frameSeq: UInt64, axBaseSeq: UInt64?) -> LiveControlAXPayload? {
-        guard mode != .off else { return nil }
+                          geomGen: Int, zoomRect: CGRect?, frameSeq: UInt64, axBaseSeq: UInt64?) -> (LiveControlAXPayload?, Bool) {
+        guard mode != .off else { return (nil, false) }
         if case .clear = outcome {
-            return lock.withLock { guard generation == gen else { return nil }; baseline = nil; nextID = 1; return .init(mode: .clear, baseSeq: nil, upsert: [], remove: [], truncated: false) }
+            return lock.withLock { guard generation == gen else { return (nil, false) }; baseline = nil; nextID = 1; return (.init(mode: .clear, baseSeq: nil, upsert: [], remove: [], truncated: false), false) }
         }
         guard case let .scan(.elements(raw, scanTruncated)) = outcome, let window, !window.isExcluded else {
             lock.withLock {
                 if generation == gen, let b = baseline, (window.map { b.winID != $0.windowID || b.pid != $0.pid } ?? true) || b.geomGen != geomGen || b.zoom != zoomRect { baseline = nil; nextID = 1 }
             }
-            return nil
+            return (nil, false)
         }
         var seen = Set<LiveControlAXElementKey>(), truncated = scanTruncated
         var cands: [(key: LiveControlAXElementKey, role: String, rect: LiveControlAXRect, en: Bool, foc: Bool, lbl: String?)] = []
@@ -189,8 +256,9 @@ public final class LiveControlAXDiff: @unchecked Sendable {
             let lbl: String? = Self.noLabelRoles.contains(role) ? nil : item.label.map { Self.truncateUTF8($0) }.flatMap { $0.isEmpty ? nil : $0 }
             cands.append((item.key, role, rect, item.enabled, item.focused, lbl))
         }
+        let isCleanEmpty = !truncated && cands.isEmpty
         return lock.withLock {
-            guard generation == gen else { return nil }
+            guard generation == gen else { return (nil, false) }
             let same = baseline.map { $0.winID == window.windowID && $0.pid == window.pid && $0.geomGen == geomGen && $0.zoom == zoomRect } ?? false
             if !same { baseline = nil; nextID = 1 }
             func store(_ e: [LiveControlAXElementKey: LiveControlAXNode], next: Int) {
@@ -204,19 +272,19 @@ public final class LiveControlAXDiff: @unchecked Sendable {
                     cur.append((c.key, node)); keys.insert(c.key); if prev.entries[c.key] != node { delta.append((c.key, node)) }
                 }
                 let removed = prev.entries.compactMap { keys.contains($0.key) ? nil : $0.value.id }.sorted()
-                if delta.isEmpty && removed.isEmpty { store(prev.entries, next: nextID); return .init(mode: .unchanged, baseSeq: axBaseSeq, upsert: [], remove: [], truncated: truncated) }
+                if delta.isEmpty && removed.isEmpty { store(prev.entries, next: nextID); return (.init(mode: .unchanged, baseSeq: axBaseSeq, upsert: [], remove: [], truncated: truncated), isCleanEmpty) }
                 let fullFit = Self.fitPayload(mode: .full, baseSeq: nil, items: cur, remove: [], truncated: truncated)
                 let deltaFit = Self.fitPayload(mode: .delta, baseSeq: axBaseSeq, items: delta, remove: removed, truncated: truncated)
                 if deltaFit.kept.count == delta.count && deltaFit.bytes < fullFit.bytes {
                     var next = prev.entries.filter { keys.contains($0.key) }; for (k, n) in deltaFit.kept { next[k] = n; nid = max(nid, n.id + 1) }
-                    store(next, next: nid); return deltaFit.payload
+                    store(next, next: nid); return (deltaFit.payload, isCleanEmpty)
                 }
-                store(Dictionary(uniqueKeysWithValues: fullFit.kept), next: max(nid, (fullFit.kept.map(\.1.id).max() ?? 0) + 1)); return fullFit.payload
+                store(Dictionary(uniqueKeysWithValues: fullFit.kept), next: max(nid, (fullFit.kept.map(\.1.id).max() ?? 0) + 1)); return (fullFit.payload, isCleanEmpty)
             }
             nextID = 1
             let fresh: [KeyedNode] = cands.map { defer { nextID += 1 }; return ($0.key, LiveControlAXNode(id: nextID, role: $0.role, rectPt: $0.rect, enabled: $0.en, focused: $0.foc, label: $0.lbl)) }
             let fit = Self.fitPayload(mode: .full, baseSeq: nil, items: fresh, remove: [], truncated: truncated)
-            store(Dictionary(uniqueKeysWithValues: fit.kept), next: (fit.kept.map(\.1.id).max() ?? 0) + 1); return fit.payload
+            store(Dictionary(uniqueKeysWithValues: fit.kept), next: (fit.kept.map(\.1.id).max() ?? 0) + 1); return (fit.payload, isCleanEmpty)
         }
     }
     private static func fitPayload(mode: LiveControlAXPayloadMode, baseSeq: UInt64?, items: [KeyedNode], remove: [Int], truncated: Bool)
@@ -231,6 +299,7 @@ public final class LiveControlAXDiff: @unchecked Sendable {
 public final class LiveControlMacAXProvider: LiveControlAXProvider, @unchecked Sendable {
     internal enum Abort: Error { case timedOut, cancelled }
     private static let decorationRoles: Set<String> = ["AXGrowArea", "AXScrollBar", "AXImage", "AXStaticText"]
+    private static let waitDecorationRoles: Set<String> = ["AXGrowArea", "AXScrollBar", "AXImage"]
     private static let activationQueue = DispatchQueue(label: "CommaComputerUse.LiveControlAXActivate", qos: .utility)
     private let lock = NSLock(); private var activatedPIDs = Set<pid_t>(); public init() {}
     internal static func walkBoundedBFS<Node>(
@@ -273,6 +342,40 @@ public final class LiveControlMacAXProvider: LiveControlAXProvider, @unchecked S
         kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute,
         kAXEnabledAttribute, kAXFocusedAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
     ] as CFArray
+    nonisolated(unsafe) private static let waitNodeAttributes: CFArray = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute,
+        kAXEnabledAttribute, kAXFocusedAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXValueAttribute,
+    ] as CFArray
+
+    static func inspectWaitLabel(_ el: AXUIElement, attributes: [AnyObject], cropRect: CGRect) -> (element: LiveControlAXRawElement?, skipSubtree: Bool) {
+        guard attributes.count == CFArrayGetCount(waitNodeAttributes) else { return (nil, false) }
+        func value(_ index: Int) -> AnyObject? {
+            let v = attributes[index]
+            return ComputerUseCore.isAXErrorPlaceholder(v) ? nil : v
+        }
+        let role = value(0) as? String, subrole = value(1) as? String
+        if role == "AXSecureTextField" || subrole == "AXSecureTextField" { return (nil, true) }
+        guard let role else { return (nil, false) }
+        if LiveControlAXDiff.waitExcludedRawRoles.contains(role) { return (nil, false) }
+        if role == "AXStaticText" {
+            guard let p = value(2), let s = value(3), CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID(),
+                  let origin = cuCGPoint(from: p as! AXValue), let size = cuCGSize(from: s as! AXValue),
+                  size.width > 0, size.height > 0 else { return (nil, false) }
+            let rect = CGRect(origin: origin, size: size)
+            if !cropRect.isEmpty && rect.intersection(cropRect).isEmpty { return (nil, false) }
+            let enabled = (value(4) as? NSNumber)?.boolValue ?? true
+            let focused = (value(5) as? NSNumber)?.boolValue ?? false
+            let val = (value(8) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (value(6) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let desc = (value(7) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = (val?.isEmpty == false ? val : nil) ?? (title?.isEmpty == false ? title : nil) ?? (desc?.isEmpty == false ? desc : nil)
+            return (.init(key: .element(el), role: "AXStaticText", subrole: subrole, frame: rect, enabled: enabled, focused: focused, label: label), false)
+        }
+        let inspected = inspect(el, attributes: Array(attributes.prefix(8)), cropRect: cropRect)
+        if inspected.element == nil { return (nil, waitDecorationRoles.contains(role)) }
+        return inspected
+    }
 
     static func inspect(_ el: AXUIElement, attributes: [AnyObject], cropRect: CGRect) -> (element: LiveControlAXRawElement?, skipSubtree: Bool) {
         guard attributes.count == CFArrayGetCount(nodeAttributes) else { return (nil, false) }
@@ -320,6 +423,14 @@ public final class LiveControlMacAXProvider: LiveControlAXProvider, @unchecked S
     }
 
     public func scanWindow(_ window: LiveControlWindowInfo, cropRect: CGRect, deadlineMs: Int64, clock: LiveControlClock, isCancelled: @escaping @Sendable () -> Bool) -> LiveControlAXScanResult {
+        performScan(window, cropRect: cropRect, deadlineMs: deadlineMs, clock: clock, isCancelled: isCancelled, includeStaticText: false)
+    }
+
+    public func scanWaitLabels(_ window: LiveControlWindowInfo, cropRect: CGRect, deadlineMs: Int64, clock: LiveControlClock, isCancelled: @escaping @Sendable () -> Bool) -> LiveControlAXScanResult {
+        performScan(window, cropRect: cropRect, deadlineMs: deadlineMs, clock: clock, isCancelled: isCancelled, includeStaticText: true)
+    }
+
+    private func performScan(_ window: LiveControlWindowInfo, cropRect: CGRect, deadlineMs: Int64, clock: LiveControlClock, isCancelled: @escaping @Sendable () -> Bool, includeStaticText: Bool) -> LiveControlAXScanResult {
         let appEl = AXUIElementCreateApplication(window.pid); triggerChromiumActivationAsync(pid: window.pid)
         func checkBudget(until deadline: Int64 = deadlineMs) throws -> (Int64, Float) {
             if isCancelled() { throw Abort.cancelled }
@@ -364,14 +475,17 @@ public final class LiveControlMacAXProvider: LiveControlAXProvider, @unchecked S
                 guard CFGetTypeID(values[1]) == AXUIElementGetTypeID() else { return (false, nil) }
                 return (false, (values[1] as! AXUIElement))
             })
+            let attrs = includeStaticText ? Self.waitNodeAttributes : Self.nodeAttributes
             return Self.walkBoundedBFS(roots: roots, keyOf: LiveControlAXElementKey.element, inspect: { el in
                 let values: [AnyObject]? = try runTimed(el) {
                     var rawValues: CFArray?
-                    let error = AXUIElementCopyMultipleAttributeValues(el, Self.nodeAttributes, [], &rawValues)
+                    let error = AXUIElementCopyMultipleAttributeValues(el, attrs, [], &rawValues)
                     return (error, rawValues as? [AnyObject])
                 }
                 guard let values else { return (nil, false) }
-                return Self.inspect(el, attributes: values, cropRect: cropRect)
+                return includeStaticText
+                    ? Self.inspectWaitLabel(el, attributes: values, cropRect: cropRect)
+                    : Self.inspect(el, attributes: values, cropRect: cropRect)
             }, children: { el in try attrValues(el, kAXChildrenAttribute as CFString, maxCount: LiveControlAXDiff.maxChildrenPerParent + 1) })
         } catch Abort.timedOut { return .timedOut } catch { return .unavailable }
     }

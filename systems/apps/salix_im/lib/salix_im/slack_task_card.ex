@@ -16,7 +16,8 @@ defmodule SalixIM.SlackTaskCard do
     Conversations,
     MessageRenderer,
     ProviderConversationInput,
-    TaskCardProjection
+    TaskCardProjection,
+    TaskReplySource
   }
 
   alias SalixIM.MessageRenderer.Surface
@@ -89,11 +90,20 @@ defmodule SalixIM.SlackTaskCard do
         connect,
         %{"conversation_id" => conversation_id, "channel" => channel, "thread_ts" => thread_ts}
       ) do
+    channel = str(channel)
+    thread_ts = str(thread_ts)
+
     with :ok <- validate_card_target(channel, thread_ts),
          :ok <- validate_card_connect(connect),
          {:ok, conversation} <-
            Conversations.get_group_conversation_record(group_id, conversation_id),
          :ok <- validate_card_conversation(conversation, group_id, agent_id),
+         :ok <-
+           TaskReplySource.validate_task_card_target(conversation, "slack", %{
+             "connect_id" => str(connect["connect_id"]),
+             "channel" => channel,
+             "thread_ts" => thread_ts
+           }),
          {:ok, attrs} <- participant_attrs(connect, conversation, channel, thread_ts),
          {attrs, anchor} = rollup_attrs(connect, conversation, channel, thread_ts, attrs),
          {:ok, participant} <-

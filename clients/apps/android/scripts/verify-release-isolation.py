@@ -3,6 +3,8 @@
 the debug-only composer, task and media demos and settings developer section, and the internal
 build's package and backend."""
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -151,12 +153,25 @@ def inspect(apk, dexdump, fixtures, debug, internal=False, mapping_path=None):
     with tempfile.TemporaryDirectory(prefix='comma-dex-') as directory, zipfile.ZipFile(apk) as archive:
         dex_files = [name for name in archive.namelist() if re.fullmatch(r'classes\d*\.dex', name)]
         assert dex_files, f'No DEX in {apk}'
-        for name in dex_files:
-            path = Path(directory) / name
-            dex_bytes.append(archive.read(name))
-            path.write_bytes(dex_bytes[-1])
+        # Consume results in validation order, even when a later tool fails first.
+        with ThreadPoolExecutor(max_workers=6) as tools:
+            def aapt(*args):
+                return tools.submit(subprocess.run, [str(dexdump.with_name('aapt2')), 'dump', *args, str(apk)],
+                                    check=True, capture_output=True, text=True)
+
+            resources_dump = aapt('resources')
+            manifest_dump = aapt('xmltree', '--file', 'AndroidManifest.xml')
+            badging_dump = aapt('badging')
+            pending = deque()
+            for name in dex_files:
+                path = Path(directory) / name
+                dex_bytes.append(archive.read(name))
+                path.write_bytes(dex_bytes[-1])
+                pending.append(tools.submit(subprocess.run, [str(dexdump), str(path)],
+                                            check=True, capture_output=True))
+        while pending:
             # DEX strings use modified UTF-8. Match ASCII class-descriptor records as bytes.
-            result = subprocess.run([str(dexdump), str(path)], check=True, capture_output=True)
+            result = pending.popleft().result()
             dumps.append(result.stdout.decode('utf-8', errors='replace'))
             descriptors.update(value.decode('utf-8', errors='replace') for value in
                                re.findall(rb"Class descriptor\s*:\s*'([^']+)'", result.stdout))
@@ -170,8 +185,7 @@ def inspect(apk, dexdump, fixtures, debug, internal=False, mapping_path=None):
         fixture_classes = sorted(value for value in descriptors if value.startswith(PREFIX + 'fixture/'))
         metrics = sorted(value for value in descriptors if value.startswith('Landroidx/metrics/'))
         # aapt2 shortens paths in benchmark/release even when R8 is off; use the resource table.
-        resources = subprocess.run([str(dexdump.with_name('aapt2')), 'dump', 'resources', str(apk)],
-                                   check=True, capture_output=True, text=True).stdout
+        resources = resources_dump.result().stdout
         images = sorted(re.findall(r'resource \S+ drawable/(fixture_image_\d+)\s+'
                                    r'\(nodpi\) \(file\) (\S+) type=PNG', resources))
         if fixtures:
@@ -228,16 +242,13 @@ def inspect(apk, dexdump, fixtures, debug, internal=False, mapping_path=None):
         assert has_developer == debug, f'Settings developer page present={has_developer}, expected {debug}'
         developer_strings = re.findall(r'resource \S+ string/(settings_developer\w*)', resources)
         assert bool(developer_strings) == debug, f'Settings developer strings present={developer_strings}, expected {debug}'
-        manifest = subprocess.run([str(dexdump.with_name('aapt2')), 'dump', 'xmltree', '--file',
-                                   'AndroidManifest.xml', str(apk)],
-                                  check=True, capture_output=True, text=True).stdout
+        manifest = manifest_dump.result().stdout
         assert ('TasksDemoActivity' in manifest) == debug, 'Task demo manifest entry mismatch'
         assert ('MediaDemoActivity' in manifest) == debug, 'Media demo manifest entry mismatch'
         assert 'ImagePreviewActivity' not in manifest, 'Retired viewer still registered'
         assert 'ImageViewerActivity' in manifest and 'MediaFileProvider' in manifest, 'Missing media manifest entries'
         assert ('ComposerDemoActivity' in manifest) == debug, 'Composer demo manifest entry mismatch'
-        badging = subprocess.run([str(dexdump.with_name('aapt2')), 'dump', 'badging', str(apk)],
-                                 check=True, capture_output=True, text=True).stdout
+        badging = badging_dump.result().stdout
         assert ('application-debuggable' in badging) == debug, 'APK debuggable flag mismatch'
         if internal:
             assert badging.startswith("package: name='surf.comma.android.staging' "), 'Internal application ID mismatch'
@@ -282,15 +293,22 @@ def main():
         variants = [internal_variant]
     elif args.include_internal or (ROOT / 'app/build/outputs/apk' / internal_variant[0]).exists():
         variants.append(internal_variant)
-    for variant, fixtures, debug in variants:
-        if args.skip_benchmark and 'benchmark' in variant:
-            continue
-        flavor, build_type, _ = variant.split('/')
-        if args.variant and f'{flavor}/{build_type}' not in args.variant:
-            continue
-        mapping_path = ROOT / 'app/build/outputs/mapping' / (flavor + build_type.title()) / 'mapping.txt'
-        print(json.dumps(inspect(ROOT / 'app/build/outputs/apk' / variant, args.dexdump, fixtures, debug,
-                                 internal=variant == internal_variant[0], mapping_path=mapping_path)))
+    selected = {path.rsplit('/', 1)[0]: (path, fixtures, debug)
+                for path, fixtures, debug in variants if not (args.skip_benchmark and 'benchmark' in path)}
+    order = dict.fromkeys(args.variant) if args.variant else selected
+    with ThreadPoolExecutor(max_workers=3) as checks:
+        results = []
+        for name in order:
+            if name not in selected:
+                continue
+            variant, fixtures, debug = selected[name]
+            flavor, build_type = name.split('/')
+            mapping_path = ROOT / 'app/build/outputs/mapping' / (flavor + build_type.title()) / 'mapping.txt'
+            results.append(checks.submit(inspect, ROOT / 'app/build/outputs/apk' / variant,
+                                         args.dexdump, fixtures, debug, internal=variant == internal_variant[0],
+                                         mapping_path=mapping_path))
+        for result in results:
+            print(json.dumps(result.result()))
 
 
 if __name__ == '__main__':

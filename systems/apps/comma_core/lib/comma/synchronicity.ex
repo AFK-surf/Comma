@@ -226,15 +226,17 @@ defmodule Comma.Synchronicity do
              )
            ) do
         %Workspace{} = workspace ->
-          cond do
-            is_nil(workspace.sync_org_id) or is_nil(workspace.sync_network_id) ->
-              ensure_enqueued(workspace)
-
-            Salix.drive_binding(workspace_scope(workspace)) == {:error, :not_found} ->
-              ensure_enqueued(workspace)
-
-            true ->
+          case Salix.drive_binding(workspace_scope(workspace)) do
+            {:ok, _existing} ->
               {:ok, :skipped}
+
+            {:error, :not_found} ->
+              ensure_enqueued(workspace)
+
+            {:error, _reason} ->
+              if is_nil(workspace.sync_org_id) or is_nil(workspace.sync_network_id),
+                do: ensure_enqueued(workspace),
+                else: {:ok, :skipped}
           end
 
         nil ->

@@ -219,7 +219,7 @@ defmodule SalixVerifiedKernel.SessionStepTest do
     end
   end
 
-  test "a cold VM can decode atoms produced only by the Lean reducer" do
+  test "a cold VM can decode atoms produced only by the kernel reducer" do
     encoded =
       state() |> Map.put(:live_context_bytes, 0) |> :erlang.term_to_binary() |> Base.encode64()
 

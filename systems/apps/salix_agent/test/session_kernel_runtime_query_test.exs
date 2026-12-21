@@ -1,7 +1,7 @@
 defmodule SalixAgent.SessionKernelRuntimeQueryTest do
   @moduledoc """
   Coverage for the runtime-consumer query catalog
-  (`runtime/VerifiedKernel/Session/Query/Runtime.lean`).
+  (`SalixVerifiedKernel.Session.Query.Runtime`).
 
   Each case asserts the kernel's answer for fixtures that exercise the listing
   projection over idle, failed, forked, hidden, archived and compacted

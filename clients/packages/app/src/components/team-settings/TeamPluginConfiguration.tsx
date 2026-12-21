@@ -1,9 +1,8 @@
-import { useTopic, type PluginRow } from "@comma/core-client";
+import type { PluginRow } from "@comma/core-client";
 import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
 import { PluginDetailSection, PluginResourceRow } from "@comma/ui/components/plugins";
-import { PersonalImSettingsSection } from "../plugins/PersonalImSettingsSection";
 import { PluginBrandArtwork } from "../plugins/PluginBrandArtwork";
 import { usePluginInstall } from "../plugins/pluginInstall";
 import { PluginPersonalSources, withMcpGrants } from "../plugins/PluginPersonalSources";
@@ -23,8 +22,6 @@ export function TeamPluginConfiguration({
     pluginId: plugin.id,
     workspaceId: workspace,
   });
-  const { value: workspacesState } = useTopic({ topic: "workspaces" });
-  const groupId = workspacesState?.workspaces.find((w) => w.id === workspace)?.groupId;
   const reauthorize = (
     connectionId: string,
     bindingId?: string,
@@ -82,7 +79,7 @@ export function TeamPluginConfiguration({
         <Button
           className={`w-fit ${settingsCompactButtonClassName}`}
           hierarchy="secondary-gray"
-          size="sm"
+          size="medium"
           isDisabled={plugin.activity !== "idle"}
           onPress={() =>
             void install.install({ pluginId: plugin.id, workspaceId: workspace })
@@ -100,9 +97,6 @@ export function TeamPluginConfiguration({
         plugin={plugin}
         reauthorizingConnectionId={plugin.reauthorizing}
       />
-      {plugin.id === "feishu" || plugin.id === "lark" || plugin.id === "slack" ? (
-        <PersonalImSettingsSection groupId={groupId} provider={plugin.id} />
-      ) : null}
     </div>
   );
 }

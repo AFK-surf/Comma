@@ -249,8 +249,8 @@ export function TaskDocImportEntry({
         data-testid="task-panel-doc-import"
         onPress={() => setOpen(true)}
       >
-        <span aria-hidden="true" className="comma-icon-slot size-5 shrink-0">
-          <PlusSmallIcon className="size-5 text-quaternary" />
+        <span aria-hidden="true" className="comma-icon-slot size-4 shrink-0">
+          <PlusSmallIcon className="size-3.5 text-quaternary" />
         </span>
         <span className="truncate font-normal text-tertiary">
           {m.doc_import_open()}

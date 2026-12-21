@@ -47,7 +47,7 @@ export function AgentBrowserTrigger({
   return (
     <Button
       hierarchy="tertiary-gray"
-      size="xs"
+      size="small"
       iconLeading={<GlobeIcon />}
       aria-expanded={open}
       {...(open ? { "aria-controls": panelId } : {})}
@@ -120,7 +120,7 @@ function iconButton(
       <Button
         aria-label={label}
         hierarchy="tertiary-gray"
-        size="xs"
+        size="small"
         iconOnly
         iconLeading={icon}
         isDisabled={disabled}
@@ -267,7 +267,7 @@ export function AgentBrowserPanel({
         </form>
         <Button
           hierarchy={session.status === "waiting" ? "primary" : "secondary-gray"}
-          size="xs"
+          size="small"
           className="shrink-0"
           isDisabled={!session.tab || session.pending}
           onPress={session.toggleControl}
@@ -300,7 +300,7 @@ export function AgentBrowserPanel({
             <Button
               aria-label={messages.chat_browser_more()}
               hierarchy="tertiary-gray"
-              size="xs"
+              size="small"
               iconOnly
               iconLeading={<MoreHorizontalIcon />}
             />
@@ -360,7 +360,7 @@ export function AgentBrowserPanel({
               <div className="flex flex-wrap items-center justify-center gap-sm">
                 <Button
                   hierarchy="secondary-gray"
-                  size="xs"
+                  size="small"
                   iconLeading={<ReloadIcon />}
                   onPress={session.reconnect}
                 >
@@ -370,7 +370,7 @@ export function AgentBrowserPanel({
                 {screenError === "busy" ? (
                   <Button
                     hierarchy="secondary-gray"
-                    size="xs"
+                    size="small"
                     isDisabled={session.pending}
                     onPress={() => setConfirmClose(true)}
                   >
@@ -442,7 +442,7 @@ export function AgentBrowserPanel({
               type="submit"
               aria-label={messages.chat_browser_send_text()}
               hierarchy="tertiary-gray"
-              size="xs"
+              size="small"
               iconOnly
               iconLeading={<ArrowUpIcon />}
               isDisabled={!text}
@@ -459,7 +459,7 @@ export function AgentBrowserPanel({
             <Button
               aria-label={messages.chat_browser_storage_info()}
               hierarchy="tertiary-gray"
-              size="xs"
+              size="small"
               iconOnly
               iconLeading={<CircleInfoIcon />}
             />

@@ -243,7 +243,7 @@ function DriveFolderRow({
     <div
       aria-label={messages.drive_folder_row_open({ name })}
       className={cx(
-        "group/drive-folder relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg p-md text-left outline-none",
+        "group/drive-folder relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-xs text-left outline-none",
         "focus-visible:shadow-focus-gray",
         selection === "all" ? "bg-sidebar-bg-item" : "hover:bg-sidebar-bg-item"
       )}
@@ -283,7 +283,7 @@ function DriveFolderRow({
           />
         </div>
         <div className="flex min-w-0 flex-1 items-center gap-md">
-          <Folder1Icon aria-hidden className="size-6 shrink-0 text-quaternary" />
+          <Folder1Icon aria-hidden className="size-4 shrink-0 text-quaternary" />
           <span className="min-w-0 truncate text-sm text-sidebar-text-secondary">
             {name}
           </span>
@@ -394,7 +394,7 @@ const DriveFileRow = memo(function DriveFileRow({
     <>
       <div
         className={cx(
-          "group/drive-file relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg p-md text-left outline-none",
+          "group/drive-file relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-xs text-left outline-none",
           "focus-visible:shadow-focus-gray",
           selected || menu.isOpen ? "bg-sidebar-bg-item" : "hover:bg-sidebar-bg-item"
         )}
@@ -532,7 +532,7 @@ const DriveFileRow = memo(function DriveFileRow({
             }}
             type="button"
           >
-            <DownloadIcon aria-hidden className="size-5" />
+            <DownloadIcon aria-hidden className="size-3.5" />
           </button>
           <button
             aria-label={messages.drive_row_more_actions({ fileName: file.name })}
@@ -543,7 +543,7 @@ const DriveFileRow = memo(function DriveFileRow({
             }}
             type="button"
           >
-            <MoreHorizontalIcon aria-hidden className="size-5" />
+            <MoreHorizontalIcon aria-hidden className="size-3.5" />
           </button>
         </div>
       </div>
@@ -617,7 +617,7 @@ function DriveNodeState({
           ) : (
             <ExclamationTriangleIcon
               aria-hidden
-              className="size-5 shrink-0 text-fg-error-primary"
+              className="size-4 shrink-0 text-fg-error-primary"
             />
           )}
           {starting ? null : (
@@ -658,7 +658,7 @@ function DriveEmptyFolder({
     <div className="flex flex-1 flex-col items-center justify-center p-xl">
       <div className="flex w-[295px] max-w-full flex-col items-center gap-md text-center">
         <div className="flex w-full flex-col items-center gap-md">
-          <FolderOpenIcon aria-hidden className="size-5 shrink-0 text-quaternary" />
+          <FolderOpenIcon aria-hidden className="size-4 shrink-0 text-quaternary" />
           <p className="m-0 text-sm text-primary">
             {messages.drive_empty_folder_title()}
           </p>
@@ -674,7 +674,7 @@ function DriveEmptyFolder({
               onClick={onUploadFiles}
               type="button"
             >
-              <CloudSimpleUploadIcon aria-hidden className="size-5" />
+              <CloudSimpleUploadIcon aria-hidden className="size-4" />
               <span className="px-xxs whitespace-nowrap">
                 {messages.drive_empty_folder_upload()}
               </span>

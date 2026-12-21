@@ -124,11 +124,11 @@ export const AiInputToolbar = (props: AiInputToolbarProps) => {
                 isDisabled={disabled || dropActive || !onAccessPress}
                 {...(onAccessPress ? { onPress: onAccessPress } : {})}
               >
-                <ShieldCheckIcon className="size-5 text-ai-input-panel-icon-warning" />
+                <ShieldCheckIcon className="size-4 text-ai-input-panel-icon-warning" />
                 <span className="shrink-0 whitespace-nowrap px-xxs">
                   {accessLabel ?? messages.ui_ai_full_access()}
                 </span>
-                <ChevronDownIcon className="size-5" />
+                <ChevronDownIcon className="size-3.5" />
               </AriaButton>
             ) : null}
           </div>

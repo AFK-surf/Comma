@@ -3,7 +3,7 @@ defmodule SalixMCP.Provider do
 
   @behaviour SalixAgent.Tools.MCP
 
-  alias SalixMCP.{Credentials, Gateway, HostedServices, SlackSendGuard, Store}
+  alias SalixMCP.{Credentials, Gateway, HostedServices, Store}
 
   # Targets of MCP servers in the Comma desktop app, reached through the device's
   # Connector (SalixMCP.Connection client_mcp).
@@ -183,13 +183,16 @@ defmodule SalixMCP.Provider do
     end
   end
 
+  @slack_send_tools ~w(slack_send_message slack_schedule_message)
+
   @impl true
   def call_tool(agent_id, binding_alias, tool_alias, args, ctx) do
     with {:ok, scope} <- Store.scope_for_agent(agent_id),
          {:ok, binding} <-
            Store.find_binding_by_alias(scope.tenant_id, scope.group_id, binding_alias),
          :ok <- requester_owns(binding, ctx),
-         {:ok, tool_name} <- resolve_tool_name(binding, tool_alias) do
+         {:ok, tool_name} <- resolve_tool_name(binding, tool_alias),
+         :ok <- enforce_slack_mcp_policy(scope, binding, tool_name, agent_id, ctx) do
       opts = [
         agent_id: agent_id,
         session_id: ctx[:session_id] || ctx["session_id"],
@@ -208,17 +211,6 @@ defmodule SalixMCP.Provider do
       end
 
       cond do
-        SlackSendGuard.guarded_tool?(binding, tool_name) ->
-          SlackSendGuard.call(
-            scope,
-            binding,
-            tool_name,
-            operation_id(binding["alias"] || binding_alias, tool_alias),
-            args,
-            ctx,
-            fn -> call.([]) end
-          )
-
         HostedServices.per_requester?(binding["mcp_id"]) ->
           call_as_requester(
             binding,
@@ -376,6 +368,107 @@ defmodule SalixMCP.Provider do
     else
       :ok
     end
+  end
+
+  defp enforce_slack_mcp_policy(scope, binding, tool_name, agent_id, ctx) do
+    if binding["mcp_id"] != SalixMCP.Builtins.slack_mcp_id() do
+      :ok
+    else
+      case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(scope.group_id) do
+        {:error, :org_policy_unavailable} ->
+          {:tool_result,
+           slack_policy_failure(
+             "org_policy_unavailable",
+             "Organization member IM policy is currently unavailable; refusing Slack MCP call fail-closed."
+           )}
+
+        {:ok, {:team, policy}} ->
+          cond do
+            tool_name in @slack_send_tools and
+                SalixStore.OAuth.LarkSuite.OrgPolicy.capability_disabled?(policy, "im_speak") ->
+              {:tool_result,
+               slack_policy_failure(
+                 "capability_disabled_by_org_policy",
+                 "Organization policy disables im_speak; cannot send or schedule Slack messages."
+               )}
+
+            tool_name in @slack_send_tools ->
+              {:tool_result,
+               slack_policy_failure(
+                 "use_personal_im_send_message",
+                 "In Team Workspaces, Slack messages must be sent via personal_im.send_message so Router-only isolation and organization attribution policy are enforced."
+               )}
+
+            SalixStore.OAuth.LarkSuite.OrgPolicy.capability_disabled?(policy, "im_read") and
+                not String.contains?(tool_name, "canvas") ->
+              {:tool_result,
+               slack_policy_failure(
+                 "capability_disabled_by_org_policy",
+                 "Organization policy disables im_read; cannot read Slack messages or channels."
+               )}
+
+            true ->
+              :ok
+          end
+
+        {:ok, :not_team} ->
+          enforce_non_team_slack_send(scope, tool_name, agent_id, ctx)
+      end
+    end
+  end
+
+  defp enforce_non_team_slack_send(scope, tool_name, agent_id, ctx) do
+    if tool_name in @slack_send_tools do
+      personal_mode? =
+        SalixAgent.PersonalIMSendPort.impl() != nil and
+          SalixAgent.PersonalIMSendPort.workspace_policy_mode(scope.tenant_id, scope.group_id) ==
+            :personal
+
+      cond do
+        personal_mode? ->
+          if is_binary(
+               SalixAgent.Tools.PersonalIMSend.verified_personal_owner_principal(
+                 Map.put_new(ctx, :agent_id, agent_id)
+               )
+             ) do
+            :ok
+          else
+            {:tool_result,
+             slack_policy_failure(
+               "direct_owner_required",
+               "Only the Workspace owner's direct turns, verified 1:1 personal channels, or owner-created schedules/loops may send Slack messages."
+             )}
+          end
+
+        unattended?(ctx) or passive_handoff?(ctx) ->
+          {:tool_result,
+           slack_policy_failure(
+             "direct_owner_required",
+             "Automated or passive turns cannot send Slack messages."
+           )}
+
+        true ->
+          :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp passive_handoff?(ctx) do
+    origin = SalixStore.ActingPerson.origin(ctx) || %{}
+    provider = to_string(origin["provider"] || origin[:provider] || "")
+    task_schedule = origin["task_schedule"] || origin[:task_schedule]
+
+    origin["proactive_handoff"] == true or
+      origin[:proactive_handoff] == true or
+      provider == "routine" or
+      not is_nil(task_schedule)
+  end
+
+  defp slack_policy_failure(code, message) do
+    {:tool_failure, Jason.encode!(%{"code" => code, "message" => message}), code,
+     "user_reportable", message, []}
   end
 
   # A schedule fire or a Loop wake carries the principal sealed when it was

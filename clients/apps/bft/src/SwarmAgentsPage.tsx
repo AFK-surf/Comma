@@ -103,7 +103,7 @@ export function SwarmAgentsPage({
                   onRetry();
                   setRailReads((count) => count + 1);
                 }}
-                size="xs"
+                size="small"
               >
                 {t.refresh}
               </Button>
@@ -346,7 +346,7 @@ function AgentRail({
               <Button
                 hierarchy="secondary-gray"
                 onPress={() => setConfiguring(true)}
-                size="xs"
+                size="small"
               >
                 {t.configure}
               </Button>
@@ -413,7 +413,7 @@ function AgentRail({
                           ),
                       });
                     }}
-                    size="xs"
+                    size="small"
                   >
                     {t.startSession}
                   </Button>

@@ -9,13 +9,22 @@ import type {
   ProactiveProposalsShow,
   ProposalActionEvent,
   ProposalClosedEvent,
+  ProposalPreviewWire,
   ProposalsHeldEvent,
 } from "./file-card-host-bridge";
 
 export type FileCardOwner = "proactivity" | "explicit";
 export type FileCardHostLike = Omit<
   FileCardHostBridge,
-  "running" | "ocrImage" | "dropPendingOcr" | "updateThumbnail" | "prewarm"
+  | "running"
+  | "ocrImage"
+  | "dropPendingOcr"
+  | "updateThumbnail"
+  | "prewarm"
+  | "showProposalPreview"
+  | "updateProposalPreview"
+  | "collapseProposalPreview"
+  | "proposalCopied"
 > &
   Partial<FileCardHostBridge>;
 export interface ProposalOverlayListener {
@@ -196,6 +205,18 @@ export class FileCardPresenter {
   hideProposals(opts?: { immediate?: boolean }) {
     this.#proposalsUp = false;
     this.#host?.hideProposals(opts);
+  }
+  showProposalPreview(preview: ProposalPreviewWire) {
+    this.#host?.showProposalPreview?.(preview);
+  }
+  updateProposalPreview(preview: ProposalPreviewWire) {
+    this.#host?.updateProposalPreview?.(preview);
+  }
+  collapseProposalPreview() {
+    this.#host?.collapseProposalPreview?.();
+  }
+  proposalCopied(itemId: string) {
+    this.#host?.proposalCopied?.(itemId);
   }
   ocrImage(requestId: string, path: string) {
     if (this.#disposed) return false;

@@ -224,7 +224,7 @@ pub fn drop_overlay_node(parent : view::View, active : () -> Bool, title : () ->
           .radius(view::Live::Is(comma_tokens::radius_full))
           .ground(view::Live::By(fn() { colors().bg_quaternary }))
           .edge(view::Live::By(fn() { (2.0, colors().ai_input_panel_bg_input) }))
-          let _ = icon_node(c, g, tw(5.0), fn() { colors().ai_input_panel_icon_primary })
+          let _ = icon_node(c, g, tw(4.0), fn() { colors().ai_input_panel_icon_primary })
         })
         i += 1
       }

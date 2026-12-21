@@ -423,6 +423,52 @@ defmodule SalixStore.ConfigJsonTest do
            end)
   end
 
+  test "team_memory_view preserves default when absent, validates allowed fields, and fails closed on invalid input" do
+    assert ConfigJson.team_memory_view_env(%{}) == []
+    assert ConfigJson.team_memory_view_env(%{"team_memory_view" => nil}) == []
+    assert ConfigJson.team_memory_view_env(%{"team_memory_view" => %{}}) == []
+
+    assert ConfigJson.team_memory_view_env(%{"team_memory_view" => %{"max_bytes" => 0}}) == [
+             {:salix_im, :team_memory_view, [max_bytes: 0]}
+           ]
+
+    refute Enum.any?(ConfigJson.app_env(%{}), fn {app, key, _value} ->
+             app == :salix_im and key == :team_memory_view
+           end)
+
+    env =
+      ConfigJson.app_env(%{
+        "team_memory_view" => %{
+          "max_bytes" => 4_096,
+          "organization" => "topic_index",
+          "max_entries" => 25
+        }
+      })
+
+    assert {:salix_im, :team_memory_view, kw} =
+             Enum.find(env, fn {app, key, _} -> app == :salix_im and key == :team_memory_view end)
+
+    assert Keyword.get(kw, :max_bytes) == 4_096
+    assert Keyword.get(kw, :organization) == :topic_index
+    assert Keyword.get(kw, :max_entries) == 25
+
+    for invalid <- [
+          %{"team_memory_view" => "enabled"},
+          %{"team_memory_view" => %{"max_bytes" => -1}},
+          %{"team_memory_view" => %{"max_bytes" => 24_577}},
+          %{"team_memory_view" => %{"max_bytes" => "4096"}},
+          %{"team_memory_view" => %{"organization" => "invalid"}},
+          %{"team_memory_view" => %{"max_entries" => 0}},
+          %{"team_memory_view" => %{"max_entries" => 100}},
+          %{"team_memory_view" => %{"max_bytes" => 4_096, "kinds" => ["decision"]}},
+          %{"team_memory_view" => %{"max_bytes" => 4_096, "unknown" => true}}
+        ] do
+      assert ConfigJson.team_memory_view_env(invalid) == [
+               {:salix_im, :team_memory_view, [max_bytes: 0]}
+             ]
+    end
+  end
+
   defp restore_env(name, nil), do: System.delete_env(name)
   defp restore_env(name, value), do: System.put_env(name, value)
 

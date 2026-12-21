@@ -1133,7 +1133,7 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
     let _ = slot.margin(view::Live::Is((0.0, first.top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
     if first.solo {
       // (a code block fills the reply's width (`[data-kind="code_block"] { width: 100% }`); a table keeps its own)
-      let _ = slot.row(view::Live::Is(first.slots[0].kind == 4))
+      let _ = slot.row(view::Live::Is(first.slots.length() > 0 && first.slots[0].kind == 4))
       md_blocks_made.v = md_blocks_made.v + 1
       match md_arr_get_live(part.live_blocks, first.id) {
         Some(bsig) => {

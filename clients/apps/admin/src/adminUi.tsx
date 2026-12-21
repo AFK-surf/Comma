@@ -179,7 +179,7 @@ export function CopyableId({ value }: { value: string | null | undefined }) {
             )
           )
         }
-        size="sm"
+        size="medium"
       />
     </span>
   );
@@ -254,7 +254,7 @@ export function AdminNotice({
     <output className="admin-operation-notice" data-tone={tone}>
       <span>{message}</span>
       {onDismiss ? (
-        <Button hierarchy="link-gray" onPress={onDismiss} size="sm">
+        <Button hierarchy="link-gray" onPress={onDismiss} size="medium">
           {messages.admin_dismiss()}
         </Button>
       ) : null}

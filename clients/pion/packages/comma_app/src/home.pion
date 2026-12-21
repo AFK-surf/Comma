@@ -1991,7 +1991,7 @@ fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, c
   let copy = if which == 1 { msg("recommendations_generating") } else if which == 2 { msg("recommendations_discovering_sources") } else if which == 3 { msg("recommendations_ready") } else { msg("recommendations_empty") }
   let _ = words_node(e, fn() { copy }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true).words_centered(view::Live::Is(true))
   if which == 4 {
-    let _ = comma_ui::button_node(e, fn() { msg("recommendations_connect_apps") }, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }, size=comma_ui::Size::Sm, hierarchy=comma_ui::Hierarchy::SecondaryGray)
+    let _ = comma_ui::button_node(e, fn() { msg("recommendations_connect_apps") }, fn() { m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins))) }, size=comma_ui::Size::Medium, hierarchy=comma_ui::Hierarchy::SecondaryGray)
   }
 }
 

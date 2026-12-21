@@ -9,23 +9,25 @@ import "view"
 
 test "button: all sizes, icon-only square, leading/trailing icons, dot and adornment" {
   let t = case(fn(p : view::View) {
-    let _ = button_node(p, fn() { "XS" }, fn() { () }, size=Size::Xs)
-    let _ = button_node(p, fn() { "SM" }, fn() { () }, size=Size::Sm)
-    let _ = button_node(p, fn() { "MD" }, fn() { () }, size=Size::Md, leading=comma_icons::outlined_plus_large, trailing=comma_icons::outlined_chevron_down_small)
-    let _ = button_node(p, fn() { "LG" }, fn() { () }, size=Size::Lg, dot=true, adornment=fn(v : view::View) {
+    let _ = button_node(p, fn() { "XS" }, fn() { () }, size=Size::Small)
+    let _ = button_node(p, fn() { "SM" }, fn() { () }, size=Size::Medium)
+    let _ = button_node(p, fn() { "MD" }, fn() { () }, size=Size::Normal, leading=comma_icons::outlined_plus_large, trailing=comma_icons::outlined_chevron_down_small)
+    let _ = button_node(p, fn() { "LG" }, fn() { () }, size=Size::Large, dot=true, adornment=fn(v : view::View) {
       let _ = badge_node(v, fn() { "Beta" }, size=BadgeSize::BadgeXs)
     })
-    let _ = icon_button_node(p, comma_icons::outlined_plus_large, fn() { "Add" }, fn() { () }, size=Size::Sm)
-    let _ = button_node(p, fn() { "FallbackIcon" }, fn() { () }, size=Size::Md, icon_only=true)
+    let _ = icon_button_node(p, comma_icons::outlined_plus_large, fn() { "Add" }, fn() { () }, size=Size::Medium)
+    let _ = button_node(p, fn() { "FallbackIcon" }, fn() { () }, size=Size::Normal, icon_only=true)
   })
-  debug_assert((rect_of(t, view::Role::Button, "XS").3 - 32.0).abs() < 0.01, "xs height 32")
-  debug_assert((rect_of(t, view::Role::Button, "SM").3 - 36.0).abs() < 0.01, "sm height 36")
-  debug_assert((rect_of(t, view::Role::Button, "MD").3 - 40.0).abs() < 0.01, "md height 40")
-  debug_assert((rect_of(t, view::Role::Button, "LG").3 - 44.0).abs() < 0.01, "lg height 44")
+  debug_assert((rect_of(t, view::Role::Button, "XS").3 - 24.0).abs() < 0.01, "small height 24")
+  debug_assert((rect_of(t, view::Role::Button, "SM").3 - 28.0).abs() < 0.01, "medium height 28")
+  debug_assert((rect_of(t, view::Role::Button, "MD").3 - 32.0).abs() < 0.01, "normal height 32")
+  debug_assert((rect_of(t, view::Role::Button, "LG").3 - 36.0).abs() < 0.01, "large height 36")
+  debug_assert(Size::Small.pad() == 8.0 && Size::Medium.pad() == 10.0 && Size::Normal.pad() == 12.0 && Size::Large.pad() == 14.0, "4-tier horizontal pad 8/10/12/14")
+  debug_assert(Size::Small.icon_pad() == 6.0 && Size::Medium.icon_pad() == 8.0 && Size::Normal.icon_pad() == 10.0 && Size::Large.icon_pad() == 12.0, "4-tier icon-side pad 6/8/10/12")
   let (_, _, aw, ah) = rect_of(t, view::Role::Button, "Add")
-  debug_assert((aw - 36.0).abs() < 0.01 && (ah - 36.0).abs() < 0.01, "sm icon-only button is 36x36 square: \{aw}x\{ah}")
+  debug_assert((aw - 28.0).abs() < 0.01 && (ah - 28.0).abs() < 0.01, "medium icon-only button is 28x28 square: \{aw}x\{ah}")
   let (_, _, fw, fh) = rect_of(t, view::Role::Button, "FallbackIcon")
-  debug_assert((fw - 40.0).abs() < 0.01 && (fh - 40.0).abs() < 0.01, "md icon-only fallback is 40x40 square")
+  debug_assert((fw - 32.0).abs() < 0.01 && (fh - 32.0).abs() < 0.01, "normal icon-only fallback is 32x32 square")
   debug_assert(t.find("Beta") is Some(_), "adornment renders inside button")
   t.dispose()
 }
@@ -423,7 +425,7 @@ test "face single-node direct path, multi-layer/spread shadows, lazy plain_butto
   let mut flat_ok = false
   let mut multi_ok = false
   for d in t.drawn() {
-    if d.ground == colors().bg_secondary && d.edge == (comma_tokens::border_width_default, colors().border_primary) {
+    if d.ground == colors().bg_secondary && d.edge == (comma_tokens::border_width_0_5, colors().border_primary) {
       flat_ok = true
     }
     if d.ground == colors().bg_popup_secondary {

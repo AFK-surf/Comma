@@ -51,7 +51,7 @@ pub fn collapse_node(parent : view::View, title : () -> String, open : signals::
           })
         }
       }
-      let chevron = icon_node(h, comma_icons::outlined_chevron_down_small, comma_tokens::space_2xl, fn() { colors().fg_quaternary })
+      let chevron = icon_node(h, comma_icons::outlined_chevron_down_small, comma_tokens::space_xl, fn() { colors().fg_quaternary })
       let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turn.shown(h) }))
       ring_node(h, ink=focus_ink_gray())
     })

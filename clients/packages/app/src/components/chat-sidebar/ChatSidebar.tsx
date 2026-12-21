@@ -627,7 +627,7 @@ export function ChatSidebarSurface({
     })),
     ...agentBrowsers.map((page) => ({
       closable: true,
-      icon: <GlobeIcon className="size-5" />,
+      icon: <GlobeIcon className="size-4" />,
       id: `${agentBrowserTabPrefix}${page.id}`,
       label: messages.chat_browser_panel(),
       panelId: `chat-sidebar-agent-browser-panel-${page.id}`,
@@ -637,7 +637,7 @@ export function ChatSidebarSurface({
       // A document's tab keeps the file's own icon, in a window of its own too: the panel says where it is.
       icon: (
         <FileTypeIcon
-          className="size-5"
+          className="size-4"
           fileName={preview.source.fileName}
           mimeType={preview.source.mimeType}
         />
@@ -648,7 +648,7 @@ export function ChatSidebarSurface({
     })),
     ...drivePreviews.map((preview) => ({
       closable: true,
-      icon: <FileTypeIcon className="size-5" fileName={preview.name} />,
+      icon: <FileTypeIcon className="size-4" fileName={preview.name} />,
       id: driveTabId(preview.id),
       label: preview.name,
       panelId: `chat-sidebar-drive-panel-${preview.id}`,
@@ -656,7 +656,7 @@ export function ChatSidebarSurface({
     ...appPages.map((page) => ({
       closable: true,
       // A tab keeps its own icon while what it shows is in a window of its own: the panel says where it is.
-      icon: <SquareGridCircleIcon className="size-5" />,
+      icon: <SquareGridCircleIcon className="size-4" />,
       id: `${appTabPrefix}${page.id}`,
       label: page.name,
       panelId: `chat-sidebar-app-panel-${page.id}`,
@@ -665,9 +665,9 @@ export function ChatSidebarSurface({
       closable: true,
       icon:
         page.screen || page.target === "models" ? (
-          <PhoneDynamicIslandIcon className="size-5" />
+          <PhoneDynamicIslandIcon className="size-4" />
         ) : (
-          <MacbookIcon className="size-5" />
+          <MacbookIcon className="size-4" />
         ),
       id: `${screenTabPrefix}${page.id}`,
       label: page.screen
@@ -687,7 +687,7 @@ export function ChatSidebarSurface({
     })),
     ...changesPages.map((page) => ({
       closable: true,
-      icon: <BranchIcon className="size-5" />,
+      icon: <BranchIcon className="size-4" />,
       id: changesTabId(page.id),
       label: page.branch
         ? `${messages.coding_changes()} · ${page.branch}`
@@ -697,7 +697,7 @@ export function ChatSidebarSurface({
     ...stillfailPreviews.map((preview) => ({
       closable: true,
       icon: (
-        <span className="flex size-5 items-center justify-center [&>svg]:size-4">
+        <span className="flex size-4 items-center justify-center [&>svg]:size-4">
           <LinkProviderIcon source={{ appId: "stillfail", appName: "still.fail" }} />
         </span>
       ),
@@ -710,7 +710,7 @@ export function ChatSidebarSurface({
       return {
         closable: true,
         icon: (
-          <span className="flex size-5 items-center justify-center [&>svg]:size-4">
+          <span className="flex size-4 items-center justify-center [&>svg]:size-4">
             <LinkProviderIcon source={source} />
           </span>
         ),
@@ -723,7 +723,7 @@ export function ChatSidebarSurface({
       const entry = ascViewEntry(page.view);
       return {
         closable: true,
-        icon: <entry.Icon className="size-5" />,
+        icon: <entry.Icon className="size-4" />,
         id: ascTabId(page.id),
         label: entry.title(messages),
         panelId: `chat-sidebar-asc-panel-${page.id}`,
@@ -734,7 +734,7 @@ export function ChatSidebarSurface({
       duplicable: page.kind !== "terminal" && Boolean(page.url),
       icon:
         page.kind === "terminal" ? (
-          <ConsoleSimpleIcon className="size-5" />
+          <ConsoleSimpleIcon className="size-4" />
         ) : (
           <BrowserPageIcon favicon={page.favicon} />
         ),
@@ -1346,7 +1346,7 @@ function ChatSidebarEmptyState({
         className="h-7 px-lg"
         hierarchy="secondary-gray"
         onPress={onCreateBrowserTab}
-        size="sm"
+        size="medium"
       >
         {messages.chat_sidebar_new_browser_tab()}
       </Button>
@@ -3037,7 +3037,7 @@ function BrowserUnavailable({
           className="h-7 px-lg"
           hierarchy="secondary-gray"
           onPress={() => requestDesktopApp("browser")}
-          size="sm"
+          size="medium"
         >
           {messages.desktop_app_get()}
         </Button>
@@ -3071,7 +3071,7 @@ function normalizeBrowserAddress(value: string) {
 
 function BrowserPageIcon({ favicon }: { favicon: string | undefined }) {
   const [failed, setFailed] = useState<string>();
-  if (!favicon || failed === favicon) return <GlobeIcon className="size-5" />;
+  if (!favicon || failed === favicon) return <GlobeIcon className="size-4" />;
   return (
     <img
       alt=""

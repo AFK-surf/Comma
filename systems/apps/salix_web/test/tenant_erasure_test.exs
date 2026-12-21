@@ -64,7 +64,9 @@ defmodule SalixWeb.TenantErasureTest do
     CutoverMarkers.record(marker_name, %{
       "phase" => "complete",
       "processed" => 0,
-      "failed" => 0
+      "failed" => 0,
+      "post_apply_verified" => true,
+      "post_apply_live_shared_blob_uuids" => 0
     })
 
     on_exit(fn ->
@@ -431,12 +433,28 @@ defmodule SalixWeb.TenantErasureTest do
     assert {:ok, _} = S3.get(Keys.agent_workspace_state(agent_id))
     assert {:ok, _} = S3.get(blob_key)
 
-    # Once marker is cleanly complete, a transient S3 error reading the manifest
-    # propagates instead of silently skipping blob deletion and deleting the manifest.
+    # Unverified marker with phase == "complete" and failed == 0 still defers fail-closed.
     CutoverMarkers.record(TenantErasure.blob_backfill_marker(), %{
       "phase" => "complete",
       "processed" => 1,
       "failed" => 0
+    })
+
+    assert {:defer, :blob_backfill_incomplete} =
+             TenantErasure.erase_step(tid, group_ids: [gid])
+
+    assert {:ok, _} = S3.get(Keys.agent_workspace_state(agent_id))
+    assert {:ok, _} = S3.get(blob_key)
+
+    # Once marker is cleanly complete and post-apply verified with zero live shared blobs,
+    # a transient S3 error reading the manifest propagates instead of silently skipping
+    # blob deletion and deleting the manifest.
+    CutoverMarkers.record(TenantErasure.blob_backfill_marker(), %{
+      "phase" => "complete",
+      "processed" => 1,
+      "failed" => 0,
+      "post_apply_verified" => true,
+      "post_apply_live_shared_blob_uuids" => 0
     })
 
     manifest_key = Keys.agent_workspace_state(agent_id)

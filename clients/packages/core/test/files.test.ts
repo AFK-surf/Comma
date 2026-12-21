@@ -1,8 +1,15 @@
 import { CoreClient } from "@comma/core-kernel/client";
-import { describe, expect, it } from "vitest";
+import { HostError } from "@comma/core-kernel";
+import { Effect } from "effect";
+import { describe, expect, it, vi } from "vitest";
 import type { FileSource } from "../src/contract.ts";
 import { FILE_READ_TIMEOUT_MS } from "../src/files.ts";
-import type { ApiResponse } from "../src/host.ts";
+import {
+  MEDIA_TOO_LARGE_ERROR,
+  type ApiResponse,
+  type MediaReadRequest,
+} from "../src/host.ts";
+import { mediaFetch } from "../src/hosts/node.ts";
 import {
   FakeHost,
   inProcessOpener,
@@ -169,7 +176,7 @@ describe("a chat file's bytes", () => {
       status: 206,
       headers: [
         ["content-type", "application/pdf"],
-        ["content-range", "bytes 0-10000000/40000000"],
+        ["content-range", "bytes 0-0/40000000"],
       ],
       body: new Uint8Array(1),
     }));
@@ -449,5 +456,647 @@ describe("a chat file saved into Downloads", () => {
       await t.save({ source: "agent-blob", group: "g 1", agent: "a", blobRef })
     ).toEqual({ error: expect.objectContaining({ code: "invalid_params" }) });
     expect(t.desktop.streamedSaves).toEqual([]);
+  });
+});
+
+function setupDirect(
+  onMedia: (request: MediaReadRequest) => Effect.Effect<ApiResponse, HostError>
+) {
+  const host = new FakeHost();
+  const seenMedia: MediaReadRequest[] = [];
+  host.readMediaUrl = (request) => {
+    seenMedia.push(request);
+    return onMedia(request);
+  };
+  const core = startTestCore(host);
+  const client = new CoreClient(inProcessOpener(core, host), {
+    schedule: () => undefined,
+  });
+  core.observeSession(signedIn());
+  const read = async (source: FileSource, ms = 100, signal?: AbortSignal) => {
+    const asked = client.call("files.read", source, undefined, signal).then(
+      (value) => ({ value }),
+      (error: { code: string; status?: number }) => ({ error })
+    );
+    await host.time!.pass(ms);
+    return asked;
+  };
+  const readRange = async (
+    source: FileSource,
+    offset: number,
+    length: number,
+    ms = 100,
+    signal?: AbortSignal
+  ) => {
+    const asked = client
+      .call("files.readRange", { source, offset, length }, undefined, signal)
+      .then(
+        (value) => ({ value }),
+        (error: { code: string; status?: number }) => ({ error })
+      );
+    await host.time!.pass(ms);
+    return asked;
+  };
+  return { api: host.api, time: host.time!, seenMedia, read, readRange };
+}
+
+describe("reading attachments directly from signed media URLs", () => {
+  it("streams attachment bytes from the signed media URL and reuses the cached URL across range reads", async () => {
+    const full = new TextEncoder().encode("<html>hello world</html>");
+    const t = setupDirect((req) => {
+      const range = req.headers.find(([k]) => k.toLowerCase() === "range")?.[1];
+      const match = range?.match(/^bytes=(\d+)-(\d+)$/);
+      const start = Number(match![1]);
+      const end = Math.min(Number(match![2]), full.byteLength - 1);
+      return Effect.succeed({
+        status: 206,
+        headers: [
+          ["content-type", "text/html"],
+          ["content-range", `bytes ${start}-${end}/${full.byteLength}`],
+        ],
+        body: full.subarray(start, end + 1),
+      });
+    });
+    const expiresAt = Math.floor(t.time.now() / 1000) + 600;
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/page.html?sig=1",
+        expires_at: expiresAt,
+      })
+    );
+
+    const first = await t.readRange(savedAttachment, 0, 6);
+    const second = await t.readRange(savedAttachment, 6, 100);
+    expect(first).toEqual({
+      value: {
+        bytes: full.subarray(0, 6),
+        type: "text/html",
+        size: full.byteLength,
+      },
+    });
+    expect(second).toEqual({
+      value: {
+        bytes: full.subarray(6),
+        type: "text/html",
+        size: full.byteLength,
+      },
+    });
+    // Only one /media mint, zero GET requests to the Comma API proxy.
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(1);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+    expect(t.seenMedia).toHaveLength(2);
+    expect(t.seenMedia[0]!.url).toBe("https://blobs.example.test/b/page.html?sig=1");
+  });
+
+  it("re-mints a cached signed media URL once it enters the refresh window", async () => {
+    let mints = 0;
+    const t = setupDirect(() =>
+      Effect.succeed({
+        status: 200,
+        headers: [["content-type", "image/png"]],
+        body: new Uint8Array([1, 2, 3]),
+      })
+    );
+    t.api.on("POST", `${attachmentPath}/media`, () => {
+      mints += 1;
+      return json(200, {
+        url: `https://blobs.example.test/b/img.png?sig=${mints}`,
+        expires_at: Math.floor(t.time.now() / 1000) + 120,
+      });
+    });
+
+    await t.read(savedAttachment);
+    await t.time.pass(65_000);
+    await t.read(savedAttachment);
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(2);
+    expect(t.seenMedia.map((r) => r.url)).toEqual([
+      "https://blobs.example.test/b/img.png?sig=1",
+      "https://blobs.example.test/b/img.png?sig=2",
+    ]);
+  });
+
+  it("evicts and falls back to the Comma API when the signed media URL refuses or fails", async () => {
+    const t = setupDirect(() =>
+      Effect.succeed({
+        status: 403,
+        headers: [],
+        body: new Uint8Array(),
+      })
+    );
+    const expiresAt = Math.floor(t.time.now() / 1000) + 600;
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/expired?sig=old",
+        expires_at: expiresAt,
+      })
+    );
+    t.api.on("GET", attachmentPath, () =>
+      bytes(new Uint8Array([7, 8, 9]), "image/png")
+    );
+
+    expect(await t.read(savedAttachment)).toEqual({
+      value: { bytes: new Uint8Array([7, 8, 9]), type: "image/png" },
+    });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(1);
+
+    // During the 60s cooldown, subsequent reads skip /media and go straight to the API proxy.
+    expect(await t.read(savedAttachment)).toEqual({
+      value: { bytes: new Uint8Array([7, 8, 9]), type: "image/png" },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(1);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(2);
+
+    // After the cooldown expires, the evicted URL is minted again rather than reused.
+    await t.time.pass(60_000);
+    await t.read(savedAttachment);
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(2);
+  });
+
+  it("fails too_large directly without falling back to the API when signed media exceeds the limit", async () => {
+    const t = setupDirect(() => Effect.fail(new HostError(MEDIA_TOO_LARGE_ERROR)));
+    const expiresAt = Math.floor(t.time.now() / 1000) + 600;
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/huge?sig=1",
+        expires_at: expiresAt,
+      })
+    );
+
+    expect(await t.read(savedAttachment)).toEqual({
+      error: expect.objectContaining({ code: "too_large" }),
+    });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+  });
+
+  it("handles 416 range past end directly on the signed media URL", async () => {
+    const t = setupDirect(() =>
+      Effect.succeed({ status: 416, headers: [], body: new Uint8Array() })
+    );
+    const expiresAt = Math.floor(t.time.now() / 1000) + 600;
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/eof?sig=1",
+        expires_at: expiresAt,
+      })
+    );
+
+    expect(await t.readRange(savedAttachment, 42, 10)).toEqual({
+      value: { bytes: new Uint8Array(), type: "", size: 42 },
+    });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+  });
+
+  it("fails timeout directly after 10 minutes without falling back to the API", async () => {
+    const t = setupDirect(() => Effect.never);
+    const expiresAt = Math.floor(t.time.now() / 1000) + 600;
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/slow?sig=1",
+        expires_at: expiresAt,
+      })
+    );
+
+    expect(await t.read(savedAttachment, FILE_READ_TIMEOUT_MS + 100)).toEqual({
+      error: expect.objectContaining({ code: "timeout" }),
+    });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+  });
+
+  it("propagates 401 from /media without falling back to the API proxy", async () => {
+    const t = setupDirect(() =>
+      Effect.succeed({ status: 200, headers: [], body: new Uint8Array([1]) })
+    );
+    t.api.on("POST", `${attachmentPath}/media`, json(401, { error: "unauthorized" }));
+
+    expect(await t.read(savedAttachment)).toEqual({
+      error: expect.objectContaining({ status: 401 }),
+    });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+    expect(t.seenMedia).toHaveLength(0);
+  });
+
+  it("bounds total timeout to 10 minutes including /media mint latency", async () => {
+    const t = setupDirect(() => Effect.never);
+    const expiresAt = Math.floor(t.time.now() / 1000) + 1200;
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/delayed-mint?sig=1",
+        expires_at: expiresAt,
+      })
+    );
+    const releaseMint = t.api.hold("POST", `${attachmentPath}/media`);
+
+    let settled: unknown;
+    void t.read(savedAttachment, 0).then((answer) => (settled = answer));
+
+    await t.time.pass(25_000, 5_000);
+    releaseMint();
+    await t.time.pass(FILE_READ_TIMEOUT_MS - 26_000, 10_000);
+    expect(settled).toBeUndefined();
+
+    // Total elapsed reaches FILE_READ_TIMEOUT_MS (600s), not 625s.
+    await t.time.pass(2_000, 1_000);
+    expect(settled).toMatchObject({ error: { code: "timeout" } });
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      name: "mismatched range start",
+      headers: [
+        ["content-type", "text/plain"],
+        ["content-range", "bytes 0-2/10"],
+      ] as [string, string][],
+      body: new Uint8Array([1, 2, 3]),
+    },
+    {
+      name: "wildcard total length",
+      headers: [
+        ["content-type", "text/plain"],
+        ["content-range", "bytes 4-6/*"],
+      ] as [string, string][],
+      body: new Uint8Array([5, 6, 7]),
+    },
+    {
+      name: "missing Content-Range header",
+      headers: [["content-type", "text/plain"]] as [string, string][],
+      body: new Uint8Array([5, 6, 7]),
+    },
+    {
+      name: "body length mismatch",
+      headers: [
+        ["content-type", "text/plain"],
+        ["content-range", "bytes 4-6/10"],
+      ] as [string, string][],
+      body: new Uint8Array([5, 6]),
+    },
+  ])(
+    "falls back to Comma API when direct 206 has invalid Content-Range ($name)",
+    async ({ headers, body }) => {
+      const t = setupDirect(() => Effect.succeed({ status: 206, headers, body }));
+      t.api.on(
+        "POST",
+        `${attachmentPath}/media`,
+        json(200, {
+          url: "https://blobs.example.test/b/bad-range?sig=1",
+          expires_at: Math.floor(t.time.now() / 1000) + 600,
+        })
+      );
+      t.api.on("GET", attachmentPath, () => ({
+        status: 206,
+        headers: [
+          ["content-type", "text/plain"],
+          ["content-range", "bytes 4-6/10"],
+        ],
+        body: new Uint8Array([14, 15, 16]),
+      }));
+
+      expect(await t.readRange(savedAttachment, 4, 3)).toEqual({
+        value: {
+          bytes: new Uint8Array([14, 15, 16]),
+          type: "text/plain",
+          size: 10,
+        },
+      });
+      expect(t.api.seen("GET", attachmentPath)).toHaveLength(1);
+    }
+  );
+
+  it("fails explicitly when the Comma API proxy itself returns an invalid 206", async () => {
+    const t = setup();
+    t.api.on("GET", attachmentPath, () => ({
+      status: 206,
+      headers: [
+        ["content-type", "text/plain"],
+        ["content-range", "bytes 0-2/10"],
+      ],
+      body: new Uint8Array([1, 2, 3]),
+    }));
+
+    const asked = t.client
+      .call("files.readRange", { source: savedAttachment, offset: 4, length: 3 })
+      .then(
+        (value) => ({ value }),
+        (error: { code: string }) => ({ error })
+      );
+    await t.time.pass(100);
+    expect(await asked).toMatchObject({ error: { code: "invalid_response" } });
+  });
+
+  it("deduplicates concurrent /media mints for the same path", async () => {
+    const t = setupDirect(() =>
+      Effect.succeed({
+        status: 206,
+        headers: [
+          ["content-type", "text/plain"],
+          ["content-range", "bytes 0-2/3"],
+        ],
+        body: new Uint8Array([1, 2, 3]),
+      })
+    );
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/shared?sig=1",
+        expires_at: Math.floor(t.time.now() / 1000) + 600,
+      })
+    );
+    const releaseMint = t.api.hold("POST", `${attachmentPath}/media`);
+
+    const first = t.readRange(savedAttachment, 0, 3, 0);
+    const second = t.readRange(savedAttachment, 0, 3, 0);
+    await t.time.pass(50);
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(1);
+
+    releaseMint();
+    await t.time.pass(100);
+    expect(await first).toEqual({
+      value: { bytes: new Uint8Array([1, 2, 3]), type: "text/plain", size: 3 },
+    });
+    expect(await second).toEqual({
+      value: { bytes: new Uint8Array([1, 2, 3]), type: "text/plain", size: 3 },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(1);
+    expect(t.seenMedia).toHaveLength(2);
+  });
+
+  it("does not let a late failure on an old URL evict a newly refreshed URL", async () => {
+    let failFirstMedia!: () => void;
+    let mints = 0;
+    const t = setupDirect((req) => {
+      if (req.url.endsWith("sig=1")) {
+        return Effect.callback<ApiResponse, HostError>((resume) => {
+          failFirstMedia = () =>
+            resume(Effect.fail(new HostError("late old url failure")));
+        });
+      }
+      return Effect.succeed({
+        status: 200,
+        headers: [["content-type", "image/png"]],
+        body: new Uint8Array([9, 9]),
+      });
+    });
+    t.api.on("POST", `${attachmentPath}/media`, () => {
+      mints += 1;
+      return json(200, {
+        url: `https://blobs.example.test/b/versioned?sig=${mints}`,
+        expires_at: Math.floor(t.time.now() / 1000) + (mints === 1 ? 120 : 600),
+      });
+    });
+    t.api.on("GET", attachmentPath, () => bytes(new Uint8Array([1]), "image/png"));
+
+    // Start read 1 using sig=1 (held open in readMediaUrl).
+    const first = t.read(savedAttachment, 0);
+    await t.time.pass(100);
+    expect(t.seenMedia.map((r) => r.url)).toEqual([
+      "https://blobs.example.test/b/versioned?sig=1",
+    ]);
+
+    // Advance into refresh window so read 2 mints sig=2 and updates the cache.
+    await t.time.pass(65_000);
+    expect(await t.read(savedAttachment)).toEqual({
+      value: { bytes: new Uint8Array([9, 9]), type: "image/png" },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(2);
+
+    // Now read 1 fails late on sig=1 (falls back to proxy); sig=2 must remain cached.
+    failFirstMedia();
+    await t.time.pass(100);
+    expect(await first).toEqual({
+      value: { bytes: new Uint8Array([1]), type: "image/png" },
+    });
+
+    // Next read must still reuse cached sig=2 without re-minting.
+    expect(await t.read(savedAttachment)).toEqual({
+      value: { bytes: new Uint8Array([9, 9]), type: "image/png" },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(2);
+    expect(t.seenMedia.map((r) => r.url)).toEqual([
+      "https://blobs.example.test/b/versioned?sig=1",
+      "https://blobs.example.test/b/versioned?sig=2",
+      "https://blobs.example.test/b/versioned?sig=2",
+    ]);
+  });
+
+  it("checks HTTP status before maxBytes in mediaFetch so large error bodies return their status", async () => {
+    for (const status of [403, 503]) {
+      const cancel = vi.fn(async () => undefined);
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+        status,
+        headers: new Headers({ "content-length": "999999999" }),
+        body: { cancel } as unknown as ReadableStream<Uint8Array>,
+      } as unknown as Response);
+      try {
+        const result = await Effect.runPromise(
+          mediaFetch({
+            url: "https://blobs.example.test/b/denied?sig=1",
+            headers: [],
+            maxBytes: 1024,
+          })
+        );
+        expect(result.status).toBe(status);
+        expect(result.body.byteLength).toBe(0);
+        expect(cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    }
+  });
+
+  it("falls back to the Comma API proxy and cools down when /media mint times out before the 600s deadline", async () => {
+    const t = setupDirect(() =>
+      Effect.succeed({ status: 200, headers: [], body: new Uint8Array([9]) })
+    );
+    // Hang /media indefinitely so the API request hits its own 30s timeout while 570s remain.
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      () => new Promise<never>(() => undefined)
+    );
+    t.api.on("GET", attachmentPath, () =>
+      bytes(new Uint8Array([4, 5, 6]), "image/png")
+    );
+
+    const first = t.read(savedAttachment, 0);
+    await t.time.pass(35_000, 5_000);
+    expect(await first).toEqual({
+      value: { bytes: new Uint8Array([4, 5, 6]), type: "image/png" },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(1);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(1);
+
+    // Within 60s cooldown, next read goes straight to API proxy without re-minting.
+    expect(await t.read(savedAttachment)).toEqual({
+      value: { bytes: new Uint8Array([4, 5, 6]), type: "image/png" },
+    });
+    expect(t.api.seen("POST", `${attachmentPath}/media`)).toHaveLength(1);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(2);
+  });
+
+  it("reassembles segmented 206 responses in readFile and fails on premature EOF", async () => {
+    const full = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let calls = 0;
+    const t = setupDirect((req) => {
+      calls += 1;
+      const range = req.headers.find(([k]) => k.toLowerCase() === "range")?.[1];
+      if (range === "bytes=0-10000000") {
+        return Effect.succeed({
+          status: 206,
+          headers: [
+            ["content-type", "application/octet-stream"],
+            ["content-range", "bytes 0-2/10"],
+          ],
+          body: full.subarray(0, 3),
+        });
+      }
+      if (range === "bytes=3-9") {
+        return Effect.succeed({
+          status: 206,
+          headers: [
+            ["content-type", "application/octet-stream"],
+            ["content-range", "bytes 3-9/10"],
+          ],
+          body: full.subarray(3, 10),
+        });
+      }
+      return Effect.succeed({ status: 416, headers: [], body: new Uint8Array() });
+    });
+    t.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/segmented?sig=1",
+        expires_at: Math.floor(t.time.now() / 1000) + 600,
+      })
+    );
+
+    expect(await t.read(savedAttachment)).toEqual({
+      value: { bytes: full, type: "application/octet-stream" },
+    });
+    expect(calls).toBe(2);
+
+    // Premature EOF (416 on continuation) must fail instead of returning a truncated file.
+    const t2 = setupDirect((req) => {
+      const range = req.headers.find(([k]) => k.toLowerCase() === "range")?.[1];
+      if (range === "bytes=0-10000000") {
+        return Effect.succeed({
+          status: 206,
+          headers: [
+            ["content-type", "application/octet-stream"],
+            ["content-range", "bytes 0-2/10"],
+          ],
+          body: full.subarray(0, 3),
+        });
+      }
+      return Effect.succeed({ status: 416, headers: [], body: new Uint8Array() });
+    });
+    t2.api.on(
+      "POST",
+      `${attachmentPath}/media`,
+      json(200, {
+        url: "https://blobs.example.test/b/truncated?sig=1",
+        expires_at: Math.floor(t2.time.now() / 1000) + 600,
+      })
+    );
+
+    expect(await t2.read(savedAttachment)).toMatchObject({
+      error: { code: "invalid_response" },
+    });
+  });
+
+  it("keeps shared mint alive when one caller cancels, and interrupts it when all waiters cancel", async () => {
+    const signals: AbortSignal[] = [];
+    const resolvers: (() => void)[] = [];
+    const t = setupDirect(() =>
+      Effect.succeed({
+        status: 206,
+        headers: [
+          ["content-type", "text/plain"],
+          ["content-range", "bytes 0-2/3"],
+        ],
+        body: new Uint8Array([1, 2, 3]),
+      })
+    );
+    t.api.on("POST", `${attachmentPath}/media`, (_req, signal) => {
+      signals.push(signal);
+      return new Promise<ApiResponse>((resolve) => {
+        resolvers.push(() =>
+          resolve(
+            json(200, {
+              url: `https://blobs.example.test/b/cancel-test?sig=${signals.length}`,
+              expires_at: Math.floor(t.time.now() / 1000) + 600,
+            })
+          )
+        );
+      });
+    });
+
+    // Case 1: Two concurrent callers; cancel first -> second still completes on the shared mint.
+    const c1 = new AbortController();
+    const r1 = t.readRange(savedAttachment, 0, 3, 0, c1.signal);
+    const r2 = t.readRange(savedAttachment, 0, 3, 0);
+    await t.time.pass(50);
+    expect(signals).toHaveLength(1);
+    c1.abort();
+    await t.time.pass(50);
+    expect(await r1).toMatchObject({ error: { code: "cancelled" } });
+    expect(signals[0]!.aborted).toBe(false);
+    resolvers[0]!();
+    await t.time.pass(100);
+    expect(await r2).toEqual({
+      value: { bytes: new Uint8Array([1, 2, 3]), type: "text/plain", size: 3 },
+    });
+
+    // Case 2: Cancel all waiters on a fresh path -> underlying /media request is aborted and cleaned up.
+    const otherSource: FileSource = {
+      ...savedAttachment,
+      index: 9,
+    };
+    const otherPath = "/v1/comma/groups/g%201/conversations/c/messages/m/attachments/9";
+    const otherSignals: AbortSignal[] = [];
+    let otherMints = 0;
+    t.api.on("POST", `${otherPath}/media`, (_req, signal) => {
+      otherMints += 1;
+      otherSignals.push(signal);
+      if (otherMints === 1) return new Promise<never>(() => undefined);
+      return json(200, {
+        url: "https://blobs.example.test/b/after-cancel?sig=2",
+        expires_at: Math.floor(t.time.now() / 1000) + 600,
+      });
+    });
+
+    const a1 = new AbortController();
+    const a2 = new AbortController();
+    const p1 = t.readRange(otherSource, 0, 3, 0, a1.signal);
+    const p2 = t.readRange(otherSource, 0, 3, 0, a2.signal);
+    await t.time.pass(50);
+    expect(otherSignals).toHaveLength(1);
+    a1.abort();
+    await t.time.pass(50);
+    expect(otherSignals[0]!.aborted).toBe(false);
+    a2.abort();
+    await t.time.pass(50);
+    expect(await p1).toMatchObject({ error: { code: "cancelled" } });
+    expect(await p2).toMatchObject({ error: { code: "cancelled" } });
+    expect(otherSignals[0]!.aborted).toBe(true);
+
+    // Subsequent read starts a fresh mint cleanly (no stale in-flight entry).
+    expect(await t.readRange(otherSource, 0, 3)).toEqual({
+      value: { bytes: new Uint8Array([1, 2, 3]), type: "text/plain", size: 3 },
+    });
+    expect(otherMints).toBe(2);
   });
 });

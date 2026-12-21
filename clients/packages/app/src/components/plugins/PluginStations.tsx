@@ -112,7 +112,7 @@ export function PluginStationsList({
         <Button
           className="h-7 w-7"
           hierarchy="tertiary-gray"
-          size="xs"
+          size="small"
           iconOnly
           iconLeading={<PlusIcon />}
           isDisabled={connectPending}
@@ -147,7 +147,7 @@ export function PluginStationsList({
                 <Button
                   className="h-7 w-7"
                   hierarchy="tertiary-gray"
-                  size="xs"
+                  size="small"
                   iconOnly
                   iconLeading={<MoreHorizontalIcon />}
                   isDisabled={busy}

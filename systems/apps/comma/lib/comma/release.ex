@@ -978,12 +978,24 @@ defmodule Comma.Release do
 
   Defaults to `dry_run: true`. Pass `dry_run: false` to copy shared Team blobs
   into fresh Team-owned UUIDs and record the `forwarded_blob_isolation_v1`
-  cutover marker (which requires `failed == 0` to unblock `SalixTenantErasure`).
+  cutover marker (which requires `failed == 0` and zero post-apply live shared
+  blobs to unblock `SalixTenantErasure`).
   """
   def backfill_forwarded_blobs(opts \\ []) when is_list(opts) do
     comma_repo = Module.concat([Comma, Repo])
+    salix_repo = Module.concat([SalixStore, Repo])
     backfill = Module.concat([SalixWeb, Migrations, ForwardedBlobBackfill])
 
+    group_resolver = fn -> resolve_backfill_groups(comma_repo, salix_repo) end
+
+    apply(backfill, :run, [
+      opts
+      |> Keyword.put_new(:dry_run, true)
+      |> Keyword.put(:group_resolver, group_resolver)
+    ])
+  end
+
+  defp resolve_backfill_groups(comma_repo, salix_repo) do
     %{rows: team_ws_rows} =
       sql_query!(
         comma_repo,
@@ -1022,16 +1034,662 @@ defmodule Comma.Release do
         []
       )
 
-    team_group_ids = Enum.map(team_ws_rows ++ team_collab_rows, &hd/1)
-    personal_group_ids = Enum.map(personal_ws_rows ++ personal_collab_rows, &hd/1)
+    %{rows: deleted_collab_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT DISTINCT
+          NULLIF(elem->>'group_id', '') AS group_id,
+          NULLIF(elem->>'salix_tenant_id', '') AS salix_tenant_id
+        FROM comma_external_operations,
+             LATERAL jsonb_array_elements(metadata->'collaboration_groups') AS elem
+        WHERE operation_type = 'account_deletion'
+          AND jsonb_typeof(metadata->'collaboration_groups') = 'array'
+        """,
+        []
+      )
 
-    apply(backfill, :run, [
-      opts
-      |> Keyword.put_new(:dry_run, true)
-      |> Keyword.put(:team_group_ids, team_group_ids)
-      |> Keyword.put(:personal_group_ids, personal_group_ids)
-    ])
+    deleted_personal_collab_group_ids =
+      Enum.flat_map(deleted_collab_rows, fn
+        [gid, _tid] when is_binary(gid) and gid != "" -> [gid]
+        _ -> []
+      end)
+
+    deleted_personal_collab_tenant_ids =
+      Enum.flat_map(deleted_collab_rows, fn
+        [_gid, tid] when is_binary(tid) and tid != "" -> [tid]
+        _ -> []
+      end)
+
+    %{rows: team_tenant_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT DISTINCT salix_tenant_id
+        FROM comma_workspaces
+        WHERE kind = 'team' AND salix_tenant_id IS NOT NULL
+        UNION
+        SELECT DISTINCT org_salix_tenant_id
+        FROM comma_workspaces
+        WHERE kind = 'team' AND org_salix_tenant_id IS NOT NULL
+        """,
+        []
+      )
+
+    %{rows: personal_tenant_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT DISTINCT salix_tenant_id
+        FROM comma_workspaces
+        WHERE kind <> 'team' AND salix_tenant_id IS NOT NULL
+        """,
+        []
+      )
+
+    team_tenant_set =
+      team_tenant_rows
+      |> Enum.map(&hd/1)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> MapSet.new()
+
+    raw_personal_tenant_set =
+      (Enum.map(personal_tenant_rows, &hd/1) ++ deleted_personal_collab_tenant_ids)
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> MapSet.new()
+
+    tenant_overlap_count =
+      team_tenant_set
+      |> MapSet.intersection(raw_personal_tenant_set)
+      |> MapSet.size()
+
+    {discovered_team_groups, discovered_personal_groups} =
+      discover_salix_agent_groups(salix_repo, team_tenant_set, raw_personal_tenant_set)
+
+    team_group_set =
+      (Enum.map(team_ws_rows ++ team_collab_rows, &hd/1) ++ MapSet.to_list(discovered_team_groups))
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> MapSet.new()
+
+    raw_personal_group_set =
+      (Enum.map(personal_ws_rows ++ personal_collab_rows, &hd/1) ++
+         deleted_personal_collab_group_ids ++ MapSet.to_list(discovered_personal_groups))
+      |> Enum.filter(&(is_binary(&1) and &1 != ""))
+      |> MapSet.new()
+
+    group_overlap_count =
+      team_group_set
+      |> MapSet.intersection(raw_personal_group_set)
+      |> MapSet.size()
+
+    if tenant_overlap_count > 0 or group_overlap_count > 0 do
+      {:error,
+       {:group_ownership_overlap,
+        %{
+          tenant_overlap_count: tenant_overlap_count,
+          group_overlap_count: group_overlap_count
+        }}}
+    else
+      team_group_ids = team_group_set |> MapSet.to_list() |> Enum.sort()
+      personal_group_ids = raw_personal_group_set |> MapSet.to_list() |> Enum.sort()
+      {:ok, team_group_ids, personal_group_ids}
+    end
   end
+
+  @salix_agents_scan_page_size 1000
+
+  defp discover_salix_agent_groups(salix_repo, team_tenant_set, personal_tenant_set) do
+    if MapSet.size(team_tenant_set) == 0 and MapSet.size(personal_tenant_set) == 0 do
+      {MapSet.new(), MapSet.new()}
+    else
+      scan_salix_agent_groups_page(
+        salix_repo,
+        nil,
+        team_tenant_set,
+        personal_tenant_set,
+        MapSet.new(),
+        MapSet.new()
+      )
+    end
+  end
+
+  # Bounded primary-key scan over `salix_agents (agent_id)` — avoids unindexed
+  # `WHERE tenant_id = ANY(...)` scans on production Postgres.
+  defp scan_salix_agent_groups_page(
+         salix_repo,
+         cursor,
+         team_tenant_set,
+         personal_tenant_set,
+         team_groups,
+         personal_groups
+       ) do
+    %{rows: rows} =
+      if is_nil(cursor) do
+        sql_query!(
+          salix_repo,
+          """
+          SELECT agent_id, tenant_id, group_id
+          FROM salix_agents
+          ORDER BY agent_id
+          LIMIT $1
+          """,
+          [@salix_agents_scan_page_size]
+        )
+      else
+        sql_query!(
+          salix_repo,
+          """
+          SELECT agent_id, tenant_id, group_id
+          FROM salix_agents
+          WHERE agent_id > $1
+          ORDER BY agent_id
+          LIMIT $2
+          """,
+          [cursor, @salix_agents_scan_page_size]
+        )
+      end
+
+    if rows == [] do
+      {team_groups, personal_groups}
+    else
+      {next_team, next_personal} =
+        Enum.reduce(rows, {team_groups, personal_groups}, fn
+          [_aid, tid, gid], {t_acc, p_acc} when is_binary(gid) and gid != "" ->
+            t_acc =
+              if MapSet.member?(team_tenant_set, tid), do: MapSet.put(t_acc, gid), else: t_acc
+
+            p_acc =
+              if MapSet.member?(personal_tenant_set, tid), do: MapSet.put(p_acc, gid), else: p_acc
+
+            {t_acc, p_acc}
+
+          _row, acc ->
+            acc
+        end)
+
+      if length(rows) < @salix_agents_scan_page_size do
+        {next_team, next_personal}
+      else
+        [last_agent_id, _tid, _gid] = List.last(rows)
+
+        scan_salix_agent_groups_page(
+          salix_repo,
+          last_agent_id,
+          team_tenant_set,
+          personal_tenant_set,
+          next_team,
+          next_personal
+        )
+      end
+    end
+  end
+
+  @blob_backfill_marker_scalar_keys [
+    "phase",
+    "error_code",
+    "processed",
+    "isolated",
+    "skipped_changed",
+    "skipped_missing",
+    "failed",
+    "shared_blob_uuids",
+    "shared_entries_outside_forward_path",
+    "post_apply_verified",
+    "post_apply_shared_blob_uuids",
+    "post_apply_live_shared_blob_uuids",
+    "post_apply_missing_shared_blob_uuids"
+  ]
+
+  @allowed_blob_backfill_error_codes [
+    "team_manifest_read_failed",
+    "personal_manifest_read_failed",
+    "post_apply_head_failed",
+    "group_ownership_overlap",
+    "already_running",
+    "run_lost_ownership",
+    "verification_failed",
+    "unexpected_exception"
+  ]
+
+  @erasure_launch_at ~U[2026-12-09 16:46:26Z]
+  @deleted_users_erasure_page_size 200
+  @salix_agents_erasure_page_size 500
+
+  @doc """
+  Read-only, zero-PII aggregate audit of account-deletion rollout readiness.
+
+  Returns ONLY aggregate counts, booleans, and whitelisted scalar marker fields
+  (never user IDs, emails, workspace IDs, tenant IDs, group IDs, or agent IDs).
+  """
+  @spec audit_account_deletion_rollout() :: {:ok, map()}
+  def audit_account_deletion_rollout do
+    comma_repo = Module.concat([Comma, Repo])
+    salix_repo = Module.concat([SalixStore, Repo])
+    analytics = Module.concat([Comma, Analytics])
+    tenant_erasure = Module.concat([Salix, Control, TenantErasure])
+    cutover_markers = Module.concat([SalixStore, CutoverMarkers])
+
+    posthog_configured? = apply(analytics, :person_deletion_configured?, [])
+    backfill_complete? = apply(tenant_erasure, :blob_backfill_complete?, [])
+    marker_name = apply(tenant_erasure, :blob_backfill_marker, [])
+    raw_marker = apply(cutover_markers, :get, [marker_name])
+
+    %{rows: [[deleted_personal_workspaces, deleted_personal_workspace_owners]]} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT
+          COUNT(*)::bigint,
+          COUNT(DISTINCT owner_user_id)::bigint
+        FROM comma_workspaces
+        WHERE kind = 'standard' AND status = 'deleted'
+        """,
+        []
+      )
+
+    %{
+      rows: [
+        [
+          deleted_users_total,
+          deleted_users_since_erasure_launch,
+          deleted_users_missing_deleted_at
+        ]
+      ]
+    } =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT
+          COUNT(*)::bigint,
+          COUNT(*) FILTER (WHERE deleted_at >= '2026-12-09T16:46:26Z'::timestamptz)::bigint,
+          COUNT(*) FILTER (WHERE deleted_at IS NULL)::bigint
+        FROM comma_users
+        WHERE status = 'deleted'
+        """,
+        []
+      )
+
+    %{rows: deletion_op_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT
+          status,
+          COALESCE(metadata->'terminal_evidence'->>'posthog_person_deleted' = 'true', false) AS posthog_person_deleted,
+          COUNT(*)::bigint AS count
+        FROM comma_external_operations
+        WHERE operation_type = 'account_deletion'
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+        """,
+        []
+      )
+
+    %{rows: purge_queue_rows} =
+      sql_query!(
+        salix_repo,
+        """
+        SELECT status, pass, COUNT(*)::bigint AS count
+        FROM salix_tenant_purge_queue
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+        """,
+        []
+      )
+
+    %{rows: oban_job_rows} =
+      sql_query!(
+        comma_repo,
+        """
+        SELECT state, COUNT(*)::bigint AS count
+        FROM oban_jobs
+        WHERE worker = 'Comma.Workers.SalixTenantErasure'
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        []
+      )
+
+    deleted_users_personal_erasure =
+      audit_deleted_users_personal_erasure(comma_repo, salix_repo)
+
+    {:ok,
+     %{
+       "posthog_person_deletion_configured" => posthog_configured? == true,
+       "blob_backfill_complete" => backfill_complete? == true,
+       "blob_backfill_marker" => sanitize_blob_backfill_marker(raw_marker),
+       "deleted_users_total" => deleted_users_total,
+       "deleted_users_since_erasure_launch" => deleted_users_since_erasure_launch,
+       "deleted_users_missing_deleted_at" => deleted_users_missing_deleted_at,
+       "deleted_personal_workspaces" => deleted_personal_workspaces,
+       "deleted_personal_workspace_owners" => deleted_personal_workspace_owners,
+       "deleted_users_personal_erasure" => deleted_users_personal_erasure,
+       "account_deletion_operations" =>
+         Enum.map(deletion_op_rows, fn [status, posthog_deleted, count] ->
+           %{
+             "status" => status,
+             "posthog_person_deleted" => posthog_deleted == true,
+             "count" => count
+           }
+         end),
+       "salix_tenant_purge_queue" =>
+         Enum.map(purge_queue_rows, fn [status, pass, count] ->
+           %{"status" => status, "pass" => pass, "count" => count}
+         end),
+       "salix_erasure_oban_jobs" =>
+         Enum.map(oban_job_rows, fn [state, count] ->
+           %{"state" => state, "count" => count}
+         end)
+     }}
+  end
+
+  defp audit_deleted_users_personal_erasure(comma_repo, salix_repo) do
+    empty_summary = %{
+      "users_with_personal_workspace" => 0,
+      "users_erased" => 0,
+      "users_salix_unerased_total" => 0,
+      "users_salix_unerased_pre_erasure_launch" => 0,
+      "users_salix_unerased_since_erasure_launch" => 0,
+      "users_salix_unerased_missing_deleted_at" => 0,
+      "users_clickhouse_pending_only" => 0,
+      "users_unknown" => 0
+    }
+
+    # Pass 1: PK-page deleted users with personal workspaces into compact
+    # {uid => {bucket, [tids]}} and target_tids MapSet.
+    {user_workspaces, target_tids} =
+      scan_deleted_user_workspaces_page(comma_repo, nil, %{}, MapSet.new())
+
+    if map_size(user_workspaces) == 0 do
+      empty_summary
+    else
+      # Pass 2: One PK-paged scan of salix_agents (ORDER BY agent_id LIMIT 500),
+      # collecting only tenant_ids present in target_tids.
+      agent_tids =
+        if MapSet.size(target_tids) == 0 do
+          MapSet.new()
+        else
+          scan_salix_agents_for_tenants(salix_repo, target_tids, nil, MapSet.new())
+        end
+
+      # Pass 3: Query salix_tenant_purge_queue in chunks of 200 by PK tenant_id.
+      purge_map = fetch_purge_queue_by_tenants(salix_repo, target_tids)
+
+      # Pass 4: Check S3.head(Keys.ctl_tenant(tid)) for each target tenant_id.
+      head_states = fetch_ctl_tenant_head_states(target_tids)
+
+      Enum.reduce(user_workspaces, empty_summary, fn {_uid, {bucket, tids}}, acc ->
+        user_state =
+          Enum.reduce(tids, :erased, fn tid, state_acc ->
+            ws_state = classify_workspace_erasure_state(tid, agent_tids, purge_map, head_states)
+            merge_erasure_state(state_acc, ws_state)
+          end)
+
+        acc = Map.update!(acc, "users_with_personal_workspace", &(&1 + 1))
+
+        case user_state do
+          :erased ->
+            Map.update!(acc, "users_erased", &(&1 + 1))
+
+          :clickhouse_pending ->
+            Map.update!(acc, "users_clickhouse_pending_only", &(&1 + 1))
+
+          :unknown ->
+            Map.update!(acc, "users_unknown", &(&1 + 1))
+
+          :salix_unerased ->
+            bucket_key =
+              case bucket do
+                :pre_launch -> "users_salix_unerased_pre_erasure_launch"
+                :since_launch -> "users_salix_unerased_since_erasure_launch"
+                :missing_deleted_at -> "users_salix_unerased_missing_deleted_at"
+              end
+
+            acc
+            |> Map.update!("users_salix_unerased_total", &(&1 + 1))
+            |> Map.update!(bucket_key, &(&1 + 1))
+        end
+      end)
+    end
+  end
+
+  defp scan_deleted_user_workspaces_page(comma_repo, cursor, user_workspaces, target_tids) do
+    %{rows: rows} =
+      case cursor do
+        nil ->
+          sql_query!(
+            comma_repo,
+            """
+            SELECT u.id, w.id, u.deleted_at, w.salix_tenant_id
+            FROM comma_users u
+            JOIN comma_workspaces w ON w.owner_user_id = u.id
+            WHERE u.status = 'deleted' AND w.kind = 'standard'
+            ORDER BY u.id, w.id
+            LIMIT $1
+            """,
+            [@deleted_users_erasure_page_size]
+          )
+
+        {last_user_id, last_workspace_id} ->
+          sql_query!(
+            comma_repo,
+            """
+            SELECT u.id, w.id, u.deleted_at, w.salix_tenant_id
+            FROM comma_users u
+            JOIN comma_workspaces w ON w.owner_user_id = u.id
+            WHERE u.status = 'deleted'
+              AND w.kind = 'standard'
+              AND (u.id, w.id) > ($1, $2)
+            ORDER BY u.id, w.id
+            LIMIT $3
+            """,
+            [last_user_id, last_workspace_id, @deleted_users_erasure_page_size]
+          )
+      end
+
+    if rows == [] do
+      {user_workspaces, target_tids}
+    else
+      {next_user_workspaces, next_target_tids} =
+        Enum.reduce(rows, {user_workspaces, target_tids}, fn [uid, _wid, deleted_at, tid],
+                                                             {uw_acc, tid_acc} ->
+          bucket = deleted_at_bucket(deleted_at)
+
+          uw_acc =
+            Map.update(uw_acc, uid, {bucket, [tid]}, fn {prev_bucket, prev_tids} ->
+              {prev_bucket, [tid | prev_tids]}
+            end)
+
+          tid_acc =
+            if is_binary(tid) and tid != "",
+              do: MapSet.put(tid_acc, tid),
+              else: tid_acc
+
+          {uw_acc, tid_acc}
+        end)
+
+      if length(rows) < @deleted_users_erasure_page_size do
+        {next_user_workspaces, next_target_tids}
+      else
+        [last_user_id, last_workspace_id, _deleted_at, _tid] = List.last(rows)
+
+        scan_deleted_user_workspaces_page(
+          comma_repo,
+          {last_user_id, last_workspace_id},
+          next_user_workspaces,
+          next_target_tids
+        )
+      end
+    end
+  end
+
+  defp scan_salix_agents_for_tenants(salix_repo, target_tids, cursor, found_tids) do
+    %{rows: rows} =
+      case cursor do
+        nil ->
+          sql_query!(
+            salix_repo,
+            """
+            SELECT agent_id, tenant_id
+            FROM salix_agents
+            ORDER BY agent_id
+            LIMIT $1
+            """,
+            [@salix_agents_erasure_page_size]
+          )
+
+        last_agent_id ->
+          sql_query!(
+            salix_repo,
+            """
+            SELECT agent_id, tenant_id
+            FROM salix_agents
+            WHERE agent_id > $1
+            ORDER BY agent_id
+            LIMIT $2
+            """,
+            [last_agent_id, @salix_agents_erasure_page_size]
+          )
+      end
+
+    if rows == [] do
+      found_tids
+    else
+      next_found =
+        Enum.reduce(rows, found_tids, fn [_agent_id, tid], acc ->
+          if is_binary(tid) and MapSet.member?(target_tids, tid),
+            do: MapSet.put(acc, tid),
+            else: acc
+        end)
+
+      if length(rows) < @salix_agents_erasure_page_size do
+        next_found
+      else
+        [last_agent_id, _tid] = List.last(rows)
+        scan_salix_agents_for_tenants(salix_repo, target_tids, last_agent_id, next_found)
+      end
+    end
+  end
+
+  defp fetch_purge_queue_by_tenants(salix_repo, target_tids) do
+    target_tids
+    |> MapSet.to_list()
+    |> Enum.chunk_every(@deleted_users_erasure_page_size)
+    |> Enum.reduce(%{}, fn chunk, acc ->
+      %{rows: rows} =
+        sql_query!(
+          salix_repo,
+          "SELECT tenant_id, status, pass FROM salix_tenant_purge_queue WHERE tenant_id = ANY($1)",
+          [chunk]
+        )
+
+      Enum.reduce(rows, acc, fn [tid, status, pass], map ->
+        Map.put(map, tid, {status, pass})
+      end)
+    end)
+  end
+
+  defp fetch_ctl_tenant_head_states(target_tids) do
+    s3 = Module.concat([SalixStore, S3])
+    keys = Module.concat([SalixStore, Keys])
+
+    target_tids
+    |> MapSet.to_list()
+    |> Map.new(fn tid ->
+      key = apply(keys, :ctl_tenant, [tid])
+
+      state =
+        case apply(s3, :head, [key]) do
+          {:ok, _} -> :exists
+          {:error, :not_found} -> :missing
+          {:error, _} -> :error
+        end
+
+      {tid, state}
+    end)
+  end
+
+  defp classify_workspace_erasure_state(tid, _agent_tids, _purge_map, _head_states)
+       when not is_binary(tid) or tid == "",
+       do: :unknown
+
+  defp classify_workspace_erasure_state(tid, agent_tids, purge_map, head_states) do
+    head_state = Map.get(head_states, tid, :error)
+    purge_entry = Map.get(purge_map, tid)
+
+    purge_pre_pass1? =
+      case purge_entry do
+        nil -> false
+        {_status, pass} -> not is_integer(pass) or pass < 1
+      end
+
+    clickhouse_pending? =
+      case purge_entry do
+        nil -> false
+        {"completed", pass} when is_integer(pass) and pass >= 2 -> false
+        {_status, pass} when is_integer(pass) and pass >= 1 -> true
+        _ -> false
+      end
+
+    cond do
+      MapSet.member?(agent_tids, tid) or head_state == :exists or purge_pre_pass1? ->
+        :salix_unerased
+
+      head_state == :error ->
+        :unknown
+
+      clickhouse_pending? ->
+        :clickhouse_pending
+
+      true ->
+        :erased
+    end
+  end
+
+  defp merge_erasure_state(:salix_unerased, _), do: :salix_unerased
+  defp merge_erasure_state(_, :salix_unerased), do: :salix_unerased
+  defp merge_erasure_state(:unknown, _), do: :unknown
+  defp merge_erasure_state(_, :unknown), do: :unknown
+  defp merge_erasure_state(:clickhouse_pending, _), do: :clickhouse_pending
+  defp merge_erasure_state(_, :clickhouse_pending), do: :clickhouse_pending
+  defp merge_erasure_state(:erased, :erased), do: :erased
+
+  defp deleted_at_bucket(nil), do: :missing_deleted_at
+
+  defp deleted_at_bucket(%DateTime{} = dt) do
+    if DateTime.compare(dt, @erasure_launch_at) == :lt, do: :pre_launch, else: :since_launch
+  end
+
+  defp deleted_at_bucket(%NaiveDateTime{} = ndt) do
+    case DateTime.from_naive(ndt, "Etc/UTC") do
+      {:ok, dt} -> deleted_at_bucket(dt)
+      _ -> :missing_deleted_at
+    end
+  end
+
+  defp deleted_at_bucket(_other), do: :missing_deleted_at
+
+  defp sanitize_blob_backfill_marker(nil), do: nil
+
+  defp sanitize_blob_backfill_marker(marker) when is_map(marker) do
+    Enum.reduce(@blob_backfill_marker_scalar_keys, %{}, fn key, acc ->
+      case Map.fetch(marker, key) do
+        {:ok, val} when key == "phase" and val in ["complete", "incomplete", "running"] ->
+          Map.put(acc, key, val)
+
+        {:ok, val} when key == "error_code" and val in @allowed_blob_backfill_error_codes ->
+          Map.put(acc, key, val)
+
+        {:ok, val} when is_integer(val) or is_boolean(val) ->
+          Map.put(acc, key, val)
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp sanitize_blob_backfill_marker(_other), do: nil
 
   # Queue recovery after core rollout. Billing and Salix are rechecked by the
   # worker; this page does not wait for any provider, including Synchronicity.
@@ -1515,58 +2173,23 @@ defmodule Comma.Release do
   @doc false
   def execute_plan_stage(stage, manifest_digest, allowed_ids, opts)
       when is_binary(stage) and is_binary(manifest_digest) and is_list(allowed_ids) do
-    execute_release_stage(
-      stage,
-      manifest_digest,
-      allowed_ids,
-      Keyword.put(opts, :legacy_upgrade, false)
-    )
-  end
-
-  @doc "Execute an audited legacy-upgrade stage outside the normal release path."
-  def execute_legacy_upgrade_stage(stage, manifest_digest, allowed_ids)
-      when is_binary(stage) and is_binary(manifest_digest) and is_list(allowed_ids) do
-    execute_legacy_upgrade_stage(stage, manifest_digest, allowed_ids, [])
-  end
-
-  @doc false
-  def execute_legacy_upgrade_stage(stage, manifest_digest, allowed_ids, opts)
-      when is_binary(stage) and is_binary(manifest_digest) and is_list(allowed_ids) do
-    authorized? =
-      Keyword.get(opts, :legacy_upgrade_authorized, System.get_env("COMMA_LEGACY_UPGRADE") == "1")
-
-    unless authorized?, do: raise("legacy upgrade execution requires the audited upgrade carrier")
-    unless stage in ["online", "cutover"], do: raise("unknown legacy upgrade stage")
-
-    execute_release_stage(
-      stage,
-      manifest_digest,
-      allowed_ids,
-      Keyword.put(opts, :legacy_upgrade, true)
-    )
-  end
-
-  defp execute_release_stage(stage, manifest_digest, allowed_ids, opts) do
     plan_fun = Keyword.get(opts, :plan, &plan/0)
     current = plan_fun.()
-    legacy_upgrade? = Keyword.fetch!(opts, :legacy_upgrade)
 
     if current.manifestDigest != manifest_digest do
       raise "release manifest digest drift"
     end
 
     # TLA: tla/salix/SalixLegacyMigrationRelease.tla::RejectStageExecution.
-    # TLA: tla/salix/SalixLegacyUpgrade.tla::RunMigration.
-    if field(current, :requiredMode) == "blocked_legacy" and not legacy_upgrade? do
+    if field(current, :requiredMode) == "blocked_legacy" do
       raise "release plan mode #{field(current, :requiredMode)} forbids stage execution"
     end
 
-    if legacy_upgrade?, do: ensure_legacy_upgrade_scope!(current, allowed_ids)
-    ensure_stage_authorized!(current, stage, allowed_ids, legacy_upgrade?)
-    ensure_online_steps_converged!(current, stage, legacy_upgrade?)
+    ensure_stage_authorized!(current, stage, allowed_ids)
+    ensure_online_steps_converged!(current, stage)
 
     pending =
-      stage_pending_ids(current, stage, legacy_upgrade?)
+      stage_pending_ids(current, stage)
       |> Enum.map(&field(&1, :id))
 
     # Drift guard. Every pending step must be authorized, in plan order: the
@@ -2147,22 +2770,22 @@ defmodule Comma.Release do
     Enum.reverse(modules)
   end
 
-  defp stage_pending_ids(current, "provider", false),
+  defp stage_pending_ids(current, "provider"),
     do: Enum.map(current.providerPendingIDs, &%{id: &1})
 
-  defp stage_pending_ids(current, stage, legacy_upgrade?) when stage in ["online", "cutover"] do
+  defp stage_pending_ids(current, stage) when stage in ["online", "cutover"] do
     current.pendingSteps
-    |> Enum.filter(&(stage_for_phase(field(&1, :phase), legacy_upgrade?) == stage))
+    |> Enum.filter(&(stage_for_phase(field(&1, :phase)) == stage))
   end
 
-  defp stage_pending_ids(_current, _stage, _legacy_upgrade?), do: raise("unknown release stage")
+  defp stage_pending_ids(_current, _stage), do: raise("unknown release stage")
 
-  defp ensure_stage_authorized!(current, stage, allowed_ids, legacy_upgrade?)
+  defp ensure_stage_authorized!(current, stage, allowed_ids)
        when stage in ["online", "cutover"] do
     stage_by_id =
       (Comma.ReleaseManifestV2.manifest()["steps"] ++ field(current, :pendingSteps))
       |> Map.new(fn step ->
-        {field(step, :id), stage_for_phase(field(step, :phase), legacy_upgrade?)}
+        {field(step, :id), stage_for_phase(field(step, :phase))}
       end)
 
     unauthorized = Enum.reject(allowed_ids, &(Map.get(stage_by_id, &1) == stage))
@@ -2172,11 +2795,11 @@ defmodule Comma.Release do
     end
   end
 
-  defp ensure_stage_authorized!(_current, _stage, _allowed_ids, false), do: :ok
+  defp ensure_stage_authorized!(_current, _stage, _allowed_ids), do: :ok
 
-  defp ensure_online_steps_converged!(current, "cutover", legacy_upgrade?) do
+  defp ensure_online_steps_converged!(current, "cutover") do
     pending =
-      stage_pending_ids(current, "online", legacy_upgrade?)
+      stage_pending_ids(current, "online")
       |> Enum.map(&field(&1, :id))
 
     if pending != [] do
@@ -2184,44 +2807,13 @@ defmodule Comma.Release do
     end
   end
 
-  defp ensure_online_steps_converged!(_current, _stage, _legacy_upgrade?), do: :ok
+  defp ensure_online_steps_converged!(_current, _stage), do: :ok
 
-  defp stage_for_phase(phase, _legacy_upgrade?) when phase in ["expand", "local_seed"],
-    do: "online"
-
-  defp stage_for_phase("exclusive", _legacy_upgrade?), do: "cutover"
-  defp stage_for_phase("legacy", true), do: "cutover"
-  defp stage_for_phase("legacy", false), do: "blocked_legacy"
-  defp stage_for_phase("contract", _legacy_upgrade?), do: "deferred"
-
-  defp stage_for_phase(phase, _legacy_upgrade?),
-    do: raise("unknown release step phase: #{inspect(phase)}")
-
-  defp ensure_legacy_upgrade_scope!(current, allowed_ids) do
-    reserved =
-      MapSet.new([
-        "salix-20260728000103",
-        "salix-20260729000001",
-        "salix-20260729000002"
-      ])
-
-    legacy_ids =
-      (Comma.ReleaseManifestV2.manifest()["steps"] ++ field(current, :pendingSteps))
-      |> Enum.filter(&(field(&1, :phase) == "legacy"))
-      |> Enum.map(&field(&1, :id))
-      |> MapSet.new()
-
-    requested_legacy_ids = Enum.filter(allowed_ids, &MapSet.member?(legacy_ids, &1))
-
-    pending_legacy_ids =
-      field(current, :pendingSteps)
-      |> Enum.filter(&(field(&1, :phase) == "legacy"))
-      |> Enum.map(&field(&1, :id))
-
-    unless Enum.all?(requested_legacy_ids ++ pending_legacy_ids, &MapSet.member?(reserved, &1)) do
-      raise "legacy upgrade plan contains an unaudited legacy step"
-    end
-  end
+  defp stage_for_phase(phase) when phase in ["expand", "local_seed"], do: "online"
+  defp stage_for_phase("exclusive"), do: "cutover"
+  defp stage_for_phase("legacy"), do: "blocked_legacy"
+  defp stage_for_phase("contract"), do: "deferred"
+  defp stage_for_phase(phase), do: raise("unknown release step phase: #{inspect(phase)}")
 
   defp field(map, key), do: Map.get(map, key, Map.get(map, Atom.to_string(key)))
 

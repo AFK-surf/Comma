@@ -5,6 +5,7 @@ import "comma_app_state"
 import "comma_i18n"
 import "comma_ui"
 import "markdown"
+import "signals"
 import "ui"
 import "view"
 
@@ -339,4 +340,21 @@ test "Cycle 17 parity: O(delta) MarkdownStream::feed fast paths for open fences 
     csrc = csrc + d
     debug_assert(mst_said(mst_streamed(sc.blocks(csrc))) == mst_whole(csrc), "post-fence transition matches: \{csrc}")
   }
+}
+
+test "markdown: an empty prose group draws its first slot without remounting" {
+  let empty = MdGroup::{ id: 0, solo: false, top: 0.0, slots: [] }
+  let groups = signals::signal([empty])
+  let blocks : Array[Option[markdown::Block]] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    markdown_node(root, MdPart::{ groups: fn() { groups.get() }, blocks, live_blocks: [], code: Highlighter::new() })
+  }, w=480.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(50.0)
+  let before = mst_shown(t)
+  blocks.push(Some(markdown::Block::Paragraph([markdown::Inline::Text("FirstChunk")])))
+  groups.set([MdGroup::{ ..empty, slots: [MdSlot::{ id: 0, kind: 0, top: 0.0 }] }])
+  t.run_for(100.0)
+  let after = mst_shown(t)
+  t.dispose()
+  debug_assert(before.length() == 0 && after.join(" ").contains("FirstChunk"), "the same group must draw its arriving text")
 }

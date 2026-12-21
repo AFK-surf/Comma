@@ -1,5 +1,6 @@
 // A web picture's read (`HostCall::WebGet`): its origin and request target, and the hosts it may not reach.
 
+import "comma_protocol"
 test "web pictures: the origin and target an address reads, an address with a user or an IPv6 literal refused" {
   match web_target("https://images.example.com:8443/a/b.png?w=2") {
     Ok((o, t)) => debug_assert(o.scheme == "https" && o.host == "images.example.com" && o.port == 8443 && t == "/a/b.png?w=2", "origin and target")
@@ -50,4 +51,49 @@ test "web pictures: a hop dials its first address only when every address it res
   debug_assert(web_pin_target(ok([])) is Err(_), "no address")
   debug_assert(web_pin_target(Err("too many addresses for x.example")) is Err(_), "more addresses than fit: never a part of them")
   debug_assert(web_pin_target(Err("cannot resolve x.example")) is Err(_), "a resolver that fails or is late")
+}
+
+test "signed media transport: only a range, no credentials or image negotiation" {
+  let origin = Origin::{ scheme: "https", host: "objects.example.org", port: 443 }
+  match web_get_request(origin, "/file?sig=test", Some("bytes=2-5")) {
+    Ok(b) => {
+      let wire = comma_protocol::ascii_lower(b.to_string())
+      debug_assert(wire.starts_with("get /file?sig=test http/1.1\r\n") && wire.contains("\r\nrange: bytes=2-5\r\n"), wire)
+      debug_assert(!wire.contains("\r\nauthorization:") && !wire.contains("\r\ncookie:") && !wire.contains("\r\naccept:"), wire)
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "signed media transport: stop at an oversized head or the first overflowing chunk" {
+  let large = WebReply::new(true, 4)
+  debug_assert(!large.feed(ResponseEvent::Head(200, [("Content-Length", "5")])), "no body read")
+  debug_assert(large.finish(1, Ok(())) is NetEvent::HttpFailed(1, "too_large"), "head limit")
+  let stream = WebReply::new(true, 4)
+  debug_assert(stream.feed(ResponseEvent::Head(206, [("transfer-encoding", "chunked")])), "stream")
+  debug_assert(stream.feed(ResponseEvent::Body("abc".to_bytes())), "fits")
+  debug_assert(!stream.feed(ResponseEvent::Body("de".to_bytes())), "overflow")
+  debug_assert(stream.finish(2, Ok(())) is NetEvent::HttpFailed(2, "too_large"), "stream limit")
+  let partial = WebReply::new(true, 4)
+  debug_assert(partial.feed(ResponseEvent::Head(206, [("content-length", "4"), ("content-range", "bytes 0-3/50000000")])), "bound the part, not the entire file")
+  debug_assert(partial.feed(ResponseEvent::Body("abcd".to_bytes())) && partial.finish(4, Ok(())) is NetEvent::Http(4, 206, _, "abcd"), "small range of a large file")
+  let exact = WebReply::new(true, 4)
+  debug_assert(exact.feed(ResponseEvent::Head(206, [("content-length", "4")])), "equal length")
+  debug_assert(exact.feed(ResponseEvent::Body("abcd".to_bytes())) && exact.feed(ResponseEvent::End), "complete")
+  debug_assert(exact.finish(3, Ok(())) is NetEvent::Http(3, 206, _, "abcd"), "exact limit accepted")
+}
+
+test "signed media transport: return storage status at the head without following or reading" {
+  for status in [302, 401, 403, 416] {
+    let reply = WebReply::new(true, 4)
+    let headers = [("content-length", "99")]
+    if status == 302 {
+      headers.push(("location", "https://objects.example.org/next"))
+    }
+    debug_assert(!reply.feed(ResponseEvent::Head(status, headers)), "stop at head")
+    match reply.finish(1, Ok(())) {
+      NetEvent::Http(_, st, _, body) => debug_assert(st == status && body == "", "status only")
+      _ => debug_assert(false, "the status wins over the length")
+    }
+  }
 }

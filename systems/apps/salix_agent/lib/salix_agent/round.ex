@@ -1434,10 +1434,12 @@ defmodule SalixAgent.Round do
   # would otherwise wait out `SalixIM.MentionReplyLatency`'s retained hour. An
   # `end_turn` the runtime refused (a reply repair still owed) settles nothing:
   # the activation goes on and may still answer. A `done` settlement of an
-  # activation that held only wakes of one Task's Loop goes to that Task's
-  # owner (`SalixAgent.Loops.TaskOwner.quiet/4`), which records the quiet run
-  # for `SalixIM.TaskWorkerWatch`. The commit is durable already: the owner's
-  # answer changes nothing here.
+  # activation that held only Messages of one Task (its Loop's wakes, or
+  # Messages in the Task) goes to that Task's owner
+  # (`SalixAgent.Loops.TaskOwner.quiet/4`), which records the quiet run or
+  # Router follow-up for `SalixIM.TaskWorkerWatch` and refuses any other
+  # source. The commit is durable already: the owner's answer changes nothing
+  # here.
   defp observe_no_reply(host, state, events) do
     settled =
       Enum.find_value(events, fn
@@ -1459,7 +1461,7 @@ defmodule SalixAgent.Round do
 
       with "done" <- settled["outcome"],
            %{} = task_loop <-
-             SalixAgent.Loops.TaskOwner.task_loop_from_origins(
+             SalixAgent.Loops.TaskOwner.task_from_origins(
                current_turn_trusted_origins(state, host.source_message_ids)
              ) do
         _ =

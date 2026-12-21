@@ -62,7 +62,7 @@ fn models_head(
     let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
     let _ = h.box(fn(b : view::View) -> Unit {
       let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-      let _ = comma_ui::button_node(b, fn() { back_label }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+      let _ = comma_ui::button_node(b, fn() { back_label }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
     })
     let _ = h.box(fn(t : view::View) -> Unit {
       // (`flex flex-wrap gap-lg`, centred with a mark, else on the name's first line)
@@ -107,7 +107,7 @@ fn models_banner(page : view::View, title : String, description : String, action
   let _ = page.box(fn(bn : view::View) -> Unit {
     let _ = bn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Status, label=title))))
     comma_ui::face(bn, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::css_comma_badge_warning_border(comma_ui::is_dark())) })
-    let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_warning_primary })
+    let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_warning_primary })
     let _ = bn.box(fn(body : view::View) -> Unit {
       let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).wraps(view::Live::Is(Some(comma_tokens::space_md)))
       let _ = body.box(fn(w : view::View) -> Unit {
@@ -211,8 +211,8 @@ fn quota_bar(parent : view::View, percent : Int) -> Unit {
 // (a compact button on a page's head or banner (`settingsCompactButtonClassName`: `h-auto px-lg py-xs text-xs`))
 fn compact_button(parent : view::View, label : () -> String, press : () -> Unit, leading? : comma_icons::Icon, disabled~ : () -> Bool = fn() { false }) -> view::View {
   match leading {
-    Some(icon) => comma_ui::button_node(parent, label, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=icon, compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled~)
-    None => comma_ui::button_node(parent, label, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled~)
+    Some(icon) => comma_ui::button_node(parent, label, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=icon, compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled~)
+    None => comma_ui::button_node(parent, label, press, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, comma_tokens::space_xs), disabled~)
   }
 }
 
@@ -329,7 +329,7 @@ fn profile_page_body(c : view::View, f : Frame, id : String) -> Unit {
           (msg("settings_providers_failed"), "warning", false)
         }
       }
-      models_head(pg, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { p.name }, description=fn() { profile_line(p, true) }, mark=fn(t : view::View) { provider_mark(t, brand, p.provider, side=comma_ui::tw(5.0)) }, status~, action=fn(x : view::View) {
+      models_head(pg, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { p.name }, description=fn() { profile_line(p, true) }, mark=fn(t : view::View) { provider_mark(t, brand, p.provider, side=comma_ui::tw(4.0)) }, status~, action=fn(x : view::View) {
         let check = compact_button(x, fn() { msg("settings_providers_check_now") }, fn() { act_do(m, comma_app_state::SettingsCmd::CheckProfile(id)) }, leading=ic("ReloadIcon"), disabled=busy)
         if checked_at != "" {
           comma_ui::tooltip_node(f.layer, check, fn() { checked_at })
@@ -481,7 +481,7 @@ fn sign_in_rows(card : view::View, m : comma_app_state::AppModel, si : comma_app
         let _ = comma_ui::button_node(b, fn() { msg("settings_providers_copy_and_open", args=[("name", name)]) }, fn() {
           ui::clipboard_set(user_code)
           open_url()
-        }, size=comma_ui::Size::Sm)
+        }, size=comma_ui::Size::Medium)
       })
       let _ = words_node(c, fn() { msg("settings_providers_device_waiting") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
     } else {
@@ -599,7 +599,7 @@ fn connect_sign_in(c : view::View, m : comma_app_state::AppModel, e : comma_app_
         models_actions(s, fn(a : view::View) {
           let _ = comma_ui::button_node(a, fn() {
             if busy() { msg("settings_providers_connecting") } else if si_opt is Some(_) { msg("settings_providers_finish_signin") } else { msg("settings_providers_signin") }
-          }, submit, size=comma_ui::Size::Sm, disabled=fn() { busy() || (si_opt is Some(_) && code.text().trim(" \t\r\n").to_string() == "") })
+          }, submit, size=comma_ui::Size::Medium, disabled=fn() { busy() || (si_opt is Some(_) && code.text().trim(" \t\r\n").to_string() == "") })
         }, inset=si_opt is None)
       }
     })
@@ -670,7 +670,7 @@ fn connect_key_form(c : view::View, f : Frame, e : comma_app_state::PresetRow, n
     }, error=key_error, last=true)
   })
   models_actions(c, fn(a : view::View) {
-    let _ = comma_ui::button_node(a, fn() { if busy() { msg("settings_providers_connecting") } else { msg("settings_providers_connect") } }, submit, size=comma_ui::Size::Sm, disabled=fn() { !can_submit() })
+    let _ = comma_ui::button_node(a, fn() { if busy() { msg("settings_providers_connecting") } else { msg("settings_providers_connect") } }, submit, size=comma_ui::Size::Medium, disabled=fn() { !can_submit() })
   })
 }
 
@@ -723,11 +723,11 @@ fn models_local_page(v : view::View, f : Frame, rt : String) -> Unit {
       if problem is Some(_) { ("", "", false) } else if busy() { (msg("settings_providers_checking"), "neutral", true) } else { (msg("settings_providers_connected"), "good", false) }
     }
     if address != "" {
-      models_head(c, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { title }, description=fn() { msg("settings_providers_local_model_detail_subtitle", args=[("protocol", local_protocol_name(rt))]) }, mark=fn(t : view::View) { provider_mark(t, "local-model", title, side=comma_ui::tw(5.0)) }, status~, action=fn(x : view::View) {
+      models_head(c, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { title }, description=fn() { msg("settings_providers_local_model_detail_subtitle", args=[("protocol", local_protocol_name(rt))]) }, mark=fn(t : view::View) { provider_mark(t, "local-model", title, side=comma_ui::tw(4.0)) }, status~, action=fn(x : view::View) {
         let _ = compact_button(x, fn() { msg("settings_providers_check_now") }, fn() { act_do(m, comma_app_state::SettingsCmd::SetLocalModelEndpoint(rt, address, "")) }, leading=ic("ReloadIcon"), disabled=busy)
       })
     } else {
-      models_head(c, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { title }, description=fn() { msg("settings_providers_local_model_detail_subtitle", args=[("protocol", local_protocol_name(rt))]) }, mark=fn(t : view::View) { provider_mark(t, "local-model", title, side=comma_ui::tw(5.0)) }, status~)
+      models_head(c, msg("settings_models_title"), fn() { models_go(m, comma_app_state::ModelsPage::ModelsRoot) }, fn() { title }, description=fn() { msg("settings_providers_local_model_detail_subtitle", args=[("protocol", local_protocol_name(rt))]) }, mark=fn(t : view::View) { provider_mark(t, "local-model", title, side=comma_ui::tw(4.0)) }, status~)
     }
     let edit = fn() { models_go(m, comma_app_state::ModelsPage::ModelsLocalConnect(rt, true)) }
     match problem {
@@ -867,7 +867,7 @@ fn models_local_connect_page(c : view::View, f : Frame, editing : Bool) -> Unit 
     row_button(e, fn() { msg("common_retry") }, fn() { act_do(m, comma_app_state::SettingsCmd::RefreshLocalModels) })
   })
   models_actions(c, fn(a : view::View) {
-    let _ = comma_ui::button_node(a, fn() { if busy() { msg("settings_providers_connecting") } else if editing { msg("settings_providers_save") } else { msg("settings_providers_connect") } }, submit, size=comma_ui::Size::Sm, disabled=fn() { !can_submit() })
+    let _ = comma_ui::button_node(a, fn() { if busy() { msg("settings_providers_connecting") } else if editing { msg("settings_providers_save") } else { msg("settings_providers_connect") } }, submit, size=comma_ui::Size::Medium, disabled=fn() { !can_submit() })
   })
 }
 
@@ -903,7 +903,7 @@ fn models_replace_key_page(v : view::View, f : Frame, id : String) -> Unit {
       }, last=true)
     })
     models_actions(c, fn(a : view::View) {
-      let _ = comma_ui::button_node(a, fn() { msg("settings_providers_save") }, submit, size=comma_ui::Size::Sm, disabled=fn() { busy() || key.text().trim(" \t\r\n").to_string() == "" })
+      let _ = comma_ui::button_node(a, fn() { msg("settings_providers_save") }, submit, size=comma_ui::Size::Medium, disabled=fn() { busy() || key.text().trim(" \t\r\n").to_string() == "" })
     })
   })
 }

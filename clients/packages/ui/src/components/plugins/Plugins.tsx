@@ -305,7 +305,7 @@ export const PluginListItem = ({
             }
             isDisabled={actionDisabled || actionPending}
             onPress={() => onAction(plugin)}
-            size="sm"
+            size="medium"
           >
             {actionLabel}
           </Button>
@@ -1213,7 +1213,7 @@ export const PluginCatalog = ({
             }
             className="w-full"
             fieldSize="sm"
-            leadingIcon={<SearchIcon className="size-5" />}
+            leadingIcon={<SearchIcon className="size-4" />}
             onChange={(event) => updateQuery(event.target.value)}
             placeholder={
               showsMcps
@@ -1276,7 +1276,7 @@ export const PluginCatalog = ({
                       className="h-7 px-lg py-xs text-sidebar-text-highlight"
                       hierarchy="tertiary-gray"
                       onPress={onViewAllInstalled}
-                      size="sm"
+                      size="medium"
                     >
                       {resolvedCopy.viewAllLabel}
                     </Button>
@@ -1285,7 +1285,7 @@ export const PluginCatalog = ({
                       className="h-7 px-lg py-xs text-sidebar-text-highlight"
                       hierarchy="tertiary-gray"
                       onPress={onManageInstalled}
-                      size="sm"
+                      size="medium"
                     >
                       {resolvedCopy.manageLabel}
                     </Button>
@@ -1512,7 +1512,7 @@ export const PluginDetail = ({
             }
             isDisabled={uninstallPending}
             onPress={() => onUninstall(plugin)}
-            size="sm"
+            size="medium"
           >
             {resolvedUninstallLabel}
           </Button>
@@ -1523,7 +1523,7 @@ export const PluginDetail = ({
             className="h-7 px-lg py-xs"
             hierarchy="primary"
             onPress={() => onTryInChat(plugin)}
-            size="sm"
+            size="medium"
           >
             {resolvedTryInChatLabel}
           </Button>
@@ -1541,7 +1541,7 @@ export const PluginDetail = ({
         }
         isDisabled={installPending}
         onPress={() => onInstall(plugin)}
-        size="sm"
+        size="medium"
       >
         {resolvedInstallLabel}
       </Button>
@@ -1569,11 +1569,11 @@ export const PluginDetail = ({
             <div className="px-md">
               <Button
                 // Offsets the button's own inline padding so the arrow sits on the content edge.
-                className="-ml-3"
+                className="-ml-2"
                 hierarchy="tertiary-gray"
                 iconLeading={<ArrowLeftIcon />}
                 onPress={onBack}
-                size="sm"
+                size="medium"
               >
                 {resolvedBackLabel}
               </Button>
@@ -1594,7 +1594,7 @@ export const PluginDetail = ({
                     hierarchy="tertiary-gray"
                     isDisabled={manageMcpsDisabled}
                     onPress={() => onManageMcps(plugin)}
-                    size="sm"
+                    size="medium"
                   >
                     {manageMcpsLabel ?? resolvedCopy.manageLabel}
                   </Button>
@@ -1693,7 +1693,7 @@ export const PluginInstalledList = ({
               hierarchy="tertiary-gray"
               iconLeading={<ArrowLeftIcon />}
               onPress={onBack}
-              size="sm"
+              size="medium"
             >
               {backLabel ?? messages.plugins_back()}
             </Button>
@@ -1707,7 +1707,7 @@ export const PluginInstalledList = ({
             aria-label={searchAriaLabel ?? messages.plugins_search()}
             className="w-full"
             fieldSize="sm"
-            leadingIcon={<SearchIcon className="size-5" />}
+            leadingIcon={<SearchIcon className="size-4" />}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={searchPlaceholder ?? messages.plugins_search_placeholder()}
             suppressFocusRing

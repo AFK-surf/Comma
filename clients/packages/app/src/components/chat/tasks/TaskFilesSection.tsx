@@ -345,7 +345,7 @@ export function TaskFilesSection({
                       ref={index === focusIndex ? focusOnMount : undefined}
                     >
                       <FileTypeIcon
-                        className="size-5"
+                        className="size-4"
                         fileName={file.file_name}
                         mimeType={file.mime_type ?? undefined}
                       />
@@ -373,8 +373,8 @@ export function TaskFilesSection({
                     setFocusIndex(shown.length);
                   }}
                 >
-                  <span aria-hidden="true" className="comma-icon-slot size-5 shrink-0">
-                    <MoreHorizontalIcon className="size-5 text-quaternary" />
+                  <span aria-hidden="true" className="comma-icon-slot size-4 shrink-0">
+                    <MoreHorizontalIcon className="size-3.5 text-quaternary" />
                   </span>
                   <span className="truncate font-normal text-tertiary">
                     {messages.task_panel_files_more({
@@ -393,8 +393,8 @@ export function TaskFilesSection({
                   data-testid="task-panel-snapshot-import"
                   onPress={() => setImporting(true)}
                 >
-                  <span aria-hidden="true" className="comma-icon-slot size-5 shrink-0">
-                    <PlusSmallIcon className="size-5 text-quaternary" />
+                  <span aria-hidden="true" className="comma-icon-slot size-4 shrink-0">
+                    <PlusSmallIcon className="size-3.5 text-quaternary" />
                   </span>
                   <span className="truncate font-normal text-tertiary">
                     {messages.task_panel_snapshot_import()}

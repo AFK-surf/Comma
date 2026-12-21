@@ -100,14 +100,14 @@ pub fn file_transfer_look(card : view::View, said : () -> TransferSaid, actions 
       r.switch_by(fn() { said().status }, fn(g : view::View, status : String) -> Unit {
         let _ = g.shrink(view::Live::Is(0.0))
         match status {
-          "success" => { let _ = icon_node(g, comma_icons::filled_circle_check, comma_tokens::space_2xl, fn() { colors().fg_success_primary }) }
-          "error" => { let _ = icon_node(g, comma_icons::filled_circle_x, comma_tokens::space_2xl, fn() { colors().fg_error_primary }) }
+          "success" => { let _ = icon_node(g, comma_icons::filled_circle_check, comma_tokens::space_xl, fn() { colors().fg_success_primary }) }
+          "error" => { let _ = icon_node(g, comma_icons::filled_circle_x, comma_tokens::space_xl, fn() { colors().fg_error_primary }) }
           "progress" => {
-            let spin = icon_node(g, comma_icons::outlined_loading_circle, comma_tokens::space_2xl, fn() { colors().toast_icon_primary })
+            let spin = icon_node(g, comma_icons::outlined_loading_circle, comma_tokens::space_xl, fn() { colors().toast_icon_primary })
             // (`animate-spin`: a whole turn a second, linear; still where motion is reduced)
             ui::cycle_spin(spin, 1000.0)
           }
-          _ => { let _ = icon_node(g, comma_icons::icon_named("AirDropIcon").unwrap_or(comma_icons::outlined_airdrop), comma_tokens::space_2xl, fn() { colors().toast_icon_primary }) }
+          _ => { let _ = icon_node(g, comma_icons::icon_named("AirDropIcon").unwrap_or(comma_icons::outlined_airdrop), comma_tokens::space_xl, fn() { colors().toast_icon_primary }) }
         }
       })
       let _ = r.box(fn(col : view::View) -> Unit {
@@ -278,7 +278,7 @@ fn transfer_files(fr : view::View, files : Array[TransferFile]) -> Unit {
             if f.preview != "" {
               let _ = tile.image(view::Live::Is(Some((f.preview, "", 0)))).image_covers(view::Live::Is(true))
             } else {
-              let _ = icon_node(tile, transfer_kind_glyph(f.kind), comma_tokens::space_2xl, fn() { colors().toast_icon_primary })
+              let _ = icon_node(tile, transfer_kind_glyph(f.kind), comma_tokens::space_xl, fn() { colors().toast_icon_primary })
             }
           })
         } else {

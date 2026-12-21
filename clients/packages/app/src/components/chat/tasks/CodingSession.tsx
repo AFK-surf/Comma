@@ -285,7 +285,7 @@ export function CodingSandboxRow({ place }: { place: SandboxPlace }) {
   return (
     <div className="comma-task-panel-row" data-testid="task-panel-run-place">
       <span className="comma-task-panel-pill min-w-0">
-        <CloudIcon className="size-5 shrink-0 text-quaternary" />
+        <CloudIcon className="size-4 shrink-0 text-quaternary" />
         <span className="truncate">{messages.coding_session_place()}</span>
       </span>
       {/* Running is the normal state and says nothing; any other trails the row. */}
@@ -448,7 +448,7 @@ function CodingScreenRow({
         onClick={open}
         type="button"
       >
-        <MacbookIcon className="size-5 shrink-0 text-quaternary" />
+        <MacbookIcon className="size-4 shrink-0 text-quaternary" />
         <span className="truncate">{messages.coding_screen_open()}</span>
         <ChevronRightSmallIcon aria-hidden className="comma-task-coding-affordance" />
       </button>
@@ -524,7 +524,7 @@ export function CodingSandboxRows({
               else if (key === "terminal") openTerminal();
             }}
           >
-            <span className="flex size-5 shrink-0 items-center justify-center">
+            <span className="flex size-4 shrink-0 items-center justify-center">
               <GithubBrandIcon className="size-4 text-quaternary" />
             </span>
             <span className="truncate">{repo}</span>
@@ -545,7 +545,7 @@ export function CodingSandboxRows({
               else if (key === "terminal") openTerminal();
             }}
           >
-            <BranchIcon className="size-5 shrink-0 text-quaternary" />
+            <BranchIcon className="size-4 shrink-0 text-quaternary" />
             <span className="truncate">{branch}</span>
           </RowMenu>
           {place.repo?.baseRef ? (
@@ -564,7 +564,7 @@ export function CodingSandboxRows({
             onClick={openTerminal}
             type="button"
           >
-            <ConsoleSimpleIcon className="size-5 shrink-0 text-quaternary" />
+            <ConsoleSimpleIcon className="size-4 shrink-0 text-quaternary" />
             <span className="truncate">{messages.coding_terminal_open()}</span>
             {onOpenTerminal ? (
               <ChevronRightSmallIcon
@@ -1323,7 +1323,7 @@ export function CodingChangesSection({
         onPress={() => onOpenChanges()}
       >
         {pr ? null : (
-          <DifferenceModifiedIcon className="size-5 shrink-0 text-quaternary" />
+          <DifferenceModifiedIcon className="size-4 shrink-0 text-quaternary" />
         )}
         <CodingLineCounts additions={additions} deletions={deletions} />
       </AriaButton>
@@ -1331,7 +1331,7 @@ export function CodingChangesSection({
   ) : (
     <span aria-label={totals} className="comma-task-panel-pill min-w-0">
       {pr ? null : (
-        <DifferenceModifiedIcon className="size-5 shrink-0 text-quaternary" />
+        <DifferenceModifiedIcon className="size-4 shrink-0 text-quaternary" />
       )}
       <CodingLineCounts additions={additions} deletions={deletions} />
     </span>

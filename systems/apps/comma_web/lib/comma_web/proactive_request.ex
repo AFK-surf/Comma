@@ -46,8 +46,8 @@ defmodule CommaWeb.ProactiveRequest do
     [capabilities: Comma.ClientCapabilities.from_headers(client, flags)]
   end
 
-  @conflicts ~w(already_accepted burn_window_elapsed draft_rev_changed
-    intent_epoch_changed proposal_dismissed source_closed source_revoked
+  @conflicts ~w(already_accepted already_dispatched burn_window_elapsed draft_rev_changed
+    intent_epoch_changed proposal_dismissed scope_muted source_closed source_revoked
     daily_budget_exhausted image_budget_exhausted demo_budget_exhausted
     draft_mismatch unsupported_artifact_kind
     tr_rewrite_limit tr_draft_changed tr_already_accepted tr_already_delivered
@@ -68,7 +68,13 @@ defmodule CommaWeb.ProactiveRequest do
   ]
   @status for {status, codes} <- @statuses, code <- codes, into: %{}, do: {code, status}
 
+  @non_retryable @conflicts ++ @denied ++ @missing ++ @gone ++ @unprocessable
+  def non_retryable?(code), do: code in @non_retryable
+
   def respond(conn, {:ok, body}), do: json(conn, 200, body)
+
+  def respond(conn, {:error, code}) when code in [:scope_muted, :already_dispatched],
+    do: json(conn, 409, %{error: code, retryable: false})
 
   def respond(conn, {:error, code}) when is_map_key(@status, code),
     do: json(conn, @status[code], %{error: code})

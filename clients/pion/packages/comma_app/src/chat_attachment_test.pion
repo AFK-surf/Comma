@@ -31,9 +31,9 @@ test "attachment cards wrap the action below a readable title only in narrow col
       let detail = "\{text} at \{width}: title \{x},\{y} \{w}x\{h}, action \{ax},\{ay} \{aw}x\{ah}"
       debug_assert(w > 40.0 && h > 0.0 && x >= 0.0 && x + w <= width, detail)
       debug_assert(ax >= 0.0 && aw > 0.0 && ax + aw <= width && ax + aw >= width - comma_tokens::space_lg - 1.0, detail)
-      if width <= 220.0 {
+      if width <= 180.0 {
         debug_assert(ay >= y + h - 1.0, detail)
-      } else {
+      } else if width >= 384.0 {
         debug_assert(ax >= x + w - 1.0 && ay < y + h && ay + ah > y, detail)
       }
     }

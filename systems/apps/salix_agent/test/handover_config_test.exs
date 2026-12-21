@@ -352,7 +352,7 @@ defmodule SalixAgent.HandoverConfigTest do
       refute Map.has_key?(warm_facts, "keep_cost_micros")
       assert Handover.pending_reason(session_120k, warm_facts) == nil
 
-      # Astra created_at == 0 / missing counterexample: Lean HandoverPolicy.expired treats
+      # Astra created_at == 0 / missing counterexample: HandoverPolicy.expired? treats
       # atMs == 0 as expired, so Elixir must still compute marginal facts instead of leaking
       # back to legacy 75k >= 50k.
       for ts_mode <- [:zero, :missing] do

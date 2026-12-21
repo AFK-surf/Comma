@@ -185,6 +185,27 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       end
     end
 
+    def call_api(agent_id, "feishu", "feishu.post_task_card", args) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.PersistentTerm.get(@owner_key),
+        {:unified_reply, agent_id, "feishu", "feishu.post_task_card", args}
+      )
+
+      case SystemsRuntime.PersistentTerm.get({__MODULE__, :feishu_card_responses}) do
+        [next | rest] ->
+          SystemsRuntime.PersistentTerm.put({__MODULE__, :feishu_card_responses}, rest)
+          next
+
+        _ ->
+          {:ok,
+           %{
+             "conversation_id" => get_in(args, ["params", "conversation_id"]),
+             "task_id" => "comma_feishu_task",
+             "delivery_status" => "queued"
+           }}
+      end
+    end
+
     def call_api(agent_id, provider, operation, args)
         when provider in ["feishu", "wechat", "imessage"] do
       SystemsRuntime.Proc.send(
@@ -248,19 +269,30 @@ defmodule SalixAgent.ProviderReplyObligationTest do
          "conversation_kind" => "agent_task",
          "worker_agent_id" => "agt1_0000000000000000001_0000000000000000002_0000000000000000009"
        }
-       |> then(
-         &if(get_in(args, ["params", "test_server_reply_source"]) == true,
-           do:
-             Map.put(&1, "task_reply_source", %{
+       |> then(fn payload ->
+         cond do
+           get_in(args, ["params", "test_server_reply_source"]) == true ->
+             Map.put(payload, "task_reply_source", %{
                "provider" => "slack",
                "connect_id" => "slack-1",
                "channel" => "C0THREAD",
                "thread_ts" => "1787630100.000100",
                "source_message_id" => "im_provider:slack:slack-1:C0THREAD:1787630100.000100"
-             }),
-           else: &1
-         )
-       )}
+             })
+
+           get_in(args, ["params", "test_feishu_reply_source"]) == true ->
+             Map.put(payload, "task_reply_source", %{
+               "provider" => "feishu",
+               "connect_id" => "feishu-1",
+               "chat_id" => "oc_mix_1",
+               "message_id" => "om_mix_1",
+               "source_message_id" => "im_provider:feishu:feishu-1:om_mix_1"
+             })
+
+           true ->
+             payload
+         end
+       end)}
     end
   end
 
@@ -297,7 +329,7 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       put_or_delete_env(:salix_agent, :session_actor_idle_ms, previous_idle_ms)
     end)
 
-    {:ok, agent_id: agent_id, session_id: session_id}
+    {:ok, agent_id: agent_id, session_id: session_id, group_id: agent["group_id"]}
   end
 
   for {provider, operation, destination, params} <- [
@@ -2258,9 +2290,11 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     assert Jason.decode!(content)["task_topic"]["status"] == "ready"
   end
 
-  # A Task created for a Worker report or a schedule has no Slack source. It
-  # must not take a person's Slack reply target, admitted later in the same
-  # activation, as a card that nobody publishes. A person keeps the card rule.
+  # A Task created for a Worker report or schedule owes no card (not_applicable).
+  # A Task created for an internal human source (Comma user / Task conversation
+  # provider user) does not auto-publish a card (not_auto_published), while
+  # preserving the kernel's card obligation candidate in case a pending external
+  # Slack thread shares the same activation.
   internal_origin = fn actor_type ->
     %{
       "provider" => "internal",
@@ -2270,13 +2304,16 @@ defmodule SalixAgent.ProviderReplyObligationTest do
     }
   end
 
-  for {label, origin, owes_card?} <- [
-        {"a Worker report", internal_origin.("agent"), false},
-        {"a schedule", nil, false},
-        {"a Comma user", internal_origin.("user"), true},
-        {"a provider user in a Task conversation", internal_origin.("provider_user"), true}
+  for {label, origin, expected_status, expected_reason, owes_card?} <- [
+        {"a Worker report", internal_origin.("agent"), "not_applicable", "no_person_source",
+         false},
+        {"a schedule", nil, "not_applicable", "no_person_source", false},
+        {"a Comma user", internal_origin.("user"), "not_auto_published", "internal_person_source",
+         true},
+        {"a provider user in a Task conversation", internal_origin.("provider_user"),
+         "not_auto_published", "internal_person_source", true}
       ] do
-    test "a Task created for #{label} #{if owes_card?, do: "keeps", else: "owes no"} Slack card candidate",
+    test "a Task created for #{label} returns #{expected_status} and #{if owes_card?, do: "preserves", else: "owes no"} card obligation",
          context do
       ctx =
         %{
@@ -2319,15 +2356,205 @@ defmodule SalixAgent.ProviderReplyObligationTest do
       }
 
       candidates = ProviderReplyObligation.card_obligation_events(context.session_id, result)
+      card = Jason.decode!(content)["task_card"]
+      assert card["status"] == unquote(expected_status)
+      assert card["reason"] == unquote(expected_reason)
 
       if unquote(owes_card?) do
-        refute Map.has_key?(Jason.decode!(content), "task_card")
         assert [%{"type" => "provider_card_obligation_added"}] = candidates
       else
-        assert Jason.decode!(content)["task_card"]["status"] == "not_applicable"
         assert candidates == []
       end
     end
+  end
+
+  test "mixed Slack + Feishu activation: failed Feishu auto-card adds no Slack card obligation and settles after Feishu retry + Slack reply",
+       %{agent_id: agent_id, session_id: session_id, group_id: group_id} do
+    feishu_source = "im_provider:feishu:feishu-1:om_mix_1"
+
+    SystemsRuntime.PersistentTerm.put({CaptureSlack, :feishu_card_responses}, [
+      {:error, "feishu rate limited"},
+      {:ok,
+       %{
+         "conversation_id" => CaptureSlack.task_conversation_id(),
+         "task_id" => "comma_feishu_task",
+         "delivery_status" => "queued"
+       }}
+    ])
+
+    on_exit(fn ->
+      SystemsRuntime.PersistentTerm.erase({CaptureSlack, :feishu_card_responses})
+    end)
+
+    # Pure kernel contract: a Feishu-sourced Task whose auto-card failed emits no Slack card obligation.
+    failed_feishu_content =
+      Jason.encode!(%{
+        "created" => true,
+        "conversation_id" => CaptureSlack.task_conversation_id(),
+        "task_reply_source" => %{
+          "provider" => "feishu",
+          "connect_id" => "feishu-1",
+          "chat_id" => "oc_mix_1",
+          "message_id" => "om_mix_1"
+        },
+        "task_card" => %{
+          "status" => "failed",
+          "reason" => "provider_delivery_failed"
+        }
+      })
+
+    assert [] ==
+             ProviderReplyObligation.card_obligation_events(session_id, %{
+               name: "im_api.internal.task.create",
+               status: "completed",
+               content: failed_feishu_content,
+               args: %{"connect_id" => "internal", "content" => "Handle Feishu"}
+             })
+
+    # Deliver Slack A and Feishu B into one shared activation.
+    deliver!(
+      agent_id,
+      @source_a1,
+      "Slack person A: please answer me",
+      %{
+        "provider" => "slack",
+        "connect_id" => "slack-1",
+        "channel" => @channel,
+        "thread_ts" => @thread_a
+      },
+      %{
+        "provider_context" => %{
+          "connect_id" => "slack-1",
+          "channel_id" => @channel,
+          "message_ts" => @thread_a,
+          "thread_ts" => @thread_a,
+          "chat_type" => "channel",
+          "user_id" => "U_A"
+        }
+      }
+    )
+
+    deliver!(
+      agent_id,
+      feishu_source,
+      "Feishu person B: please investigate",
+      %{
+        "provider" => "feishu",
+        "connect_id" => "feishu-1",
+        "chat_id" => "oc_mix_1",
+        "message_id" => "om_mix_1"
+      },
+      %{
+        "provider" => "feishu",
+        "agent_group_id" => group_id,
+        "provider_context" => %{
+          "connect_id" => "feishu-1",
+          "chat_id" => "oc_mix_1",
+          "message_id" => "om_mix_1",
+          "chat_type" => "group",
+          "sender_open_id" => "ou_B"
+        }
+      }
+    )
+
+    # Wait until both Slack A and Feishu B are in the same activation request.
+    await_mixed = fn loop, rounds ->
+      {pid, messages, _tools} = await_request!()
+      text = request_text(messages)
+
+      if text =~ "Slack person A" and text =~ "Feishu person B" do
+        pid
+      else
+        assert rounds > 0, "Slack A and Feishu B never shared an activation"
+
+        SystemsRuntime.Proc.send(
+          pid,
+          {:reply_obligation_llm_response, idle_call("read-#{rounds}")}
+        )
+
+        loop.(loop, rounds - 1)
+      end
+    end
+
+    pid = await_mixed.(await_mixed, 4)
+
+    # Create Feishu Task B: auto-card fails on first attempt.
+    create_call = %{
+      id: "create-feishu-b",
+      name: "call",
+      args: %{
+        "tool" => "im_api.internal.task.create",
+        "params" => %{
+          "connect_id" => "internal",
+          "content" => "Investigate Feishu request",
+          "source_message_id" => feishu_source,
+          "test_auto_card" => true,
+          "test_feishu_reply_source" => true
+        }
+      }
+    }
+
+    SystemsRuntime.Proc.send(
+      pid,
+      {:reply_obligation_llm_response, {:assistant, "", [create_call]}}
+    )
+
+    settle_receive({:reply_obligation_task_create, ^agent_id, _, create_pid})
+    SystemsRuntime.Proc.send(create_pid, :reply_obligation_complete_task_create)
+    settle_receive({:unified_reply, ^agent_id, "feishu", "feishu.post_task_card", _})
+
+    {after_create_pid, _messages, _tools} = await_request!()
+    session = read_session!(agent_id, session_id)
+    pending = session |> InternalSession.open() |> ProviderReplyObligation.pending()
+
+    # Slack A's reply obligation stays pending, and NO Slack task_card obligation was added for Feishu B.
+    refute Enum.any?(pending, &(&1["kind"] == "task_card"))
+    assert Enum.any?(pending, &(&1["provider"] == "slack" and &1["thread_ts"] == @thread_a))
+
+    # Retry Feishu card in place + reply to Slack A, then finish turn cleanly.
+    retry_and_reply = [
+      %{
+        id: "retry-feishu-card",
+        name: "call",
+        args: %{
+          "tool" => "im_api.feishu.post_task_card",
+          "params" => %{
+            "connect_id" => "feishu-1",
+            "conversation_id" => CaptureSlack.task_conversation_id(),
+            "chat_id" => "oc_mix_1",
+            "message_id" => "om_mix_1",
+            "chat_type" => "group"
+          }
+        }
+      },
+      %{
+        id: "reply-slack-a",
+        name: "call",
+        args: %{
+          "tool" => "im_api.slack.reply_message",
+          "params" => %{
+            "connect_id" => "slack-1",
+            "channel" => @channel,
+            "thread_ts" => @thread_a,
+            "text" => "Answer for Slack A"
+          }
+        }
+      }
+    ]
+
+    SystemsRuntime.Proc.send(
+      after_create_pid,
+      {:reply_obligation_llm_response, {:assistant, "", retry_and_reply}}
+    )
+
+    settle_receive({:unified_reply, ^agent_id, "feishu", "feishu.post_task_card", _})
+    settle_receive({:reply_obligation_slack_call, ^agent_id, _})
+
+    {end_pid, _messages, _tools} = await_request!()
+    SystemsRuntime.Proc.send(end_pid, {:reply_obligation_llm_response, end_turn("done-mixed")})
+
+    settled = await_settled!(agent_id, session_id)
+    assert ProviderReplyObligation.pending(InternalSession.open(settled)) == []
   end
 
   # A Router woken by a Worker report may split the reported work into Tasks.

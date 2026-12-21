@@ -193,7 +193,7 @@ export function useTeamSettingsPluginsTab(
                 <Button
                   className={settingsCompactButtonClassName}
                   hierarchy="secondary-gray"
-                  size="sm"
+                  size="medium"
                   isDisabled={
                     chosen.activity !== "idle" && chosen.activity !== "authorizing"
                   }

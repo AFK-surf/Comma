@@ -404,6 +404,9 @@ config :bridge_for_teams_core,
   ],
   sourced_context_encryption_key: "dGVzdF9vbmx5X3NvdXJjZWRfY29udGV4dF9rZXkhISE="
 
+config :salix_agent,
+  project_knowledge_provider_mod: BridgeForTeams.ProjectKnowledge.AgentProvider
+
 config :salix_web,
   site_rate_limit_redis_url: System.get_env("REDIS_TEST_URL", "redis://127.0.0.1:6379/14")
 

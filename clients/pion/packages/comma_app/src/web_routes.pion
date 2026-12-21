@@ -85,7 +85,7 @@ pub fn claim_page(parent : view::View, m : comma_app_state::AppModel, token : St
           })
         }
         let action = fn(a : view::View, label : String, press : () -> Unit, h : comma_ui::Hierarchy) {
-          let _ = comma_ui::button_node(a, fn() { label }, press, hierarchy=h, size=comma_ui::Size::Md, full_width=true)
+          let _ = comma_ui::button_node(a, fn() { label }, press, hierarchy=h, size=comma_ui::Size::Normal, full_width=true)
         }
         let open_comma = fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute)) }
         let retry = fn() { more(comma_app_state::MoreAct::OpenRoute("/im-claim/" + token)) }
@@ -201,7 +201,7 @@ pub fn document_window_page(parent : view::View, m : comma_app_state::AppModel, 
       let _ = comma_ui::icon_node(h, ic("FileTextIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
       let _ = header_title(h, fn() { name })
       let _ = spring_node(h)
-      let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute)) }, size=comma_ui::Size::Xs)
+      let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::CloseRoute)) }, size=comma_ui::Size::Small)
     })
     let _ = pg.box(fn(body : view::View) -> Unit {
       let _ = body.fill()
@@ -340,10 +340,10 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
             let _ = words_node(card, fn() { body }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
           }
           if show_retry {
-            let _ = comma_ui::button_node(card, fn() { msg("share_view_retry") }, retry, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md)
+            let _ = comma_ui::button_node(card, fn() { msg("share_view_retry") }, retry, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Normal)
           }
           if signed_in {
-            let _ = comma_ui::button_node(card, fn() { msg("common_close") }, close, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
+            let _ = comma_ui::button_node(card, fn() { msg("common_close") }, close, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
           }
         })
       }
@@ -379,9 +379,9 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
             }
             let _ = comma_ui::button_node(h, fn() { msg("share_view_download") }, fn() {
               more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicDocument(token)))
-            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+            }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Small)
             if signed_in {
-              let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Xs)
+              let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, close, size=comma_ui::Size::Small)
             }
           })
           let kind = comma_app_state::kind_of_name(file_name)
@@ -422,7 +422,7 @@ pub fn public_share_page(parent : view::View, m : comma_app_state::AppModel, tok
                   }
                   let _ = comma_ui::button_node(card, fn() { msg("share_view_download") }, fn() {
                     more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DownloadPublicDocument(token)))
-                  }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Md)
+                  }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Normal)
                 })
               }
             })
@@ -462,7 +462,7 @@ fn public_share_task(v : view::View, m : comma_app_state::AppModel, token : Stri
     }
     let _ = spring_node(h)
     match close {
-      Some(c) => { let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, c, size=comma_ui::Size::Xs) }
+      Some(c) => { let _ = comma_ui::icon_button_node(h, ic("XIcon"), fn() { msg("common_close") }, c, size=comma_ui::Size::Small) }
       None => ()
     }
   })
@@ -516,7 +516,7 @@ fn public_share_task(v : view::View, m : comma_app_state::AppModel, token : Stri
                 let _ = lb.lines_up(view::Live::Is(Some(view::Along::Start)))
                 let _ = comma_ui::button_node(lb, fn() { msg("share_view_load_more") }, fn() {
                   more(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadPublicShareMore(token, seq)))
-                }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { loading_more })
+                }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { loading_more })
               })
             }
             None => ()

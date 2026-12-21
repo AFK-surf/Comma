@@ -133,10 +133,10 @@ defmodule CommaWeb.RecommendationRenderer do
   - in_your_junk_folder: sender is unverified, so judge by specificity to the member's real work/projects (in portrait, notebook, or context) rather than trusting From headers or hype. Mass/template promos (even mentioning a watched keyword), generic recruiters, and scare/payment/credential demands stay briefing. Keep genuine user bug reports (interrupt) and concrete personalized inbound opportunities referencing the member's real work (signal, with link other than subscribed/none). Explicitly note in message that the email is in the junk/spam folder, do not vouch for sender authenticity, and never copy links from the email body.
 
   Step 5 — Message (only for interrupt/ask/signal; null otherwise):
-  Speak directly as Comma — sharp, warm chief of staff, never a status ticket. Natural phrasing in member's language, address as you; no greetings, filler praise, emoji piles, lists, headings, or reciting portrait roles ("As Zan's release owner...", "since your profile says..."). Weave the primary source URL (`url`) and any key verified `linked`/`research` URLs inline as short Markdown links on natural words (`[#farview](url)`, `[PR #871](url)`, `[the invoice](url)`); never output bare URLs, parenthesized URLs like `(https://...)`, invented URLs, `/memory/...` paths, or trailing reference lists. Use facts.channelName (#name for Slack), never raw IDs (#C..., <@U...>, oc_..., ou_...). Keep facts/dates/numbers exact.
+  Speak directly as Comma — sharp, warm chief of staff, never a status ticket. Natural phrasing in member's language, address as you; no greetings, filler praise, emoji piles, lists, headings, or reciting portrait roles ("As Zan's release owner...", "since your profile says..."). Because the member switches contexts frequently in Home and may have forgotten earlier threads, whenever `continues` is non-null or this item continues an earlier discussion, issue, or PR in `matters`, `relatedContext`, `linked`, or `research`, open with one short plain-language sentence recapping that prior context (using only verified facts from the input, never inventing background) before stating what just changed. Weave the primary source URL (`url`) and any key verified `linked`/`research` URLs inline as short Markdown links on natural words (`[#farview](url)`, `[PR #871](url)`, `[the invoice](url)`); never output bare URLs, parenthesized URLs like `(https://...)`, invented URLs, `/memory/...` paths, or trailing reference lists. Use facts.channelName (#name for Slack), never raw IDs (#C..., <@U...>, oc_..., ou_...). Keep facts/dates/numbers exact.
   - interrupt: 1–2 crisp sentences (what matters now & by when); end with one direct question only when Comma has a concrete next step to take.
   - ask: 1–2 crisp sentences naming who is waiting on what and asking only whether it belongs to the member (do not assume action or invent options).
-  - signal: 1–2 tight sentences with only the new verified fact, any uncertainty, and verified inline links; no forced question, no invented urgency or decision prompt.
+  - signal: 1–2 tight sentences with only the new verified fact, any uncertainty, and verified inline links (when `continues` is non-null or it continues an earlier thread, open with one short plain-language sentence recapping prior context before the new fact); no forced question, no invented urgency or decision prompt.
   """
 
   @investigate_instructions """
@@ -614,7 +614,15 @@ defmodule CommaWeb.RecommendationRenderer do
   sends no tools, caps `max_tokens`, and archives under the Workspace Router
   with an explicit round id.
   """
-  def proactive_prd(workspace, model, input, max_tokens, timeout_ms, owner_id \\ nil) do
+  def proactive_prd(
+        workspace,
+        model,
+        input,
+        max_tokens,
+        timeout_ms,
+        owner_id \\ nil,
+        on_dispatch \\ nil
+      ) do
     system_prompt =
       case input do
         %{"mode" => "steer"} ->
@@ -641,7 +649,8 @@ defmodule CommaWeb.RecommendationRenderer do
         judgment_request(
           workspace,
           messages,
-          proactive_prd_options(llm_opts, billing, max_tokens)
+          proactive_prd_options(llm_opts, billing, max_tokens),
+          on_dispatch
         )
       end
     end)
@@ -664,7 +673,15 @@ defmodule CommaWeb.RecommendationRenderer do
     |> Map.delete("response_format")
   end
 
-  def proactive_image_brief(workspace, model, input, max_tokens, timeout_ms, owner_id \\ nil) do
+  def proactive_image_brief(
+        workspace,
+        model,
+        input,
+        max_tokens,
+        timeout_ms,
+        owner_id \\ nil,
+        on_dispatch \\ nil
+      ) do
     msgs = [
       %{role: "system", content: CommaWeb.ProactiveImage.instructions()},
       %{role: "user", content: Jason.encode!(input)}
@@ -687,7 +704,8 @@ defmodule CommaWeb.RecommendationRenderer do
              judgment_request(
                workspace,
                msgs,
-               proactive_prd_options(llm_opts, bo, max_tokens, "proactive_tr_image")
+               proactive_prd_options(llm_opts, bo, max_tokens, "proactive_tr_image"),
+               on_dispatch
              )
            end
          end) do
@@ -696,7 +714,15 @@ defmodule CommaWeb.RecommendationRenderer do
     end
   end
 
-  def proactive_demo(workspace, model, input, max_tokens, timeout_ms, owner_id) do
+  def proactive_demo(
+        workspace,
+        model,
+        input,
+        max_tokens,
+        timeout_ms,
+        owner_id,
+        on_dispatch \\ nil
+      ) do
     msgs = [
       %{role: "system", content: CommaWeb.ProactiveDemo.instructions()},
       %{role: "user", content: Jason.encode!(input)}
@@ -716,12 +742,20 @@ defmodule CommaWeb.RecommendationRenderer do
                 {:ok, bo} <- CommaWeb.ProactiveImage.valid_billing_owner(billing) do
              opts = proactive_prd_options(llm_opts, bo, max_tokens, "proactive_tr_demo")
 
-             result =
-               LLM.complete_stream(msgs, [], fn _delta -> :ok end, opts,
+             identity =
+               [
                  agent_id: workspace["router_agent_id"],
                  round_id: "proactive_demo:" <> SystemsRuntime.Proc.uuid(),
                  tenant_id: workspace["salix_tenant_id"]
-               )
+               ]
+               |> then(fn id ->
+                 if is_function(on_dispatch, 0),
+                   do: Keyword.put(id, :on_dispatch, on_dispatch),
+                   else: id
+               end)
+
+             result =
+               LLM.complete_stream(msgs, [], fn _delta -> :ok end, opts, identity)
 
              with {:ok, text, _meta} <- content(result) do
                CommaWeb.ProactiveDemo.decode_response(text)
@@ -975,13 +1009,20 @@ defmodule CommaWeb.RecommendationRenderer do
     |> Map.delete("response_format")
   end
 
-  defp judgment_request(workspace, messages, llm_opts) do
-    result =
-      LLM.complete_stream(messages, [], fn _delta -> :ok end, llm_opts,
+  defp judgment_request(workspace, messages, llm_opts, on_dispatch \\ nil) do
+    identity =
+      [
         agent_id: workspace["router_agent_id"],
         round_id: "proactive:" <> SystemsRuntime.Proc.uuid(),
         tenant_id: workspace["salix_tenant_id"]
-      )
+      ]
+      |> then(fn id ->
+        if is_function(on_dispatch, 0),
+          do: Keyword.put(id, :on_dispatch, on_dispatch),
+          else: id
+      end)
+
+    result = LLM.complete_stream(messages, [], fn _delta -> :ok end, llm_opts, identity)
 
     with {:ok, text, meta} <- content(result),
          :ok <- check_complete_result(result, meta),
@@ -1138,7 +1179,12 @@ defmodule CommaWeb.RecommendationRenderer do
   verified state without clicking around:
   1. Who needs what or what changed, plus only the verified facts from
      `fullThread`, `linked`, `research`, and `relatedContext` that affect the
-     owner's next move.
+     owner's next move. Because the owner switches contexts frequently in Home
+     and may have forgotten earlier threads, whenever `matter.continues` is
+     present or `relatedContext`, `linked`, or `fullThread` ties to an earlier
+     matter/discussion/PR/issue, open with one short plain-language sentence
+     recapping that prior context (using only verified facts from the input,
+     never inventing background) before stating what just changed.
   2. Weave the primary source (`matter.url`) and key verified `linked`/`research`
      URLs inline as short Markdown links on natural words (for example
      `[#channel](url)`, `[PR #871](url)`, `[the invoice](url)`). Never output

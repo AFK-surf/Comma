@@ -353,7 +353,7 @@ pub fn ImageCopy::tip(self : ImageCopy, front : () -> String) -> String {
 // (Copy's glyph (`CopyStateIcon`): CopyIcon, a check in fg-success-primary while copied)
 fn copy_glyph(parent : view::View, c : ImageCopy, front : () -> String, ink : () -> Int64) -> Unit {
   parent.switch_by(fn() { c.of(front()) == 1 }, fn(g : view::View, on : Bool) -> Unit {
-    let _ = icon_node(g, if on { comma_icons::outlined_checkmark_1_small } else { comma_icons::outlined_square_behind_square_6 }, comma_tokens::space_2xl, fn() { if on { colors().fg_success_primary } else { ink() } })
+    let _ = icon_node(g, if on { comma_icons::outlined_checkmark_1_small } else { comma_icons::outlined_square_behind_square_6 }, tw(3.5), fn() { if on { colors().fg_success_primary } else { ink() } })
   })
 }
 

@@ -567,7 +567,7 @@ function AssistantBubbleActions(p: {
             </span>
           ) : (
             <Button
-              size="xs"
+              size="small"
               hierarchy="secondary-gray"
               className="h-7! rounded-full! px-2.5! text-xs! [&_.comma-icon-slot]:size-3.5"
               isDisabled={p.fillBackDisabled || isFilling}
@@ -585,7 +585,7 @@ function AssistantBubbleActions(p: {
         >
           <Button
             iconOnly
-            size="xs"
+            size="small"
             hierarchy="tertiary-gray"
             className="size-7! rounded-full! p-0! text-tertiary hover:text-primary [&_.comma-icon-slot]:size-3.5"
             aria-label={copied ? m.chat_copied() : m.common_copy()}
@@ -931,7 +931,7 @@ export function PointToAskPanel(
                 <span>{notice || m.chat_selection_reply_failed()}</span>
                 <Button
                   className="shrink-0"
-                  size="xs"
+                  size="small"
                   hierarchy="link-color"
                   onPress={notice ? p.onOpenMain : p.onRetry}
                 >

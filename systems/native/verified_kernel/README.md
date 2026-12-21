@@ -2,8 +2,6 @@
 
 `salix_verified_kernel` implements the Session event reducers, activity bookkeeping, Session queries, AgentLoop control (`lib/agent_loop.ex`, `lib/agent_loop/terminal_reply.ex`), the agent loop and session driver (`lib/session/loop.ex`, `lib/session/drive.ex`), and provider wire projection (`lib/provider.ex`, `lib/provider/*.ex`) in pure Elixir.
 
-The Lean 4 runtime, C/NIF wrapper, proofs, and recursion/axiom auditors were removed in Wave 3B-2. The remaining CI/Dockerfile/toolchain shims (`lean-toolchain`, `scripts/install-toolchain.sh`, `scripts/check-proofs.sh`, `.github/`, `systems/Dockerfile`) are cleaned up in Wave 3B-3.
-
 ## Domains
 
 - **Session domain** (`lib/session/*.ex`, `lib/session/query/*.ex`): pure-Elixir reducers, queries, storage/revision/fence/archive state machines, and `SalixVerifiedKernel.Session.Dispatch`. Session states stay immutable Erlang terms wrapped in opaque 4-tuple handles `{:verified_kernel, 1, :session_state | :session_revision, term()}`; `Session.release/1` is a no-op kept for lifecycle compatibility.

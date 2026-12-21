@@ -5233,7 +5233,7 @@ defmodule SalixIM.ProviderHTTP do
         {:ignored, :thread_left}
 
       LarkSuiteAddressee.directed_elsewhere?(connect, message) ->
-        unless feishu_thread_owned?(connect, message, sender) do
+        if feishu_ambient_eligible?(connect, message, sender) do
           SalixIM.GroupTriage.LarkSuite.observe_ambient("feishu", connect, message, sender)
         end
 
@@ -5252,96 +5252,116 @@ defmodule SalixIM.ProviderHTTP do
             :ok
 
           {:ignored, reason} ->
-            if feishu_participating_message?(connect, message, sender) do
-              :ok
-            else
-              # Not for the Router, but maybe for the Group's triage
-              # (`SalixIM.GroupTriage`); the callback answer is unchanged.
-              SalixIM.GroupTriage.LarkSuite.observe_ambient("feishu", connect, message, sender)
-              LarkMessageAck.record_dropped(:feishu, connect, envelope)
-              {:ignored, reason}
+            case feishu_participation_outcome(connect, message, sender) do
+              :participating ->
+                :ok
+
+              outcome ->
+                if outcome == :none,
+                  do:
+                    SalixIM.GroupTriage.LarkSuite.observe_ambient(
+                      "feishu",
+                      connect,
+                      message,
+                      sender
+                    )
+
+                LarkMessageAck.record_dropped(:feishu, connect, envelope)
+                {:ignored, reason}
             end
         end
     end
   end
 
-  # A bot's message of a thread the Router left, or a quote reply to a
-  # message whose follow-up it left, does not reach the Router again.
   defp feishu_left_thread_app_message?(connect, message, sender) do
     %{chat_id: chat_id, thread_id: thread_id, root_id: root_id} = feishu_address(message)
 
     trim(sender["sender_type"]) in ["app", "bot"] and
-      ((thread_id != "" and feishu_participation(connect, chat_id, thread_id) == :left) or
-         (thread_id == "" and root_id != "" and
-            feishu_participation(connect, chat_id, root_id) == :left))
+      feishu_left_for_app?(connect, chat_id, thread_id, root_id)
   end
 
-  # A group message without a mention that goes on a conversation of the
-  # bot: a thread it is bound to or replied in, a thread opened under or a
-  # quote reply to a message it sent, or a person's message in a group it
-  # created. A thread the Router left stays left whatever its root is. A
-  # thread opened under the bot's message is marked here, so it is followed
-  # and left on its own. A hit extends the mark.
-  defp feishu_participating_message?(connect, message, sender) do
-    %{chat_id: chat_id, thread_id: thread_id} = address = feishu_address(message)
+  defp feishu_left_for_app?(connect, chat_id, "", root_id),
+    do: root_id != "" and feishu_participation(connect, chat_id, root_id) == :left
 
-    if thread_id != "" do
-      FeishuThreadTaskBinding.active_binding(connect, chat_id, thread_id) != :none or
-        case feishu_participation(connect, chat_id, thread_id) do
-          :participating ->
-            feishu_touch(connect, chat_id, thread_id)
-
-          :left ->
-            false
-
-          :none ->
-            feishu_derived_participation?(connect, address, sender, &feishu_touch/3) and
-              record_feishu_derived_thread(connect, chat_id, thread_id) == :ok
-        end
-    else
-      feishu_derived_participation?(connect, address, sender, &feishu_touch/3)
+  defp feishu_left_for_app?(connect, chat_id, thread_id, root_id) do
+    case feishu_participation(connect, chat_id, thread_id) do
+      :left -> true
+      :participating -> false
+      :none -> root_id != "" and feishu_participation(connect, chat_id, root_id) == :left
     end
   end
 
-  # What `observe_ambient` must not see: the same answer as
-  # `feishu_participating_message?/3`, read without extending a mark.
-  defp feishu_thread_owned?(connect, message, sender) do
+  defp feishu_participation_outcome(connect, message, sender) do
     %{chat_id: chat_id, thread_id: thread_id} = address = feishu_address(message)
-
-    if thread_id != "" do
-      FeishuThreadTaskBinding.active_binding(connect, chat_id, thread_id) != :none or
-        case feishu_participation(connect, chat_id, thread_id) do
-          :participating -> true
-          :left -> false
-          :none -> feishu_derived_participation?(connect, address, sender, &feishu_active?/3)
-        end
-    else
-      feishu_derived_participation?(connect, address, sender, &feishu_active?/3)
-    end
-  end
-
-  # The message's root or parent is a message of the bot's conversation, or
-  # a person writes in a group the bot created. A root the Router left
-  # admits nothing. Only a person's message counts in the created group, so
-  # two bots there do not answer each other forever.
-  defp feishu_derived_participation?(connect, address, sender, active?) do
-    %{chat_id: chat_id, root_id: root_id, parent_id: parent_id} = address
 
     cond do
-      root_id != "" and feishu_participation(connect, chat_id, root_id) == :left ->
-        false
+      thread_id != "" and
+          FeishuThreadTaskBinding.active_binding(connect, chat_id, thread_id) != :none ->
+        :participating
 
-      root_id != "" and active?.(connect, chat_id, root_id) ->
-        true
-
-      parent_id != "" and parent_id != root_id and active?.(connect, chat_id, parent_id) ->
-        true
-
-      trim(sender["sender_type"]) == "user" and active?.(connect, chat_id, chat_id) ->
-        true
+      thread_id == "" ->
+        feishu_derived_participation(connect, address, sender)
 
       true ->
-        false
+        case feishu_participation(connect, chat_id, thread_id) do
+          :participating ->
+            :participating
+
+          :left ->
+            :left
+
+          :none ->
+            with :participating <- feishu_derived_participation(connect, address, sender),
+                 :ok <- record_feishu_derived_thread(connect, chat_id, thread_id) do
+              :participating
+            else
+              {:error, :thread_left} -> :left
+              other -> other
+            end
+        end
+    end
+  end
+
+  # Read-only: a thread the bot owns, is bound to, or left never feeds ambient triage.
+  defp feishu_ambient_eligible?(connect, message, sender) do
+    %{chat_id: chat_id, thread_id: thread_id} = address = feishu_address(message)
+
+    if thread_id != "" do
+      FeishuThreadTaskBinding.active_binding(connect, chat_id, thread_id) == :none and
+        case feishu_participation(connect, chat_id, thread_id) do
+          :participating -> false
+          :left -> false
+          :none -> feishu_derived_participation(connect, address, sender) == :none
+        end
+    else
+      feishu_derived_participation(connect, address, sender) == :none
+    end
+  end
+
+  defp feishu_derived_participation(connect, address, sender) do
+    %{chat_id: chat_id, thread_id: thread_id, root_id: root_id, parent_id: parent_id} = address
+
+    root_status =
+      if root_id != "", do: feishu_participation(connect, chat_id, root_id), else: :none
+
+    cond do
+      root_status == :left ->
+        :left
+
+      root_status == :participating ->
+        :participating
+
+      parent_id != "" and parent_id != root_id and feishu_active?(connect, chat_id, parent_id) ->
+        :participating
+
+      true ->
+        user? = trim(sender["sender_type"]) == "user"
+
+        case feishu_participation(connect, chat_id, chat_id) do
+          :participating when user? -> :participating
+          :left when thread_id == "" -> :left
+          _ -> :none
+        end
     end
   end
 
@@ -5360,15 +5380,17 @@ defmodule SalixIM.ProviderHTTP do
   defp feishu_active?(connect, chat_id, id),
     do: ProviderConnects.feishu_thread_participation_active?(connect, chat_id, id)
 
-  defp feishu_touch(connect, chat_id, id),
-    do: ProviderConnects.feishu_thread_participating?(connect, chat_id, id)
-
-  # Best effort: without the mark, the next message of the thread is matched
-  # by its root again.
   defp record_feishu_derived_thread(connect, chat_id, thread_id) do
-    case ProviderConnects.record_feishu_thread_participation(connect, chat_id, thread_id) do
+    case ProviderConnects.record_feishu_thread_participation_if_not_left(
+           connect,
+           chat_id,
+           thread_id
+         ) do
       :ok ->
         :ok
+
+      {:error, :thread_left} ->
+        {:error, :thread_left}
 
       {:error, reason} ->
         Logger.warning(

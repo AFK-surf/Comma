@@ -175,7 +175,7 @@ export function ProactiveDraftPreview({
             onRetry ? (
               <Button
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 {...(state.retrying ? pending : {})}
                 onPress={onRetry}
               >
@@ -362,7 +362,7 @@ function OpenDraft({
           <span className="comma-draft-preview__discard-group">
             <Button
               hierarchy="tertiary-gray"
-              size="sm"
+              size="medium"
               className="comma-draft-preview__discard"
               {...pressable("discard")}
               onPress={onDismiss}
@@ -378,7 +378,7 @@ function OpenDraft({
             <MenuTrigger>
               <Button
                 hierarchy="tertiary-gray"
-                size="sm"
+                size="medium"
                 className="comma-draft-preview__target"
                 aria-label={`${m.ui_proactive_draft_where()}: ${targetLabel(target, m)}`}
                 iconTrailing={<ChevronDownSmallIcon />}
@@ -448,7 +448,7 @@ function OpenDraft({
           ) : null}
           <Button
             hierarchy="secondary-gray"
-            size="sm"
+            size="medium"
             className="comma-draft-preview__save"
             {...pressable("save")}
             onPress={onSaveLocal}
@@ -457,7 +457,7 @@ function OpenDraft({
           </Button>
           <Button
             hierarchy="primary"
-            size="sm"
+            size="medium"
             className="comma-draft-preview__convert"
             {...pressable("convert")}
             onPress={() => onConvertToTask(target)}

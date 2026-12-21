@@ -731,7 +731,7 @@ pub fn browser_import_offer_node(parent : view::View, m : comma_app_state::AppMo
       fn() { msg("browser_import_offer_action") },
       on_import,
       hierarchy=comma_ui::Hierarchy::SecondaryGray,
-      size=comma_ui::Size::Xs,
+      size=comma_ui::Size::Small,
     )
     let _ = plain_button(strip, fn() { msg("browser_import_offer_dismiss") }, fn() { dismiss_browser_import_offer(m) }, fn(b : view::View) {
       let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)

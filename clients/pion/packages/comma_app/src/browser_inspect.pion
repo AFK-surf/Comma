@@ -205,7 +205,7 @@ fn browser_inspection(page : view::View, m : comma_app_state::AppModel, at : Int
 fn browser_inspect_button(bar : view::View, m : comma_app_state::AppModel, insp : BrowserInspection, disabled : () -> Bool) -> Unit {
   bar.show(fn() { browser_inspect_port.v is Some(_) && browser_inspect_thread(m.sidebar.host.get()) is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
     let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
-    let label = fn() { if insp.on.get() { "Cancel element selection" } else { "Select element" } }
+    let label = fn() { msg(if insp.on.get() { "browser_cancel_element_selection" } else { "browser_select_element" }) }
     let _ = browser_tool_button(slot, fn() { ic("SquareCursorIcon") }, label, fn() {
       if signals::untracked(fn() { insp.on.get() }) { insp.stop() } else { insp.pick(m) }
     }, disabled~, pressed=fn() { insp.on.get() })
@@ -221,7 +221,7 @@ fn browser_inspect_dock(page : view::View, m : comma_app_state::AppModel, insp :
     let pick = match signals::untracked(fn() { insp.picked.get() }) { Some(p) => p; None => return }
     // (`p-md gap-xs`, main-panel-bg, the toolbar's 0.5px border-primary rule over it)
     let _ = dock.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
-    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label="Ask about this element"))))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("browser_ask_element")))))
     let _ = dock.box(fn(rule : view::View) -> Unit {
       let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
     })
@@ -244,7 +244,7 @@ fn browser_inspect_dock(page : view::View, m : comma_app_state::AppModel, insp :
         None => ()
       }
     }
-    let _ = compact_composer(dock, field, ask, placeholder="Ask about this element\u{2026}", keeps_draft=false, sends_empty=true, voice=false, clears_on_send=false, lead=fn(lead : view::View, layer : () -> Option[comma_ui::Layer]) {
+    let _ = compact_composer(dock, field, ask, placeholder=msg("browser_ask_element_placeholder"), keeps_draft=false, sends_empty=true, voice=false, clears_on_send=false, lead=fn(lead : view::View, layer : () -> Option[comma_ui::Layer]) {
       // (`size-[30px] rounded-full bg-quaternary`, fg-senary under the pointer, ai-input-panel-icon-primary)
       let _ = round_button(lead, ic("CrossLargeIcon"), fn() { msg("common_close") }, again, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~)
     })

@@ -61,14 +61,24 @@ fn itu_press_tab(t : ui::Tester, key : String) -> Unit {
   t.tap(b.rect.0 + b.rect.2 * 0.5, b.rect.1 + b.rect.3 * 0.5)
 }
 
-test "inbox off: no section row, the filter in the header, no thread listed" {
-  let m = itu_model(on=false)
+test "inbox off: single-row header keeps Unread only and Filters in the header, no section row or thread" {
+  let m = itu_model(on=false, unread_task=true)
   let t = page(m)
   t.run_shown(400.0)
   debug_assert(!itu_tab(t, "inbox_tab_all") && !itu_tab(t, "inbox_tab_threads"), "no pills")
-  debug_assert(t.query(view::Role::Button, label=msg("inbox_filters_actions")) is Some(_), "the Inbox's filter as before")
-  debug_assert(t.query(view::Role::Button, label=msg("inbox_threads_unread_only")) is None, "no Unread only button")
-  debug_assert(shows(t, "Draft the launch note") && !shows(t, "Summary posted to #team"), "the Tasks, no thread")
+  debug_assert(t.query(view::Role::Group, label=msg("inbox_tabs")) is None, "no section tabs by default")
+  debug_assert(shows(t, "Draft the launch note") && shows(t, "Q4 revenue") && !shows(t, "Summary posted to #team"), "the Tasks, no thread")
+  let actions = t.get(view::Role::Button, label=msg("inbox_actions"))
+  let unread = t.get(view::Role::Button, label=msg("inbox_threads_unread_only"))
+  let filters = t.get(view::Role::Button, label=msg("inbox_filters_actions"))
+  debug_assert((actions.rect.1 - unread.rect.1).abs() < 1.0 && (actions.rect.1 - filters.rect.1).abs() < 1.0, "actions, Unread only, and Filters share one header row")
+  debug_assert(actions.rect.0 < unread.rect.0 && unread.rect.0 < filters.rect.0, "header button order: actions, Unread only, Filters")
+  t.click(view::Role::Button, label=msg("inbox_threads_unread_only"))
+  t.run_shown(400.0)
+  debug_assert(m.inbox_unread_only.get() && shows(t, "Draft the launch note") && !shows(t, "Q4 revenue"), "only unread tasks remain")
+  t.click(view::Role::Button, label=msg("inbox_threads_unread_only"))
+  t.run_shown(400.0)
+  debug_assert(!m.inbox_unread_only.get() && shows(t, "Q4 revenue"), "read task restored")
   t.dispose()
 }
 

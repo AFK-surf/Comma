@@ -104,7 +104,7 @@ defmodule SalixVerifiedKernel.AgentLoopTest do
              "params" => %{"channel" => "C1"}
            }
 
-    # `false` in `args` / `reply_intent` falls back to empty map (matching Lean Term.default).
+    # `false` in `args` / `reply_intent` falls back to empty map.
     assert {:ok, %{}, nil} =
              Kernel.terminal_reply_admission(
                %{"id" => "tc-2", "name" => "search", "args" => false, "reply_intent" => false},
@@ -170,7 +170,7 @@ defmodule SalixVerifiedKernel.AgentLoopTest do
     assert extended["deadline_ms"] == 11_000
     assert Kernel.decide_wait_extension(wait, false, 1_000, 30_000) == :wake
 
-    # String `false` falls back to atom key (matching Lean Term.default).
+    # String `false` falls back to atom key.
     assert {:ok, "search", %{"q" => "hi"}, %{}} =
              Kernel.call_envelope(%{
                "tool" => false,

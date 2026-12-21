@@ -27,7 +27,7 @@ pub struct AttentionCard {
 ///|
 /// The badge naming a card's kind (`kindLabel`).
 pub fn attention_kind_label(kind : String) -> String {
-  msg("chat_dock_card_" + kind)
+  msg_or("chat_dock_card_" + kind, msg("chat_dock_action_review"))
 }
 
 ///|
@@ -53,7 +53,6 @@ pub fn attention_kind_icon(kind : String) -> (String, Bool) {
     "phone" => ("PhoneDynamicIslandIcon", false)
     "plugin" => ("PuzzleIcon", false)
     "task_create" => ("ListChecksIcon", true)
-    "personal_im_send" => ("BubbleAlertIcon", false)
     "labels" => ("TagLabelIcon", true)
     _ => ("HelpCircleIcon", false)
   }
@@ -67,7 +66,6 @@ fn request_kind(a : comma_app_state::AgentAsk) -> String {
     comma_app_state::AskKind::AskPhone(_) => "phone"
     comma_app_state::AskKind::AskPlugin(_, _) => "plugin"
     comma_app_state::AskKind::AskTaskCreate(_, _, _) => "task_create"
-    comma_app_state::AskKind::AskPersonalIm(_) => "personal_im_send"
     _ =>
       match a.account {
         comma_app_state::AskAccount::AccountSecret => "secret"

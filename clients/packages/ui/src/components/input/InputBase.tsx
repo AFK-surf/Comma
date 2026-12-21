@@ -114,7 +114,7 @@ export const InputBase = ({
       {leadingIcon && (
         <span
           className={cx(
-            "pointer-events-none absolute text-quaternary",
+            "comma-icon-slot pointer-events-none absolute inline-flex size-4 items-center justify-center text-quaternary [&>svg]:size-full",
             sizes[inputSize].iconLeading,
             context.iconClassName,
             iconClassName

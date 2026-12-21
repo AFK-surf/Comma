@@ -377,7 +377,7 @@ pub fn toast_look(card : view::View, said : () -> ToastSaid, close : () -> Unit,
         } else {
           let _ = slot.pick(fn() { said().intent }, fn(g : view::View, intent : Intent) -> Unit {
             let _ = g.shrink(view::Live::Is(0.0))
-            let _ = icon_node(g, intent_glyph(intent), comma_tokens::space_2xl, fn() { intent_look(intent).1 })
+            let _ = icon_node(g, intent_glyph(intent), comma_tokens::space_xl, fn() { intent_look(intent).1 })
           })
         }
       })

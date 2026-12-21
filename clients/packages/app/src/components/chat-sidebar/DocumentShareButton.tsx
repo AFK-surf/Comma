@@ -172,7 +172,7 @@ function DocumentShareDialog({
               className={dialogActionButton}
               hierarchy="secondary-gray"
               onPress={() => void read()}
-              size="sm"
+              size="medium"
             >
               {messages.share_view_retry()}
             </Button>
@@ -193,7 +193,7 @@ function DocumentShareDialog({
                   hierarchy="secondary-gray"
                   isPending={pending}
                   onPress={() => void publish()}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.task_share_update()}
                 </Button>
@@ -219,7 +219,7 @@ function DocumentShareDialog({
                   iconLeading={<MoreHorizontalIcon />}
                   iconOnly
                   isPending={pending}
-                  size="sm"
+                  size="medium"
                 />
                 <MenuPopover offset={spacing.xs} placement="bottom end">
                   <Menu
@@ -247,7 +247,7 @@ function DocumentShareDialog({
                 hierarchy="primary"
                 isPending={pending}
                 onPress={() => void copy(share.url)}
-                size="sm"
+                size="medium"
               >
                 {/* Both states hold the cell, so confirming a copy never resizes the button or the link. */}
                 <span className="-ml-xxs grid">
@@ -272,7 +272,7 @@ function DocumentShareDialog({
               iconLeading={<ChainLinkIcon />}
               isPending={pending}
               onPress={() => void create()}
-              size="sm"
+              size="medium"
             >
               {messages.task_share_create()}
             </Button>

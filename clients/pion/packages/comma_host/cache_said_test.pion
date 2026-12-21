@@ -1,0 +1,32 @@
+// The host log's line on the cache (`cache_said`): the Windows drill fails a build whose cache did not open.
+
+import "comma_store"
+
+// A store kept on the device, as a SQLite cache that opened says it is.
+struct KeptStore {
+  mem : comma_store::MemoryStore
+}
+
+impl comma_store::KvStore for KeptStore {
+  fn get(self : KeptStore, key : String) -> Option[String] { self.mem.get(key) }
+  fn put(self : KeptStore, key : String, value : String) -> Result[Unit, String] { self.mem.put(key, value) }
+  fn delete(self : KeptStore, key : String) -> Result[Unit, String] { self.mem.delete(key) }
+  fn delete_prefix(self : KeptStore, prefix : String) -> Result[Unit, String] { self.mem.delete_prefix(prefix) }
+  fn batch(self : KeptStore, writes : Array[comma_store::StoreWrite]) -> Result[Unit, String] { self.mem.batch(writes) }
+  fn entries(self : KeptStore) -> Result[Array[(String, String)], String] { self.mem.entries() }
+  fn on_device(self : KeptStore) -> Bool {
+    let _ = self
+    true
+  }
+  fn close(self : KeptStore) -> Unit {
+    let _ = self
+  }
+}
+
+test "cache: the host log says the cache is on the device, or that it is an UnkeptStore and why" {
+  let kept = KeptStore::{ mem: comma_store::MemoryStore::new() }
+  debug_assert(cache_said(kept) == "cache: on the device", "a cache that opens: " + cache_said(kept))
+  let lost = comma_store::UnkeptStore::new("cannot open the cache at C:/x/cache.sqlite (26: file is not a database)")
+  let said = cache_said(lost)
+  debug_assert(said == "cache: UnkeptStore, kept in memory for this run only: cannot open the cache at C:/x/cache.sqlite (26: file is not a database)", "a cache that does not open: " + said)
+}

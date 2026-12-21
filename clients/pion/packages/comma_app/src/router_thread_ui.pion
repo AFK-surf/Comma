@@ -750,7 +750,7 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
         from.v = (within(size.drawn(drawer, v=h)), d.wx)
         holding.v = true
         moved.v = false
-        // (pressed, it takes the keys as a pressed button does: Escape calls the drag off from here)
+        // (pressed, it takes keyboard focus as a pressed button does)
         let _ = h.tree.focus_to(Some(h.id()), visible=false)
       }
       view::DragIs::Moved =>
@@ -795,9 +795,9 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
       stop(true)
     }
   }, at_start=false)
-  // (its keys before the window's (Enter, Escape): it holds the focus from its press on, so Escape under a drag calls
-  // it off, the width as it was)
-  let _ = h.on_focused_key_first(fn(k : view::Key) -> Bool {
+  // A drag owns Escape even after Tab. Invar reserves unmodified Escape for the focused
+  // field during preedit, before dispatching key handlers. All resize keys stay local.
+  let _ = h.on_key_first(fn(k : view::Key) -> Bool {
     if k.code == ui::key_escape {
       if holding.v {
         stop(false)
@@ -806,7 +806,7 @@ pub fn home_thread_resize_handle(h : view::View, f : Frame, size : HomeThreadSiz
       return false
     }
     // (under a drag only Escape is its: the keys never write a width mid-drag)
-    if holding.v {
+    if holding.v || !h.has_focus_within() {
       return false
     }
     if k.mods != 0 && k.mods != ui::mod_shift_key {

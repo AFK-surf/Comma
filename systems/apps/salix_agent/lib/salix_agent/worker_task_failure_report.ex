@@ -426,7 +426,7 @@ defmodule SalixAgent.WorkerTaskFailureReport do
   # A billing stop (`SalixAgent.AccountPool`, `SalixAgent.LLM.Error`,
   # `SalixAgent.BillingAvailability`) is not a provider outage: a retry fails
   # the same way. The report names the reason and what changes the outcome, as
-  # the kernel's notice to a person does (`Session/Loop.lean` `noticeText`),
+  # the kernel's notice to a person does (`SalixVerifiedKernel.Session.Loop` `notice_text`),
   # so the Router neither retries nor tells people the provider is down
   # (HyperShell, 2026-11-18).
   defp text(:model, %{} = detail, loop_state) do

@@ -1810,7 +1810,7 @@ export function useModelsCategory(enabled: boolean): {
         },
         actions:
           state.status === "failed" ? (
-            <Button size="sm" onPress={tokenDance.start}>
+            <Button size="medium" onPress={tokenDance.start}>
               {m.settings_providers_tokendance_retry()}
             </Button>
           ) : null,
@@ -2009,7 +2009,7 @@ export function useModelsCategory(enabled: boolean): {
                   {attempt.user_code}
                 </output>
                 <Button
-                  size="sm"
+                  size="medium"
                   onPress={() => {
                     // Start the copy before the browser opens the sign-in tab:
                     // that tab takes focus, and a write started after it never
@@ -2127,7 +2127,7 @@ export function useModelsCategory(enabled: boolean): {
         },
         onSubmit: submit,
         actions: waiting ? null : (
-          <Button size="sm" disabled={!canSubmit} onPress={submit}>
+          <Button size="medium" disabled={!canSubmit} onPress={submit}>
             {busy
               ? m.settings_providers_connecting()
               : isKey
@@ -2286,7 +2286,7 @@ export function useModelsCategory(enabled: boolean): {
           ),
         onSubmit: submit,
         actions: (
-          <Button size="sm" disabled={!canSubmit} onPress={submit}>
+          <Button size="medium" disabled={!canSubmit} onPress={submit}>
             {busy
               ? m.settings_providers_connecting()
               : current.editing
@@ -2317,7 +2317,7 @@ export function useModelsCategory(enabled: boolean): {
                     {m.settings_providers_local_model_station_unavailable()}
                   </p>
                   <Button
-                    size="sm"
+                    size="medium"
                     hierarchy="secondary-gray"
                     onPress={localModels.retry}
                   >
@@ -2442,7 +2442,7 @@ export function useModelsCategory(enabled: boolean): {
                   iconLeading={<ReloadIcon className="size-3.5" />}
                   isDisabled={busy}
                   onPress={() => checkLocalModel(current.runtime)}
-                  size="sm"
+                  size="medium"
                 >
                   {m.settings_providers_check_now()}
                 </Button>
@@ -2460,7 +2460,7 @@ export function useModelsCategory(enabled: boolean): {
                       className={settingsCompactButtonClassName}
                       hierarchy="secondary-gray"
                       onPress={() => openLocalModelForm(current.runtime, true)}
-                      size="sm"
+                      size="medium"
                     >
                       {m.settings_providers_local_model_edit_address()}
                     </Button>
@@ -2678,7 +2678,7 @@ export function useModelsCategory(enabled: boolean): {
           iconLeading={<ReloadIcon className="size-3.5" />}
           isDisabled={busy || !workspace}
           onPress={() => refreshProfile(account)}
-          size="sm"
+          size="medium"
         >
           {m.settings_providers_check_now()}
         </Button>
@@ -2878,7 +2878,7 @@ export function useModelsCategory(enabled: boolean): {
                             className={settingsCompactButtonClassName}
                             hierarchy="secondary-gray"
                             onPress={() => fixProfile(account)}
-                            size="sm"
+                            size="medium"
                           >
                             {fixLabel(account)}
                           </Button>
@@ -2945,7 +2945,11 @@ export function useModelsCategory(enabled: boolean): {
       onBack: close,
       onSubmit: save,
       actions: (
-        <Button size="sm" disabled={!current.key.trim() || current.busy} onPress={save}>
+        <Button
+          size="medium"
+          disabled={!current.key.trim() || current.busy}
+          onPress={save}
+        >
           {m.settings_providers_save()}
         </Button>
       ),

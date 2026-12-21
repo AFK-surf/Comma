@@ -333,15 +333,7 @@ fn gfm_url_scan(s : String, i : Int, end : Int, st : markdown::InlineState) -> O
     while stop < end && s.code_unit_at(stop) != 0x3C && js_space_len(s, stop, end) == 0 {
       stop += 1
     }
-    // (`_backpedal`, again until it holds)
-    let mut text_end = stop
-    while true {
-      let next = backpedal(s, i, text_end)
-      if next == text_end {
-        break
-      }
-      text_end = next
-    }
+    let text_end = backpedal(s, i, stop)
     if text_end <= i {
       return None
     }
@@ -361,68 +353,39 @@ fn email_link(s : String, i : Int, end : Int) -> Option[(Int, markdown::Inline)]
   }
 }
 
-// (`?!.,:;*_'"~()&`: what `_backpedal` reads one by one)
-fn is_backpedal_special(c : Int) -> Bool {
-  c == 0x3F || c == 0x21 || c == 0x2E || c == 0x2C || c == 0x3A || c == 0x3B || c == 0x2A || c == 0x5F || c == 0x27 ||
-  c == 0x22 || c == 0x7E || c == 0x28 || c == 0x29 || c == 0x26
-}
-
-// (`?!.,:;*_'"~)`: a trailing run `_backpedal` keeps only before more of the address)
-fn is_backpedal_punct(c : Int) -> Bool {
-  is_backpedal_special(c) && c != 0x28 && c != 0x26
-}
-
-// (the end of `_backpedal`'s match over `s[a..b)`: `(?:[^?!.,:;*_'"~()&]+|\([^)]*\)|&(?![a-zA-Z0-9]+;$)|
-// [?!.,:;*_'"~)]+(?!$))+`, its first alternative that holds tried at each step)
+// The fixed point of marked's repeated backpedal. Punctuation and complete
+// references are provisional until an ordinary character or a closed pair
+// follows them. An unmatched opening parenthesis ends the match.
 fn backpedal(s : String, a : Int, b : Int) -> Int {
+  let mut keep = a
   let mut i = a
   while i < b {
     let c = s.code_unit_at(i)
-    if !is_backpedal_special(c) {
-      while i < b && !is_backpedal_special(s.code_unit_at(i)) {
+    i += 1
+    if c == 0x28 {
+      while i < b && s.code_unit_at(i) != 0x29 {
         i += 1
       }
-      continue
-    }
-    if c == 0x28 {
-      let mut k = i + 1
-      while k < b && s.code_unit_at(k) != 0x29 {
-        k += 1
-      }
-      if k < b {
-        i = k + 1
-        continue
-      }
-      break
-    }
-    if c == 0x26 {
-      // (`&` unless a character reference closes the address)
-      let mut k = i + 1
-      while k < b && is_alnum(s.code_unit_at(k)) {
-        k += 1
-      }
-      if k > i + 1 && k == b - 1 && s.code_unit_at(k) == 0x3B {
+      if i == b {
         break
       }
       i += 1
+    } else if c == 0x26 {
+      let start = i
+      while i < b && is_alnum(s.code_unit_at(i)) {
+        i += 1
+      }
+      if i > start && i < b && s.code_unit_at(i) == 0x3B {
+        i += 1
+        continue
+      }
+    } else if c == 0x3F || c == 0x21 || c == 0x2E || c == 0x2C || c == 0x3A || c == 0x3B || c == 0x2A ||
+      c == 0x5F || c == 0x27 || c == 0x22 || c == 0x7E || c == 0x29 {
       continue
     }
-    let mut k = i
-    while k < b && is_backpedal_punct(s.code_unit_at(k)) {
-      k += 1
-    }
-    if k < b {
-      i = k
-      continue
-    }
-    // (a run that ends the address: all of it but its last character, if that leaves any)
-    if k - 1 > i {
-      i = k - 1
-      continue
-    }
-    break
+    keep = i
   }
-  i
+  keep
 }
 
 ///|

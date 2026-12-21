@@ -137,8 +137,8 @@
 .comma-agent-receipt-icon {
   display: grid;
   flex: none;
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   /* Anchored to the top header/answer zone with concentric clearance from the
      12px corner radius, so multi-line wrapped answers never leave it floating. */
   margin-block-start: var(--spacing-xxs);

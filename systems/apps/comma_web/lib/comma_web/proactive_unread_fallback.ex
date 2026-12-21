@@ -175,8 +175,8 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   def backoff(_job), do: 30
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: args}) do
-    deliver(args)
+  def perform(%Oban.Job{args: args} = job) do
+    deliver(args, job: job)
   end
 
   @doc false
@@ -235,10 +235,27 @@ defmodule CommaWeb.ProactiveUnreadFallback do
              owner_id,
              entry,
              entry["pool"] || "ordinary",
-             now_ms
+             now_ms,
+             conversation: conversation,
+             owner_id: owner_id
            ) do
         quiet_until_ms when is_integer(quiet_until_ms) ->
-          {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
+          ProactiveCheck.QuietHours.snooze_job(
+            Keyword.get(opts, :job),
+            quiet_until_ms,
+            now_ms,
+            fn ->
+              ProactiveCheck.owner_quiet_hours_until_ms(
+                workspace_id,
+                owner_id,
+                entry,
+                entry["pool"] || "ordinary",
+                now_ms,
+                group_id: group_id,
+                home_id: home_id
+              )
+            end
+          )
 
         nil ->
           dispatch = Keyword.get(opts, :dispatch, &default_dispatch/4)

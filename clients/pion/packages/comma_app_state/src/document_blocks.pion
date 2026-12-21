@@ -40,12 +40,15 @@ pub struct DocBlock {
   depth : Int
   cells : Array[Array[String]]
   aligns : Array[String]
+  // (a numbered item's number as written where it is not 1 (0 included): the number its list starts at; -1 for 1, as
+  // for every other block)
+  start : Int
 }
 
 ///|
 /// A block of `kind` holding `text`, no colour, at the top level.
 pub fn doc_block(kind : DocKind, text : String) -> DocBlock {
-  DocBlock::{ kind, text, color: "", ground: "", depth: 0, cells: [], aligns: [] }
+  DocBlock::{ kind, text, color: "", ground: "", depth: 0, cells: [], aligns: [], start: -1 }
 }
 
 ///|
@@ -121,6 +124,59 @@ fn trim_start(line : String) -> String {
   line.slice(i, line.length())
 }
 
+// Recognize a metadata mapping without rewriting its bytes. Track only
+// quoted scalars and flow delimiters that can continue on another line.
+struct FrontScan {
+  mut quote : Int
+  closers : Array[Int]
+  mut has_key : Bool
+}
+
+fn FrontScan::line(self : FrontScan, line : String) -> Bool {
+  let t = trim_start(line)
+  let continued = self.quote != 0 || !self.closers.is_empty()
+  if !continued && (blank(line) || t.starts_with("#")) { return true }
+  let nested = indent_of(line) > 0 || t.starts_with("- ") || t == "-"
+  if nested && !continued && !self.has_key { return false }
+  let mut key = false
+  let mut start = true
+  let mut i = 0
+  while i < line.length() {
+    let c = line.code_unit_at(i)
+    let next = if i + 1 < line.length() { line.code_unit_at(i + 1) } else { 32 }
+    if self.quote != 0 {
+      if (self.quote == 34 && c == 92) || (self.quote == 39 && c == 39 && next == 39) {
+        i += 1
+      } else if c == self.quote {
+        self.quote = 0
+      }
+    } else if c == 35 && (i == 0 || line.code_unit_at(i - 1) == 32 || line.code_unit_at(i - 1) == 9) {
+      break
+    } else if start && (c == 34 || c == 39) {
+      self.quote = c
+      start = false
+    } else if start && (c == 91 || c == 123) {
+      self.closers.push(if c == 91 { 93 } else { 125 })
+    } else if (c == 93 || c == 125) && !self.closers.is_empty() {
+      if self.closers[self.closers.length() - 1] != c { return false }
+      let _ = self.closers.pop()
+      start = false
+    } else if c == 58 && (next == 32 || next == 9) {
+      if self.closers.is_empty() && i > 0 && !continued && !nested {
+        key = true
+        self.has_key = true
+      }
+      start = true
+    } else if (c == 44 && !self.closers.is_empty()) || (start && c == 45 && next == 32) {
+      start = true
+    } else if c != 32 && c != 9 {
+      start = false
+    }
+    i += 1
+  }
+  continued || nested || key
+}
+
 ///|
 /// A document's front matter as written (with its closing line and the line break after it) and its page.
 pub fn document_parts(markdown : String) -> (String, String) {
@@ -128,6 +184,7 @@ pub fn document_parts(markdown : String) -> (String, String) {
     return ("", markdown)
   }
   let first = if markdown.starts_with("---\r\n") { 5 } else { 4 }
+  let scan = FrontScan::{ quote: 0, closers: [], has_key: false }
   let mut i = first
   while i < markdown.length() {
     // (a line that is `---` alone closes it)
@@ -140,9 +197,11 @@ pub fn document_parts(markdown : String) -> (String, String) {
     }
     let line = strip_cr(markdown.slice(i, line_end))
     if line == "---" || line == "..." {
+      if !scan.has_key || scan.quote != 0 || !scan.closers.is_empty() { return ("", markdown) }
       let end = if line_end < markdown.length() { line_end + 1 } else { line_end }
       return (markdown.slice(0, end), markdown.slice(end, markdown.length()))
     }
+    if !scan.line(line) { return ("", markdown) }
     i = line_end + 1
   }
   ("", markdown)
@@ -254,6 +313,18 @@ fn item_of(line : String) -> Option[(DocKind, Int, String)] {
     return Some((DocKind::DocNumbered, depth, if n + 2 <= t.length() { t.slice(n + 2, t.length()) } else { "" }))
   }
   None
+}
+
+// (a numbered item's number as written, where it is not 1: the number its list starts at (-1 for 1, or no number))
+fn item_number(line : String) -> Int {
+  let t = trim_start(line)
+  let mut n = 0
+  let mut v = 0
+  while n < t.length() && n < 9 && t.code_unit_at(n) >= 0x30 && t.code_unit_at(n) <= 0x39 {
+    v = v * 10 + (t.code_unit_at(n) - 0x30)
+    n += 1
+  }
+  if n == 0 || v == 1 { -1 } else { v }
 }
 
 // (a table row's cells, its outer pipes dropped and `\|` read as a pipe)
@@ -380,6 +451,17 @@ fn colored_block(kind : DocKind, words : String, depth : Int) -> DocBlock {
   DocBlock::{ ..doc_block(kind, w), color, ground, depth }
 }
 
+// (whether a table starts at line `i`: a row of pipes over a delimiter row of as many cells)
+fn table_starts(lines : Array[String], i : Int) -> Bool {
+  if i + 1 >= lines.length() || !lines[i].contains("|") {
+    return false
+  }
+  match delimiter_of(lines[i + 1]) {
+    Some(aligns) => row_cells(lines[i]).length() == aligns.length()
+    None => false
+  }
+}
+
 ///|
 /// A document's page as blocks (documentEditorModel.ts `documentToEditor`), its front matter set aside; at least one
 /// (an empty paragraph).
@@ -445,7 +527,7 @@ pub fn document_blocks(markdown : String) -> (String, Array[DocBlock]) {
           parts.push(trim_start(lines[i]))
           i += 1
         }
-        out.push(colored_block(kind, parts.join(" "), depth))
+        out.push(DocBlock::{ ..colored_block(kind, parts.join(" "), depth), start: item_number(line) })
         continue
       }
       None => ()
@@ -477,8 +559,22 @@ pub fn document_blocks(markdown : String) -> (String, Array[DocBlock]) {
         None => ()
       }
     }
-    // (HTML or a picture alone: kept as written)
+    // (a block equation: `$$` alone on its line, read to the `$$` that closes it, blank lines and all)
     let t = trim_start(line)
+    if t.trim(" \t").to_string() == "$$" {
+      let raw : Array[String] = [line]
+      i += 1
+      while i < n {
+        raw.push(lines[i])
+        i += 1
+        if lines[i - 1].trim(" \t").to_string() == "$$" {
+          break
+        }
+      }
+      out.push(doc_block(DocKind::DocRaw, raw.join("\n")))
+      continue
+    }
+    // (HTML or a picture alone: kept as written)
     if t.starts_with("<") || t.starts_with("![") || t.starts_with("$$") {
       let raw : Array[String] = []
       while i < n && !blank(lines[i]) {
@@ -497,7 +593,7 @@ pub fn document_blocks(markdown : String) -> (String, Array[DocBlock]) {
     }
     // (a paragraph: its lines, a line break in the source a space in the page)
     let para : Array[String] = []
-    while i < n && !blank(lines[i]) && fence_of(lines[i]) is None && heading_of(lines[i]) is None && !rule_of(lines[i]) && !trim_start(lines[i]).starts_with(">") && item_of(lines[i]) is None {
+    while i < n && !blank(lines[i]) && fence_of(lines[i]) is None && heading_of(lines[i]) is None && !rule_of(lines[i]) && !trim_start(lines[i]).starts_with(">") && item_of(lines[i]) is None && !(para.length() > 0 && table_starts(lines, i)) {
       para.push(lines[i].trim(" \t").to_string())
       i += 1
     }
@@ -541,15 +637,54 @@ fn list_kind(k : DocKind) -> Int {
 }
 
 ///|
+/// Each block's number in its list (0 for a block that is no numbered item), as the page, its save and its copy all
+/// count them: each depth's list its kind and the number it is at; a list's first item its number as written (`start`)
+/// or 1, each after it one more; a list of another kind at a depth, or a block that is no list item, starts that
+/// depth's (and every deeper one's) count again, so a parent's 3 goes on to 4 over its children's own 1.
+pub fn doc_list_numbers(blocks : Array[DocBlock]) -> Array[Int] {
+  let out : Array[Int] = []
+  // (each depth: its list's kind, and the number it is at (None before its first numbered item))
+  let levels : Array[(Int, Option[Int])] = []
+  for b in blocks {
+    let lk = list_kind(b.kind)
+    if lk == 0 {
+      levels.clear()
+      out.push(0)
+      continue
+    }
+    let d = if b.depth < 0 { 0 } else if b.depth > levels.length() { levels.length() } else { b.depth }
+    while levels.length() > d + 1 {
+      let _ = levels.pop()
+    }
+    if levels.length() == d {
+      levels.push((lk, None))
+    } else if levels[d].0 != lk {
+      levels[d] = (lk, None)
+    }
+    if b.kind == DocKind::DocNumbered {
+      let n = match levels[d].1 {
+        Some(x) => x + 1
+        None => if b.start >= 0 { b.start } else { 1 }
+      }
+      levels[d] = (lk, Some(n))
+      out.push(n)
+    } else {
+      out.push(0)
+    }
+  }
+  out
+}
+
+///|
 /// The Markdown of `blocks` (documentExport.ts `documentMarkdown` over documentEditorModel.ts `editorToDocument`):
 /// `front` as it was, then each block, a blank line between blocks and one line break between items of one list; an
 /// empty paragraph is no paragraph of the document.
 pub fn document_markdown(front : String, blocks : Array[DocBlock]) -> String {
   let parts : Array[String] = []
   let mut prev_list = 0
-  // (each depth's count of a numbered list)
-  let counts : Array[Int] = []
-  for b in blocks {
+  // (each numbered item's number, as every view of the document counts them)
+  let numbers = doc_list_numbers(blocks)
+  for bi, b in blocks {
     let lk = list_kind(b.kind)
     let words = doc_colored(b.text, b.color, b.ground)
     let piece = match b.kind {
@@ -567,23 +702,8 @@ pub fn document_markdown(front : String, blocks : Array[DocBlock]) -> String {
         for _k in 0..<b.depth {
           pad.write_string("  ")
         }
-        while counts.length() <= b.depth {
-          counts.push(0)
-        }
-        if prev_list == 0 || prev_list != lk {
-          for k in 0..<counts.length() {
-            counts[k] = 0
-          }
-        }
-        // (deeper counts start again under a new parent)
-        for k in (b.depth + 1)..<counts.length() {
-          counts[k] = 0
-        }
         let marker = match b.kind {
-          DocKind::DocNumbered => {
-            counts[b.depth] = counts[b.depth] + 1
-            "\{counts[b.depth]}. "
-          }
+          DocKind::DocNumbered => "\{numbers[bi]}. "
           DocKind::DocTodo(done) => if done { "- [x] " } else { "- [ ] " }
           _ => "- "
         }
@@ -616,7 +736,20 @@ pub fn document_markdown(front : String, blocks : Array[DocBlock]) -> String {
         }
         fence.to_string() + lang + "\n" + b.text + (if b.text == "" { "" } else { "\n" }) + fence.to_string()
       }
-      DocKind::DocDivider => "---"
+      DocKind::DocDivider => {
+        // A second rule can turn even ordinary "Note: ..." prose into a
+        // metadata mapping after saving. Keep the opening rule unambiguous.
+        let mut leading_pair = false
+        if front == "" && parts.is_empty() {
+          for j in (bi + 1)..<blocks.length() {
+            if blocks[j].kind is DocKind::DocDivider {
+              leading_pair = true
+              break
+            }
+          }
+        }
+        if leading_pair { "***" } else { "---" }
+      }
       DocKind::DocTable => {
         if b.cells.length() == 0 {
           ""

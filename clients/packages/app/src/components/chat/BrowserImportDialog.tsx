@@ -367,7 +367,7 @@ export function BrowserImportOffer({ onImport }: { onImport: () => void }) {
       <Button
         className="shrink-0"
         hierarchy="secondary-gray"
-        size="xs"
+        size="small"
         onPress={onImport}
       >
         {m.browser_import_offer_action()}

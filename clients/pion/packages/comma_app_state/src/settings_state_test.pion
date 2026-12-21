@@ -110,7 +110,7 @@ test "device preferences: notifications off post none; Router replies need both 
   let _ = r.dispatch(AppAction::Navigate(Route::Place(Nav::Drive)))
   let _ = r.dispatch(AppAction::NoticeOpened(ROUTER_NOTICE))
   debug_assert(r.router_open() && r.router_expanded() && r.route.get() == Route::Place(Nav::Drive), "a Router reply's notification opens and expands floating Router in place")
-  debug_assert(font_scale_for("small") == 0.9 && font_scale_for("large") == 1.1 && font_scale_for("default") == 1.0, "font sizes")
+  debug_assert(font_scale_for("smaller") == 0.875 && font_scale_for("small") == 0.9375 && font_scale_for("default") == 1.0 && font_scale_for("large") == 1.125 && font_scale_for("larger") == 1.25, "font sizes")
 }
 
 test "sign-in: Try again sends the refused code once more; with fewer characters it clears them" {

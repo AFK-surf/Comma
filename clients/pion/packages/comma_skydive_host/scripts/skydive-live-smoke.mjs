@@ -19,6 +19,8 @@ const phases = new Set([
 ]);
 const count = (n) => (Number.isSafeInteger(n) && n > 0 ? n : 0);
 
+const forbidden = (name) => /(?:^|[\\/])\.codex[\\/]auth\.json$/i.test(name);
+
 function parse(args, files) {
   const string = { type: "string" };
   const { values: v } = parseArgs({
@@ -45,7 +47,6 @@ function parse(args, files) {
   const path = resolve(v["auth-file"]);
   const blocked = new Set([resolve(homedir(), ".codex/auth.json")]);
   if (process.env.CODEX_HOME) blocked.add(resolve(process.env.CODEX_HOME, "auth.json"));
-  const forbidden = (name) => /(?:^|[\\/])\.codex[\\/]auth\.json$/i.test(name);
   if (blocked.has(path) || forbidden(path)) throw Error();
   const auth = files.realpathSync(path);
   if (blocked.has(auth) || forbidden(auth)) throw Error();
@@ -170,7 +171,11 @@ async function run(v, launch, clock) {
     if (m.dry_run !== true) return stop("dry_run_required");
     if (result.phases.at(-1) !== m.phase && result.phases.length < 128)
       result.phases.push(m.phase);
-    if (connected && ["idle", "error", "connecting"].includes(m.phase)) {
+    if (
+      connected &&
+      (["idle", "error", "connecting"].includes(m.phase) ||
+        (m.phase === "done" && m.online === false))
+    ) {
       result.disconnects++;
       connected = false;
     }

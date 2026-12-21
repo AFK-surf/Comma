@@ -36,7 +36,7 @@ export function GuestSignUpBanner() {
           hierarchy="link-color"
           isPending={pending}
           onPress={signUp}
-          size="sm"
+          size="medium"
         >
           {messages.guest_banner_sign_up()}
         </Button>

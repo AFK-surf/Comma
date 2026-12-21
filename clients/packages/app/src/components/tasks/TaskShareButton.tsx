@@ -235,7 +235,7 @@ function TaskShareDialog({
               onPress={() =>
                 void call("taskShare.refresh", target).catch(() => undefined)
               }
-              size="sm"
+              size="medium"
             >
               {messages.share_view_retry()}
             </Button>
@@ -256,7 +256,7 @@ function TaskShareDialog({
                   hierarchy="secondary-gray"
                   isPending={pending}
                   onPress={() => void publish()}
-                  size="sm"
+                  size="medium"
                 >
                   {messages.task_share_update()}
                 </Button>
@@ -284,7 +284,7 @@ function TaskShareDialog({
                   iconLeading={<MoreHorizontalIcon />}
                   iconOnly
                   isPending={pending}
-                  size="sm"
+                  size="medium"
                 />
                 <MenuPopover offset={spacing.xs} placement="bottom end">
                   <Menu
@@ -314,7 +314,7 @@ function TaskShareDialog({
                 hierarchy="primary"
                 isPending={pending}
                 onPress={() => void copy(share.url)}
-                size="sm"
+                size="medium"
               >
                 {/* Both states hold the cell, so confirming a copy never
                     resizes the button or the link beside it. */}
@@ -349,7 +349,7 @@ function TaskShareDialog({
               iconLeading={<ChainLinkIcon />}
               isPending={pending}
               onPress={() => void create()}
-              size="sm"
+              size="medium"
             >
               {messages.task_share_create()}
             </Button>

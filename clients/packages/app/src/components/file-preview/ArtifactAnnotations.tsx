@@ -233,7 +233,7 @@ export function ArtifactAnnotations({
           return rect ? (
             <Button
               key={note.id}
-              size="sm"
+              size="medium"
               hierarchy="secondary-gray"
               className="absolute right-0 z-10"
               style={{ top: rect.top }}
@@ -314,14 +314,14 @@ export function ArtifactAnnotations({
             <div className="flex justify-end gap-sm">
               <Button
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 onPress={() => setDraft(undefined)}
               >
                 {messages.artifact_notes_cancel()}
               </Button>
               <Button
                 type="submit"
-                size="sm"
+                size="medium"
                 isDisabled={!body.trim() || (!draft.id && notes.length >= 100)}
               >
                 {messages.artifact_notes_save()}
@@ -347,7 +347,7 @@ export function ArtifactAnnotations({
             >
               <Button
                 hierarchy="tertiary-gray"
-                size="sm"
+                size="medium"
                 className="h-auto min-w-0 justify-start whitespace-normal break-words text-left"
                 onPress={() => {
                   const root = content.current;
@@ -368,7 +368,7 @@ export function ArtifactAnnotations({
               <div className="flex gap-sm">
                 <Button
                   hierarchy="secondary-gray"
-                  size="sm"
+                  size="medium"
                   onPress={() => {
                     const root = content.current;
                     const range = root && textRange(root, note);
@@ -387,7 +387,7 @@ export function ArtifactAnnotations({
                 </Button>
                 <Button
                   hierarchy="secondary-gray"
-                  size="sm"
+                  size="medium"
                   onPress={() => {
                     if (
                       commit(notes.filter((item) => item.id !== note.id)) &&

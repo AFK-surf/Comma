@@ -7045,31 +7045,6 @@ defmodule CommaWeb.Router do
     )
   end
 
-  post "/v1/comma/groups/:group_id/conversations/:conversation_id/requests/:request_id/personal-im-send" do
-    CommaWeb.AgentRequestEndpoints.answer_personal_im_send(
-      conn,
-      group_id,
-      conversation_id,
-      request_id
-    )
-  end
-
-  get "/v1/comma/groups/:group_id/personal-im/settings" do
-    CommaWeb.AgentRequestEndpoints.get_personal_im_settings(conn, group_id)
-  end
-
-  put "/v1/comma/groups/:group_id/personal-im/settings" do
-    CommaWeb.AgentRequestEndpoints.update_personal_im_settings(conn, group_id)
-  end
-
-  delete "/v1/comma/groups/:group_id/personal-im/trusted-targets" do
-    CommaWeb.AgentRequestEndpoints.delete_personal_im_trusted_target(conn, group_id)
-  end
-
-  get "/v1/comma/groups/:group_id/personal-im/audits" do
-    CommaWeb.AgentRequestEndpoints.list_personal_im_audits(conn, group_id)
-  end
-
   get "/v1/comma/groups/:group_id/standing-memory" do
     CommaWeb.StandingMemoryEndpoints.get(conn, group_id)
   end

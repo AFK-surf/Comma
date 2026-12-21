@@ -18,12 +18,29 @@ defmodule CommaWeb.ProactiveDraftWorker do
     unique: [period: :infinity, keys: [:root_key, :evidence_rev], states: :incomplete]
 
   @max_runs 6
+  @max_local_lock_runs 32
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: args, attempt: attempt}) do
+    lock_retry_s = CommaWeb.ProactiveTr.Drafts.lock_retry_s()
+    local_expires = is_integer(args["local_writing_expires_at_ms"])
+
     case CommaWeb.ProactiveTr.draft(args) do
-      {:snooze, seconds} when attempt < @max_runs -> {:snooze, seconds}
-      _ -> :ok
+      {:snooze, seconds} when attempt < @max_runs ->
+        {:snooze, seconds}
+
+      {:snooze, ^lock_retry_s} when local_expires and attempt < @max_local_lock_runs ->
+        {:snooze, lock_retry_s}
+
+      {:snooze, _} ->
+        if args["anchor_type"] == "desktop_note" or args["local_writing"] == true do
+          CommaWeb.ProactiveLocalDocs.delete_staged(:writing, args)
+        end
+
+        :ok
+
+      _ ->
+        :ok
     end
   end
 end

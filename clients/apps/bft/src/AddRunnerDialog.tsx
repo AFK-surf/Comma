@@ -111,7 +111,7 @@ export function AddRunnerDialog({
         {onboarding.state === "error" ? (
           <div className="bft-quiet-row" role="alert">
             <p className="bft-quiet bft-quiet-inline">{t.onboardingFailed}</p>
-            <Button hierarchy="secondary-gray" onPress={retry} size="xs">
+            <Button hierarchy="secondary-gray" onPress={retry} size="small">
               {messages.states.retry}
             </Button>
           </div>
@@ -147,7 +147,7 @@ export function AddRunnerDialog({
                     disabled={busy}
                     hierarchy={issued ? "secondary-gray" : "primary"}
                     onPress={generate}
-                    size="sm"
+                    size="medium"
                   >
                     {busy ? t.generating : issued ? t.generateAnother : t.generate}
                   </Button>

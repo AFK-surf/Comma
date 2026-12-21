@@ -16,8 +16,8 @@ export interface ButtonGroupProps {
   value?: string;
   defaultValue?: string;
   onChange?: (id: string) => void;
-  /** `sm` is for a toolbar, where the group sits among other compact controls. */
-  size?: "md" | "sm";
+  /** `medium` is for a toolbar, where the group sits among other compact controls. */
+  size?: "normal" | "medium";
   /** `segmented` is a quiet track with the chosen part raised on it, for a switch between views. */
   variant?: "outline" | "segmented";
   /** `pill` draws a segmented track, its chosen part and each part as full pills. */
@@ -31,7 +31,7 @@ export const ButtonGroup = ({
   value,
   defaultValue,
   onChange,
-  size = "md",
+  size = "normal",
   variant = "outline",
   shape = "rounded",
   className,
@@ -92,13 +92,13 @@ export const ButtonGroup = ({
             onClick={() => handleSelect(item.id)}
             className={cx(
               "inline-flex items-center justify-center gap-2 text-sm transition-colors",
-              size === "sm"
+              size === "medium"
                 ? cx(
                     "py-1 font-medium",
                     pill ? "px-3.5" : "px-3",
                     segmented ? "min-h-7" : "min-h-8"
                   )
-                : "min-h-10 px-4 py-2 font-semibold",
+                : "min-h-8 px-3 py-1.5 font-semibold",
               "focus-visible:z-10 focus-visible:shadow-focus-gray-shadow-xs focus:outline-none",
               segmented
                 ? cx(
@@ -131,7 +131,7 @@ export const ButtonGroup = ({
             {item.icon && !item.dot && <span className="shrink-0">{item.icon}</span>}
             {item.label}
             {item.icon && item.label === undefined && !item.dot && (
-              <PlaceholderIcon className="size-5" />
+              <PlaceholderIcon className="size-4" />
             )}
           </button>
         );

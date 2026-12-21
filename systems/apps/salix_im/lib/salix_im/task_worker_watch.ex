@@ -88,6 +88,16 @@ defmodule SalixIM.TaskWorkerWatch do
       Router was already told about does not block later quiet runs. The
       record is Conversation state, so a restarted actor decides the same; it
       is metadata, not a Message, so it is delivered to and shown to no one.
+    * A follow-up of the Task's Router (a Message the Router wrote itself,
+      with no `message_type`) that the Worker settled the same way, after it
+      published a result, owes no new result. The Round reports it through the same port
+      and the Task's owner records it in the same per-Worker `seq`. The
+      watch then reviews the Worker's latest result, as below, instead of
+      reminding the Worker: the Router decides the status. A person's
+      Message, a new command or another typed Message under the Router's name
+      (such as `task_mail_followup`) still owes a result (owner decision, Yue Wu,
+      2026-12-17: production showed 19 of 26 "ended without a result"
+      reminders were such follow-ups).
     * Only `status == "active"` Tasks are watched; a Task the Router has
       already moved on from is left alone.
     * A Worker's child Task that reports to its parent Task
@@ -205,6 +215,20 @@ defmodule SalixIM.TaskWorkerWatch do
   end
 
   def quiet_wake?(_message), do: false
+
+  @doc false
+  # A follow-up of the Task's Router `router_agent_id` the Worker may settle
+  # silently once it has published a result: a Message the Router wrote
+  # itself, which carries no `message_type`. Typed Messages under the
+  # Router's name come from the runtime and may give the Worker new work
+  # (`task_command`, `task_mail_followup`), so none of them counts.
+  def router_follow_up?(%{"agent_id" => router} = message, router)
+      when is_binary(router) and router != "" do
+    message["actor_type"] == "agent" and
+      get_in(message, ["metadata", "message_type"]) == nil
+  end
+
+  def router_follow_up?(_message, _router_agent_id), do: false
 
   @doc false
   def grace_ms do
@@ -754,6 +778,7 @@ defmodule SalixIM.TaskWorkerWatch do
         worker_agent_id: worker.agent_id,
         primary?: worker.primary?,
         loop_router_agent_id: if(loop_runs?, do: state.delegator_agent_id),
+        router_agent_id: state.delegator_agent_id,
         quiet_seq: get_in(conversation, ["metadata", @quiet_key, worker.participant_id]),
         task_request?: state.task_request?,
         quick_cua?: state.quick_cua?
@@ -1248,6 +1273,8 @@ defmodule SalixIM.TaskWorkerWatch do
             worker_participant_id: primary.participant_id,
             worker_agent_id: primary.agent_id,
             primary?: true,
+            router_agent_id: state.delegator_agent_id,
+            quiet_seq: get_in(conversation, ["metadata", @quiet_key, primary.participant_id]),
             task_request?: state.task_request?,
             quick_cua?: state.quick_cua?,
             qcc_epoch: get_in(conversation, ["metadata", "voice_turn_epoch"])
@@ -1459,24 +1486,38 @@ defmodule SalixIM.TaskWorkerWatch do
     for_this_worker? = &watch_for_worker?(&1, worker_pid)
 
     # Every delegation since the Worker's last result, or since the Router
-    # was last told this Worker stopped, is a Loop run wake that the Worker
-    # settled silently, up to the latest one (the epoch).
+    # was last told this Worker stopped, is one that the Worker settled
+    # silently, up to the latest one (the epoch): `:quiet` when each is a
+    # Loop run wake; `:follow_up` when the Router's follow-ups are among them
+    # and the Worker has published a result, which the Router then reviews.
     quiet_seq = Map.get(ids, :quiet_seq)
+    router = Map.get(ids, :router_agent_id)
 
-    quiet? = fn ->
-      settled_floor =
-        messages
-        |> Enum.filter(
-          &(replied?.(&1) or (watch_type.(&1) == @notify_type and for_this_worker?.(&1)))
-        )
-        |> Enum.map(seq)
-        |> Enum.max(fn -> 0 end)
+    settled_floor =
+      messages
+      |> Enum.filter(
+        &(replied?.(&1) or (watch_type.(&1) == @notify_type and for_this_worker?.(&1)))
+      )
+      |> Enum.map(seq)
+      |> Enum.max(fn -> 0 end)
 
-      is_integer(quiet_seq) and latest_delegation != nil and quiet_seq >= epoch and
-        delegations
-        |> Enum.filter(&(seq.(&1) > settled_floor))
-        |> Enum.all?(&quiet_wake?/1)
-    end
+    open = Enum.filter(delegations, &(seq.(&1) > settled_floor))
+
+    settled_kind =
+      cond do
+        not (is_integer(quiet_seq) and latest_delegation != nil and quiet_seq >= epoch) ->
+          nil
+
+        Enum.all?(open, &quiet_wake?/1) ->
+          :quiet
+
+        Enum.all?(open, &(quiet_wake?(&1) or router_follow_up?(&1, router))) and
+            Enum.any?(messages, replied?) ->
+          :follow_up
+
+        true ->
+          nil
+      end
 
     same_version_nudge =
       Enum.find(
@@ -1497,10 +1538,13 @@ defmodule SalixIM.TaskWorkerWatch do
         {:notify, epoch, issue}
 
       since.(replied?) ->
-        review(messages, epoch, replied?, seq, primary?)
+        review(messages, epoch, epoch, replied?, seq)
 
-      quiet?.() ->
+      settled_kind == :quiet ->
         :none
+
+      settled_kind == :follow_up ->
+        review(messages, epoch, 0, replied?, seq)
 
       since.(&(watch_type.(&1) == @notify_type and for_this_worker?.(&1))) ->
         :none
@@ -1532,12 +1576,12 @@ defmodule SalixIM.TaskWorkerWatch do
   @doc "Whether a Worker's Message is its report that it stopped without a result."
   def failure_report?(message), do: get_in(message, ["metadata", "worker_task_failure"]) == true
 
-  # Any Worker's latest result above the epoch, unless the Router was already
+  # Any Worker's latest result above `floor`, unless the Router was already
   # told about that very result. No primary/secondary distinction.
-  defp review(messages, epoch, replied?, seq, _primary?) do
+  defp review(messages, epoch, floor, replied?, seq) do
     result =
       messages
-      |> Enum.filter(&(seq.(&1) > epoch and replied?.(&1)))
+      |> Enum.filter(&(seq.(&1) > floor and replied?.(&1)))
       |> Enum.max_by(seq)
 
     result_seq = seq.(result)
@@ -1750,7 +1794,9 @@ defmodule SalixIM.TaskWorkerWatch do
          ids = %{
            worker_participant_id: worker.participant_id,
            worker_agent_id: worker.agent_id,
-           primary?: worker.primary?
+           primary?: worker.primary?,
+           router_agent_id: state.delegator_agent_id,
+           quiet_seq: get_in(conversation, ["metadata", @quiet_key, worker.participant_id])
          },
          {:review, epoch, ^result_seq, _at} <- decide(messages, ids, :stopped, nil, nil),
          {:ok, activity} <- SessionActivity.get(agent_id, session_id),

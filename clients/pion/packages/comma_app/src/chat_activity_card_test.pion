@@ -1,0 +1,205 @@
+// Home's status bubble card (ActivityFocusCard.tsx): which Tasks it is about (following the Router's, else the running
+// ones Home announced), its rows (Worker, "No Worker yet", title, latest step or status), "{n} Tasks" and "And {n} more",
+// each row opening its Task; light and dark; kept inside a narrow window.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn acd_task(id : String, title : String, state~ : comma_app_state::TaskState = comma_app_state::TaskState::InProgress) -> comma_app_state::TaskItem {
+  comma_app_state::TaskItem::{ id, title, state, assignee: "", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" }
+}
+
+fn acd_chat(ids : Array[String]) -> Array[comma_app_state::Message] {
+  let parts : Array[comma_app_state::Part] = [comma_app_state::Part::Markdown("Started them.")]
+  for id in ids {
+    parts.push(comma_app_state::Part::TaskCard(id))
+  }
+  [
+    comma_app_state::Message::{ id: "u-1", from: "", at_ms: comma_app_state::fixture_now_ms - 600000L, parts: [comma_app_state::Part::Said("Get the launch ready")] },
+    comma_app_state::Message::{ id: "a-1", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 599000L, parts },
+  ]
+}
+
+// (the Router answering `working`'s Tasks on Home)
+fn acd_following(m : comma_app_state::AppModel, working : Array[String]) -> Unit {
+  let st = comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "active"), working }
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: Some(st), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+}
+
+fn acd_participants(m : comma_app_state::AppModel, rows : Array[comma_app_state::TaskParticipantRow]) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskParticipants(rows))))
+}
+
+fn acd_row(conversation : String, name : String, role : String) -> comma_app_state::TaskParticipantRow {
+  comma_app_state::TaskParticipantRow::{ conversation, participant_id: conversation + ":" + role, name, actor_role: role, state: "active" }
+}
+
+// (the row of `title` in the card named `card`)
+fn acd_card_row(t : ui::Tester, card : String, title : String) -> (Double, Double, Double, Double) {
+  let g = t.get(view::Role::Group, label=card).rect
+  for b in t.all(view::Role::Button, label=title) {
+    let r = b.rect
+    if r.0 >= g.0 - 0.5 && r.0 + r.2 <= g.0 + g.2 + 0.5 && r.1 >= g.1 - 0.5 && r.1 + r.3 <= g.1 + g.3 + 0.5 {
+      return r
+    }
+  }
+  debug_assert(false, "\{title}'s row in the card \{card}")
+  (0.0, 0.0, 0.0, 0.0)
+}
+
+fn acd_model() -> comma_app_state::AppModel {
+  let tasks = [acd_task("t-1", "Draft the launch post"), acd_task("t-2", "Book the venue"), acd_task("t-3", "Order the badges"), acd_task("t-4", "Close the old launch", state=comma_app_state::TaskState::Done)]
+  comma_app_state::AppModel::new(tasks~, chat=acd_chat(["t-1", "t-2", "t-3", "t-4"]))
+}
+
+fn acd_ids(f : Option[ActivityCardFocus]) -> String {
+  match f {
+    Some(x) => {
+      let mode = match x.mode { ActivityCardMode::Following => "following"; ActivityCardMode::Waiting => "waiting"; ActivityCardMode::Working => "working" }
+      let ids : Array[String] = []
+      for t in x.tasks {
+        ids.push(t.id)
+      }
+      mode + ":" + ids.join(",")
+    }
+    None => "none"
+  }
+}
+
+// (Home's Router at work: answering `working`'s Tasks, or waiting on its own)
+fn acd_router(m : comma_app_state::AppModel, working : Array[String], waiting~ : Bool = false) -> Unit {
+  let st = comma_app_state::ParticipantStatusFeed::{ ..cas_status("home", "active"), working, waiting }
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: Some(st), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+}
+
+test "Activity card focus: idle, the last two running Tasks Home announced whose Worker works; the bubble names those same Tasks" {
+  let m = acd_model()
+  let chat = acd_chat(["t-1", "t-2", "t-3", "t-4"])
+  debug_assert(acd_ids(activity_card_focus(m, chat)) == "none", "no Worker works: nothing")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-1", "t-3"]))))
+  let f = activity_card_focus(m, chat)
+  debug_assert(acd_ids(f) == "working:t-3", "of the last two (t-2, t-3) the one at work; t-1 not among them: \{acd_ids(f)}")
+  match f {
+    Some(x) => debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_worker_task", args=[("title", "Order the badges")])), "the bubble names it")
+    None => ()
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-2", "t-3"]))))
+  match activity_card_focus(m, chat) {
+    Some(x) => debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_worker_tasks", args=[("count", "2")])), "two: counted")
+    None => debug_assert(false, "two at work")
+  }
+}
+
+test "Activity card focus: following keeps a Task not read yet (untitled, neither named nor counted) and leaves an ended one out" {
+  let m = acd_model()
+  let chat = acd_chat(["t-1", "t-2", "t-3", "t-4"])
+  acd_router(m, ["t-ghost", "t-4", "t-1"])
+  let f = activity_card_focus(m, chat)
+  debug_assert(acd_ids(f) == "following:t-ghost,t-1", "kept unread, the done one out: \{acd_ids(f)}")
+  match f {
+    Some(x) => {
+      debug_assert(activity_card_titled(x).length() == 1, "only the one read is named or listed")
+      debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_following_task", args=[("title", "Draft the launch post")])), "named by the one read")
+    }
+    None => ()
+  }
+  // (none read yet: nothing named, the Router's own line kept)
+  acd_router(m, ["t-ghost"])
+  match activity_card_focus(m, chat) {
+    Some(x) => debug_assert(x.mode == ActivityCardMode::Following && activity_card_words(m, x, 0L) is None, "following an unread Task names nothing")
+    None => debug_assert(false, "still following it")
+  }
+}
+
+test "Activity card focus: waiting, the Tasks announced since the person's last ask (else every running one); a Worker stopped with an error said; the bubble links the first" {
+  let m = acd_model()
+  let chat = acd_chat(["t-1", "t-2"])
+  chat.push(comma_app_state::Message::{ id: "u-2", from: "", at_ms: comma_app_state::fixture_now_ms - 300000L, parts: [comma_app_state::Part::Said("And the badges?")] })
+  chat.push(comma_app_state::Message::{ id: "a-2", from: "Comma", at_ms: comma_app_state::fixture_now_ms - 299000L, parts: [comma_app_state::Part::Markdown("On it."), comma_app_state::Part::TaskCard("t-3")] })
+  acd_router(m, [], waiting=true)
+  let f = activity_card_focus(m, chat)
+  debug_assert(acd_ids(f) == "waiting:t-3", "the current turn's Task: \{acd_ids(f)}")
+  match f {
+    Some(x) => debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_waiting_task", args=[("title", "Order the badges")])), "waiting on it by name")
+    None => ()
+  }
+  acd_participants(m, [comma_app_state::TaskParticipantRow::{ conversation: "t-3", participant_id: "w", name: "Kai", actor_role: "worker", state: "error" }])
+  match f {
+    Some(x) => debug_assert(activity_card_words(m, x, 0L) == Some(msg("chat_activity_waiting_task_failed", args=[("title", "Order the badges")])), "its Worker stopped: said")
+    None => ()
+  }
+  // (no Task this turn: every running one Home announced)
+  let earlier = acd_chat(["t-1", "t-2"])
+  earlier.push(comma_app_state::Message::{ id: "u-2", from: "", at_ms: comma_app_state::fixture_now_ms - 300000L, parts: [comma_app_state::Part::Said("How is it going?")] })
+  debug_assert(acd_ids(activity_card_focus(m, earlier)) == "waiting:t-1,t-2", "the earlier turn's Tasks")
+  // (in the app: the bubble says it and links the first)
+  let m2 = comma_app_state::AppModel::new(tasks=[acd_task("t-3", "Order the badges")], chat=chat)
+  acd_router(m2, [], waiting=true)
+  let (t, _) = cas_tester(m2)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_activity_waiting_task", args=[("title", "Order the badges")])) is Some(_), "the bubble a link naming it")
+  cas_done(t)
+}
+
+test "Activity card: following three Tasks, the bubble names them and its card lists two with their Worker or No Worker yet, \"3 Tasks\" over them and \"And 1 more\" under; a row opens its Task" {
+  let m = acd_model()
+  acd_participants(m, [acd_row("t-1", "Kai", "worker"), acd_row("t-1", "Comma", "router"), acd_row("t-2", "Comma", "router")])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskSteps([("t-1", "Writing the intro")]))))
+  acd_following(m, ["t-1", "t-2", "t-3"])
+  let (t, _) = cas_tester(m)
+  let words = msg("chat_activity_following_tasks", args=[("count", "3")])
+  let b = t.get(view::Role::Button, label=words).rect
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  t.run_for(150.0)
+  debug_assert(cas_drawn(t, "Writing the intro") is None, "no card before 250ms")
+  t.run_for(400.0)
+  debug_assert(cas_drawn(t, msg("chat_activity_card_tasks", args=[("count", "3")])) is Some(_), "its heading counts the Tasks")
+  debug_assert(cas_drawn(t, "Kai") is Some(_) && cas_drawn(t, "Writing the intro") is Some(_), "t-1's row: its Worker and latest step")
+  debug_assert(cas_drawn(t, msg("chat_activity_card_no_worker")) is Some(_), "t-2's row: No Worker yet")
+  debug_assert(cas_drawn(t, msg("chat_activity_card_more", args=[("count", "1")])) is Some(_), "the third one counted under them")
+  let g = t.get(view::Role::Group, label=msg("chat_activity_card_tasks", args=[("count", "3")])).rect
+  debug_assert((g.2 - 340.0).abs() <= 0.5, "the card 340 wide: \{g.2}")
+  let card = acd_card_row(t, msg("chat_activity_card_tasks", args=[("count", "3")]), "Book the venue")
+  // (the pointer crossing into the card keeps it open; a row pressed opens its Task)
+  t.move_to(card.0 + card.2 * 0.5, card.1 + card.3 * 0.5)
+  t.run_for(300.0)
+  debug_assert(cas_drawn(t, "Kai") is Some(_), "the card stays open under the pointer")
+  t.tap(card.0 + card.2 * 0.5, card.1 + card.3 * 0.5)
+  t.run_for(400.0)
+  debug_assert(m.sidebar_view().active() == "task:t-2", "the row opens its Task: \{m.sidebar_view().active()}")
+  ui::set_pointing(None)
+  cas_done(t)
+}
+
+test "Activity card: dark as light, its surface the popup's; in a narrow window it stays inside it" {
+  for dark in [false, true] {
+    let m = acd_model()
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ActiveWorkers(["t-3"]))))
+    let (t, _) = cas_tester(m, w=560.0, h=800.0)
+    comma_ui::set_dark(Some(dark))
+    t.run_for(200.0)
+    let words = msg("chat_activity_worker_task", args=[("title", "Order the badges")])
+    let b = t.get(view::Role::Button, label=words).rect
+    ui::set_pointing(Some(ui::Pointing::Mouse))
+    t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+    t.run_for(600.0)
+    // (of the last two running only t-3's Worker works: the card is about it alone, named by it)
+    let label = "Order the badges"
+    let g = t.get(view::Role::Group, label~).rect
+    debug_assert(g.0 >= 0.0 && g.0 + g.2 <= 560.0 && g.1 >= 0.0, "inside the window: \{cas_r(g)} (dark \{dark})")
+    let r = acd_card_row(t, label, "Order the badges")
+    let ground = comma_ui::colors().bg_popup_primary
+    let mut found = false
+    for d in t.drawn() {
+      if d.ground == ground && d.x <= r.0 && d.x + d.w >= r.0 + r.2 && d.y <= r.1 && d.y + d.h >= r.1 + r.3 {
+        found = true
+      }
+    }
+    debug_assert(found, "the card's surface the popup's (dark \{dark})")
+    ui::set_pointing(None)
+    comma_ui::set_dark(Some(false))
+    cas_done(t)
+  }
+}

@@ -24,7 +24,7 @@ type pgAuthorityPlatform struct {
 func (p *pgAuthorityPlatform) beam(ctx context.Context, mode string, job *JobSpec) ([]byte, error) {
 	command := exec.CommandContext(ctx, "mix", "run", "--no-compile", "--no-start", "ops/comma-release/release/testdata/pg-authority/release.exs", mode)
 	command.Dir = p.systems
-	command.Env = append(os.Environ(), "MIX_ENV=test", "ERL_FLAGS=+S 4:4", "VERIFIED_KERNEL_PREBUILT=1", "SALIX_TEST_DB=comma_pg_release_e2e")
+	command.Env = append(os.Environ(), "MIX_ENV=test", "ERL_FLAGS=+S 4:4", "SALIX_TEST_DB=comma_pg_release_e2e")
 	if job != nil {
 		manifest := (KubectlPlatform{Spec: EnvironmentSpec{Namespace: "local"}}).jobManifest(*job, map[string]string{})
 		template := manifest["spec"].(map[string]any)["template"].(map[string]any)

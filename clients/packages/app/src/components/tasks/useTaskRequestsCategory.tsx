@@ -626,7 +626,7 @@ export function useTaskRequestsCategory(
                       hierarchy="secondary-gray"
                       iconLeading={<PlusIcon />}
                       isDisabled={busy}
-                      size="sm"
+                      size="medium"
                     >
                       {m.task_requests_add()}
                     </Button>
@@ -649,7 +649,7 @@ export function useTaskRequestsCategory(
                   iconLeading={<PlusIcon />}
                   isDisabled={!workspace || busy}
                   onPress={createInvite}
-                  size="sm"
+                  size="medium"
                 >
                   {m.task_requests_create_invite()}
                 </Button>
@@ -669,7 +669,7 @@ export function useTaskRequestsCategory(
                   iconLeading={<PlusIcon />}
                   isDisabled={busy}
                   onPress={() => setDetail({ kind: "invite", link: "" })}
-                  size="sm"
+                  size="medium"
                 >
                   {m.task_requests_enter_invite()}
                 </Button>
@@ -690,7 +690,7 @@ export function useTaskRequestsCategory(
               titleAction: (
                 <Button
                   hierarchy="secondary-gray"
-                  size="sm"
+                  size="medium"
                   isDisabled={busy}
                   onPress={() => {
                     const config = getActiveCommaConfig();
@@ -773,7 +773,7 @@ export function useTaskRequestsCategory(
             actions: (
               <Button
                 hierarchy="secondary-gray"
-                size="sm"
+                size="medium"
                 onPress={() => void openNativePlatformExternalUrl(dashboard)}
               >
                 {m.cft_swarm_open()}
@@ -811,7 +811,7 @@ export function useTaskRequestsCategory(
                 call("taskRequests.decline", { workspace, request: detail.request.id })
               ).then((done) => done && setDetail(undefined))
             }
-            size="sm"
+            size="medium"
           >
             {m.task_requests_decline()}
           </Button>
@@ -819,7 +819,7 @@ export function useTaskRequestsCategory(
             hierarchy="primary"
             isDisabled={busy}
             onPress={() => accept()}
-            size="sm"
+            size="medium"
           >
             {m.task_requests_accept()}
           </Button>
@@ -888,7 +888,7 @@ export function useTaskRequestsCategory(
           hierarchy="primary"
           isDisabled={busy || !from || from.own}
           onPress={accept}
-          size="sm"
+          size="medium"
         >
           {m.task_requests_enter_invite()}
         </Button>
@@ -922,7 +922,7 @@ export function useTaskRequestsCategory(
           hierarchy="primary"
           isDisabled={busy || !detail.account}
           onPress={linkUp}
-          size="sm"
+          size="medium"
         >
           {m.task_requests_link_accept()}
         </Button>

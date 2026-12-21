@@ -514,7 +514,7 @@ function ChatChannel({
             hierarchy="link-color"
             isDisabled={disabled}
             onPress={() => onOpen(collapsed)}
-            size="sm"
+            size="medium"
           >
             {collapsed ? messages.settings.edit : messages.common.cancel}
           </Button>

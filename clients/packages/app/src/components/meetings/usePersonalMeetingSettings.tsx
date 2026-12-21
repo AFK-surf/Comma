@@ -192,7 +192,7 @@ export function usePersonalMeetingSettings({
                   iconTrailing={<ChevronRightSmallIcon className="size-4 shrink-0" />}
                   isDisabled={controlsDisabled}
                   onPress={openNameDialog}
-                  size="sm"
+                  size="medium"
                 >
                   <span className="max-w-64 truncate">{settings.effectiveBotName}</span>
                 </Button>
@@ -277,7 +277,7 @@ export function usePersonalMeetingSettings({
     description: m.settings_meeting_cloud_bot_description(),
     titleAction: (
       <Button
-        size="xs"
+        size="small"
         hierarchy="secondary-gray"
         disabled={controlsDisabled}
         onPress={() => setJoinOpen(true)}

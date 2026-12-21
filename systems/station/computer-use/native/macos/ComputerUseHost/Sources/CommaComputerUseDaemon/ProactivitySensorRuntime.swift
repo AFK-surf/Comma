@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Carbon
+import CUBackground
 import CUShared
 import Darwin
 import Foundation
@@ -90,6 +91,13 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     private var lastFocus: ProactivityFocus?
     private var seq = 0
     private var windowCache: (pid: pid_t, info: ProactivityWindowInfo, cachedAt: DispatchTime)?
+    /// Bounded cache (max 16) for immutable browser private/incognito window verdicts keyed by `CFEqual(axWindow)`.
+    /// Never stores `documentURL`, `focusedElement`, or `allowSelection`; never caches cold trees or `.indeterminate`.
+    private var privateWindowCache = ProactivityPrivateWindowCache<AXUIElement>()
+    /// Single-slot long-document window tracker to suppress cursor-only (arrow key) false triggers.
+    private var lastRangeWindow = ProactivityBoundedText.LastRangeWindow()
+    /// Monotonic activation tracker so pre-switch or deactivated-panel keystrokes never leak into read-only docs.
+    private var recentKeyDown = ProactivityRecentKeyDown()
     private var lastChangeCount = NSPasteboard.general.changeCount
     private var ownWrites: Set<Int> = []
     private var snapshots: [String: (items: [[(type: String, data: Data)]], written: Int, pid: pid_t)] = [:]
@@ -153,9 +161,28 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            self?.work.async { self?.focusEpoch.moveNow() }
+        ) { [weak self] note in
+            let app = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+                ?? NSWorkspace.shared.frontmostApplication
+            let pid = app?.processIdentifier ?? 0
+            let activatedAt = DispatchTime.now().uptimeNanoseconds
+            self?.work.async {
+                self?.focusEpoch.moveNow()
+                self?.privateWindowCache.clear()
+                self?.lastRangeWindow.clear()
+                self?.recentKeyDown.noteActivated(pid: pid, nowUptimeNs: activatedAt)
+            }
             MainActor.assumeIsolated { self?.observeFrontmostApp() }
+        }
+        workspace.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            self?.work.async {
+                self?.privateWindowCache.clear()
+                self?.lastRangeWindow.clear()
+                self?.recentKeyDown.noteDeactivated(pid: pid)
+            }
         }
         workspace.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
@@ -254,7 +281,8 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         if useFallback { probeAX(pid: pid, bundleId: bundleId, fallback: true, bypassCooldown: true) }
     }
 
-    private func probeAX(pid: pid_t, bundleId: String, fallback: Bool, bypassCooldown: Bool = false) {
+    @discardableResult
+    private func probeAX(pid: pid_t, bundleId: String, fallback: Bool, bypassCooldown: Bool = false) -> Bool {
         let now = DispatchTime.now()
         let bit: UInt8 = fallback ? 4 : 1
         axStateLock.lock()
@@ -264,24 +292,40 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         let skip = exiting || coolingDown || (fallback ? ((flags & 2) == 0 || (flags & 4) != 0) : ((flags & 1) != 0))
         if !skip { attemptedAXPids[pid] = flags | bit }
         axStateLock.unlock()
-        if skip { return }
+        if skip { return false }
         let attr = fallback ? "AXEnhancedUserInterface" : "AXManualAccessibility"
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
         var raw: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(app, attr as CFString, &raw)
-        if !fallback && ProactivityAXBatch.attribute(forAXError: err.rawValue) == .absent {
-            axStateLock.lock(); if !exiting { attemptedAXPids[pid] = (attemptedAXPids[pid] ?? 1) | 2 }; axStateLock.unlock()
-            return
+        var canEnable = false
+        if !fallback {
+            switch ProactivityAXActivationPolicy.manualAccessibilityAction(
+                readError: err.rawValue, currentValue: raw as? Bool
+            ) {
+            case .alreadyEnabled:
+                axStateLock.lock(); if !exiting { observedAXPids.insert(pid); lastReprobeAt[pid] = DispatchTime.now() }; axStateLock.unlock()
+                return false
+            case .attemptEnable:
+                canEnable = true
+            case .retryLater:
+                canEnable = false
+            }
+        } else {
+            if err == .success && (raw as? Bool) == true {
+                axStateLock.lock(); if !exiting { observedAXPids.insert(pid); lastReprobeAt[pid] = DispatchTime.now() }; axStateLock.unlock()
+                return false
+            }
+            canEnable = (err == .success && (raw as? Bool) == false) || err == .noValue
         }
-        if err == .success && (raw as? Bool) == true {
-            axStateLock.lock(); if !exiting { observedAXPids.insert(pid); lastReprobeAt[pid] = DispatchTime.now() }; axStateLock.unlock()
-            return
-        }
-        let canEnable = (err == .success && (raw as? Bool) == false) || (fallback && err == .noValue)
         let setErr: AXError? = canEnable ? AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanTrue) : nil
         guard canEnable, setErr == .success else {
             axStateLock.lock()
+            if !fallback, let setErr, ProactivityAXBatch.attribute(forAXError: setErr.rawValue) == .absent {
+                if !exiting { attemptedAXPids[pid] = (attemptedAXPids[pid] ?? 1) | 2 }
+                axStateLock.unlock()
+                return false
+            }
             let next = ProactivityAXActivationPolicy.nextAttemptFlags(
                 current: attemptedAXPids[pid] ?? 0, fallback: fallback,
                 readError: err.rawValue, setError: setErr?.rawValue
@@ -289,7 +333,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             if next.flags == 0 { attemptedAXPids.removeValue(forKey: pid) } else { attemptedAXPids[pid] = next.flags }
             if next.clearedTransient { lastReprobeAt[pid] = DispatchTime.now() }
             axStateLock.unlock()
-            return
+            return false
         }
         axStateLock.lock()
         for p in Array(attemptedAXPids.keys) where kill(p, 0) != 0 && errno == ESRCH {
@@ -299,16 +343,19 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         let undo = exiting || (enabledAXApps.count >= ProactivityAXActivationPolicy.maxTrackedApps && enabledAXApps[pid] == nil)
         if !undo { enabledAXApps[pid] = (app, attr, bundleId); lastReprobeAt[pid] = DispatchTime.now() }
         axStateLock.unlock()
-        if undo { AXUIElementSetMessagingTimeout(app, 0.05); _ = AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanFalse); return }
+        if undo { AXUIElementSetMessagingTimeout(app, 0.05); _ = AXUIElementSetAttributeValue(app, attr as CFString, kCFBooleanFalse); return false }
+        // AX tree just became live for this app: clear any cached window privacy state so the next sample re-scans.
+        privateWindowCache.clear()
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated { self?.reattachObserverIfFrontmost(pid: pid) }
         }
         for ms in [150, 450] {
             work.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
                 guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                self.windowCache = nil; self.sampleNow(requestId: nil)
+                self.windowCache = nil; self.privateWindowCache.clear(); self.sampleNow(requestId: nil)
             }
         }
+        return true
     }
 
     // MARK: Socket
@@ -429,12 +476,16 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 allowAllApps: allowAllApps
             )
             windowCache = nil
+            privateWindowCache.clear()
+            lastRangeWindow.clear()
             lastFocus = nil
             scheduleSampleOnWork()
         case .configureRejected:
             // Over the limits: unconfigured again, which reads no value anywhere.
             restoreAX(matching: nil)
             policy = ProactivityComposerPolicy()
+            privateWindowCache.clear()
+            lastRangeWindow.clear()
             lastFocus = nil
             scheduleSampleOnWork()
         case let .trackWindow(windowId):
@@ -499,7 +550,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             return reject(.appMoved)
         }
         windowCache = nil
-        guard readWindow(pid: expectedPid)?.windowId == expectedWindowId else { return reject(.focusMoved) }
+        guard readWindow(pid: expectedPid, bundleId: nil)?.info.windowId == expectedWindowId else { return reject(.focusMoved) }
         let focused = focusedElement(pid: expectedPid)
         focusEpoch.settle(focused: focused.map { AnyHashable($0) })
         guard focused.map({ ProactivityFocus.elementHash(CFHash($0)) }) == expectedElementHash,
@@ -534,7 +585,7 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             pid: expectedPid,
             readTarget: { [unowned self] in
                 self.windowCache = nil
-                let window = self.readWindow(pid: expectedPid)?.windowId
+                let window = self.readWindow(pid: expectedPid, bundleId: nil)?.info.windowId
                 let element = self.focusedElement(pid: expectedPid).map { ProactivityFocus.elementHash(CFHash($0)) }
                 return (window, element)
             },
@@ -660,24 +711,28 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     }
 
     private func captureClipboardScreenshot(pasteboard: NSPasteboard, changeCount: Int) {
+        let beforeChangeCount = pasteboard.changeCount
+        guard beforeChangeCount == changeCount else { return }
         let items = pasteboard.pasteboardItems ?? []
         guard !ProactivityClipboardSnapshot.holdsSensitive(items.map { $0.types.map(\.rawValue) }),
               let front = NSWorkspace.shared.frontmostApplication
         else { return }
-        let win = readWindow(pid: front.processIdentifier)
-        guard win?.metadataTrusted != false,
-              ProactivityClipboardScreenshot.canCapture(
-                bundleId: front.bundleIdentifier, windowTitle: win?.title, pageOrigin: win?.pageOrigin,
-                policy: policy, blockedBundleIds: blockedBundleIds, locked: environment.locked,
-                sessionActive: environment.sessionActive, screenSharing: environment.screenSharing,
-                secureEventInput: IsSecureEventInputEnabled()
-              )
-        else { return }
+        let focused = policy.isBrowser(front.bundleIdentifier) ? focusedElement(pid: front.processIdentifier) : nil
+        let win = readWindow(
+            pid: front.processIdentifier, bundleId: front.bundleIdentifier, focused: focused, bypassCache: true
+        )?.info
+        guard ProactivityClipboardScreenshot.canCaptureWindow(
+            win, bundleId: front.bundleIdentifier, policy: policy, blockedBundleIds: blockedBundleIds,
+            locked: environment.locked, sessionActive: environment.sessionActive,
+            screenSharing: environment.screenSharing, secureEventInput: IsSecureEventInputEnabled()
+        ) else { return }
         let png: Data? = pasteboard.data(forType: .png).flatMap { $0.count <= 15 * 1024 * 1024 ? $0 : nil }
             ?? pasteboard.data(forType: .tiff).flatMap {
                 $0.count <= 32 * 1024 * 1024 ? NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) : nil
             }
-        guard let png, !png.isEmpty, png.count <= 15 * 1024 * 1024 else { return }
+        guard ProactivityClipboardScreenshot.changeCountStable(before: beforeChangeCount, after: pasteboard.changeCount),
+              let png, !png.isEmpty, png.count <= 15 * 1024 * 1024
+        else { return }
         let now = Date()
         let name = "clip-\(changeCount)-\(Int(now.timeIntervalSince1970)).png"
         guard let saved = ProactivityClipboardScreenshot.writePrivatePNG(png, toDir: clipShotDir.path, fileName: name) else { return }
@@ -772,10 +827,17 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     private func observeFrontmostApp() {
         let front = NSWorkspace.shared.frontmostApplication
         let pid = front?.processIdentifier ?? 0
-        if pid != observedPid {
+        let activatedAt = DispatchTime.now().uptimeNanoseconds
+        let pidChanged = pid != observedPid
+        if pidChanged {
             attachObserver(pid: pid, bundleId: front?.bundleIdentifier ?? "")
         }
         work.async { [weak self] in
+            if pidChanged {
+                self?.privateWindowCache.clear()
+                self?.lastRangeWindow.clear()
+                self?.recentKeyDown.noteObserved(pid: pid, nowUptimeNs: activatedAt)
+            }
             self?.windowCache = nil
             self?.scheduleSampleOnWork()
         }
@@ -797,10 +859,13 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
                 for name in [
                     kAXFocusedUIElementChangedNotification, kAXFocusedWindowChangedNotification,
-                    kAXMainWindowChangedNotification, kAXValueChangedNotification, kAXSelectedTextChangedNotification,
+                    kAXMainWindowChangedNotification, kAXTitleChangedNotification,
+                    kAXValueChangedNotification, kAXSelectedTextChangedNotification,
                     kAXWindowMovedNotification, kAXWindowResizedNotification,
                 ] {
-                    AXObserverAddNotification(created, app, name as CFString, nil)
+                    // Best-effort per-notification registration; missing title notification stays safe
+                    // because browser windows never reuse `windowCache`.
+                    _ = AXObserverAddNotification(created, app, name as CFString, nil)
                 }
                 CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
                 observer = created
@@ -828,10 +893,13 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                 let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
                 let focused = pid > 0 ? self.focusedElement(pid: pid) : nil
                 if self.focusEpoch.observeNotification(focused: focused.map { AnyHashable($0) }) {
+                    self.lastRangeWindow.clear()
                     self.send(.focusMoved(focusChangeEpoch: self.focusEpoch.value))
                 }
             }
-            self.windowCache = nil
+            if moved || ProactivityWindowCachePolicy.shouldInvalidate(forNotification: notification) {
+                self.windowCache = nil
+            }
             self.scheduleSampleOnWork()
         }
     }
@@ -863,13 +931,18 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
               let front = NSWorkspace.shared.frontmostApplication,
               let bundleId = front.bundleIdentifier, !bundleId.isEmpty,
               !ProactivitySensor.isBuiltInBlocked(bundleId), !blockedBundleIds.contains(bundleId),
-              !policy.isBrowser(bundleId),
               let last = lastFocus, last.app?.pid == front.processIdentifier
         else { return }
+        let isBrowser = policy.isBrowser(bundleId)
+        let isAllowedBrowserOrigin = isBrowser
+            && last.window?.isPrivateWindow != true
+            && policy.isAllowedBrowserOrigin(last.window?.pageOrigin, anchorUrl: last.window?.anchorUrl)
         guard ProactivityAXActivationPolicy.shouldPollFocusedInput(
             veto: last.veto,
             editable: last.element?.editable == true,
-            axEnabled: hasActiveAX(pid: front.processIdentifier)
+            axEnabled: hasActiveAX(pid: front.processIdentifier),
+            isBrowser: isBrowser,
+            isAllowedBrowserOrigin: isAllowedBrowserOrigin
         ) else { return }
         sampleNow(requestId: nil)
     }
@@ -884,6 +957,11 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
                     .object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
             )
         }
+        let nowUptimeNs = DispatchTime.now().uptimeNanoseconds
+        let keyDownAge = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let hasRecentKeyDown = app.map {
+            recentKeyDown.evaluate(pid: $0.pid, secondsSinceKeyDown: keyDownAge, nowUptimeNs: nowUptimeNs)
+        } ?? false
         var context = ProactivitySampleContext(
             bundleId: app?.bundleId,
             blockedBundleIds: blockedBundleIds,
@@ -891,33 +969,76 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             screenLocked: environment.locked,
             sessionActive: environment.sessionActive,
             screenSharing: environment.screenSharing,
-            secureEventInput: IsSecureEventInputEnabled()
+            secureEventInput: IsSecureEventInputEnabled(),
+            recentKeyDown: hasRecentKeyDown
         )
         var window: ProactivityWindowInfo?
         var result: ProactivitySampleResult
         var elementHash: Int?
         if let app, ProactivitySafeReadOrder.contextVeto(context, policy: policy) == nil {
-            window = readWindow(pid: app.pid)
+            let isBrowser = policy.isBrowser(app.bundleId)
+            let initialFocused: AXUIElement? = isBrowser ? focusedElement(pid: app.pid) : nil
+            let readWin = readWindow(pid: app.pid, bundleId: app.bundleId, focused: initialFocused)
+            window = readWin?.info
             context.windowFullscreen = window?.fullscreen ?? false
-            context.windowMetadataTrusted = window?.metadataTrusted ?? true
+            context.windowMetadataTrusted = window?.metadataTrusted ?? false
+            context.isPrivateWindow = window?.isPrivateWindow ?? false
+            let exclusionOrigins = window?.exclusionOrigins ?? []
             let canActivateAX = ProactivityAXActivationPolicy.shouldActivate(
-                context: context, policy: policy, bundleId: app.bundleId, windowTitle: window?.title, pageOrigin: window?.pageOrigin
+                context: context, policy: policy, bundleId: app.bundleId,
+                windowTitle: window?.title, pageOrigin: window?.pageOrigin,
+                isPrivateWindow: window?.isPrivateWindow ?? false,
+                extraExclusionOrigins: exclusionOrigins
             )
-            if canActivateAX { probeAX(pid: app.pid, bundleId: app.bundleId, fallback: false) }
-            var reader = AXElementReader(app: AXUIElementCreateApplication(app.pid))
-            result = ProactivitySafeReadOrder.sample(
-                context: context, policy: policy, windowTitle: window?.title,
-                pageOrigin: window?.pageOrigin, anchorUrl: window?.anchorUrl,
-                reader: &reader
-            )
-            if canActivateAX, result.veto == .noFocus || (result.veto == nil && result.element?.editable == false) {
-                if ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: result, bundleId: app.bundleId) {
-                    probeAX(pid: app.pid, bundleId: app.bundleId, fallback: true)
+            if isBrowser && initialFocused == nil {
+                // Never grab a newly appeared focus element in this same sample after Phase A activation;
+                // only schedule one follow-up sample when Phase A actually performed a fresh activation (0 Hz steady state).
+                if canActivateAX && probeAX(pid: app.pid, bundleId: app.bundleId, fallback: false) {
+                    scheduleSampleOnWork()
                 }
-                reprobeAXIfReset(pid: app.pid, bundleId: app.bundleId)
+                let veto = ProactivitySafeReadOrder.contextVeto(
+                    context, policy: policy, pageOrigin: window?.pageOrigin, anchorUrl: window?.anchorUrl
+                ) ?? policy.preElementVeto(
+                    bundleId: app.bundleId, windowTitle: window?.title, pageOrigin: window?.pageOrigin,
+                    anchorUrl: window?.anchorUrl, extraExclusionOrigins: exclusionOrigins
+                )
+                result = ProactivitySampleResult(element: nil, veto: veto ?? .noFocus, axCalls: 0)
+                focusEpoch.settle(focused: nil)
+            } else {
+                if canActivateAX { probeAX(pid: app.pid, bundleId: app.bundleId, fallback: false) }
+                let isAllowedBrowserDoc = isBrowser && policy.configured
+                    && policy.isAllowedBrowserOrigin(window?.pageOrigin, anchorUrl: window?.anchorUrl)
+                let allowSelection = policy.allowsSelectionRead(
+                    bundleId: app.bundleId, pageOrigin: window?.pageOrigin, anchorUrl: window?.anchorUrl
+                )
+                var reader = AXElementReader(
+                    app: AXUIElementCreateApplication(app.pid),
+                    isBrowser: isBrowser,
+                    isAllowedBrowserDoc: isAllowedBrowserDoc,
+                    allowSelection: allowSelection,
+                    expectedFocused: initialFocused,
+                    expectedWindow: readWin?.axWindow,
+                    lastRangeWindow: lastRangeWindow
+                )
+                result = ProactivitySafeReadOrder.sample(
+                    context: context, policy: policy, windowTitle: window?.title,
+                    pageOrigin: window?.pageOrigin, anchorUrl: window?.anchorUrl,
+                    extraExclusionOrigins: exclusionOrigins,
+                    reader: &reader
+                )
+                lastRangeWindow = reader.lastRangeWindow
+                if reader.drifted {
+                    scheduleSampleOnWork()
+                }
+                if canActivateAX, result.veto == .noFocus || (result.veto == nil && result.element?.editable == false) {
+                    if ProactivityAXActivationPolicy.needsEnhancedUIFallback(for: result, bundleId: app.bundleId) {
+                        probeAX(pid: app.pid, bundleId: app.bundleId, fallback: true)
+                    }
+                    reprobeAXIfReset(pid: app.pid, bundleId: app.bundleId)
+                }
+                elementHash = reader.element.map { ProactivityFocus.elementHash(CFHash($0)) }
+                focusEpoch.settle(focused: reader.element.map { AnyHashable($0) })
             }
-            elementHash = reader.element.map { ProactivityFocus.elementHash(CFHash($0)) }
-            focusEpoch.settle(focused: reader.element.map { AnyHashable($0) })
         } else {
             focusEpoch.settle(focused: nil)
             result = ProactivitySampleResult(
@@ -940,13 +1061,17 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     }
 
     /// The focused window of `pid`: AX focused/main window (1-2 IPC) and its attributes (1 batched IPC), and its CGWindowID
-    /// by strict pid + bounds match. Cached briefly (1s TTL) when windowId and frame are present, or until a window
-    /// notification or app switch.
-    private func readWindow(pid: pid_t) -> ProactivityWindowInfo? {
-        if let c = windowCache, ProactivityWindowCachePolicy.shouldReuse(
+    /// by strict pid + bounds match. Non-browser windows are cached briefly (1s TTL); browsers NEVER reuse cached
+    /// `windowCache` title/URL/origin metadata (eliminates cross-tab TOCTOU), and only cache immutable window-level
+    /// private-chrome verdicts in `privateWindowCache` (bypassed when `bypassCache == true`, never caching cold trees).
+    private func readWindow(
+        pid: pid_t, bundleId: String?, focused: AXUIElement? = nil, bypassCache: Bool = false
+    ) -> (info: ProactivityWindowInfo, axWindow: AXUIElement?)? {
+        let isBrowser = policy.isBrowser(bundleId)
+        if !isBrowser, !bypassCache, let c = windowCache, ProactivityWindowCachePolicy.shouldReuse(
             cachedPid: c.pid, requestPid: pid,
             cachedAtUptimeNs: c.cachedAt.uptimeNanoseconds, nowUptimeNs: DispatchTime.now().uptimeNanoseconds
-        ) { return c.info }
+        ) { return (c.info, nil) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
         var raw: CFTypeRef?
@@ -960,19 +1085,94 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
         // No focused/main window is a plain answer; any other error leaves the window unjudgeable (not cached).
         if ProactivityWindowFallback.shouldFallbackToMainWindow(focusedError: err.rawValue) { return nil }
-        guard err == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return untrusted }
+        guard err == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return (untrusted, nil) }
         let window = raw as! AXUIElement
         let names = [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXDocumentAttribute, "AXFullScreen"]
         // A title or full-screen read that failed is never taken as "" or false.
-        guard case let .values(values) = copyBatch(window, names) else { return untrusted }
+        guard case let .values(values) = copyBatch(window, names) else { return (untrusted, window) }
         let title = values[0] as? String
         let frame = rect(position: values[1], size: values[2])
-        // A browser page's origin (site exclusions) and, on the six anchor hosts, its URL (lanes T and R); never
-        // logged, and never anything read of the page itself.
-        let (documentPath, pageOrigin, anchorUrl) = ProactivityWindowDocument.read(
-            values[3] as? String,
-            isBrowser: policy.isBrowser(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
-        )
+        var isPrivateWindow = ProactivityBrowserPrivacy.isPrivateTitle(title)
+        var metadataTrusted = true
+        if isBrowser && !isPrivateWindow {
+            let privacyVerdict = privateWindowCache.check(
+                window, pid: pid, bypassCache: bypassCache, sameWindow: { CFEqual($0, $1) }
+            ) {
+                let chromeDeadline = DispatchTime.now() + .milliseconds(50)
+                return ProactivityBrowserPrivacy.detectPrivateChromeWithEvidence(
+                    root: window,
+                    inspect: { copyChromeNode($0) },
+                    children: { copyAXElementsPaged($0, kAXChildrenAttribute, limit: ProactivityBrowserPrivacy.privateChromeMaxChildren + 1) },
+                    isExpired: { DispatchTime.now() >= chromeDeadline }
+                )
+            }
+            switch privacyVerdict {
+            case .normal:
+                isPrivateWindow = false
+            case .privateWindow:
+                isPrivateWindow = true
+            case .indeterminate:
+                // Timeout, incomplete scan, or AX error: fail closed (invalidates any stale .normal cache entry).
+                metadataTrusted = false
+            }
+        }
+        // A browser page's origin (site exclusions) and, on anchor hosts, its URL (lanes T and R); never logged,
+        // and never read for private/incognito or untrusted windows.
+        // Strict separation: window AXDocument / BFS URLs are deny-only exclusion evidence (and non-content metadata
+        // when `focused == nil`); positive document authorization comes ONLY from `resolveBoundFocusWebAreaURL`.
+        var documentPath: String?
+        var pageOrigin: String?
+        var anchorUrl: String?
+        var exclusionOrigins: [String] = []
+        if metadataTrusted && !isPrivateWindow {
+            if isBrowser {
+                let rawWindowDoc = values[3] as? String
+                if let docOrigin = ProactivityWindowDocument.readWithExclusion(rawWindowDoc, isBrowser: true).exclusionOrigin {
+                    exclusionOrigins.append(docOrigin)
+                }
+                let urlDeadline = DispatchTime.now() + ProactivityBrowserPrivacy.urlBfsBudgetSeconds
+                if let focused {
+                    if let resolved = ProactivityBrowserPrivacy.resolveBoundFocusWebAreaURL(
+                        focused: focused,
+                        window: window,
+                        role: { copyAXString($0, kAXRoleAttribute) },
+                        parent: { copyAXElement($0, kAXParentAttribute) },
+                        url: { copyAXURLString($0) },
+                        ownerWindow: { copyAXElement($0, kAXWindowAttribute) },
+                        sameWindow: { CFEqual($0, $1) },
+                        isExpired: { DispatchTime.now() >= urlDeadline }
+                    ) {
+                        let parsed = ProactivityWindowDocument.readWithExclusion(resolved, isBrowser: true)
+                        pageOrigin = parsed.pageOrigin
+                        anchorUrl = parsed.anchorUrl
+                        if let boundOrigin = parsed.exclusionOrigin, !exclusionOrigins.contains(boundOrigin) {
+                            exclusionOrigins.append(boundOrigin)
+                        }
+                    }
+                } else {
+                    if let resolved = ProactivityBrowserPrivacy.resolveWindowMetadataURL(
+                        window: window,
+                        windowDocument: rawWindowDoc,
+                        role: { copyAXString($0, kAXRoleAttribute) },
+                        url: { copyAXURLString($0) },
+                        children: { copyAXElementsPaged($0, kAXChildrenAttribute, limit: ProactivityBrowserPrivacy.urlBfsMaxChildren) ?? [] },
+                        ownerWindow: { copyAXElement($0, kAXWindowAttribute) },
+                        sameWindow: { CFEqual($0, $1) },
+                        isExpired: { DispatchTime.now() >= urlDeadline }
+                    ) {
+                        let parsed = ProactivityWindowDocument.readWithExclusion(resolved, isBrowser: true)
+                        pageOrigin = parsed.pageOrigin
+                        anchorUrl = parsed.anchorUrl
+                        if let metaOrigin = parsed.exclusionOrigin, !exclusionOrigins.contains(metaOrigin) {
+                            exclusionOrigins.append(metaOrigin)
+                        }
+                    }
+                }
+            } else {
+                let parsed = ProactivityWindowDocument.read(values[3] as? String, isBrowser: false)
+                documentPath = parsed.documentPath
+            }
+        }
         let fullscreen = (values[4] as? Bool) ?? false
         var windowId: Int?
         if let frame {
@@ -987,10 +1187,12 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
         }
         let info = ProactivityWindowInfo(
             windowId: windowId, title: title, frame: frame, documentPath: documentPath, pageOrigin: pageOrigin,
-            anchorUrl: anchorUrl, fullscreen: fullscreen
+            anchorUrl: anchorUrl, fullscreen: fullscreen, metadataTrusted: metadataTrusted,
+            isPrivateWindow: isPrivateWindow, exclusionOrigins: exclusionOrigins
         )
-        windowCache = ProactivityWindowCachePolicy.shouldCache(info) ? (pid, info, DispatchTime.now()) : nil
-        return info
+        windowCache = ProactivityWindowCachePolicy.shouldCache(info, isBrowser: isBrowser)
+            ? (pid, info, DispatchTime.now()) : nil
+        return (info, window)
     }
 
     private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -1012,16 +1214,82 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
 /// The three element reads in the safe order; each is one Accessibility IPC.
 private struct AXElementReader: ProactivityElementReader {
     let app: AXUIElement
+    let isBrowser: Bool
+    let isAllowedBrowserDoc: Bool
+    let allowSelection: Bool
+    let expectedFocused: AXUIElement?
+    let expectedWindow: AXUIElement?
     var element: AXUIElement?
+    var lastRole: String?
+    var drifted = false
+    var lastRangeWindow: ProactivityBoundedText.LastRangeWindow
     /// When the Mail path's time ends, from its first step (`readWebAreaEditable`).
     var mailDeadline: DispatchTime?
 
-    init(app: AXUIElement) {
+    init(
+        app: AXUIElement,
+        isBrowser: Bool = false,
+        isAllowedBrowserDoc: Bool = false,
+        allowSelection: Bool = true,
+        expectedFocused: AXUIElement? = nil,
+        expectedWindow: AXUIElement? = nil,
+        lastRangeWindow: ProactivityBoundedText.LastRangeWindow = .init()
+    ) {
         self.app = app
+        self.isBrowser = isBrowser
+        self.isAllowedBrowserDoc = isAllowedBrowserDoc
+        self.allowSelection = allowSelection
+        self.expectedFocused = expectedFocused
+        self.expectedWindow = expectedWindow
+        self.lastRangeWindow = lastRangeWindow
         AXUIElementSetMessagingTimeout(app, ProactivitySensor.axMessagingTimeout)
     }
 
+    /// Verifies that the focused element and focused window have not drifted mid-sample on browser tabs.
+    /// For browsers, BOTH `expectedFocused` and `expectedWindow` must be non-nil and match live AX state.
+    private mutating func verifyNotDrifted() -> Bool {
+        guard isBrowser else { return true }
+        guard let expectedFocused, let expectedWindow else {
+            drifted = true
+            return false
+        }
+        do {
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &raw) == .success,
+                  let raw, CFGetTypeID(raw) == AXUIElementGetTypeID(),
+                  CFEqual(raw as! AXUIElement, expectedFocused)
+            else {
+                drifted = true
+                return false
+            }
+        }
+        do {
+            var raw: CFTypeRef?
+            var err = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &raw)
+            if ProactivityWindowFallback.shouldFallbackToMainWindow(focusedError: err.rawValue) {
+                raw = nil
+                err = AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &raw)
+            }
+            guard err == .success, let raw, CFGetTypeID(raw) == AXUIElementGetTypeID(),
+                  CFEqual(raw as! AXUIElement, expectedWindow)
+            else {
+                drifted = true
+                return false
+            }
+        }
+        return true
+    }
+
     mutating func readFocusedElement() -> ProactivityAXRead<Void> {
+        if isBrowser {
+            guard let expectedFocused else { return .missing }
+            element = expectedFocused
+            return .value(())
+        }
+        if let expectedFocused {
+            element = expectedFocused
+            return .value(())
+        }
         var raw: CFTypeRef?
         let error = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &raw)
         switch error {
@@ -1038,38 +1306,93 @@ private struct AXElementReader: ProactivityElementReader {
 
     mutating func readRoles() -> ProactivityAXRead<ProactivityRoleRead> {
         guard let element else { return .missing }
-        switch copyBatch(element, [kAXRoleAttribute, kAXSubroleAttribute]) {
+        switch copyBatch(element, [kAXRoleAttribute, kAXSubroleAttribute, "AXEditable"]) {
         case .timedOut: return .timedOut
         case .failed: return .failed
         case let .values(values):
-            return .value(ProactivityRoleRead(role: values[0] as? String, subrole: values[1] as? String))
+            let role = values[0] as? String
+            let subrole = values[1] as? String
+            lastRole = role
+            return ProactivityRoleRead.resolve(
+                role: role,
+                subrole: subrole,
+                axEditable: values[2] as? Bool,
+                probeValueSettable: {
+                    var settable = DarwinBoolean(false)
+                    switch AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) {
+                    case .success: return .value(settable.boolValue)
+                    case .cannotComplete: return .timedOut
+                    case .apiDisabled: return .denied
+                    case .attributeUnsupported, .noValue, .notImplemented: return .missing
+                    default: return .failed
+                    }
+                }
+            )
         }
     }
 
     mutating func readValues() -> ProactivityAXRead<ProactivityValueRead> {
         guard let element else { return .missing }
+        guard verifyNotDrifted() else { return .failed }
         let values: [Any?]
-        switch copyBatch(element, [kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, "AXMarkedTextRange"]) {
+        switch copyBatch(element, [kAXNumberOfCharactersAttribute, kAXPositionAttribute, kAXSizeAttribute, "AXMarkedTextRange"]) {
         case .timedOut: return .timedOut
         case .failed: return .failed
         case let .values(read): values = read
         }
-        var marked: Int?
+        var decodedMarkedLen: Int?
         if let range = values[3], CFGetTypeID(range as CFTypeRef) == AXValueGetTypeID() {
             var cfRange = CFRange()
-            if AXValueGetValue(range as! AXValue, .cfRange, &cfRange) { marked = max(0, cfRange.length) }
-        }
-        var text = values[0] as? String
-        if (text ?? "").isEmpty {
-            var countRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
-               let count = (countRef as? NSNumber)?.intValue, count > 0 {
-                var r = CFRange(location: 0, length: min(count, ProactivitySensor.maxValueChars))
-                if let rv = AXValueCreate(.cfRange, &r),
-                   let s = parameterized(element, kAXStringForRangeParameterizedAttribute, rv) as? String, !s.isEmpty { text = s }
+            if AXValueGetValue(range as! AXValue, .cfRange, &cfRange) {
+                decodedMarkedLen = cfRange.length
             }
         }
-        let (selectedText, selectionBounds) = readSelection(for: element)
+        let marked: Int?
+        switch ProactivitySafeReadOrder.decodeMarkedRange(present: values[3] != nil, decodedLength: decodedMarkedLen) {
+        case .none: marked = nil
+        case let .length(length): marked = length
+        // Present AXMarkedTextRange that failed CFRange decoding: fail closed (never emit text or selection).
+        case .unknown: return .failed
+        }
+        let charCount = (values[0] as? NSNumber)?.intValue
+        var text: String?
+        var rangeWin = lastRangeWindow
+        let valueRead = ProactivityBoundedText.readValue(
+            characterCount: { charCount.map { .value($0) } ?? .missing },
+            selectedRangeLocation: { readSelectedTextRangeLocation(for: element) },
+            readFullValue: { copyAXValueRead(element) },
+            readRange: { readRangeText(for: element, range: $0) },
+            lastWindow: &rangeWin,
+            elementKey: AnyHashable(element)
+        )
+        lastRangeWindow = rangeWin
+        switch valueRead {
+        case .timedOut: return .timedOut
+        case .denied: return .denied
+        case .failed: return .failed
+        case .missing: text = nil
+        case let .value(readText): text = readText
+        }
+        if isAllowedBrowserDoc, let role = lastRole {
+            let tableDeadline = DispatchTime.now() + ProactivityTableReader.budgetSeconds
+            let isExpired: () -> Bool = { DispatchTime.now() >= tableDeadline }
+            let inTable = ProactivitySensor.browserTableRoles.contains(role)
+                || ((role == "AXStaticText" || role == "AXGroup")
+                    && ProactivityTableReader.hasTableAncestor(
+                        from: element,
+                        maxDepth: 2,
+                        role: { copyAXString($0, kAXRoleAttribute) },
+                        parent: { copyAXElement($0, kAXParentAttribute) },
+                        isExpired: isExpired
+                    ))
+            if inTable, !isExpired(), let table = readBoundedTable(for: element, deadline: tableDeadline) {
+                text = table
+            } else if (text ?? "").isEmpty, role == "AXHeading", !isExpired() {
+                text = copyAXString(element, kAXTitleAttribute)
+            }
+        }
+        let (selectedText, selectionBounds) = allowSelection ? readSelection(for: element) : (nil, nil)
+        guard verifyNotDrifted() else { return .failed }
         return .value(ProactivityValueRead(
             value: text,
             frame: rect(position: values[1], size: values[2]),
@@ -1077,6 +1400,134 @@ private struct AXElementReader: ProactivityElementReader {
             selectedText: selectedText,
             selectionBounds: selectionBounds
         ))
+    }
+
+    private func readSelectedTextRangeLocation(
+        for element: AXUIElement, deadline: DispatchTime? = nil
+    ) -> ProactivityAXRead<Int> {
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        var rangeRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef)
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        switch err {
+        case .success:
+            guard let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() else { return .missing }
+            var cfRange = CFRange()
+            guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &cfRange) else { return .failed }
+            return .value(cfRange.location)
+        case .cannotComplete:
+            return .timedOut
+        case .apiDisabled:
+            return .denied
+        case .attributeUnsupported, .noValue, .notImplemented:
+            return .missing
+        default:
+            return .failed
+        }
+    }
+
+    private func readRangeText(
+        for element: AXUIElement, range: CFRange, deadline: DispatchTime? = nil
+    ) -> ProactivityAXRead<String?> {
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        var r = range
+        guard let rv = AXValueCreate(.cfRange, &r) else { return .failed }
+        let (raw, err) = parameterizedWithError(element, kAXStringForRangeParameterizedAttribute, rv)
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        switch err {
+        case .success:
+            return .value(raw as? String)
+        case .cannotComplete:
+            return .timedOut
+        case .apiDisabled:
+            return .denied
+        case .attributeUnsupported, .parameterizedAttributeUnsupported, .noValue, .notImplemented:
+            return .missing
+        default:
+            return .failed
+        }
+    }
+
+    private func copyAXValueRead(
+        _ element: AXUIElement, deadline: DispatchTime? = nil
+    ) -> ProactivityAXRead<String?> {
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        var valRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valRef)
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        switch err {
+        case .success:
+            return .value(valRef as? String)
+        case .cannotComplete:
+            return .timedOut
+        case .apiDisabled:
+            return .denied
+        case .attributeUnsupported, .noValue, .notImplemented:
+            return .missing
+        default:
+            return .failed
+        }
+    }
+
+    private func copyAXCharacterCount(
+        _ element: AXUIElement, deadline: DispatchTime? = nil
+    ) -> ProactivityAXRead<Int> {
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        var countRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef)
+        if let deadline, DispatchTime.now() >= deadline { return .timedOut }
+        switch err {
+        case .success:
+            if let count = (countRef as? NSNumber)?.intValue { return .value(count) }
+            return .missing
+        case .cannotComplete:
+            return .timedOut
+        case .apiDisabled:
+            return .denied
+        case .attributeUnsupported, .noValue, .notImplemented:
+            return .missing
+        default:
+            return .failed
+        }
+    }
+
+    /// Two-phase bounded table read: Phase 1 reads ONLY `[AXRole, AXSubrole]`; Phase 2 reads bounded text via
+    /// `ProactivityBoundedText.readValue` (never copying oversized `AXValue`) with `AXTitle` fallback ONLY for
+    /// nodes that passed `isAllowedRole` and `isTextReadableRole`. Shares a strict 100ms deadline across every IPC.
+    private func readBoundedTable(for focused: AXUIElement, deadline: DispatchTime) -> String? {
+        let isExpired: () -> Bool = { DispatchTime.now() >= deadline }
+        return ProactivityTableReader.readMarkdownTable(
+            from: focused,
+            readRole: { node in
+                guard !isExpired(),
+                      case let .values(vals) = copyBatch(node, [kAXRoleAttribute, kAXSubroleAttribute])
+                else { return nil }
+                return ProactivityRoleRead(role: vals[0] as? String, subrole: vals[1] as? String)
+            },
+            readText: { node in
+                ProactivityBoundedText.readTableCellText(
+                    characterCount: { copyAXCharacterCount(node, deadline: deadline) },
+                    selectedRangeLocation: { readSelectedTextRangeLocation(for: node, deadline: deadline) },
+                    readFullValue: { copyAXValueRead(node, deadline: deadline) },
+                    readRange: { readRangeText(for: node, range: $0, deadline: deadline) },
+                    readTitle: { copyAXString(node, kAXTitleAttribute) },
+                    isExpired: isExpired
+                )
+            },
+            parent: { node in
+                guard !isExpired() else { return nil }
+                return copyAXElement(node, kAXParentAttribute)
+            },
+            rows: { node in
+                guard !isExpired() else { return [] }
+                return copyAXElementsPaged(node, kAXRowsAttribute, limit: ProactivityTableReader.maxRows) ?? []
+            },
+            children: { node in
+                guard !isExpired() else { return [] }
+                return copyAXElementsPaged(node, kAXChildrenAttribute, limit: ProactivityTableReader.maxCols) ?? []
+            },
+            isExpired: isExpired
+        )
     }
 
     /// Best-effort, fail-open read of selected text and its screen bounds. Unsupported attributes or errors return
@@ -1132,8 +1583,9 @@ private struct AXElementReader: ProactivityElementReader {
         return (cleaned, bounds)
     }
 
-    /// Whether the web area's `AXValue` can be set: true only in an editable WebKit view (Apple Mail's compose body,
-    /// not a message being read).
+    /// Whether the web area's `AXValue` can be set: true in an editable WebKit view (Apple Mail's compose body).
+    /// On Chromium `AXWebArea`, `AXValue` settable often returns `attributeUnsupported`/`noValue`; try `AXEditable`
+    /// first and return `.missing` (absent) rather than `.failed`, keeping real IPC/permission errors fail-closed.
     mutating func readWebAreaEditable() -> ProactivityAXRead<Bool> {
         mailDeadline = .now() + ProactivityMailText.budgetSeconds
         guard let element else { return .missing }
@@ -1142,14 +1594,61 @@ private struct AXElementReader: ProactivityElementReader {
         case .success: return .value(settable.boolValue)
         case .cannotComplete: return .timedOut
         case .apiDisabled: return .denied
+        case .attributeUnsupported, .noValue, .notImplemented:
+            var raw: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &raw) {
+            case .success:
+                if let editable = raw as? Bool { return .value(editable) }
+                return .missing
+            case .cannotComplete: return .timedOut
+            case .apiDisabled: return .denied
+            case .attributeUnsupported, .noValue, .notImplemented: return .missing
+            default: return .failed
+            }
         default: return .failed
         }
     }
 
+    private mutating func readChromiumWebAreaValues(
+        for element: AXUIElement, frame: CGRect?, marked: Int?, deadline: DispatchTime
+    ) -> ProactivityAXRead<ProactivityValueRead> {
+        if DispatchTime.now() >= deadline { return .timedOut }
+        let text: String?
+        var rangeWin = lastRangeWindow
+        let valueRead = ProactivityBoundedText.readValue(
+            characterCount: { copyAXCharacterCount(element, deadline: deadline) },
+            selectedRangeLocation: { readSelectedTextRangeLocation(for: element, deadline: deadline) },
+            readFullValue: { copyAXValueRead(element, deadline: deadline) },
+            readRange: { readRangeText(for: element, range: $0, deadline: deadline) },
+            lastWindow: &rangeWin,
+            elementKey: AnyHashable(element)
+        )
+        lastRangeWindow = rangeWin
+        switch valueRead {
+        case .timedOut: return .timedOut
+        case .denied: return .denied
+        case .failed: return .failed
+        case .missing: text = nil
+        case let .value(s): text = s.map(ProactivitySafeReadOrder.truncated)
+        }
+        let (selectedText, selectionBounds) = (allowSelection && DispatchTime.now() < deadline)
+            ? readSelection(for: element)
+            : (nil, nil)
+        return .value(ProactivityValueRead(
+            value: text,
+            frame: frame,
+            markedTextLength: marked,
+            selectedText: selectedText,
+            selectionBounds: selectionBounds
+        ))
+    }
+
     /// A WebKit composer (Apple Mail's body) has no `AXValue`: its text comes from text markers, only the
-    /// `maxValueChars` before the caret.
+    /// `maxValueChars` before the caret. Chromium `AXWebArea` falls back to bounded `AXSelectedText` + `AXValue`
+    /// when WebKit text marker attributes are unsupported or absent.
     mutating func readWebAreaValues() -> ProactivityAXRead<ProactivityValueRead> {
         guard let element else { return .missing }
+        guard verifyNotDrifted() else { return .failed }
         let deadline = mailDeadline ?? .now() + ProactivityMailText.budgetSeconds
         if DispatchTime.now() >= deadline { return .timedOut }
         let values: [Any?]
@@ -1164,21 +1663,26 @@ private struct AXElementReader: ProactivityElementReader {
         if DispatchTime.now() >= deadline { return .timedOut }
         var marked: Int?
         let range = values[3]
-        switch ProactivityMailText.markedText(
-            rangePresent: range != nil,
-            length: range.flatMap { parameterized(element, "AXLengthForTextMarkerRange", $0 as CFTypeRef) }
-        ) {
-        case .none: marked = nil
-        case let .length(length): marked = length
-        // Composing with an input method, or not: unknown, so nothing is read (REQ-SENS-04).
-        case .unknown: return .failed
+        if let range {
+            let (rawLength, _) = parameterizedWithError(element, "AXLengthForTextMarkerRange", range as CFTypeRef)
+            switch ProactivityMailText.markedText(rangePresent: true, length: rawLength) {
+            case .none: marked = nil
+            case let .length(length): marked = length
+            // Composing with an input method, or not: unknown, so nothing is read (REQ-SENS-04).
+            case .unknown: return .failed
+            }
         }
         guard let selection = values[0],
               CFGetTypeID(selection as CFTypeRef) == AXTextMarkerRangeGetTypeID()
         else {
-            let (selectedText, selectionBounds) = DispatchTime.now() < deadline
+            if isBrowser {
+                let res = readChromiumWebAreaValues(for: element, frame: frame, marked: marked, deadline: deadline)
+                return verifyNotDrifted() ? res : .failed
+            }
+            let (selectedText, selectionBounds) = (allowSelection && DispatchTime.now() < deadline)
                 ? readSelection(for: element)
                 : (nil, nil)
+            guard verifyNotDrifted() else { return .failed }
             return .value(ProactivityValueRead(
                 value: nil,
                 frame: frame,
@@ -1191,9 +1695,10 @@ private struct AXElementReader: ProactivityElementReader {
         var text = AXWebAreaText(area: element, deadline: deadline)
         switch ProactivityMailText.read(caret, in: &text) {
         case let .text(value, bounds):
-            let (selectedText, selectionBounds) = readWebAreaSelection(
-                for: element, markerRange: selection as CFTypeRef, deadline: deadline
-            )
+            let (selectedText, selectionBounds) = allowSelection
+                ? readWebAreaSelection(for: element, markerRange: selection as CFTypeRef, deadline: deadline)
+                : (nil, nil)
+            guard verifyNotDrifted() else { return .failed }
             return .value(ProactivityValueRead(
                 value: value,
                 frame: frame,
@@ -1204,8 +1709,13 @@ private struct AXElementReader: ProactivityElementReader {
             ))
         case let .quoted(bounds):
             // The caret is in someone else's quoted words: nothing of them is read.
+            guard verifyNotDrifted() else { return .failed }
             return .value(ProactivityValueRead(value: nil, frame: frame, markedTextLength: marked, textBounds: bounds))
         case .failed:
+            if isBrowser && text.failedDueToUnsupported {
+                let res = readChromiumWebAreaValues(for: element, frame: frame, marked: marked, deadline: deadline)
+                return verifyNotDrifted() ? res : .failed
+            }
             return .failed
         case .timedOut:
             return .timedOut
@@ -1217,6 +1727,7 @@ private struct AXElementReader: ProactivityElementReader {
 private struct AXWebAreaText: ProactivityQuotedText {
     let area: AXUIElement
     let deadline: DispatchTime
+    var failedDueToUnsupported = false
 
     var spent: Bool { DispatchTime.now() >= deadline }
 
@@ -1237,9 +1748,11 @@ private struct AXWebAreaText: ProactivityQuotedText {
     }
 
     mutating func quoteLevel(at marker: AXTextMarker) -> Int? {
-        guard let raw = parameterized(area, "AXUIElementForTextMarker", marker),
-              CFGetTypeID(raw) == AXUIElementGetTypeID()
-        else { return nil }
+        let (raw, err) = parameterizedWithError(area, "AXUIElementForTextMarker", marker)
+        guard let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+            if isUnsupportedAXError(err) { failedDueToUnsupported = true }
+            return nil
+        }
         var level: CFTypeRef?
         switch AXUIElementCopyAttributeValue(raw as! AXUIElement, "AXBlockQuoteLevel" as CFString, &level) {
         case .success: return level as? Int
@@ -1250,10 +1763,16 @@ private struct AXWebAreaText: ProactivityQuotedText {
     }
 
     mutating func previousParagraphStart(_ marker: AXTextMarker) -> AXTextMarker? {
-        guard let raw = parameterized(area, "AXPreviousParagraphStartTextMarkerForTextMarker", marker),
-              CFGetTypeID(raw) == AXTextMarkerGetTypeID(),
-              let valid = parameterized(area, "AXTextMarkerIsValid", raw) as? Bool
-        else { return nil }
+        let (raw, err) = parameterizedWithError(area, "AXPreviousParagraphStartTextMarkerForTextMarker", marker)
+        guard let raw, CFGetTypeID(raw) == AXTextMarkerGetTypeID() else {
+            if isUnsupportedAXError(err) { failedDueToUnsupported = true }
+            return nil
+        }
+        let (validRaw, validErr) = parameterizedWithError(area, "AXTextMarkerIsValid", raw)
+        guard let valid = validRaw as? Bool else {
+            if isUnsupportedAXError(validErr) { failedDueToUnsupported = true }
+            return nil
+        }
         // Before the first paragraph WebKit answers a marker that is no position (measured in Apple Mail): the top.
         return valid ? (raw as! AXTextMarker) : marker
     }
@@ -1261,28 +1780,102 @@ private struct AXWebAreaText: ProactivityQuotedText {
     func same(_ a: AXTextMarker, _ b: AXTextMarker) -> Bool { CFEqual(a, b) }
 
     mutating func offset(of marker: AXTextMarker) -> Int? {
-        parameterized(area, "AXIndexForTextMarker", marker) as? Int
+        let (raw, err) = parameterizedWithError(area, "AXIndexForTextMarker", marker)
+        guard let idx = raw as? Int else {
+            if isUnsupportedAXError(err) { failedDueToUnsupported = true }
+            return nil
+        }
+        return idx
     }
 
     mutating func marker(atOffset offset: Int) -> AXTextMarker? {
-        guard let raw = parameterized(area, "AXTextMarkerForIndex", NSNumber(value: max(0, offset))),
-              CFGetTypeID(raw) == AXTextMarkerGetTypeID()
-        else { return nil }
+        let (raw, err) = parameterizedWithError(area, "AXTextMarkerForIndex", NSNumber(value: max(0, offset)))
+        guard let raw, CFGetTypeID(raw) == AXTextMarkerGetTypeID() else {
+            if isUnsupportedAXError(err) { failedDueToUnsupported = true }
+            return nil
+        }
         return (raw as! AXTextMarker)
     }
 
     mutating func text(from start: AXTextMarker, to end: AXTextMarker) -> String? {
-        guard let range = parameterized(area, "AXTextMarkerRangeForUnorderedTextMarkers", [start, end] as CFArray)
-        else { return nil }
-        return parameterized(area, "AXStringForTextMarkerRange", range) as? String
+        let (range, rangeErr) = parameterizedWithError(
+            area, "AXTextMarkerRangeForUnorderedTextMarkers", [start, end] as CFArray
+        )
+        guard let range else {
+            if isUnsupportedAXError(rangeErr) { failedDueToUnsupported = true }
+            return nil
+        }
+        let (raw, textErr) = parameterizedWithError(area, "AXStringForTextMarkerRange", range)
+        guard let str = raw as? String else {
+            if isUnsupportedAXError(textErr) { failedDueToUnsupported = true }
+            return nil
+        }
+        return str
     }
+}
+
+private func isUnsupportedAXError(_ error: AXError) -> Bool {
+    error == .attributeUnsupported
+        || error == .parameterizedAttributeUnsupported
+        || error == .noValue
+        || error == .notImplemented
 }
 
 /// One parameterized read; nil for any error.
 private func parameterized(_ element: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+    parameterizedWithError(element, name, parameter).0
+}
+
+private func parameterizedWithError(_ element: AXUIElement, _ name: String, _ parameter: CFTypeRef) -> (CFTypeRef?, AXError) {
     var value: CFTypeRef?
     let error = AXUIElementCopyParameterizedAttributeValue(element, name as CFString, parameter, &value)
-    return error == .success ? value : nil
+    return (error == .success ? value : nil, error)
+}
+
+private func copyAXString(_ element: AXUIElement, _ name: String) -> String? {
+    var raw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &raw) == .success else { return nil }
+    return raw as? String
+}
+
+private func copyAXURLString(_ element: AXUIElement) -> String? {
+    var raw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXURLAttribute as CFString, &raw) == .success, let raw else {
+        return nil
+    }
+    if let url = raw as? URL { return url.absoluteString }
+    if let str = raw as? String { return str }
+    return nil
+}
+
+private func copyAXElement(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+    var raw: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, name as CFString, &raw) == .success,
+          let raw, CFGetTypeID(raw) == AXUIElementGetTypeID()
+    else { return nil }
+    return (raw as! AXUIElement)
+}
+
+private func copyAXElementsPaged(_ element: AXUIElement, _ name: String, limit: Int) -> [AXUIElement]? {
+    guard limit > 0 else { return [] }
+    var raw: CFArray?
+    let err = AXUIElementCopyAttributeValues(element, name as CFString, 0, CFIndex(limit), &raw)
+    switch err {
+    case .success:
+        return (raw as? [AXUIElement]) ?? []
+    case .attributeUnsupported, .noValue, .notImplemented:
+        return []
+    default:
+        return nil
+    }
+}
+
+private func copyChromeNode(_ element: AXUIElement) -> ProactivityBrowserChromeNode? {
+    let attrs = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute]
+    guard case let .values(values) = copyBatch(element, attrs) else { return nil }
+    let role = values[0] as? String
+    let labels = values.dropFirst().compactMap { ($0 as? String).flatMap { $0.isEmpty ? nil : $0 } }
+    return ProactivityBrowserChromeNode(role: role, labels: labels)
 }
 
 private enum AXBatch {
@@ -1302,18 +1895,10 @@ private func copyBatch(_ element: AXUIElement, _ names: [String]) -> AXBatch {
     if error == .cannotComplete { return .timedOut }
     guard error == .success, let array = raw as? [Any], array.count == names.count else { return .failed }
     var statuses: [ProactivityAXAttribute] = []
-    let values = array.map { value -> Any? in
-        // A per-attribute error comes back as an AXValue of type axError.
-        if CFGetTypeID(value as CFTypeRef) == AXValueGetTypeID(),
-           AXValueGetType(value as! AXValue) == .axError
-        {
-            var code = AXError.success
-            _ = AXValueGetValue(value as! AXValue, .axError, &code)
-            statuses.append(ProactivityAXBatch.attribute(forAXError: code.rawValue))
-            return nil
-        }
-        statuses.append(.value)
-        return value
+    let values = array.map { raw -> Any? in
+        let decoded = ProactivityAXBatch.decodeBatchValue(raw)
+        statuses.append(decoded.status)
+        return decoded.value
     }
     return ProactivityAXBatch.trustworthy(statuses) ? .values(values) : .failed
 }
@@ -1353,6 +1938,14 @@ private struct LivePasteTarget: ProactivityPasteTarget {
         else { return }
         down.flags = .maskCommand
         up.flags = .maskCommand
+        if ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: pid) {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            down.setIntegerValueField(.eventSourceUserData, value: ForegroundHIDInputDriver.syntheticEventUserDataTag)
+            up.setIntegerValueField(.eventSourceUserData, value: ForegroundHIDInputDriver.syntheticEventUserDataTag)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            return
+        }
         down.postToPid(pid)
         up.postToPid(pid)
     }

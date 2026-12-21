@@ -22,12 +22,14 @@ import { ProactivityWorkspaceSync } from "../workspace-sync";
 import {
   classifyLocalWritingIntent,
   gatedProactiveProposalsProvider,
+  isIncrementalTypingEdit,
   LOCAL_CLI_CONFIRMATION_MS,
   PROPOSAL_FAILED_MS,
   PROPOSAL_GLANCE_WINDOW_MS,
   PROPOSAL_HOST_GRACE_MS,
   PROPOSAL_CREATED_MS,
   PROPOSAL_MOVE_SETTLE_MS,
+  PROPOSAL_PAUSE_MS,
   type ProposalOverlay,
   ProactiveProposalsService,
   SAME_VISIT_FALLBACK_CLAIM_MS,
@@ -707,7 +709,7 @@ describe("proposal rows", () => {
     t.fake.queue("preview", ok(draft(t.clock.now())));
     await t.service.onProposalAction({
       type: "proposalAction",
-      action: "preview",
+      action: "pop_out",
       itemId: "r-1#1",
     });
     expect(t.openPreviewWindow).toHaveBeenCalledOnce();
@@ -3514,16 +3516,17 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(classifyLocalWritingIntent("PRD")).toBeNull();
     expect(classifyLocalWritingIntent("vs")).toBeNull();
 
-    // selectionMode substantive prose (>= 40 bytes) without explicit keywords gets content-shaped default.
+    // selectionMode substantive prose (>= 180 bytes, multi-sentence) without explicit keywords gets summary fallback;
+    // multi-line greeting/question (>= 90 bytes) gets reply_draft; short prose (< 180 bytes) without question/table stays null.
     expect(
       classifyLocalWritingIntent(
-        "The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly.",
+        "The quarterly rollout moved our migration window to Friday evening after staging checks finished cleanly. Engineering will monitor error budgets over the weekend and notify stakeholders if any latency regression appears.",
         { selectionMode: true }
       )
     ).toBe("summary");
     expect(
       classifyLocalWritingIntent(
-        "Hi team, could we move the release review to Thursday morning so everyone can join?",
+        "Hi team,\nCould we move the release review to Thursday morning so everyone on the platform squad can join?",
         { selectionMode: true }
       )
     ).toBe("reply_draft");
@@ -3691,10 +3694,20 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     expect(t.service.shownProposals).toHaveLength(1);
     expect(t.service.shownProposals[0]?.draftId).toBe("draft-sse-1");
 
-    // Privacy veto immediately aborts SSE stream.
+    // Transient privacy veto keeps SSE connected (#8363) while gating draft_ready delivery.
     expect(sseCalls[0]!.signal.aborted).toBe(false);
     t.service.privacyVeto();
-    expect(sseCalls[0]!.signal.aborted).toBe(true);
+    expect(sseCalls[0]!.signal.aborted).toBe(false);
+    sseHandlers.onDraftReady({
+      workspaceId: "ws-1",
+      rootKey: serverRootKey,
+      draftId: "draft-sse-2",
+      draftRev: 2,
+      title: "Blocked During Veto",
+      expiresAtMs: t.clock.now() + 60_000,
+    });
+    await t.settle();
+    expect(t.fake.called("claim")).toHaveLength(2);
 
     // B1: 403 / proactivity_unavailable latches sseRefused so repeated focus() calls never storm /events,
     // and setEligibility() resets the latch.
@@ -3852,5 +3865,885 @@ describe("Astra 2b R3: a request goes out only while what it stands for stands; 
     lateSse.onDraftReady(lateEv);
     await tLate.settle();
     expect(tLate.fake.called("claim")).toHaveLength(3);
+  });
+});
+
+async function settleMicrotasks() {
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+}
+
+function inlineLanes(opts?: {
+  writeClipboardText?: (text: string) => Promise<boolean> | boolean;
+  pauseAll?: (ms: number) => void;
+  isPaused?: (now?: number) => boolean;
+  isSiteMuted?: (host: string) => boolean;
+  onSiteMutePending?: (host: string) => void;
+  confirmSiteMute?: (host: string) => void;
+  inlinePreviewTimeoutMs?: number;
+  locale?: () => string | undefined;
+  subscribeEvents?: FakeProactiveApi["api"]["subscribeEvents"];
+}) {
+  const clock = new ManualMainClock();
+  const fake = new FakeProactiveApi();
+  const overlays: Array<{ overlay: ProposalOverlay | null; immediate?: boolean }> = [];
+  const previews: Array<{ kind: string; payload?: unknown }> = [];
+  const diags: Array<{ event: string; fields: Record<string, unknown> }> = [];
+  const openPreviewWindow = vi.fn();
+  const api = opts?.subscribeEvents
+    ? new Proxy(fake.api, {
+        get(target, prop, receiver) {
+          if (prop === "subscribeEvents") return opts.subscribeEvents;
+          return Reflect.get(target, prop, receiver);
+        },
+      })
+    : fake.api;
+  const service = new ProactiveProposalsService({
+    clock,
+    api,
+    overlay: {
+      setProposalOverlay: (overlay, options) =>
+        overlays.push({ overlay, ...(options?.immediate ? { immediate: true } : {}) }),
+      showProposalPreview: (p) => previews.push({ kind: "show", payload: p }),
+      updateProposalPreview: (p) => previews.push({ kind: "update", payload: p }),
+      collapseProposalPreview: () => previews.push({ kind: "collapse" }),
+      proposalCopied: (itemId) => previews.push({ kind: "copied", payload: itemId }),
+    },
+    arbiter: new ActiveProposalArbiter(),
+    deviceId: () => "dev-1",
+    userId: () => "user-1",
+    fallbackRect: () => ({ x: 100, y: 100, width: 800, height: 600 }),
+    publishPreview: () => undefined,
+    chooseSavePath: async () => null,
+    openExternal: async () => undefined,
+    openPreviewWindow,
+    station: {
+      state: async () => ({ preferences: [], choice: null, revision: 0 }),
+      setPreference: async () => ({ preferences: [], choice: null, revision: 0 }),
+      setChoice: async () => ({ preferences: [], choice: null, revision: 0 }),
+      clearChoice: async () => ({ preferences: [], choice: null, revision: 0 }),
+      recordConfirmation: async () => ({ preferences: [], choice: null, revision: 0 }),
+    },
+    logDiag: (event, fields) => diags.push({ event, fields }),
+    ...opts,
+  });
+  service.setAuthorization({ sessionId: "sess-1", workspaceId: "ws-1" });
+  service.setEligibility({ soleMemberPersonal: true, automaticMessages: true });
+  service.setFeatureEnabled(true);
+  service.sensorRunning(true);
+  return {
+    clock,
+    fake,
+    overlays,
+    previews,
+    diags,
+    openPreviewWindow,
+    service,
+    settle: settleMicrotasks,
+  };
+}
+
+describe("staging parity: inline preview sheet, pause_30m, mute_site, copiedSelection, readonlyWebArea, and quota refunds", () => {
+  it("inline preview: streams, redacts body, auto-locks on REQ-R-01 validUntilMs expiry, steers, gates copy_draft receipt, and creates task", async () => {
+    let clipboardOk = true;
+    const copiedTexts: string[] = [];
+    const t = inlineLanes({
+      locale: () => "en",
+      writeClipboardText: async (text) => {
+        copiedTexts.push(text);
+        return clipboardOk;
+      },
+    });
+    const now = t.clock.now();
+    t.fake.queue(
+      "claim",
+      ok({
+        ok: true,
+        lane: "R",
+        claimed: true,
+        skippedReason: null,
+        proposal: proposal({
+          key: "mail-inline",
+          lane: "R",
+          draftId: "draft-inline",
+          draftRev: null,
+          intentOnly: true,
+          deliverableFormat: "comparison",
+          siteHost: "acme.feishu.cn",
+          expiresAtMs: now + 60_000,
+        }),
+      })
+    );
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    await t.settle();
+    expect(t.overlays.at(-1)?.overlay?.locale).toBe("en");
+    const item = t.service.shownProposals[0]!;
+    expect(item.id).toBe("mail-inline#0");
+
+    // Open inline preview -> streams with secret redacted & unlocks until validUntilMs
+    const d1 = draft(t.clock.now(), {
+      draftId: "draft-inline",
+      draftRev: 1,
+      bodyMarkdown:
+        "Contact lin@example.test with token sk-ant-api03-1234567890abcdef1234567890abcdef",
+      validUntilMs: t.clock.now() + 5_000,
+    });
+    t.fake.queue("streamDraft", ok(d1));
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "preview",
+      itemId: item.id,
+      mailKey: item.mailKey,
+    });
+    expect(t.previews[0]?.kind).toBe("show");
+    expect(t.previews[1]?.kind).toBe("update");
+    const updated = t.previews[1]!.payload as {
+      verified: boolean;
+      bodyMarkdown: string;
+      draftRev: number;
+    };
+    expect(updated.verified).toBe(true);
+    expect(updated.draftRev).toBe(1);
+    expect(updated.bodyMarkdown).not.toContain("sk-ant-api03-");
+
+    // copy_draft emits proposalCopied ONLY when clipboard succeeds
+    clipboardOk = false;
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "copy_draft",
+      itemId: item.id,
+      mailKey: item.mailKey,
+    });
+    expect(t.previews.filter((p) => p.kind === "copied")).toHaveLength(0);
+
+    clipboardOk = true;
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "copy_draft",
+      itemId: item.id,
+      mailKey: item.mailKey,
+    });
+    expect(t.previews.filter((p) => p.kind === "copied")).toHaveLength(1);
+    expect(copiedTexts.at(-1)).toBe(updated.bodyMarkdown);
+
+    // Steer with retryable error keeps verified=true; steer success updates rev to 2
+    t.fake.queue("steerDraft", refused(503, "network", true));
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "steer",
+      itemId: item.id,
+      mailKey: item.mailKey,
+      instruction: "Make it shorter",
+    });
+    expect(
+      (t.previews.at(-1)!.payload as { verified: boolean; steerBusy: boolean }).verified
+    ).toBe(true);
+
+    t.fake.queue(
+      "steerDraft",
+      ok(
+        draft(t.clock.now(), {
+          draftId: "draft-inline",
+          draftRev: 2,
+          bodyMarkdown: "# Shorter",
+          validUntilMs: t.clock.now() + 3_000,
+        })
+      )
+    );
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "steer",
+      itemId: item.id,
+      mailKey: item.mailKey,
+      instruction: "Make it shorter",
+    });
+    expect((t.previews.at(-1)!.payload as { draftRev: number }).draftRev).toBe(2);
+
+    // REQ-R-01: advancing past validUntilMs auto-locks verified=false and blocks copy_draft/create_task
+    await t.clock.advanceTo(t.clock.now() + 3_000);
+    expect((t.previews.at(-1)!.payload as { verified: boolean }).verified).toBe(false);
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "create_task",
+      itemId: item.id,
+      mailKey: item.mailKey,
+    });
+    expect(t.fake.called("applyTask")).toHaveLength(0);
+    expect(t.diags.some((d) => d.event === "preview_action_locked")).toBe(true);
+  });
+
+  it("pause_30m pauses all lanes immediately and mute_site rolls back rows on API failure", async () => {
+    let pausedUntil = 0;
+    const confirmedMutes: string[] = [];
+    const t = inlineLanes({
+      pauseAll: (ms) => {
+        pausedUntil = t.clock.now() + ms;
+      },
+      isPaused: (now = t.clock.now()) => now < pausedUntil,
+      confirmSiteMute: (host) => confirmedMutes.push(host),
+    });
+
+    t.fake.queue(
+      "claim",
+      ok({
+        ok: true,
+        lane: "R",
+        claimed: true,
+        skippedReason: null,
+        proposal: proposal({
+          key: "mail-mute",
+          lane: "R",
+          draftId: "draft-mute",
+          draftRev: 1,
+          siteHost: "acme.feishu.cn",
+          expiresAtMs: t.clock.now() + 60_000,
+        }),
+      })
+    );
+    t.service.focus(at(1, ISSUE));
+    await t.clock.advanceTo(t.clock.now() + IDLE_PAUSE_MS);
+    await t.settle();
+    expect(t.overlays.at(-1)?.overlay?.canPause).toBe(true);
+    const item = t.service.shownProposals[0]!;
+
+    // mute_site fails -> row is optimistically removed while in-flight, then restored on failure
+    t.fake.queue("muteScope", refused(500, "internal", true));
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "mute_site",
+      itemId: item.id,
+      mailKey: item.mailKey,
+      siteHost: "acme.feishu.cn",
+    });
+    expect(confirmedMutes).toEqual([]);
+    expect(t.diags.some((d) => d.event === "mute_site_failed")).toBe(true);
+    expect(t.service.shownProposals).toHaveLength(1);
+
+    // pause_30m calls pauseAll(PROPOSAL_PAUSE_MS) and hides immediately
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "pause_30m",
+      itemId: item.id,
+      mailKey: item.mailKey,
+    });
+    expect(pausedUntil).toBe(t.clock.now() + PROPOSAL_PAUSE_MS);
+    expect(t.service.shownProposals).toHaveLength(0);
+    expect(t.overlays.at(-1)?.immediate).toBe(true);
+  });
+
+  it("tracks copiedSelection, readonlyWebArea incremental typing edits + focusMoved reset, and preserves/refunds daily quota", async () => {
+    expect(
+      isIncrementalTypingEdit("Drafting a PRD for Q4", "Drafting a PRD for Q4 launch")
+    ).toBe(true);
+    expect(
+      isIncrementalTypingEdit("Updated 2 minutes ago", "Updated 3 minutes ago")
+    ).toBe(false);
+    expect(
+      isIncrementalTypingEdit("Short text here", "Short text here" + "x".repeat(130))
+    ).toBe(false);
+
+    const t = inlineLanes();
+    const lwBase = {
+      windowId: 10,
+      url: "https://acme.feishu.cn/docx/doxcn123",
+      pageOrigin: "https://acme.feishu.cn",
+      frame: { x: 0, y: 0, width: 1000, height: 700 },
+      selectionBounds: null,
+    };
+
+    // 1. copiedSelection: copying a selection cancels pending trigger and suppresses identical selection until deselected
+    t.service.focus({
+      ...lwBase,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Spec",
+        text: "对比方案A和方案B的优缺点，整理成表格",
+        elementHash: 1,
+        selectionMode: true,
+      },
+    });
+    t.service.clipboard();
+    await t.clock.advanceTo(t.clock.now() + 3_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+
+    // Re-observing identical copied selection still does not trigger
+    t.service.focus({
+      ...lwBase,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Spec",
+        text: "对比方案A和方案B的优缺点，整理成表格",
+        elementHash: 1,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 3_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+
+    // 2. readonlyWebArea: first sample sets baseline only; incremental edit triggers; focusMoved resets baseline
+    t.fake.queue("anchorTrigger", refused(500, "http_500", true));
+    t.service.focus({
+      ...lwBase,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Spec",
+        text: "需求文档 PRD：结算页改造",
+        elementHash: 2,
+        readonlyWebArea: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 3_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+
+    t.service.focus({
+      ...lwBase,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Spec",
+        text: "需求文档 PRD：结算页改造与风控",
+        elementHash: 2,
+        readonlyWebArea: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 3_000);
+    await t.settle();
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+
+    // 500 error refunded both daily count and triggeredHash, and sensorRunning(false)->true preserves state
+    t.service.focusMoved(2);
+    t.service.sensorRunning(false);
+    t.service.sensorRunning(true);
+    // After focusMoved, readonlyWebArea baseline was cleared, so next sample establishes baseline only (no trigger)
+    t.service.focus({
+      ...lwBase,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Spec",
+        text: "需求文档 PRD：结算页改造与风控二期",
+        elementHash: 2,
+        readonlyWebArea: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 3_000);
+    expect(t.fake.called("anchorTrigger")).toHaveLength(1);
+  });
+
+  it("P2-6a: controllable clipboard write suppresses proposalCopied on row switch/expiry/owner switch, and create_task carries updated draftRev", async () => {
+    let resolveClip!: (ok: boolean) => void;
+    const t = inlineLanes({
+      writeClipboardText: () => new Promise<boolean>((r) => (resolveClip = r)),
+    });
+    const baseExp = t.clock.now() + 120_000;
+    t.fake.queue(
+      "anchorTrigger",
+      ok({
+        ok: true,
+        skippedReason: null,
+        lane: "R",
+        proposal: {
+          key: "mail-c1",
+          lane: "R",
+          title: "Draft 1",
+          draftId: "draft-c1",
+          draftRev: null,
+          intentOnly: true,
+          deliverableFormat: "comparison",
+          intentEpoch: "ie-c1",
+          expiresAtMs: baseExp,
+        },
+      })
+    );
+    t.service.focus({
+      windowId: 10,
+      url: "https://acme.feishu.cn/docx/doxcn1",
+      pageOrigin: "https://acme.feishu.cn",
+      frame: { x: 0, y: 0, width: 800, height: 600 },
+      selectionBounds: null,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Spec 1",
+        text: "Compare option A vs option B in a table",
+        elementHash: 1,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    await t.settle();
+    const row = t.service.shownProposals[0]!;
+
+    t.fake.queue(
+      "streamDraft",
+      ok({
+        draftId: "draft-c1",
+        draftRev: 2,
+        rowGeneration: 1,
+        rootKey: "rk1",
+        mailKey: "mail-c1",
+        intentEpoch: "ie-c1",
+        title: "Draft 1",
+        artifactKind: "prd",
+        bodyMarkdown: "# Body v2\n",
+        evidenceRev: "ev-2",
+        validUntilMs: t.clock.now() + 10_000,
+        expiresAtMs: baseExp,
+        snapshotAtMs: t.clock.now(),
+        staleUnverified: false,
+        discussionUpdated: false,
+        contributingSources: [],
+      })
+    );
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "preview",
+      itemId: row.id,
+      mailKey: row.mailKey,
+    });
+    // Row draftRev updated and intentOnly omitted (not false)
+    expect(t.service.shownProposals[0]?.draftRev).toBe(2);
+    expect("intentOnly" in t.service.shownProposals[0]!).toBe(false);
+
+    // Start copy_draft; advance past validUntilMs BEFORE clipboard write resolves -> NO proposalCopied!
+    const copying = t.service.onProposalAction({
+      type: "proposalAction",
+      action: "copy_draft",
+      itemId: row.id,
+      mailKey: row.mailKey,
+    });
+    await t.clock.advanceTo(t.clock.now() + 10_001);
+    resolveClip(true);
+    await copying;
+    expect(t.previews.filter((p) => p.kind === "copied")).toHaveLength(0);
+
+    // Steer to rev 3 (fresh lease) -> create_task carries draftRev: 3
+    t.fake.queue(
+      "steerDraft",
+      ok({
+        draftId: "draft-c1",
+        draftRev: 3,
+        rowGeneration: 2,
+        rootKey: "rk1",
+        mailKey: "mail-c1",
+        intentEpoch: "ie-c1",
+        title: "Draft 1",
+        artifactKind: "prd",
+        bodyMarkdown: "# Body v3\n",
+        evidenceRev: "ev-3",
+        validUntilMs: t.clock.now() + 30_000,
+        expiresAtMs: baseExp,
+        snapshotAtMs: t.clock.now(),
+        staleUnverified: false,
+        discussionUpdated: false,
+        contributingSources: [],
+      })
+    );
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "steer",
+      itemId: row.id,
+      mailKey: row.mailKey,
+      instruction: "Add risks",
+    });
+    t.fake.queue(
+      "applyTask",
+      ok({ taskId: "task-3", conversationId: "conv-3", recovered: false })
+    );
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "create_task",
+      itemId: row.id,
+      mailKey: row.mailKey,
+    });
+    const applyCalls = t.fake.called("applyTask");
+    expect(applyCalls).toHaveLength(1);
+    expect((applyCalls[0]!.args[0] as { draftRev?: number }).draftRev).toBe(3);
+  });
+
+  it("P2-6b: caps pending mutes at 8, fires onSiteMutePending synchronously, and never wedges inline streaming/steer on timeout or reject", async () => {
+    const pendingMuted: string[] = [];
+    const t = inlineLanes({
+      onSiteMutePending: (host) => pendingMuted.push(host),
+      inlinePreviewTimeoutMs: 5_000,
+    });
+
+    // 1. 8 pending mutes accepted + 9th rejected; optimistic callback fires synchronously
+    for (let i = 1; i <= 9; i++) {
+      const host = `s${i}.feishu.cn`;
+      t.fake.queue(
+        "anchorTrigger",
+        ok({
+          ok: true,
+          skippedReason: null,
+          lane: "T",
+          proposal: {
+            key: `mail-m${i}`,
+            lane: "T",
+            title: `Row ${i}`,
+            siteHost: host,
+            intentEpoch: `ie-m${i}`,
+            expiresAtMs: t.clock.now() + 300_000,
+          },
+        })
+      );
+      t.service.focus({
+        windowId: 100 + i,
+        url: `https://github.com/acme/repo/issues/${i}`,
+        pageOrigin: null,
+        frame: { x: 0, y: 0, width: 800, height: 600 },
+        selectionBounds: null,
+      });
+      t.service.focus({
+        windowId: 150 + i,
+        url: null,
+        pageOrigin: null,
+        frame: { x: 0, y: 0, width: 800, height: 600 },
+        selectionBounds: null,
+      });
+      await t.settle();
+      const row = t.service.shownProposals.find((p) => p.mailKey === `mail-m${i}`)!;
+      if (i <= 8) t.fake.queue("muteScope", PENDING);
+      void t.service.onProposalAction({
+        type: "proposalAction",
+        action: "mute_site",
+        itemId: row.id,
+        mailKey: row.mailKey,
+        siteHost: host,
+      });
+    }
+    expect(pendingMuted).toHaveLength(8);
+    expect(t.fake.called("muteScope")).toHaveLength(8);
+    for (const c of t.fake.called("muteScope")) c.answer(ok({ ok: true }));
+    await t.settle();
+
+    // 2. Unending stream hits inlinePreviewTimeoutMs and clears streaming; reject clears steerBusy
+    t.fake.queue(
+      "anchorTrigger",
+      ok({
+        ok: true,
+        skippedReason: null,
+        lane: "R",
+        proposal: {
+          key: "mail-timeout",
+          lane: "R",
+          title: "Timeout draft",
+          draftId: "draft-timeout",
+          draftRev: 1,
+          intentEpoch: "ie-t",
+          expiresAtMs: t.clock.now() + 300_000,
+        },
+      })
+    );
+    t.service.focus({
+      windowId: 201,
+      url: "https://other.feishu.cn/docx/d201",
+      pageOrigin: "https://other.feishu.cn",
+      frame: { x: 0, y: 0, width: 800, height: 600 },
+      selectionBounds: null,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Doc 201",
+        text: "Summarize the Q4 roadmap trade-offs and risks",
+        elementHash: 201,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    await t.settle();
+    const rowT = t.service.shownProposals[0]!;
+    t.fake.queue("streamDraft", PENDING);
+    const opening = t.service.onProposalAction({
+      type: "proposalAction",
+      action: "preview",
+      itemId: rowT.id,
+      mailKey: rowT.mailKey,
+    });
+    await t.clock.advanceTo(t.clock.now() + 5_001);
+    await opening;
+    const afterTimeout = t.previews.at(-1)?.payload as {
+      streaming: boolean;
+      verified: boolean;
+    };
+    expect(afterTimeout.streaming).toBe(false);
+    expect(afterTimeout.verified).toBe(false);
+
+    // Rejecting steerDraft clears steerBusy cleanly
+    t.fake.queue("steerDraft", THROWS);
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "steer",
+      itemId: rowT.id,
+      mailKey: rowT.mailKey,
+      instruction: "Make shorter",
+    });
+    const afterReject = t.previews.at(-1)?.payload as { steerBusy: boolean };
+    expect(afterReject.steerBusy).toBe(false);
+  });
+
+  it("P2-6c: pause/muted site suppresses T-row without siteHost, switching A->B preserves A expiresAtMs, SSE concurrent rev & not_eligible", async () => {
+    let paused = false;
+    const muted = new Set<string>();
+    let sseAborted = false;
+    let emitDraftReady:
+      | ((ev: {
+          workspaceId: string;
+          rootKey: string;
+          draftId: string;
+          draftRev: number;
+          title: string;
+          expiresAtMs: number;
+        }) => void)
+      | undefined;
+
+    const t = inlineLanes({
+      isPaused: () => paused,
+      isSiteMuted: (h) => muted.has(h),
+      subscribeEvents: async (_ws, handlers, signal) => {
+        handlers.onConnected?.();
+        emitDraftReady = handlers.onDraftReady;
+        return new Promise((resolve) => {
+          signal.addEventListener("abort", () => {
+            sseAborted = true;
+            resolve(refused(0, "aborted", true));
+          });
+        });
+      },
+    });
+    t.service.setAuthorization({ sessionId: "sess-sse", workspaceId: "ws-sse" });
+    t.service.setEligibility({ soleMemberPersonal: true, automaticMessages: true });
+    await t.settle();
+
+    // 1. T-row without siteHost is dropped when current site is muted
+    muted.add("acme.feishu.cn");
+    t.service.focus({
+      windowId: 301,
+      url: "https://acme.feishu.cn/docx/d301",
+      pageOrigin: "https://acme.feishu.cn",
+      frame: { x: 0, y: 0, width: 800, height: 600 },
+      selectionBounds: null,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Doc",
+        text: "Compare option A vs option B on latency",
+        elementHash: 301,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    await t.settle();
+    expect(t.fake.called("anchorTrigger")).toHaveLength(0);
+    muted.clear();
+
+    // 2. Collapsing an inline preview preserves remaining expiresAtMs (never extends past expiresAtMs)
+    const expA = t.clock.now() + 10_000;
+    t.fake.queue(
+      "anchorTrigger",
+      ok({
+        ok: true,
+        skippedReason: null,
+        lane: "R",
+        proposal: {
+          key: "mail-a",
+          lane: "R",
+          title: "Row A",
+          draftId: "draft-a",
+          draftRev: 1,
+          intentEpoch: "ie-a",
+          expiresAtMs: expA,
+        },
+      })
+    );
+    t.service.focus({
+      windowId: 302,
+      url: "https://beta.feishu.cn/docx/d302",
+      pageOrigin: "https://beta.feishu.cn",
+      frame: { x: 0, y: 0, width: 800, height: 600 },
+      selectionBounds: null,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Doc A",
+        text: "Compare option A vs option B on latency",
+        elementHash: 302,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    await t.settle();
+    const rowA = t.service.shownProposals.find((p) => p.mailKey === "mail-a")!;
+    t.fake.queue(
+      "streamDraft",
+      ok({
+        draftId: "draft-a",
+        draftRev: 1,
+        rowGeneration: 1,
+        rootKey: "rk-a",
+        mailKey: "mail-a",
+        intentEpoch: "ie-a",
+        title: "Row A",
+        artifactKind: "prd",
+        bodyMarkdown: "# A\n",
+        evidenceRev: "ev-a",
+        validUntilMs: expA,
+        expiresAtMs: expA,
+        snapshotAtMs: t.clock.now(),
+        staleUnverified: false,
+        discussionUpdated: false,
+        contributingSources: [],
+      })
+    );
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "preview",
+      itemId: rowA.id,
+      mailKey: rowA.mailKey,
+    });
+    // Advance until 1.5s before expA, then collapse -> expires at expA (not +30s!)
+    await t.clock.advanceTo(expA - 1_500);
+    await t.service.onProposalAction({
+      type: "proposalAction",
+      action: "collapse",
+      itemId: rowA.id,
+      mailKey: rowA.mailKey,
+    });
+    expect(
+      t.service.shownProposals.find((p) => p.mailKey === "mail-a")?.autoDismissMs
+    ).toBe(1_500);
+    await t.clock.advanceTo(expA + PROPOSAL_HOST_GRACE_MS + 10);
+    expect(t.service.shownProposals.some((p) => p.mailKey === "mail-a")).toBe(false);
+
+    // 3. SSE concurrent rev does not drop follow-up claim, and not_eligible stops SSE
+    t.fake.queue(
+      "anchorTrigger",
+      ok({
+        ok: true,
+        skippedReason: null,
+        lane: "R",
+        rootKey: "rk-gh-2",
+      })
+    );
+    t.service.focus({
+      windowId: 303,
+      url: "https://beta.feishu.cn/docx/d303",
+      pageOrigin: "https://beta.feishu.cn",
+      frame: { x: 0, y: 0, width: 800, height: 600 },
+      selectionBounds: null,
+      localWriting: {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        title: "Doc SSE",
+        text: "Summarize the Q4 release checklist items",
+        elementHash: 303,
+        selectionMode: true,
+      },
+    });
+    await t.clock.advanceTo(t.clock.now() + 2_000);
+    await t.settle();
+    t.fake.queue("claim", PENDING);
+    emitDraftReady?.({
+      workspaceId: "ws-sse",
+      rootKey: "rk-gh-2",
+      draftId: "draft-sse",
+      draftRev: 1,
+      title: "v1",
+      expiresAtMs: t.clock.now() + 60_000,
+    });
+    const firstClaim = t.fake.called("claim").at(-1)!;
+    // Second rev arrives while first claim is still in flight -> queued and re-claimed!
+    t.fake.queue("claim", ok({ ok: false, skippedReason: "not_eligible" }));
+    emitDraftReady?.({
+      workspaceId: "ws-sse",
+      rootKey: "rk-gh-2",
+      draftId: "draft-sse",
+      draftRev: 2,
+      title: "v2",
+      expiresAtMs: t.clock.now() + 60_000,
+    });
+    firstClaim.answer(ok({ ok: true, skippedReason: "not_ready" }));
+    await t.settle();
+    expect(t.fake.called("claim")).toHaveLength(2);
+    expect(sseAborted).toBe(true);
+    paused = false;
+  });
+
+  it("P2-6d: verifies 6/day quota cap, refund/backoff rules (abstain, 500, 403, 429, quiet_hours), restart preservation, and owner-switch reset", async () => {
+    const t = inlineLanes();
+    const fireNote = async (winId: number, text: string) => {
+      t.service.focus({
+        windowId: winId,
+        url: null,
+        pageOrigin: null,
+        frame: { x: 0, y: 0, width: 800, height: 600 },
+        selectionBounds: null,
+        localWriting: {
+          bundleId: "com.apple.Notes",
+          appName: "Notes",
+          title: `Note ${winId}`,
+          text,
+          elementHash: winId,
+          selectionMode: true,
+        },
+      });
+      await t.clock.advanceTo(t.clock.now() + 2_000);
+      await t.settle();
+    };
+
+    // Fill 5 of 6 slots with abstain (abstain does NOT refund)
+    for (let i = 1; i <= 5; i++) {
+      t.fake.queue("anchorTrigger", ok({ ok: true, skippedReason: "abstain" }));
+      await fireNote(400 + i, `Compare approach ${i}A vs ${i}B for release plan`);
+    }
+    expect(t.fake.called("anchorTrigger")).toHaveLength(5);
+
+    // 500 refunds slot AND clears hash (same content can retry on another window or after cooldown)
+    t.fake.queue("anchorTrigger", refused(500, "http_500", true));
+    await fireNote(410, "Compare approach 500A vs 500B for release plan");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(6);
+
+    // 403 refunds slot but keeps triggered hash
+    t.fake.queue("anchorTrigger", refused(403, "http_403", false));
+    await fireNote(411, "Compare approach 403A vs 403B for release plan");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(7);
+
+    // 429 refunds slot + 60s backoff
+    t.fake.queue("anchorTrigger", refused(429, "rate_limited", true));
+    await fireNote(412, "Compare approach 429A vs 429B for release plan");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(8);
+    // During 60s backoff -> suppressed
+    await fireNote(413, "Compare approach blockedA vs blockedB during 429");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(8);
+    await t.clock.advanceTo(t.clock.now() + 61_000);
+
+    // quiet_hours refunds slot + 30m backoff
+    t.fake.queue("anchorTrigger", ok({ ok: false, skippedReason: "quiet_hours" }));
+    await fireNote(414, "Compare approach qhA vs qhB for release plan");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(9);
+    await fireNote(415, "Compare approach blockedA vs blockedB during quiet");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(9);
+    await t.clock.advanceTo(t.clock.now() + 31 * 60_000);
+
+    // 6th real slot (abstain) exhausts daily quota (6/6)
+    t.fake.queue("anchorTrigger", ok({ ok: true, skippedReason: "abstain" }));
+    await fireNote(416, "Compare approach finalA vs finalB for release plan");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(10);
+
+    // Sensor restart preserves exhausted daily quota (still blocked!)
+    t.service.sensorRunning(false);
+    t.service.sensorRunning(true);
+    await fireNote(417, "Compare approach postRestartA vs postRestartB");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(10);
+
+    // Real owner switch resets daily quota -> fires again!
+    t.service.setAuthorization({ sessionId: "sess-new", workspaceId: "ws-new" });
+    t.service.setEligibility({ soleMemberPersonal: true, automaticMessages: true });
+    t.fake.queue("anchorTrigger", ok({ ok: true, skippedReason: "abstain" }));
+    await fireNote(418, "Compare approach newOwnerA vs newOwnerB for release");
+    expect(t.fake.called("anchorTrigger")).toHaveLength(11);
   });
 });

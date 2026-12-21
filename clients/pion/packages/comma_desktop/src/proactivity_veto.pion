@@ -117,6 +117,62 @@ pub fn allowed_browser_doc_hosts() -> Array[String] {
   ]
 }
 
+fn decode_and_validate_doc_path(raw_path : String) -> Option[String] {
+  if raw_path == "" {
+    return Some("")
+  }
+  // Reject backslashes, control chars, whitespace, and raw encoded slash/dot/NUL/backslash.
+  let n = raw_path.length()
+  let mut i = 0
+  let out : Array[Byte] = []
+  while i < n {
+    let b = raw_path.code_unit_at(i)
+    if b <= 0x20 || b == 0x7F || b == 0x5C {
+      return None
+    }
+    if b == 0x25 {
+      if i + 2 >= n {
+        return None
+      }
+      let hi = hex_val(raw_path.code_unit_at(i + 1))
+      let lo = hex_val(raw_path.code_unit_at(i + 2))
+      if hi < 0 || lo < 0 {
+        return None
+      }
+      let decoded = (hi << 4) | lo
+      // Reject encoded '/', '.', NUL, '\\' (case-insensitive because hex_val handles A-F/a-f).
+      if decoded == 0x2F || decoded == 0x2E || decoded == 0x00 || decoded == 0x5C {
+        return None
+      }
+      // Decode non-reserved printable ASCII (lowercasing A-Z); keep non-ASCII percent-encodings verbatim.
+      if decoded >= 0x21 && decoded <= 0x7E && decoded != 0x3F && decoded != 0x23 && decoded != 0x25 {
+        let lower_b = if decoded >= 0x41 && decoded <= 0x5A { decoded + 32 } else { decoded }
+        out.push(lower_b.to_byte())
+      } else {
+        out.push(b.to_byte())
+        out.push(raw_path.code_unit_at(i + 1).to_byte())
+        out.push(raw_path.code_unit_at(i + 2).to_byte())
+      }
+      i = i + 3
+    } else {
+      out.push(b.to_byte())
+      i = i + 1
+    }
+  }
+  let res_bytes = Bytes::new(out.length())
+  for k in 0..<out.length() {
+    res_bytes[k] = out[k]
+  }
+  let decoded_path = res_bytes.to_string()
+  // Reject any path traversal segment ".." (raw or after percent-decoding).
+  for seg in decoded_path.split("/") {
+    if seg.to_string() == ".." {
+      return None
+    }
+  }
+  Some(decoded_path)
+}
+
 ///|
 fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, String)] {
   let raw = match url_opt {
@@ -136,7 +192,7 @@ fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, Stri
     }
   }
   let authority = rest.slice(0, auth_end).to_string()
-  if authority == "" {
+  if authority == "" || authority.contains("\\") {
     return None
   }
   let colon = authority.index_of(":")
@@ -145,7 +201,7 @@ fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, Stri
     return None
   }
   let after_auth = rest.slice(auth_end, rest.length()).to_string()
-  let path = if after_auth.starts_with("/") {
+  let raw_path = if after_auth.starts_with("/") {
     let mut path_end = after_auth.length()
     for i in 0..<after_auth.length() {
       let c = after_auth.code_unit_at(i)
@@ -157,6 +213,10 @@ fn extract_https_host_and_path(url_opt : Option[String]) -> Option[(String, Stri
     after_auth.slice(0, path_end).to_string()
   } else {
     ""
+  }
+  let path = match decode_and_validate_doc_path(raw_path) {
+    Some(p) => p
+    None => return None
   }
   Some((host, path))
 }
@@ -201,9 +261,10 @@ fn is_allowed_suite_doc_url(anchor_url : Option[String]) -> Bool {
     Some(p) => p
     None => return false
   }
-  if !is_suite_doc_host(host) {
-    return false
-  }
+  is_suite_doc_host(host) && is_suite_doc_path(path)
+}
+
+fn is_suite_doc_path(path : String) -> Bool {
   for prefix in suite_doc_path_prefixes() {
     if path.starts_with(prefix) {
       return true
@@ -222,6 +283,9 @@ pub fn is_allowed_browser_doc_origin(
     None => return false
   }
   if is_pure_doc_host(host) {
+    if anchor_url is Some(_) && extract_https_host_and_path(anchor_url) is None {
+      return false
+    }
     return true
   }
   if is_suite_doc_host(host) {
@@ -284,6 +348,29 @@ pub fn allows_fullscreen_bundle_id(bundle_id : String) -> Bool {
   is_allowed_composer_bundle_id(bundle_id) ||
     web_area_composer_bundle_ids().contains(bundle_id) ||
     fullscreen_writing_bundle_ids().contains(bundle_id)
+}
+
+fn allows_fullscreen_focus(bundle_id : String, window : SensorWindow) -> Bool {
+  if allows_fullscreen_bundle_id(bundle_id) { return true }
+  if !browser_bundle_ids().contains(bundle_id) { return false }
+  let host = match https_origin_host(window.page_origin) { Some(h) if is_site_hostname(h) => h; _ => return false }
+  let notion = host == "notion.so" || host == "www.notion.so"
+  if notion && window.anchor_url.is_none() { return true }
+  let (anchor_host, path) = match extract_https_host_and_path(window.anchor_url) {
+    Some(pair) => pair
+    None => return false
+  }
+  if anchor_host != host { return false }
+  if notion { return true }
+  if is_suite_doc_host(host) { return !path.starts_with("/minutes/") && is_suite_doc_path(path) }
+  // All three Google editors also have published and playback-only routes.
+  if host != "docs.google.com" ||
+    !(path.starts_with("/document/") || path.starts_with("/spreadsheets/") || path.starts_with("/presentation/")) { return false }
+  let view_only = ["present", "htmlpresent", "preview", "pub", "pubhtml", "htmlview", "embed"]
+  for segment in path.split("/") {
+    if view_only.contains(segment.to_string()) { return false }
+  }
+  true
 }
 
 ///|
@@ -415,7 +502,7 @@ pub fn evaluate_scope(
     return Some(VetoReason::FromSensor(SensorVeto::SecureField))
   }
   match focus.window {
-    Some(w) if w.fullscreen && !allows_fullscreen_bundle_id(app.bundle_id) =>
+    Some(w) if w.fullscreen && !allows_fullscreen_focus(app.bundle_id, w) =>
       return Some(VetoReason::FromSensor(SensorVeto::Fullscreen))
     _ => ()
   }
@@ -491,7 +578,7 @@ pub fn anchor_vetoed(
     return true
   }
   match focus.window {
-    Some(w) if w.fullscreen && !allows_fullscreen_bundle_id(app.bundle_id) => return true
+    Some(w) if w.fullscreen && !allows_fullscreen_focus(app.bundle_id, w) => return true
     _ => ()
   }
   let title_lower = comma_protocol::ascii_lower(match focus.window {

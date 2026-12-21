@@ -1707,6 +1707,7 @@ test "HTML preview host: fixed script-free shell framing sandboxed /document wit
   debug_assert(get_h(shell_headers, "content-type") == "text/html; charset=utf-8", "shell html content type")
   debug_assert(shell_csp.contains("default-src 'none'") && shell_csp.contains("frame-src 'self'") && !shell_csp.contains("script-src"), "shell CSP forbids scripts and only frames self")
   debug_assert(HTML_PREVIEW_SHELL_HTML.contains("<iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" src=\"/document\"></iframe>"), "shell nests /document in sandboxed iframe")
+  debug_assert(HTML_PREVIEW_SHELL_HTML.contains("color-scheme") && !HTML_PREVIEW_SHELL_HTML.contains("background:#fff") && !HTML_PREVIEW_SHELL_HTML.contains("#141519"), "shell uses color-scheme light dark without hardcoded hex backgrounds")
   debug_assert(!HTML_PREVIEW_SHELL_HTML.contains("allow-same-origin") && !HTML_PREVIEW_SHELL_HTML.contains("<script"), "shell has no allow-same-origin and no scripts")
 
   let headers = html_preview_headers()

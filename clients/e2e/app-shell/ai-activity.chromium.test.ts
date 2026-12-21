@@ -345,7 +345,7 @@ test("failed activity card wears the chat notice frame at every copy length", as
   expect(short.height).toBeCloseTo(44, 1);
   expect(short.width).toBeCloseTo(short.columnWidth, 1);
   expect(short.borderRadius).toBe("12px");
-  expect(short.iconSize).toBeCloseTo(20, 1);
+  expect(short.iconSize).toBeCloseTo(16, 1);
   expect(short.itemGap).toBeCloseTo(12, 1);
 
   // Copy that still fits the 744px chat column keeps the card identical: the

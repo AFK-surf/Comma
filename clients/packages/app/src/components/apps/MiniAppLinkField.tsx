@@ -65,7 +65,7 @@ export function MiniAppLinkField({
           hierarchy="secondary-gray"
           isPending={pending}
           onPress={() => void run(() => call("miniApps.link.publish", target))}
-          size="xs"
+          size="small"
         >
           {messages.mini_app_share_create()}
         </Button>
@@ -88,7 +88,7 @@ export function MiniAppLinkField({
         hierarchy="secondary-gray"
         isPending={pending}
         onPress={() => void copy(link.url)}
-        size="xs"
+        size="small"
       >
         {messages.mini_app_share_copy()}
       </Button>
@@ -99,7 +99,7 @@ export function MiniAppLinkField({
           iconLeading={<MoreHorizontalIcon />}
           iconOnly
           isPending={pending}
-          size="xs"
+          size="small"
         />
         <MenuPopover offset={spacing.xs} placement="bottom end">
           <Menu

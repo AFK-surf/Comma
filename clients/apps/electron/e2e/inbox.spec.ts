@@ -1,11 +1,10 @@
 import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
 import { electronVideoOptions } from "../../../e2e/helpers/electron-video";
-import { electron, expect, test } from "./electron-test";
+import { electron, electronTestDirectory, expect, test } from "./electron-test";
 import type { ChatRuntimeSnapshot } from "@comma/chat-contract";
 import type { CommaNativeBridge, SessionBridge } from "@comma/native-bridge";
 import type { SessionProductLease } from "@comma/session-contract";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   chatSmokeTaskConversation,
@@ -39,44 +38,29 @@ function electronEnv(baseUrl: string) {
   };
 }
 
-// Isolate userData so the seeded SecureStore session never touches the
-// developer's real profile. On hooks so the tmp dir is removed even if launch
-// throws before the test body's try/finally runs.
-let userDataDir: string;
-
-test.beforeEach(async () => {
-  userDataDir = await mkdtemp(join(tmpdir(), "comma-inbox-e2e-"));
-  recordElectronOnboardingCompleted(userDataDir, [E2E_USER_ID]);
-});
-
-test.afterEach(async () => {
-  await rm(userDataDir, { force: true, recursive: true });
-});
-
 // @mac: on a mac-mini-ci VM the Task status menu stayed open over the
 // window and took the next click; it needs the focused desktop of the Mac
 // Studio job.
 test(
   "Task review crosses Main and settles through the native chat bridge",
-  { tag: "@mac" },
-  async ({ browserName: _browserName }, testInfo) => {
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }) => {
     const stub = await startChatSmokeStub({
       includeTaskInInbox: true,
       sessionEmail: E2E_EMAIL,
       taskAssistantReply: "The reviewed result is ready.",
       taskStatus: "ready_for_review",
     });
-    const app = await electron.launch({
-      args: [electronMain, `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: electronEnv(stub.baseUrl),
-      ...electronVideoOptions(testInfo),
-    });
-
     try {
-      const appWindow = await findElectronWindowByRole(app, "complementary", {
-        name: "App sidebar",
-      });
+      sharedElectron.useApi(stub.server);
+      await sharedElectron.signIn({ email: E2E_EMAIL, userId: stub.userId });
+      const appWindow = await findElectronWindowByRole(
+        sharedElectron.app,
+        "complementary",
+        {
+          name: "App sidebar",
+        }
+      );
       await appWindow.waitForLoadState("domcontentloaded");
       await appWindow.getByRole("link", { name: "Tasks" }).click();
       await appWindow.locator('[data-slot="task-view-action"]').click();
@@ -146,7 +130,6 @@ test(
         activeTaskListEventStreamsBeforeFailure
       );
     } finally {
-      await closeElectronTestApp(app);
       await stub.close();
     }
   }
@@ -160,6 +143,8 @@ test(
   "the menu-bar menu lists In progress Tasks, opens one, and follows customized shortcuts",
   { tag: "@mac" },
   async ({ browserName: _browserName }, testInfo) => {
+    const userDataDir = await electronTestDirectory("comma-inbox-e2e-");
+    recordElectronOnboardingCompleted(userDataDir, [E2E_USER_ID]);
     const reviewTask = {
       id: "cnv_review_smoke",
       status: "ready_for_review",

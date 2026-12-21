@@ -91,13 +91,6 @@
     "tarball": "https://registry.npmjs.org/@playwright/mcp/-/mcp-0.0.85.tgz",
     "integrity": "sha512-bSfECMbLXhJdWkGhLzNMxTZuazG+9IDJ679gflji3yyD94e7ARnGdqmJmG6lTPB+gYX+OiFLmX5myBl62+wZEw=="
   },
-  "elanAmd64": {
-    "repository": "https://github.com/leanprover/elan",
-    "version": "4.2.4",
-    "license": "Apache-2.0",
-    "tarball": "https://github.com/leanprover/elan/releases/download/v4.2.4/elan-x86_64-unknown-linux-gnu.tar.gz",
-    "integrity": "sha512-WLc6FplvvISusV58UzcXKVsfQ3hKA5f+Z8iX/8Ecblgw9kGyL3KKcaAFubn2dy5dbtTDFcXscel3fcVQOw8l7Q=="
-  },
   "uv": {
     "version": "0.12.22",
     "image": "ghcr.io/astral-sh/uv:0.12.22@sha256:f513a91fc62fe7c17567eee97230dd198e43edb8a9fbecca843714a4358fe1bc",

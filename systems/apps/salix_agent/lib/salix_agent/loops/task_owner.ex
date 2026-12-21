@@ -11,12 +11,13 @@ defmodule SalixAgent.Loops.TaskOwner do
   the end implies, at most once. The Reconciler retries a bounded page of
   them each sweep.
 
-  A Worker that settles an activation of only its Task's Loop run wakes
-  with `end_turn(outcome: "done", no_reply: true)` reports it through
-  `quiet/4`: the Task owner records the quiet run, so
+  A Worker that settles an activation of only one Task's Messages with
+  `end_turn(outcome: "done", no_reply: true)` reports it through `quiet/4`.
+  The Task owner records it only when every source is a run wake of the
+  Task's Loop or a follow-up of the Task's Router, so
   `SalixIM.TaskWorkerWatch` does not remind the Worker of it. A Worker on
-  an external runtime (CMFT) reports the same with the `loop.quiet` tool
-  (`SalixAgent.Tools.Loops.quiet/2`).
+  an external runtime (CMFT) reports only run wakes, with the `loop.quiet`
+  tool (`SalixAgent.Tools.Loops.quiet/2`).
 
   No caller holds a Loop row lock while it calls this port.
   """
@@ -44,9 +45,10 @@ defmodule SalixAgent.Loops.TaskOwner do
 
   @doc """
   Tell the Task (`loop` with its `group_id` and `conversation_id`) that its
-  Worker `agent_id` in `session_id` settled the Loop run wakes `source_ids`
-  without a reply. The caller's commit is durable already: this never
-  raises, and a failure only leaves the stop to the Task's reminder.
+  Worker `agent_id` in `session_id` settled the Messages `source_ids` (Loop
+  run wakes or Router follow-ups) without a reply. The caller's commit is
+  durable already: this never raises, and a failure only leaves the stop to
+  the Task's reminder.
   """
   def quiet(
         %{"group_id" => group_id, "conversation_id" => conversation_id} = loop,
@@ -89,28 +91,35 @@ defmodule SalixAgent.Loops.TaskOwner do
   The Task (`group_id`, `conversation_id`) when every origin in `origins`
   is the Loop of that one Task, or nil.
   """
-  def task_loop_from_origins([_ | _] = origins) do
-    case Enum.uniq_by(
-           origins,
-           &{&1["provider"], &1["conversation_kind"], &1["conversation_id"], &1["agent_group_id"]}
-         ) do
-      [
-        %{
-          "provider" => "loop",
-          "conversation_kind" => "agent_task",
-          "conversation_id" => conversation_id,
-          "agent_group_id" => group_id
-        }
-      ]
-      when is_binary(conversation_id) and is_binary(group_id) ->
-        %{"group_id" => group_id, "conversation_id" => conversation_id}
+  def task_loop_from_origins(origins), do: task_from_origins(origins, ["loop"])
 
-      _ ->
-        nil
+  @doc """
+  The Task when every origin is a Loop wake or an internal Message of that
+  one Task, or nil. The Task owner decides which of them settle silently.
+  """
+  def task_from_origins(origins), do: task_from_origins(origins, ["loop", "internal"])
+
+  defp task_from_origins([_ | _] = origins, providers) do
+    with true <- Enum.all?(origins, &(&1["provider"] in providers)),
+         [
+           %{
+             "conversation_kind" => "agent_task",
+             "conversation_id" => conversation_id,
+             "agent_group_id" => group_id
+           }
+         ]
+         when is_binary(conversation_id) and is_binary(group_id) <-
+           Enum.uniq_by(
+             origins,
+             &{&1["conversation_kind"], &1["conversation_id"], &1["agent_group_id"]}
+           ) do
+      %{"group_id" => group_id, "conversation_id" => conversation_id}
+    else
+      _ -> nil
     end
   end
 
-  def task_loop_from_origins(_origins), do: nil
+  defp task_from_origins(_origins, _providers), do: nil
 
   # Only the reason's tag: an error term may carry identifiers.
   defp failure({:error, {tag, _detail}}) when is_atom(tag), do: tag

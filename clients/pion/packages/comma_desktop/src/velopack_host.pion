@@ -147,7 +147,7 @@ fn feed_dir(url : String) -> String {
 }
 
 // GET `url` with no redirect followed (a 3xx is a failure), the body to `sink` as it comes; false from `sink` stops it.
-fn velo_get(w : World, url : String, sink : (Bytes) -> Bool) -> Result[Unit, String] {
+fn velo_get(w : World, url : String, sink : (Bytes) -> Bool, connect_timeout_ms~ : Int = 30000, total_timeout_ms~ : Int = 0, idle_timeout_ms~ : Int = 0) -> Result[Unit, String] {
   if !velo_source_ok(url) {
     return Err("not an update source: " + url)
   }
@@ -157,7 +157,7 @@ fn velo_get(w : World, url : String, sink : (Bytes) -> Bool) -> Result[Unit, Str
   let req = comma_net::encode_request(o, "GET", path, [("accept", "*/*")], None, None)?.to_string()
   let mut status = 0
   let mut stopped = false
-  comma_net::exchange(w, o, req, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+  update_exchange(w, o, req, connect_timeout_ms, total_timeout_ms, fn(ev : comma_net::ResponseEvent) -> Bool {
     match ev {
       comma_net::ResponseEvent::Head(st, _) => status = st
       comma_net::ResponseEvent::Body(b) =>
@@ -168,7 +168,7 @@ fn velo_get(w : World, url : String, sink : (Bytes) -> Bool) -> Result[Unit, Str
       comma_net::ResponseEvent::End => ()
     }
     status == 200 || status == 0
-  })?
+  }, idle_timeout_ms~)?
   if status != 200 {
     return Err("the server answered " + status.to_string())
   }
@@ -185,7 +185,7 @@ fn velo_feed_text(w : World, url : String) -> Result[String, String] {
     size = size + b.length()
     body.write_bytes(b)
     size <= 4194304
-  })?
+  }, connect_timeout_ms=30000, total_timeout_ms=30000)?
   Ok(body.to_string())
 }
 
@@ -504,7 +504,7 @@ fn velo_check_once(w : World, c : VeloCtx, progress : (String, Int) -> Unit) -> 
       progress(a.version, pct)
     }
     write_err == ""
-  })
+  }, connect_timeout_ms=30000, idle_timeout_ms=30000)
   flush()
   let fail = fn(why : String) -> VeloOutcome {
     // (a copy that cannot be removed is emptied; when that is refused too, part of a package may stay, and the next

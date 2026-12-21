@@ -113,7 +113,7 @@ export function GroupCoveragePage({
                 hierarchy="secondary-gray"
                 isDisabled={!page.previous_cursor}
                 onPress={() => select("cursor", page.previous_cursor)}
-                size="sm"
+                size="medium"
               >
                 {t.previous}
               </Button>
@@ -121,7 +121,7 @@ export function GroupCoveragePage({
                 hierarchy="secondary-gray"
                 isDisabled={!page.next_cursor}
                 onPress={() => select("cursor", page.next_cursor)}
-                size="sm"
+                size="medium"
               >
                 {t.next}
               </Button>
@@ -237,13 +237,13 @@ function RefreshCoverage({ org, reload }: { org: string; reload: () => void }) {
         hierarchy="primary"
         isDisabled={busy || cooling}
         onPress={refresh}
-        size="sm"
+        size="medium"
       >
         {busy ? messages.common.working : cooling ? t.refreshIn(seconds) : t.refresh}
       </Button>
       {notice ? <output className="bft-coverage-refresh-note">{notice}</output> : null}
       {canReload ? (
-        <Button hierarchy="tertiary-gray" onPress={reload} size="sm">
+        <Button hierarchy="tertiary-gray" onPress={reload} size="medium">
           {t.reload}
         </Button>
       ) : null}

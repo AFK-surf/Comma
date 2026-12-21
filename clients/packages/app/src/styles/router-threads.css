@@ -570,7 +570,7 @@
    (transparent once filled), so choosing one moves nothing. */
 .comma-inbox-section-tab {
   display: inline-flex;
-  height: 28px;
+  height: 24px;
   flex: none;
   align-items: center;
   gap: var(--spacing-sm);
@@ -619,8 +619,8 @@
    stays while the control is on (Unread only, a filter set). */
 .comma-inbox-icon-button {
   display: inline-flex;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   flex: none;
   align-items: center;
   justify-content: center;

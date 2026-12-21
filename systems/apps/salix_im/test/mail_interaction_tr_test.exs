@@ -235,6 +235,7 @@ defmodule SalixIM.MailInteractionTrTest do
         %{
           "action" => "tr_claim",
           "intent_epoch" => epoch(c),
+          "draft_id" => "pdr_1",
           "draft_rev" => 1,
           "device_id" => "mac-a"
         },
@@ -253,6 +254,7 @@ defmodule SalixIM.MailInteractionTrTest do
                    "action" => "tr_claim",
                    "key" => key(),
                    "intent_epoch" => epoch(c),
+                   "draft_id" => "pdr_1",
                    "draft_rev" => 1,
                    "device_id" => device
                  },
@@ -308,5 +310,175 @@ defmodule SalixIM.MailInteractionTrTest do
       })
 
     assert value(c)["tr"]["eval"]["rev"] == "ev1:b"
+  end
+
+  test "R2-C-b I1/I2: tr_draft refuses cross-ID overwrite, tr_claim/tr_save_ack require draft_id, and Home rev ahead is tolerated and idempotent" do
+    c = observed() |> drafted("pdr_a", 1, 1_000_000)
+
+    # E13 ban: same epoch cannot overwrite pdr_a with a different draft_id pdr_b
+    assert {:error, :tr_draft_changed} =
+             MailInteraction.tr_apply(
+               c,
+               @owner,
+               %{
+                 "action" => "tr_draft",
+                 "key" => key(),
+                 "intent_epoch" => epoch(c),
+                 "draft_id" => "pdr_b",
+                 "draft_rev" => 1
+               },
+               1_001_000,
+               1_001_000
+             )
+
+    # tr_claim and tr_save_ack require matching draft_id
+    for action <- ["tr_claim", "tr_save_ack"],
+        bad_id <- [nil, "pdr_b"] do
+      cmd =
+        %{
+          "action" => action,
+          "key" => key(),
+          "intent_epoch" => epoch(c),
+          "draft_rev" => 1,
+          "device_id" => "mac-a"
+        }
+        |> then(&if(is_nil(bad_id), do: &1, else: Map.put(&1, "draft_id", bad_id)))
+
+      assert {:error, :tr_draft_changed} =
+               MailInteraction.tr_apply(c, @owner, cmd, 1_002_000, 1_002_000),
+             "#{action} with draft_id=#{inspect(bad_id)}"
+    end
+
+    # Advance Home to pdr_a/2 via steer (simulating Home ahead of PG pdr_a/1 after PG COMMIT failure)
+    c2 =
+      apply!(
+        c,
+        %{
+          "action" => "tr_draft",
+          "intent_epoch" => epoch(c),
+          "draft_id" => "pdr_a",
+          "draft_rev" => 2,
+          "steer" => true
+        },
+        1_003_000
+      )
+
+    assert value(c2)["tr"]["draft"] == %{"draft_id" => "pdr_a", "draft_rev" => 2}
+    assert length(value(c2)["tr"]["steered"]) == 1
+
+    # Retrying tr_draft with pdr_a/1 or pdr_a/2 is idempotent and does not double-count steered or downgrade rev
+    for retry_rev <- [1, 2] do
+      c_retry =
+        apply!(
+          c2,
+          %{
+            "action" => "tr_draft",
+            "intent_epoch" => epoch(c2),
+            "draft_id" => "pdr_a",
+            "draft_rev" => retry_rev,
+            "steer" => true
+          },
+          1_004_000
+        )
+
+      assert value(c_retry)["tr"]["draft"] == %{"draft_id" => "pdr_a", "draft_rev" => 2}
+      assert length(value(c_retry)["tr"]["steered"]) == 1
+    end
+
+    # While Home is at pdr_a/2, PG's committed pdr_a/1 still works for tr_claim, tr_accept, and tr_save_ack
+    claimed =
+      apply!(
+        c2,
+        %{
+          "action" => "tr_claim",
+          "intent_epoch" => epoch(c2),
+          "draft_id" => "pdr_a",
+          "draft_rev" => 1,
+          "device_id" => "mac-a"
+        },
+        1_005_000
+      )
+
+    assert value(claimed)["tr"]["delivered_rev"] == 1
+
+    # Once delivered_rev advances to 2, a stale tr_claim for rev 1 must be rejected as already delivered
+    claimed2 =
+      apply!(
+        claimed,
+        %{
+          "action" => "tr_claim",
+          "intent_epoch" => epoch(claimed),
+          "draft_id" => "pdr_a",
+          "draft_rev" => 2,
+          "device_id" => "mac-a"
+        },
+        1_005_500
+      )
+
+    assert value(claimed2)["tr"]["delivered_rev"] == 2
+
+    assert {:error, :tr_already_delivered} =
+             MailInteraction.tr_apply(
+               claimed2,
+               @owner,
+               %{
+                 "action" => "tr_claim",
+                 "key" => key(),
+                 "intent_epoch" => epoch(claimed2),
+                 "draft_id" => "pdr_a",
+                 "draft_rev" => 1,
+                 "device_id" => "mac-b"
+               },
+               1_005_600,
+               1_005_600
+             )
+
+    # Out-of-range rev (0 or 3) is still rejected
+    for bad_rev <- [0, 3] do
+      assert {:error, :tr_draft_changed} =
+               MailInteraction.tr_apply(
+                 c2,
+                 @owner,
+                 %{
+                   "action" => "tr_save_ack",
+                   "key" => key(),
+                   "intent_epoch" => epoch(c2),
+                   "draft_id" => "pdr_a",
+                   "draft_rev" => bad_rev
+                 },
+                 1_006_000,
+                 1_006_000
+               )
+    end
+
+    accepted =
+      apply!(
+        c2,
+        %{
+          "action" => "tr_accept",
+          "lane" => "R",
+          "intent_epoch" => epoch(c2),
+          "draft_id" => "pdr_a",
+          "draft_rev" => 1,
+          "target" => "sandbox"
+        },
+        1_006_000
+      )
+
+    assert value(accepted)["acceptance_receipt"]["draft_rev"] == 1
+
+    saved =
+      apply!(
+        c2,
+        %{
+          "action" => "tr_save_ack",
+          "intent_epoch" => epoch(c2),
+          "draft_id" => "pdr_a",
+          "draft_rev" => 1
+        },
+        1_007_000
+      )
+
+    assert value(saved)["tr"]["saved"] == epoch(c2)
   end
 end

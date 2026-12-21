@@ -212,7 +212,9 @@ function Start-Handoff($c, [hashtable]$Env = @{}) {
   $psi.FileName = $c.App; $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
   $null = $psi.ArgumentList.Add("--electron-handoff")
   $psi.Environment["APPDATA"] = $c.Roaming; $psi.Environment["LOCALAPPDATA"] = $c.Local; $psi.Environment["USERPROFILE"] = $c.Root
-  foreach ($k in @("COMMA_SYNCH_BIN", "COMMA_HELPER_SYNCH", "INVAR_APP_ID", "MBUI_APP_ID", "COMMA_HANDOFF_PAUSE_DIR", "COMMA_HANDOFF_MAIN_PAUSE_DIR", "COMMA_HANDOFF_STOP_AFTER", "COMMA_HANDOFF_FOLLOW")) { $null = $psi.Environment.Remove($k) }
+  foreach ($k in @("COMMA_SYNCH_BIN", "COMMA_HELPER_SYNCH", "INVAR_APP_ID", "MBUI_APP_ID", "COMMA_HANDOFF_PAUSE_DIR", "COMMA_HANDOFF_MAIN_PAUSE_DIR", "COMMA_HANDOFF_STOP_AFTER", "COMMA_HANDOFF_FOLLOW", "COMMA_HANDOFF_RETRY_EVERY_MS")) { $null = $psi.Environment.Remove($k) }
+  # Shorten the diagnostic entry's follow-retry interval (production remains HANDOFF_RETRY_EVERY_MS = 2000 ms).
+  $psi.Environment["COMMA_HANDOFF_RETRY_EVERY_MS"] = "250"
   foreach ($k in $Env.Keys) { if ($null -eq $Env[$k]) { $null = $psi.Environment.Remove($k) } else { $psi.Environment[$k] = $Env[$k] } }
   $script:Launches++
   [System.Diagnostics.Process]::Start($psi)

@@ -895,7 +895,13 @@ defmodule CommaWeb.AccountDeletionTest do
 
     SalixStore.CutoverMarkers.record(
       marker_name,
-      %{"phase" => "complete", "processed" => 0, "failed" => 0}
+      %{
+        "phase" => "complete",
+        "processed" => 0,
+        "failed" => 0,
+        "post_apply_verified" => true,
+        "post_apply_live_shared_blob_uuids" => 0
+      }
     )
 
     on_exit(fn ->
@@ -1661,7 +1667,13 @@ defmodule CommaWeb.AccountDeletionTest do
     # Durable evidence must STILL require manual posthog_console_delete!
     SalixStore.CutoverMarkers.record(
       SalixStore.CutoverMarkers.forwarded_blob_isolation_marker(),
-      %{"phase" => "complete", "processed" => 0, "failed" => 0}
+      %{
+        "phase" => "complete",
+        "processed" => 0,
+        "failed" => 0,
+        "post_apply_verified" => true,
+        "post_apply_live_shared_blob_uuids" => 0
+      }
     )
 
     SystemsRuntime.put_env(:comma_core, :analytics,
@@ -1829,6 +1841,630 @@ defmodule CommaWeb.AccountDeletionTest do
     assert report.dry_run == true
     assert report.shared_blob_uuids >= 1
     assert report.shared_entries_outside_forward_path >= 1
+    assert report.team_groups_count >= 1
+    assert report.personal_groups_count >= 1
+  end
+
+  test "Comma.Release.backfill_forwarded_blobs covers deleted personal collaboration groups and isolates shared blobs",
+       ctx do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake) do
+      SalixStore.S3.Fake.reset()
+    else
+      start_supervised!(SalixStore.S3.Fake)
+    end
+
+    marker_name = Salix.Control.TenantErasure.blob_backfill_marker()
+    prev_marker = SalixStore.CutoverMarkers.get(marker_name)
+    SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+
+      if is_nil(prev_marker) do
+        SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+      else
+        SalixStore.CutoverMarkers.record(marker_name, prev_marker)
+      end
+    end)
+
+    {:ok, team_t} = Salix.Control.Tenants.create(%{"name" => "Deleted Collab Team"})
+
+    {:ok, team_g} =
+      Salix.Control.Groups.create(%{"name" => "Deleted Collab Team G"}, team_t["tenant_id"])
+
+    {:ok, deleted_personal_t} =
+      Salix.Control.Tenants.create(%{"name" => "Deleted Collab Personal"})
+
+    {:ok, deleted_collab_g} =
+      Salix.Control.Groups.create(
+        %{"name" => "Deleted Personal Collab G"},
+        deleted_personal_t["tenant_id"]
+      )
+
+    team_ws_id = "wsp_team_delcollab_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    Repo.insert!(
+      Workspace.changeset(%Workspace{}, %{
+        id: team_ws_id,
+        owner_user_id: ctx.user["id"],
+        kind: "team",
+        org_id: "org_#{team_ws_id}",
+        org_name: "Org",
+        org_salix_tenant_id: team_t["tenant_id"],
+        bft_user_id: "bft_#{team_ws_id}",
+        salix_tenant_id: team_t["tenant_id"],
+        salix_group_id: team_g["group_id"],
+        group_generation: "generation",
+        salix_router_agent_id: "router_#{team_ws_id}",
+        salix_worker_agent_id: "worker_#{team_ws_id}",
+        billing_owner_id: "comma-ba-#{team_ws_id}",
+        name: "Team",
+        status: "active"
+      })
+    )
+
+    # No comma_task_collaborators row exists anymore; the deleted personal
+    # collaboration group is recorded only in account_deletion external operation
+    # metadata and salix_agents.
+    op_id = "op_delcollab_#{ctx.prefix}"
+
+    Repo.insert!(
+      ExternalOperation.changeset(%ExternalOperation{}, %{
+        operation_id: op_id,
+        operation_type: "account_deletion",
+        owner_type: "user",
+        owner_id: ctx.user["id"],
+        external_idempotency_key: op_id,
+        generation: 1,
+        status: "succeeded",
+        finished_at: SystemsClock.utc_now(),
+        metadata: %{
+          "collaboration_groups" => [
+            %{
+              "group_id" => deleted_collab_g["group_id"],
+              "salix_tenant_id" => deleted_personal_t["tenant_id"]
+            }
+          ]
+        }
+      })
+    )
+
+    {:ok, collab_agent} =
+      SalixAgent.Control.create(
+        %{
+          "group_id" => deleted_collab_g["group_id"],
+          "name" => "Deleted Collab",
+          "role" => "worker"
+        },
+        deleted_personal_t["tenant_id"]
+      )
+
+    {:ok, team_agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => team_g["group_id"], "name" => "Team Worker", "role" => "worker"},
+        team_t["tenant_id"]
+      )
+
+    {:ok, shared_ref} =
+      SalixStore.Blob.put(collab_agent["agent_id"], "deleted-collab-shared-bytes")
+
+    str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      SalixAgent.AgentWorkspace.prepare_seed(collab_agent["agent_id"], %{
+        "/collab/doc.txt" => %{
+          "ref" => str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    :ok =
+      SalixAgent.AgentWorkspace.prepare_seed(team_agent["agent_id"], %{
+        "/team/copied-from-collab.txt" => %{
+          "ref" => str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    assert {:ok, dry} = Comma.Release.backfill_forwarded_blobs(dry_run: true)
+    assert dry.dry_run == true
+    assert dry.shared_blob_uuids >= 1
+    assert dry.shared_entries_total >= 1
+    assert dry.team_groups_count >= 1
+    assert dry.personal_groups_count >= 1
+
+    assert {:ok, applied} = Comma.Release.backfill_forwarded_blobs(dry_run: false)
+    assert applied.dry_run == false
+    assert applied.failed == 0
+    assert applied.isolated >= 1
+    assert applied.post_apply_verified == true
+    assert applied.post_apply_live_shared_blob_uuids == 0
+    assert applied.marker_complete_cleanly == true
+    assert Salix.Control.TenantErasure.blob_backfill_complete?()
+
+    # Deleting the original personal collaboration blob must leave the Team copy readable.
+    assert :ok = SalixStore.S3.delete(SalixStore.Keys.blob(shared_ref.uuid))
+
+    assert {:ok, "deleted-collab-shared-bytes"} =
+             SalixAgent.AgentWorkspace.read(
+               team_agent["agent_id"],
+               "/team/copied-from-collab.txt"
+             )
+  end
+
+  test "Comma.Release.audit_account_deletion_rollout returns zero-PII aggregate counts", ctx do
+    marker_name = Salix.Control.TenantErasure.blob_backfill_marker()
+    prev_marker = SalixStore.CutoverMarkers.get(marker_name)
+
+    SalixStore.CutoverMarkers.record(marker_name, %{
+      "phase" => "complete",
+      "processed" => 2,
+      "isolated" => 2,
+      "failed" => 0,
+      "post_apply_verified" => true,
+      "post_apply_live_shared_blob_uuids" => 0,
+      "secret_leak_field" => ctx.user["id"]
+    })
+
+    purge_tenant_id = "ten_audit_purge_#{ctx.prefix}"
+    purge_agent_id = "agt_audit_purge_#{ctx.prefix}"
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_tenant_purge_queue
+        (tenant_id, agent_ids, status, pass, attempts, next_attempt_at, inserted_at, updated_at)
+      VALUES ($1, $2, 'pending', 1, 0, now(), now(), now())
+      """,
+      [purge_tenant_id, [purge_agent_id]]
+    )
+
+    on_exit(fn ->
+      SalixStore.Repo.query!("DELETE FROM salix_tenant_purge_queue WHERE tenant_id = $1", [
+        purge_tenant_id
+      ])
+
+      if is_nil(prev_marker) do
+        SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+      else
+        SalixStore.CutoverMarkers.record(marker_name, prev_marker)
+      end
+    end)
+
+    Repo.update!(Ecto.Changeset.change(ctx.workspace, status: "deleted"))
+
+    op_id = "op_audit_#{ctx.prefix}"
+
+    Repo.insert!(
+      ExternalOperation.changeset(%ExternalOperation{}, %{
+        operation_id: op_id,
+        operation_type: "account_deletion",
+        owner_type: "user",
+        owner_id: ctx.user["id"],
+        external_idempotency_key: op_id,
+        generation: 1,
+        status: "succeeded",
+        finished_at: SystemsClock.utc_now(),
+        metadata: %{"terminal_evidence" => %{"posthog_person_deleted" => true}}
+      })
+    )
+
+    {:ok, _job} =
+      Repo.insert(
+        Oban.Job.new(
+          %{"workspace_id" => ctx.workspace.id},
+          worker: "Comma.Workers.SalixTenantErasure",
+          queue: :comma_external,
+          state: "available"
+        )
+      )
+
+    {:ok, _discarded_job} =
+      Repo.insert(
+        Oban.Job.new(
+          %{"workspace_id" => ctx.workspace.id},
+          worker: "Comma.Workers.SalixTenantErasure",
+          queue: :comma_external,
+          state: "discarded"
+        )
+      )
+
+    Repo.update_all(from(u in User, where: u.id == ^ctx.user["id"]),
+      set: [status: "deleted", deleted_at: ~U[2026-12-10 00:00:00Z]]
+    )
+
+    assert {:ok, audit} = Comma.Release.audit_account_deletion_rollout()
+    assert is_boolean(audit["posthog_person_deletion_configured"])
+    assert audit["blob_backfill_complete"] == true
+    assert audit["deleted_users_total"] >= 1
+    assert audit["deleted_users_since_erasure_launch"] >= 1
+    assert is_integer(audit["deleted_users_missing_deleted_at"])
+    assert audit["deleted_personal_workspaces"] >= 1
+    assert audit["deleted_personal_workspace_owners"] >= 1
+
+    assert audit["blob_backfill_marker"] == %{
+             "phase" => "complete",
+             "processed" => 2,
+             "isolated" => 2,
+             "failed" => 0,
+             "post_apply_verified" => true,
+             "post_apply_live_shared_blob_uuids" => 0
+           }
+
+    assert Enum.any?(audit["account_deletion_operations"], fn row ->
+             row["status"] == "succeeded" and row["posthog_person_deleted"] == true and
+               row["count"] >= 1
+           end)
+
+    assert Enum.any?(audit["salix_tenant_purge_queue"], fn row ->
+             row["status"] == "pending" and row["pass"] == 1 and row["count"] >= 1
+           end)
+
+    assert Enum.any?(audit["salix_erasure_oban_jobs"], fn row ->
+             row["state"] == "available" and row["count"] >= 1
+           end)
+
+    assert Enum.any?(audit["salix_erasure_oban_jobs"], fn row ->
+             row["state"] == "discarded" and row["count"] >= 1
+           end)
+
+    encoded = Jason.encode!(audit)
+
+    for sensitive <- [
+          ctx.user["id"],
+          ctx.email,
+          ctx.workspace.id,
+          ctx.workspace.salix_tenant_id,
+          ctx.workspace.salix_group_id,
+          purge_tenant_id,
+          purge_agent_id,
+          op_id
+        ] do
+      refute String.contains?(encoded, sensitive)
+    end
+  end
+
+  test "Comma.Release.backfill_forwarded_blobs fails closed on group_ownership_overlap and discovers tenant-only salix_agents groups",
+       ctx do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake) do
+      SalixStore.S3.Fake.reset()
+    else
+      start_supervised!(SalixStore.S3.Fake)
+    end
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+    end)
+
+    # 1. Tenant-only salix_agents group discovery: a personal tenant owns an extra
+    #    Salix group that is NOT referenced in comma_workspaces.salix_group_id or
+    #    comma_task_collaborators.
+    {:ok, team_t} = Salix.Control.Tenants.create(%{"name" => "Discover Team"})
+
+    {:ok, team_g} =
+      Salix.Control.Groups.create(%{"name" => "Discover Team G"}, team_t["tenant_id"])
+
+    {:ok, personal_t} = Salix.Control.Tenants.create(%{"name" => "Discover Personal"})
+
+    {:ok, personal_main_g} =
+      Salix.Control.Groups.create(%{"name" => "Discover Personal Main"}, personal_t["tenant_id"])
+
+    {:ok, personal_extra_g} =
+      Salix.Control.Groups.create(%{"name" => "Discover Personal Extra"}, personal_t["tenant_id"])
+
+    Repo.update_all(from(w in Workspace, where: w.id == ^ctx.workspace.id),
+      set: [
+        salix_tenant_id: personal_t["tenant_id"],
+        salix_group_id: personal_main_g["group_id"]
+      ]
+    )
+
+    team_ws_id = "wsp_team_disc_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    Repo.insert!(
+      Workspace.changeset(%Workspace{}, %{
+        id: team_ws_id,
+        owner_user_id: ctx.user["id"],
+        kind: "team",
+        org_id: "org_#{team_ws_id}",
+        org_name: "Org",
+        org_salix_tenant_id: team_t["tenant_id"],
+        bft_user_id: "bft_#{team_ws_id}",
+        salix_tenant_id: team_t["tenant_id"],
+        salix_group_id: team_g["group_id"],
+        group_generation: "generation",
+        salix_router_agent_id: "router_#{team_ws_id}",
+        salix_worker_agent_id: "worker_#{team_ws_id}",
+        billing_owner_id: "comma-ba-#{team_ws_id}",
+        name: "Team",
+        status: "active"
+      })
+    )
+
+    {:ok, extra_agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => personal_extra_g["group_id"], "name" => "Extra P", "role" => "worker"},
+        personal_t["tenant_id"]
+      )
+
+    {:ok, team_agent} =
+      SalixAgent.Control.create(
+        %{"group_id" => team_g["group_id"], "name" => "Team W", "role" => "worker"},
+        team_t["tenant_id"]
+      )
+
+    {:ok, shared_ref} =
+      SalixStore.Blob.put(extra_agent["agent_id"], "tenant-only-discovered-bytes")
+
+    str_ref = %{
+      "kind" => shared_ref.kind,
+      "uuid" => shared_ref.uuid,
+      "size" => shared_ref.size,
+      "hash" => shared_ref.hash
+    }
+
+    :ok =
+      SalixAgent.AgentWorkspace.prepare_seed(extra_agent["agent_id"], %{
+        "/extra.txt" => %{"ref" => str_ref, "size" => shared_ref.size, "hash" => shared_ref.hash}
+      })
+
+    :ok =
+      SalixAgent.AgentWorkspace.prepare_seed(team_agent["agent_id"], %{
+        "/team-copy.txt" => %{
+          "ref" => str_ref,
+          "size" => shared_ref.size,
+          "hash" => shared_ref.hash
+        }
+      })
+
+    assert {:ok, dry} = Comma.Release.backfill_forwarded_blobs(dry_run: true, classify_live: true)
+    assert dry.shared_blob_uuids >= 1
+    assert dry.live_shared_blob_uuids >= 1
+
+    # 2. Fail closed on team/personal ownership overlap without leaking IDs.
+    overlap_ws_id = "wsp_overlap_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    Repo.insert!(
+      Workspace.changeset(%Workspace{}, %{
+        id: overlap_ws_id,
+        owner_user_id: ctx.user["id"],
+        kind: "standard",
+        salix_tenant_id: team_t["tenant_id"],
+        salix_group_id: "grp_overlap_#{overlap_ws_id}",
+        group_generation: "generation",
+        salix_router_agent_id: "router_#{overlap_ws_id}",
+        salix_worker_agent_id: "worker_#{overlap_ws_id}",
+        billing_owner_id: "comma-ba-#{overlap_ws_id}",
+        name: "Overlap",
+        status: "active"
+      })
+    )
+
+    assert {:error,
+            {:group_ownership_overlap,
+             %{tenant_overlap_count: tenant_overlap, group_overlap_count: group_overlap}}} =
+             Comma.Release.backfill_forwarded_blobs(dry_run: true)
+
+    assert tenant_overlap >= 1
+    assert group_overlap >= 1
+  end
+
+  test "Comma.Release.audit_account_deletion_rollout classifies deleted_users_personal_erasure with multi-workspace deduplication and zero PII" do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake) do
+      SalixStore.S3.Fake.reset()
+    else
+      start_supervised!(SalixStore.S3.Fake)
+    end
+
+    on_exit(fn ->
+      SalixAgent.TestSupport.stop_all_agents()
+
+      if is_nil(prev_s3),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+    end)
+
+    uniq = SystemsRuntime.Proc.unique_integer([:positive])
+
+    insert_deleted_user = fn suffix, deleted_at ->
+      uid = "usr_erasure_audit_#{uniq}_#{suffix}"
+      email = "erasure_audit_#{uniq}_#{suffix}@example.com"
+
+      Repo.query!(
+        """
+        INSERT INTO comma_users (id, normalized_email, display_name, status, deleted_at, inserted_at, updated_at)
+        VALUES ($1, $2, $3, 'deleted', $4, now(), now())
+        """,
+        [uid, email, "Deleted #{suffix}", deleted_at]
+      )
+
+      {uid, email}
+    end
+
+    insert_personal_ws = fn uid, suffix, salix_tenant_id ->
+      wid = "wsp_erasure_audit_#{uniq}_#{suffix}"
+
+      Repo.query!(
+        """
+        INSERT INTO comma_workspaces (
+          id, owner_user_id, kind, salix_tenant_id, salix_group_id,
+          group_generation, salix_router_agent_id, salix_worker_agent_id,
+          billing_owner_id, name, status, inserted_at, updated_at
+        )
+        VALUES ($1, $2, 'standard', $3, $4, 'generation', $5, $6, $7, $8, 'deleted', now(), now())
+        """,
+        [
+          wid,
+          uid,
+          salix_tenant_id,
+          "grp_#{wid}",
+          "router_#{wid}",
+          "worker_#{wid}",
+          "comma-ba-#{wid}",
+          "WS #{suffix}"
+        ]
+      )
+
+      wid
+    end
+
+    # User A: deleted pre-launch, personal tenant ctl/tenants/{tid}.json still exists -> unerased (pre_launch)
+    {uid_a, email_a} = insert_deleted_user.("a", ~U[2026-12-01 00:00:00Z])
+    {:ok, tenant_a} = Salix.Control.Tenants.create(%{"name" => "Audit Pre Launch"})
+    tid_a = tenant_a["tenant_id"]
+    wid_a = insert_personal_ws.(uid_a, "a", tid_a)
+
+    # User B: deleted since-launch, TWO personal workspaces: one erased, one with residual salix_agents -> deduplicates to unerased (since_launch)
+    {uid_b, email_b} = insert_deleted_user.("b", ~U[2026-12-15 00:00:00Z])
+    tid_b_erased = "ten_erased_b_#{uniq}"
+    wid_b1 = insert_personal_ws.(uid_b, "b1", tid_b_erased)
+    tid_b_agent = "ten_agent_b_#{uniq}"
+    wid_b2 = insert_personal_ws.(uid_b, "b2", tid_b_agent)
+    agent_b_id = "agt_residual_b_#{uniq}"
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_agents (
+        agent_id, tenant_id, group_id, role,
+        config_revision, config_payload, owner_node, owner_epoch, root_revision
+      )
+      VALUES ($1, $2, $3, 'worker', 1, '{}'::bytea, 'owner', 1, 1)
+      """,
+      [agent_b_id, tid_b_agent, "grp_#{wid_b2}"]
+    )
+
+    # User C: deleted with deleted_at IS NULL, pass 0 purge queue row -> salix_unerased (missing_deleted_at)
+    {uid_c, email_c} = insert_deleted_user.("c", nil)
+    tid_c = "ten_purge_c_#{uniq}"
+    wid_c = insert_personal_ws.(uid_c, "c", tid_c)
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_tenant_purge_queue
+        (tenant_id, agent_ids, status, pass, attempts, next_attempt_at, inserted_at, updated_at)
+      VALUES ($1, $2, 'pending', 0, 0, now(), now(), now())
+      """,
+      [tid_c, []]
+    )
+
+    # User D: deleted, personal workspace cleanly erased (completed pass 2, no agents, no ctl/tenants JSON) -> erased
+    {uid_d, email_d} = insert_deleted_user.("d", ~U[2026-12-16 00:00:00Z])
+    tid_d = "ten_erased_d_#{uniq}"
+    wid_d = insert_personal_ws.(uid_d, "d", tid_d)
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_tenant_purge_queue
+        (tenant_id, agent_ids, status, pass, attempts, next_attempt_at, inserted_at, updated_at)
+      VALUES ($1, $2, 'completed', 2, 0, now(), now(), now())
+      """,
+      [tid_d, []]
+    )
+
+    # User E: deleted, TWO personal workspaces: one ClickHouse-pending (pass 1) + one empty salix_tenant_id (:unknown)
+    # -> precedence :unknown > :clickhouse_pending => unknown
+    {uid_e, email_e} = insert_deleted_user.("e", ~U[2026-12-17 00:00:00Z])
+    tid_e_ch = "ten_ch_e_#{uniq}"
+    wid_e1 = insert_personal_ws.(uid_e, "e1", tid_e_ch)
+    wid_e2 = insert_personal_ws.(uid_e, "e2", "")
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_tenant_purge_queue
+        (tenant_id, agent_ids, status, pass, attempts, next_attempt_at, inserted_at, updated_at)
+      VALUES ($1, $2, 'pending', 1, 0, now(), now(), now())
+      """,
+      [tid_e_ch, []]
+    )
+
+    # User F: deleted, TWO personal workspaces: one erased + one ClickHouse-pending (pass 1)
+    # -> precedence :clickhouse_pending > :erased => users_clickhouse_pending_only
+    {uid_f, email_f} = insert_deleted_user.("f", ~U[2026-12-18 00:00:00Z])
+    tid_f_erased = "ten_erased_f_#{uniq}"
+    wid_f1 = insert_personal_ws.(uid_f, "f1", tid_f_erased)
+    tid_f_ch = "ten_ch_f_#{uniq}"
+    wid_f2 = insert_personal_ws.(uid_f, "f2", tid_f_ch)
+
+    SalixStore.Repo.query!(
+      """
+      INSERT INTO salix_tenant_purge_queue
+        (tenant_id, agent_ids, status, pass, attempts, next_attempt_at, inserted_at, updated_at)
+      VALUES ($1, $2, 'pending', 1, 0, now(), now(), now())
+      """,
+      [tid_f_ch, []]
+    )
+
+    assert {:ok, audit} = Comma.Release.audit_account_deletion_rollout()
+    erasure = audit["deleted_users_personal_erasure"]
+
+    assert erasure["users_with_personal_workspace"] == 6
+    assert erasure["users_erased"] == 1
+    assert erasure["users_salix_unerased_total"] == 3
+    assert erasure["users_salix_unerased_pre_erasure_launch"] == 1
+    assert erasure["users_salix_unerased_since_erasure_launch"] == 1
+    assert erasure["users_salix_unerased_missing_deleted_at"] == 1
+    assert erasure["users_clickhouse_pending_only"] == 1
+    assert erasure["users_unknown"] == 1
+
+    encoded = Jason.encode!(audit)
+
+    for sensitive <- [
+          uid_a,
+          uid_b,
+          uid_c,
+          uid_d,
+          uid_e,
+          uid_f,
+          email_a,
+          email_b,
+          email_c,
+          email_d,
+          email_e,
+          email_f,
+          wid_a,
+          wid_b1,
+          wid_b2,
+          wid_c,
+          wid_d,
+          wid_e1,
+          wid_e2,
+          wid_f1,
+          wid_f2,
+          tid_a,
+          tid_b_erased,
+          tid_b_agent,
+          tid_c,
+          tid_d,
+          tid_e_ch,
+          tid_f_erased,
+          tid_f_ch,
+          agent_b_id
+        ] do
+      refute String.contains?(encoded, sensitive)
+    end
   end
 
   test "ClickHouseTenantPurge worker delegates to Comma.Salix.Client and AccountDeletion falls back to anonymized PostHog identify on final Delete Person failure",

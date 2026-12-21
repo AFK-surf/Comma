@@ -29,6 +29,7 @@ public struct RemoteWindowInput {
 
     /// The window takes the keys and the next press. Blocks for about 170 ms.
     public func focus(at point: CGPoint) {
+        guard !ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: dispatcher.targetPID) else { return }
         _ = try? dispatcher.primeClick(at: local(point))
     }
 
@@ -45,6 +46,7 @@ public struct RemoteWindowInput {
     }
 
     public func postMouse(_ type: CGEventType, at point: CGPoint, button: Int, clicks: Int) {
+        guard !ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: dispatcher.targetPID) else { return }
         if let event = mouseEvent(type, at: point, button: button, clicks: clicks) { dispatcher.postMouseEvent(event) }
     }
 
@@ -53,11 +55,13 @@ public struct RemoteWindowInput {
     }
 
     public func postScroll(at point: CGPoint, dx: Int32, dy: Int32) {
+        guard !ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: dispatcher.targetPID) else { return }
         if let event = scrollEvent(at: point, dx: dx, dy: dy) { dispatcher.postMouseEvent(event) }
     }
 
     /// Keys stay on the public per-process route, as BackgroundKeyboardDispatcher's do.
     public func postKey(_ code: CGKeyCode, down: Bool) {
+        guard !ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: dispatcher.targetPID) else { return }
         let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
         event?.flags = dispatcher.modifierFlags
         event?.postToPid(dispatcher.targetPID)
@@ -65,6 +69,7 @@ public struct RemoteWindowInput {
 
     /// Keyboard events made elsewhere (text carried as a Unicode string), on the keys' route.
     public func postEvents(_ events: [CGEvent]) {
+        guard !ForegroundHIDGuardPolicy.requiresForegroundHIDInput(pid: dispatcher.targetPID) else { return }
         for event in events {
             event.postToPid(dispatcher.targetPID)
         }

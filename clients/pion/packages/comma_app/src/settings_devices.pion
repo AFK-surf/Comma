@@ -439,7 +439,7 @@ fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_
     if feed.has_more {
       let _ = l.box(fn(p : view::View) -> Unit {
         let _ = p.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0))).row(view::Live::Is(true))
-        let _ = comma_ui::button_node(p, fn() { msg("common_load_more") }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreDevices) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { feed.more_loading })
+        let _ = comma_ui::button_node(p, fn() { msg("common_load_more") }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreDevices) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, disabled=fn() { feed.more_loading })
       })
     }
   })
@@ -597,11 +597,11 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
       let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
       let _ = h.box(fn(b : view::View) -> Unit {
         let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-        let _ = comma_ui::button_node(b, fn() { msg("settings_devices") }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+        let _ = comma_ui::button_node(b, fn() { msg("settings_devices") }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Medium, leading=ic("ChevronLeftSmallIcon"))
       })
       let _ = h.box(fn(t : view::View) -> Unit {
         let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
-        device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, ink : () -> Int64) { device_mark(v, feed, r, comma_ui::tw(5.0), ink) })
+        device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, ink : () -> Int64) { device_mark(v, feed, r, comma_ui::tw(4.0), ink) })
         let _ = t.box(fn(w : view::View) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
           let _ = w.box(fn(n : view::View) -> Unit {
@@ -633,7 +633,7 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
       let _ = page.box(fn(bn : view::View) -> Unit {
         let _ = bn.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Status, label=blocker))))
         comma_ui::face(bn, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::css_comma_badge_warning_border(comma_ui::is_dark())) })
-        let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_warning_primary })
+        let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_warning_primary })
         let _ = bn.box(fn(w : view::View) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           let _ = words_node(w, fn() { blocker }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
@@ -678,7 +678,7 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
           // (the header's 24px line: the 28px button hangs past it each way)
           let _ = a.box(fn(bx : view::View) -> Unit {
             let _ = bx.margin(view::Live::Is((0.0, -comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs)))
-            let _ = comma_ui::button_node(bx, fn() { msg("settings_devices_check_again") }, fn() { act_do(m, comma_app_state::SettingsCmd::CheckDevice(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("ReloadIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let _ = comma_ui::button_node(bx, fn() { msg("settings_devices_check_again") }, fn() { act_do(m, comma_app_state::SettingsCmd::CheckDevice(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, leading=ic("ReloadIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs))
           })
         }
       }, fn(s : view::View) {
@@ -729,13 +729,13 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
         let id = r.id
         if !station {
           row(card, msg("settings_devices_rename"), msg("settings_devices_rename_description"), fn(x : view::View) {
-            let _ = comma_ui::button_node(x, fn() { msg("settings_devices_rename") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameDevice(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let _ = comma_ui::button_node(x, fn() { msg("settings_devices_rename") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameDevice(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
           }, last=!removable)
         }
         if removable {
           let (title, about) = if station { (msg("plugins_station_disconnect"), msg("plugins_station_disconnect_description")) } else { (msg("settings_devices_remove"), msg("settings_devices_remove_hint")) }
           row(card, title, about, fn(x : view::View) {
-            let _ = comma_ui::button_node(x, fn() { title }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RemoveDevice(id)) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+            let _ = comma_ui::button_node(x, fn() { title }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RemoveDevice(id)) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Medium, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
           }, last=true)
         }
       })

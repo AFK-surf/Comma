@@ -6,6 +6,7 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
+import "comma_protocol"
 import "comma_ui"
 import "hostapi"
 import "ui"
@@ -374,4 +375,17 @@ test "the browser host: a batch asked to be kept is written for the page and ans
   app.input(comma_core::Input::StoreKept(0, true))
   debug_assert(app.store.get("acct:u_1:review") == Some("1"), "written for the page")
   debug_assert(app.core.take_kept(id) == Some(false), "not kept on the device")
+}
+
+test "browser attachments use the API without minting even in bearer mode" {
+  for bearer in [false, true] {
+    let f = fake_fetch()
+    let app = WebApp::new("https://api.example.test", 7L, fn(_s : comma_core::Settings) { () }, page_origin="https://api.example.test", bearer~)
+    app.start()
+    e20c_login(app, "a")
+    let src = comma_protocol::FileSource::Attachment("g_a", "task", "msg", 0)
+    let start = f.urls.length()
+    app.dispatch(comma_core::CoreCmd::ChatMore(comma_core::ChatMoreCmd::LoadMedia(src)))
+    debug_assert(f.urls.length() == start + 1 && f.urls[start].starts_with("GET https://api.example.test/") && f.urls[start].ends_with("/messages/msg/attachments/0"), "only the proxy GET")
+  }
 }

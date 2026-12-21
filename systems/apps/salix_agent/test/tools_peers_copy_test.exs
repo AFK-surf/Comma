@@ -132,9 +132,9 @@ defmodule SalixAgent.ToolsPeersCopyTest do
     length(blobs)
   end
 
-  # ---- PULL: peer VFS -> caller VFS (zero-copy) ----
+  # ---- PULL: peer VFS -> caller VFS (isolated destination blob) ----
 
-  test "PULL shares the source blob ref into the caller manifest with zero copy", %{
+  test "PULL writes a fresh isolated blob into the caller manifest without sharing refs", %{
     caller: caller,
     peer: peer,
     ctx: ctx
@@ -164,26 +164,28 @@ defmodule SalixAgent.ToolsPeersCopyTest do
     assert decoded["size"] == byte_size("peer-owned bytes")
     assert decoded["copied"] == true
 
-    # Zero-copy: no new blob object was written.
-    assert blob_count() == before_blobs
-
-    # The event re-points at the SAME blob uuid the peer already owns.
-    assert event["ref"]["uuid"] == src_uuid
+    # Isolated copy: a fresh blob object was written with a distinct UUID.
+    assert blob_count() == before_blobs + 1
+    assert event["ref"]["uuid"] != src_uuid
+    refute Map.has_key?(event, "copy_source_ref")
 
     # Committing the returned caller event lands it in the caller's manifest.
     {:ok, _} =
       AgentWorkspace.seed_operation(caller["agent_id"], "apply-pull", %{"ok" => true}, [event])
 
     {:ok, manifest} = AgentWorkspace.manifest(caller["agent_id"])
-    assert manifest["/pulled/shared.txt"]["ref"]["uuid"] == src_uuid
+    assert manifest["/pulled/shared.txt"]["ref"]["uuid"] == event["ref"]["uuid"]
+
+    # Deleting the source blob leaves the caller's isolated copy readable.
+    assert :ok = S3.delete(Keys.blob(src_uuid))
 
     assert {:ok, "peer-owned bytes"} =
              AgentWorkspace.read(caller["agent_id"], "/pulled/shared.txt")
   end
 
-  # ---- PUSH: caller VFS -> peer VFS (zero-copy, committed now) ----
+  # ---- PUSH: caller VFS -> peer VFS (isolated destination blob, committed now) ----
 
-  test "PUSH commits the shared ref into the peer manifest and is idempotent on retry", %{
+  test "PUSH commits a fresh isolated blob into the peer manifest and is idempotent on retry", %{
     caller: caller,
     peer: peer,
     ctx: ctx
@@ -209,22 +211,28 @@ defmodule SalixAgent.ToolsPeersCopyTest do
     assert decoded["dst_agent_id"] == peer["agent_id"]
     assert decoded["size"] == byte_size("caller-owned report")
 
-    # Zero-copy across agents.
-    assert blob_count() == before_blobs
+    # Isolated copy across agents: destination owns a distinct blob UUID.
+    assert blob_count() == before_blobs + 1
 
     {:ok, manifest} = AgentWorkspace.manifest(peer["agent_id"])
-    assert manifest["/inbox/report.txt"]["ref"]["uuid"] == src_uuid
+    first_dst_uuid = manifest["/inbox/report.txt"]["ref"]["uuid"]
+    assert first_dst_uuid != src_uuid
 
     assert {:ok, "caller-owned report"} =
              AgentWorkspace.read(peer["agent_id"], "/inbox/report.txt")
 
-    # Same tool_call_id -> deterministic operation id -> idempotent, no raise.
+    # Same tool_call_id -> deterministic operation id -> idempotent, keeps first UUID.
     out2 = Peers.copy(args, ctx)
     assert Jason.decode!(out2)["dst_agent_id"] == peer["agent_id"]
 
     {:ok, manifest2} = AgentWorkspace.manifest(peer["agent_id"])
-    assert manifest2["/inbox/report.txt"]["ref"]["uuid"] == src_uuid
-    assert blob_count() == before_blobs
+    assert manifest2["/inbox/report.txt"]["ref"]["uuid"] == first_dst_uuid
+
+    # Deleting the source blob leaves the peer's isolated copy readable.
+    assert :ok = S3.delete(Keys.blob(src_uuid))
+
+    assert {:ok, "caller-owned report"} =
+             AgentWorkspace.read(peer["agent_id"], "/inbox/report.txt")
   end
 
   defmodule RestrictedMemoryGroupContext do
@@ -374,6 +382,105 @@ defmodule SalixAgent.ToolsPeersCopyTest do
         },
         ctx
       )
+    end
+  end
+
+  test "env.copy always writes a fresh isolated blob UUID even after backfill cutover is complete",
+       %{caller: caller, peer: peer, ctx: ctx} do
+    marker_name = SalixStore.CutoverMarkers.forwarded_blob_isolation_marker()
+    prev_marker = SalixStore.CutoverMarkers.get(marker_name)
+
+    SalixStore.CutoverMarkers.record(marker_name, %{
+      "phase" => "complete",
+      "run_id" => "test-clean-complete",
+      "failed" => 0,
+      "post_apply_verified" => true,
+      "post_apply_live_shared_blob_uuids" => 0
+    })
+
+    on_exit(fn ->
+      if is_nil(prev_marker) do
+        SalixStore.Repo.query!("DELETE FROM salix_cutover_markers WHERE name = $1", [marker_name])
+      else
+        SalixStore.CutoverMarkers.record(marker_name, prev_marker)
+      end
+    end)
+
+    src_entry = seed_file!(peer["agent_id"], "/notes/post-cutover.txt", "always-isolated-bytes")
+    src_uuid = src_entry["ref"]["uuid"]
+
+    assert {pull_content, [pull_event]} =
+             Peers.copy(
+               %{
+                 "src_environment" => "vfs",
+                 "src_path" => "/notes/post-cutover.txt",
+                 "dst_environment" => "vfs",
+                 "dst_path" => "/pulled/post-cutover.txt",
+                 "src_agent_id" => peer["agent_id"]
+               },
+               ctx
+             )
+
+    assert Jason.decode!(pull_content)["copied"] == true
+    assert pull_event["ref"]["uuid"] != src_uuid
+
+    {:ok, _} =
+      AgentWorkspace.seed_operation(caller["agent_id"], "apply-pull-post", %{"ok" => true}, [
+        pull_event
+      ])
+
+    assert {:ok, "always-isolated-bytes"} =
+             AgentWorkspace.read(caller["agent_id"], "/pulled/post-cutover.txt")
+  end
+
+  test "env.copy preserves exact bytes for legacy manifest entries missing nested ref.size",
+       %{caller: caller, peer: peer, ctx: ctx} do
+    {:ok, blob_outer_only} = SalixStore.Blob.put(peer["agent_id"], "abc")
+    {:ok, blob_no_size} = SalixStore.Blob.put(peer["agent_id"], "abc")
+
+    :ok =
+      AgentWorkspace.prepare_seed(peer["agent_id"], %{
+        "/legacy/outer-size.txt" => %{
+          "ref" => %{"kind" => "blob", "uuid" => blob_outer_only.uuid},
+          "size" => 3,
+          "hash" => blob_outer_only.hash
+        },
+        "/legacy/no-size.txt" => %{
+          "ref" => %{"kind" => "blob", "uuid" => blob_no_size.uuid}
+        }
+      })
+
+    for {src_path, src_uuid, dst_path} <- [
+          {"/legacy/outer-size.txt", blob_outer_only.uuid, "/dst/outer-size.txt"},
+          {"/legacy/no-size.txt", blob_no_size.uuid, "/dst/no-size.txt"}
+        ] do
+      assert {content, [event]} =
+               Peers.copy(
+                 %{
+                   "src_environment" => "vfs",
+                   "src_path" => src_path,
+                   "dst_environment" => "vfs",
+                   "dst_path" => dst_path,
+                   "src_agent_id" => peer["agent_id"]
+                 },
+                 ctx
+               )
+
+      decoded = Jason.decode!(content)
+      assert decoded["copied"] == true
+      assert decoded["size"] == 3
+      assert event["size"] == 3
+      assert event["ref"]["uuid"] != src_uuid
+
+      {:ok, _} =
+        AgentWorkspace.seed_operation(
+          caller["agent_id"],
+          "apply-" <> dst_path,
+          %{"ok" => true},
+          [event]
+        )
+
+      assert {:ok, "abc"} = AgentWorkspace.read(caller["agent_id"], dst_path)
     end
   end
 end

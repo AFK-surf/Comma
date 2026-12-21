@@ -125,7 +125,7 @@ export function MailPreviewPanel({
                 onPress={() => {
                   void openUrlInExternalBrowser(tab.href);
                 }}
-                size="sm"
+                size="medium"
               >
                 {openExternalLabel}
               </Button>

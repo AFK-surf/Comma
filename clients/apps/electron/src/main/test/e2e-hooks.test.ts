@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveElectronE2eHooks } from "../e2e-hooks";
+import { applyElectronE2eStartHooks, resolveElectronE2eHooks } from "../e2e-hooks";
 
 const createUserDataPath = () => "/tmp/comma-e2e-user-data";
 
@@ -95,6 +95,23 @@ describe("Electron e2e hooks", () => {
     expect(
       resolveElectronE2eHooks({ env, isPackaged: false, createUserDataPath }).localRun
     ).toEqual(localRun);
+    const hooks = resolveElectronE2eHooks({
+      env: { NODE_ENV: "test" },
+      isPackaged: false,
+      createUserDataPath,
+    });
+    applyElectronE2eStartHooks(hooks, {
+      COMMA_ELECTRON_E2E_LOCAL_RUN: env.COMMA_ELECTRON_E2E_LOCAL_RUN,
+      COMMA_ELECTRON_E2E_COMPUTE_NODE_HOME: "/fixture/home",
+      COMMA_ELECTRON_E2E_GOOGLE_ID_TOKEN: "fixture-id-token",
+    });
+    expect(hooks.computeNodeHome).toBe("/fixture/home");
+    expect(hooks.localRun).toEqual(localRun);
+    expect(hooks.googleIdToken).toBe("fixture-id-token");
+    applyElectronE2eStartHooks(hooks, {});
+    expect(hooks.computeNodeHome).toBeUndefined();
+    expect(hooks.localRun).toBeUndefined();
+    expect(hooks.googleIdToken).toBeUndefined();
     // Not set, a release, or a launch that is no test: none of it.
     expect(
       resolveElectronE2eHooks({

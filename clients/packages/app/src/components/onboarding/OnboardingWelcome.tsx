@@ -76,7 +76,7 @@ export function OnboardingWelcome({
           className="comma-onboarding-pill comma-onboarding-welcome__start"
           hierarchy="secondary-gray"
           onPress={onStart}
-          size="lg"
+          size="large"
         >
           {messages.onboarding_welcome_action()}
         </Button>

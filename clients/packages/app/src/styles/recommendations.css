@@ -84,8 +84,8 @@ button.comma-recommendation-task-card {
 
 .comma-recommendation-link-preview-thumb svg,
 .comma-recommendation-link-preview-thumb img {
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   object-fit: contain;
 }
 
@@ -403,8 +403,8 @@ button.comma-recommendation-task-card {
 /* Provider mark: a 20px disc with a 14px logo, tucked 1px under the avatar. */
 .comma-recommendation-link-card-mark {
   display: inline-grid;
-  width: var(--spacing-2xl);
-  height: var(--spacing-2xl);
+  width: var(--spacing-xl);
+  height: var(--spacing-xl);
   flex: 0 0 auto;
   place-items: center;
   border-radius: var(--radius-full);

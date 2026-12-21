@@ -276,7 +276,7 @@ export const RightSidebarBrowserToolbar = ({
           onClick={onBack}
           type="button"
         >
-          <ArrowLeftIcon className="comma-icon-press-back size-5" />
+          <ArrowLeftIcon className="comma-icon-press-back size-3.5" />
         </button>
         <button
           aria-label="Forward"
@@ -285,7 +285,7 @@ export const RightSidebarBrowserToolbar = ({
           onClick={onForward}
           type="button"
         >
-          <ArrowRightIcon className="comma-icon-press-forward size-5" />
+          <ArrowRightIcon className="comma-icon-press-forward size-3.5" />
         </button>
         <button
           aria-label={loading ? "Stop loading" : "Reload"}
@@ -299,7 +299,7 @@ export const RightSidebarBrowserToolbar = ({
           type="button"
           {...(reloadPressHeld ? { "data-press-held": "" } : {})}
         >
-          <span aria-hidden className="invisible size-5" />
+          <span aria-hidden className="invisible size-3.5" />
           <span
             aria-hidden
             className={cx(
@@ -314,7 +314,7 @@ export const RightSidebarBrowserToolbar = ({
           >
             <ReloadIcon
               className={cx(
-                "comma-icon-press-refresh size-5",
+                "comma-icon-press-refresh size-3.5",
                 showStop && "comma-right-sidebar-browser-reload-spin"
               )}
             />
@@ -329,7 +329,7 @@ export const RightSidebarBrowserToolbar = ({
             )}
             data-visible={showStop ? "true" : "false"}
           >
-            <XIcon className="size-5" />
+            <XIcon className="size-3.5" />
           </span>
         </button>
       </div>
@@ -368,7 +368,7 @@ export const RightSidebarBrowserToolbar = ({
               title={inspecting ? "Cancel element selection" : "Select element"}
               type="button"
             >
-              <SquareCursorIcon className="size-5" />
+              <SquareCursorIcon className="size-3.5" />
             </button>
           ) : null}
           {pageMenu ? (
@@ -388,7 +388,7 @@ export const RightSidebarBrowserToolbar = ({
               title={messages.browser_more_actions()}
               type="button"
             >
-              <MoreHorizontalIcon className="size-5" />
+              <MoreHorizontalIcon className="size-3.5" />
             </button>
           ) : onOpenExternal ? (
             <Tooltip content={messages.chat_open_in_default_browser()} placement="left">
@@ -399,7 +399,7 @@ export const RightSidebarBrowserToolbar = ({
                   onClick={onOpenExternal}
                   type="button"
                 >
-                  <GlobeIcon className="size-5" />
+                  <GlobeIcon className="size-4" />
                 </button>
               </Focusable>
             </Tooltip>

@@ -135,6 +135,7 @@ export class CoreConversationChannel implements ChatChannel {
     this.#previews = new LocalFilePreviews(client, bridge, {
       conversationId,
       groupId,
+      isHosted: () => this.#value?.hosted === true,
       session,
     });
     this.#state = initialState ?? idleConversationChannelState;

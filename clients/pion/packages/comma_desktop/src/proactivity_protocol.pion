@@ -151,6 +151,10 @@ fn json_opt_nullable_str_max(v : json::Json, key : String, max_len : Int) -> Opt
 }
 
 // Optional non-nullable string (absent -> Some(None); present must be string in [min_len, max_len]).
+///|
+/// The most UTF-8 bytes a draft's refinement may carry (`proactive_tr_endpoints.ex`: `nul_free?(instruction, 500)`).
+pub let MAX_STEER_INSTRUCTION_BYTES : Int = 500
+
 fn json_opt_str_range(v : json::Json, key : String, min_len : Int, max_len : Int) -> Option[Option[String]] {
   if !json_has_key(v, key) {
     return Some(None)
@@ -1009,6 +1013,8 @@ pub struct ProactiveProposalFloatItem {
   pub state : Option[ProposalItemState]
   pub status_text : Option[String]
   pub auto_dismiss_ms : Option[Int]
+  // The site the row was offered on (`docs.example.com`), for the menu's mute.
+  pub site_host : Option[String]
 }
 
 ///|
@@ -1031,6 +1037,29 @@ pub struct ProactiveProposalsShow {
   pub selection_bounds : Option[SensorRect]
   pub target_window_number : Int
   pub appearance : String
+  // The app's language for the host's own words (its menu and preview): `zh-CN`, `en`, ...
+  pub locale : String
+}
+
+///|
+/// A ready draft's row grown in place into its preview (`showProposalPreview`), or the preview changed where it is
+/// (`updateProposalPreview`: only the fields given change; `None` leaves the host's as it is).
+#derive(Eq)
+pub struct ProposalPreviewWire {
+  pub item_id : String
+  pub mail_key : Option[String]
+  pub draft_id : Option[String]
+  pub draft_rev : Option[Int]
+  pub title : Option[String]
+  pub deliverable_format : Option[String]
+  pub artifact_kind : Option[String]
+  pub site_host : Option[String]
+  pub body_markdown : Option[String]
+  pub streaming : Option[Bool]
+  pub verified : Option[Bool]
+  pub steer_busy : Option[Bool]
+  // (`Some("")` clears it)
+  pub steer_error : Option[String]
 }
 
 ///|
@@ -1038,6 +1067,11 @@ pub struct ProactiveProposalsShow {
 pub enum MainToFileCardHost {
   Show(FileCardShow)
   ShowProposals(ProactiveProposalsShow)
+  ShowProposalPreview(ProposalPreviewWire)
+  UpdateProposalPreview(ProposalPreviewWire)
+  CollapseProposalPreview
+  // The preview's draft is on the clipboard (the row's id): the host's Copy says Copied only then.
+  ProposalCopied(String)
   HideProposals(Bool)
   RepositionProposals(SensorRect, Int)
   UpdateMode(String, String, String)
@@ -1058,6 +1092,38 @@ fn encode_placement(p : FileCardPlacement) -> json::Json {
       }),
     ])
   }
+}
+
+fn encode_proposal_preview(typ : String, w : ProposalPreviewWire) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("type", comma_protocol::jstr(typ)), ("itemId", comma_protocol::jstr(w.item_id))]
+  let strs : Array[(String, Option[String])] = [
+    ("mailKey", w.mail_key),
+    ("draftId", w.draft_id),
+    ("title", w.title),
+    ("deliverableFormat", w.deliverable_format),
+    ("artifactKind", w.artifact_kind),
+    ("siteHost", w.site_host),
+    ("bodyMarkdown", w.body_markdown),
+    ("steerError", w.steer_error),
+  ]
+  for kv in strs {
+    match kv.1 {
+      Some(v) => pairs.push((kv.0, comma_protocol::jstr(v)))
+      None => ()
+    }
+  }
+  match w.draft_rev {
+    Some(r) => pairs.push(("draftRev", json::Json::Int(r.to_int64())))
+    None => ()
+  }
+  let flags : Array[(String, Option[Bool])] = [("streaming", w.streaming), ("verified", w.verified), ("steerBusy", w.steer_busy)]
+  for kv in flags {
+    match kv.1 {
+      Some(b) => pairs.push((kv.0, json::Json::Bool(b)))
+      None => ()
+    }
+  }
+  comma_protocol::jobj(pairs)
 }
 
 ///|
@@ -1136,8 +1202,8 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
           None => ()
         }
         match it.deliverable_format {
-          Some(df) => ip.push(("deliverableFormat", comma_protocol::jstr(df)))
-          None => ()
+          Some(df) if df != "" => ip.push(("deliverableFormat", comma_protocol::jstr(df)))
+          _ => ()
         }
         if it.intent_only {
           ip.push(("intentOnly", json::Json::Bool(true)))
@@ -1155,6 +1221,10 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
         match it.auto_dismiss_ms {
           Some(ms) => ip.push(("autoDismissMs", json::Json::Int(ms.to_int64())))
           None => ()
+        }
+        match it.site_host {
+          Some(h) if h != "" => ip.push(("siteHost", comma_protocol::jstr(h)))
+          _ => ()
         }
         items_json.push(comma_protocol::jobj(ip))
       }
@@ -1175,13 +1245,27 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
       }
       pairs.push(("anchorRect", encode_sensor_rect(p.anchor_rect)))
       match p.selection_bounds {
-        Some(sb) => pairs.push(("selectionBounds", encode_sensor_rect(sb)))
+        Some(sb) => pairs.push(("selectionRect", encode_sensor_rect(sb)))
         None => ()
       }
       pairs.push(("targetWindowNumber", json::Json::Int(p.target_window_number.to_int64())))
       pairs.push(("appearance", comma_protocol::jstr(p.appearance)))
+      // This client acts on the `···` menu's `pause_30m` (Electron's bridge does not, and says nothing).
+      pairs.push(("canPause", json::Json::Bool(true)))
+      if p.locale != "" {
+        pairs.push(("locale", comma_protocol::jstr(p.locale)))
+      }
       comma_protocol::jobj(pairs)
     }
+    MainToFileCardHost::ShowProposalPreview(w) => encode_proposal_preview("showProposalPreview", w)
+    MainToFileCardHost::UpdateProposalPreview(w) => encode_proposal_preview("updateProposalPreview", w)
+    MainToFileCardHost::ProposalCopied(item_id) => comma_protocol::jobj([
+      ("type", comma_protocol::jstr("proposalCopied")),
+      ("itemId", comma_protocol::jstr(item_id)),
+    ])
+    MainToFileCardHost::CollapseProposalPreview => comma_protocol::jobj([
+      ("type", comma_protocol::jstr("collapseProposalPreview")),
+    ])
     MainToFileCardHost::HideProposals(immediate) => {
       let pairs : Array[(String, json::Json)] = [("type", comma_protocol::jstr("hideProposals"))]
       if immediate {
@@ -1259,6 +1343,16 @@ pub enum ProposalActionKind {
   Dismiss
   UndoDiscard
   OpenTask
+  // The preview's own window (`pop_out`), its Copy, Insert and Task, a refinement, and going back into the row.
+  PopOut
+  CopyDraft
+  InsertBack
+  CreateTask
+  Steer
+  Collapse
+  // The `···` menu: no proposals for 30 minutes, or none on `site_host`.
+  Pause30m
+  MuteSite
 }
 
 ///|
@@ -1270,6 +1364,9 @@ pub struct ProposalActionEvent {
   pub draft_id : Option[String]
   pub draft_rev : Option[Int]
   pub row_generation : Option[Int]
+  // A refinement's words (`steer`), and the site to mute (`mute_site`).
+  pub instruction : Option[String]
+  pub site_host : Option[String]
 }
 
 ///|
@@ -1341,7 +1438,7 @@ pub fn parse_file_card_host_line(line : String) -> Option[FileCardHostMessage] {
       Some(FileCardHostMessage::Action(card_id, act))
     }
     "proposalAction" => {
-      if !json_strict_keys(v, ["type", "action", "itemId", "mailKey", "draftId", "draftRev", "rowGeneration"]) {
+      if !json_strict_keys(v, ["type", "action", "itemId", "mailKey", "draftId", "draftRev", "rowGeneration", "instruction", "siteHost"]) {
         return None
       }
       let action = match v.get_str("action") {
@@ -1350,7 +1447,26 @@ pub fn parse_file_card_host_line(line : String) -> Option[FileCardHostMessage] {
         Some("dismiss") => ProposalActionKind::Dismiss
         Some("undo_discard") => ProposalActionKind::UndoDiscard
         Some("open_task") => ProposalActionKind::OpenTask
+        Some("pop_out") => ProposalActionKind::PopOut
+        Some("copy_draft") => ProposalActionKind::CopyDraft
+        Some("insert_back") => ProposalActionKind::InsertBack
+        Some("create_task") => ProposalActionKind::CreateTask
+        Some("steer") => ProposalActionKind::Steer
+        Some("collapse") => ProposalActionKind::Collapse
+        Some("pause_30m") => ProposalActionKind::Pause30m
+        Some("mute_site") => ProposalActionKind::MuteSite
         _ => return None
+      }
+      // (a refinement's words: at most `MAX_STEER_INSTRUCTION_BYTES` UTF-8 bytes, as the server takes them)
+      let instruction = match json_opt_str_range(v, "instruction", 1, MAX_STEER_INSTRUCTION_BYTES) {
+        Some(Some(x)) if proactivity_utf8_bytes(x) <= MAX_STEER_INSTRUCTION_BYTES => Some(x)
+        Some(None) => None
+        _ => return None
+      }
+      let site_host = match json_opt_str_range(v, "siteHost", 1, 160) { Some(x) => x; None => return None }
+      // A refinement carries its words; a mute, its site.
+      if (action == ProposalActionKind::Steer && instruction.is_none()) || (action == ProposalActionKind::MuteSite && site_host.is_none()) {
+        return None
       }
       let item_id = match json_opt_str_range(v, "itemId", 1, 128) { Some(x) => x; None => return None }
       let mail_key = match json_opt_str_range(v, "mailKey", 1, 256) { Some(x) => x; None => return None }
@@ -1371,7 +1487,7 @@ pub fn parse_file_card_host_line(line : String) -> Option[FileCardHostMessage] {
           _ => return None
         }
       }
-      Some(FileCardHostMessage::ProposalAction(ProposalActionEvent::{ action, item_id, mail_key, draft_id, draft_rev, row_generation }))
+      Some(FileCardHostMessage::ProposalAction(ProposalActionEvent::{ action, item_id, mail_key, draft_id, draft_rev, row_generation, instruction, site_host }))
     }
     "proposalsHeld" => {
       if !json_strict_keys(v, ["type", "items"]) {
@@ -1472,6 +1588,12 @@ pub fn proposal_labels(locale : String) -> ProposalLabels {
   }
 }
 
+///|
+/// Why the in-place preview's draft (or a refinement of it) did not come.
+pub fn ProposalLabels::preview_failed(self : ProposalLabels) -> String {
+  if self.is_zh { "草稿暂时无法加载，可在窗口中打开" } else { "Couldn't load the draft. Open it in a window." }
+}
+
 fn proposal_source_label_en(source_kind : String) -> String {
   match source_kind {
     "slack" => "Slack thread"
@@ -1564,6 +1686,9 @@ pub fn ProposalLabels::subtitle(
   lane : ProposalLane,
   state : Option[ProposalItemState],
   artifact_kind~ : Option[String] = None,
+  // What the draft is (`proactivity-wire-cases.json` `expected_collapsed_subtitle`): a comparison, a summary or a
+  // reply draft says so; a prototype, an image or a PRD as the artifact kind says.
+  deliverable_format~ : Option[String] = None,
 ) -> String {
   if self.is_zh {
     match state {
@@ -1572,9 +1697,12 @@ pub fn ProposalLabels::subtitle(
       _ => {
         let src = proposal_source_label_zh(source_kind)
         match lane {
-          ProposalLane::LaneR => match artifact_kind {
-            Some("image") => zh_space_cjk_latin("根据" + src + "生成的图片")
-            Some("demo") => zh_space_cjk_latin("根据" + src + "生成的交互原型")
+          ProposalLane::LaneR => match (artifact_kind, deliverable_format) {
+            (Some("image"), _) => zh_space_cjk_latin("根据" + src + "生成的图片")
+            (Some("demo"), _) | (_, Some("prototype")) => zh_space_cjk_latin("根据" + src + "生成的交互原型")
+            (_, Some("comparison")) => zh_space_cjk_latin("根据" + src + "整理的对比表")
+            (_, Some("summary")) => zh_space_cjk_latin("根据" + src + "整理的摘要")
+            (_, Some("reply_draft")) => zh_space_cjk_latin("根据" + src + "起草的回复草稿")
             _ => zh_space_cjk_latin("根据" + src + "起草的 PRD")
           }
           ProposalLane::LaneT => zh_space_cjk_latin("来自" + src + "的任务")
@@ -1588,9 +1716,12 @@ pub fn ProposalLabels::subtitle(
       _ => {
         let src = proposal_source_label_en(source_kind)
         match lane {
-          ProposalLane::LaneR => match artifact_kind {
-            Some("image") => "Image draft from " + src
-            Some("demo") => "Interactive demo from " + src
+          ProposalLane::LaneR => match (artifact_kind, deliverable_format) {
+            (Some("image"), _) => "Image draft from " + src
+            (Some("demo"), _) | (_, Some("prototype")) => "Interactive demo from " + src
+            (_, Some("comparison")) => "Comparison from " + src
+            (_, Some("summary")) => "Summary from " + src
+            (_, Some("reply_draft")) => "Reply draft from " + src
             _ => "PRD draft from " + src
           }
           ProposalLane::LaneT => "Task from " + src

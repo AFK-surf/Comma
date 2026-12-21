@@ -1,4 +1,5 @@
 // A policy epoch invalidates pending file decisions on changes to consent, privacy, identity or sensor state.
+import { createHash } from "node:crypto";
 import { basename, dirname } from "node:path";
 import {
   offProactivityState,
@@ -23,6 +24,7 @@ import type {
   FileCardRect,
   FileCardShow,
   ProactiveProposalsShow,
+  ProposalPreviewWire,
 } from "./file-card-host-bridge";
 import {
   FileCardPresenter,
@@ -86,13 +88,16 @@ import {
   MAX_TEXT_CHARS,
   MIN_TEXT_CHARS,
   NON_DRAFT_SUBROLES,
+  normalizeSiteHost,
   peerHash,
   PRIVATE_WINDOW_TITLE_MARKERS,
   redactSensitiveTextSafe,
   scopeKey,
+  siteMuteCovers,
   stableTextDelayMs,
   WEB_AREA_COMPOSER_BUNDLE_IDS,
   windowExcluded,
+  windowSiteHost,
   type DeviceEnvironment,
 } from "./scope-and-veto";
 import {
@@ -150,6 +155,7 @@ export interface ProactivityProvider {
 export interface AnchorObserver {
   setDocSource?(source: DocSource | undefined): void;
   focus(observation: AnchorObservation): void;
+  focusMoved?(focusChangeEpoch: number): void;
   windowMoved?(windowId: number, frame: NonNullable<AnchorObservation["frame"]>): void;
   readonly acceptsAnchors?: boolean;
   privacyVeto(): void;
@@ -262,6 +268,19 @@ export const REPEAT_SHOW_FREE_MS = 60_000;
 const MAX_CHARGED_REMEMBERED = 64;
 export const PREVIEW_AUTO_DISMISS_MS = 8_000;
 export const SHOWN_RECEIPT_TIMEOUT_MS = 1_500;
+const MAX_TIMED_PAUSE_MS = 24 * 60 * 60 * 1000;
+const MAX_MUTED_SITE_HOSTS = 256;
+
+function ownerKeyFor(identity: {
+  sessionId: string | undefined;
+  workspaceId: string | undefined;
+}): string | null {
+  if (!identity.sessionId || !identity.workspaceId || identity.sessionId === "active")
+    return null;
+  return createHash("sha256")
+    .update(`${identity.sessionId}\0${identity.workspaceId}`)
+    .digest("hex");
+}
 
 interface VisibleCard {
   binding: ShownCardBinding;
@@ -347,9 +366,20 @@ export class ProactivityService implements ProactivityProvider {
   #featureEnabled = false;
   readonly #charged = new Map<string, number>();
   #paused = false;
+  #pausedUntilMs: number | null = null;
+  #mutedSiteHosts: string[] = [];
+  #currentSiteHost: string | null = null;
+  #ownerKey: string | null = null;
+  #pendingPersistedPrefs: {
+    ownerKey: string;
+    mutedSiteHosts: string[];
+    pausedUntilMs: number | null;
+  } | null = null;
+  #isSiteMutedExtra: ((host: string) => boolean) | undefined;
   #anchorObserver: AnchorObserver | undefined;
   #proposalListener: ProposalOverlayListener | undefined;
   #proposalsUp = false;
+  #proposalsHidePending = false;
   #proposalWindow: number | undefined;
   #proposalRect: FileCardRect | undefined;
   #sensor: SensorHandle | undefined;
@@ -436,14 +466,27 @@ export class ProactivityService implements ProactivityProvider {
       maxEntries: RECALL_POOL_MAX_ENTRIES,
       maxBytes: RECALL_POOL_MAX_BYTES,
     });
-    this.#governance = new ProactivityGovernance(deps.clock, (state) =>
-      deps.governanceStore?.save(state)
+    this.#governance = new ProactivityGovernance(deps.clock, () =>
+      this.#saveGovernance()
     );
     // Decisions wait for this, so a device already at its daily limit cannot show once more before the file is read.
     this.#governanceReady = (deps.governanceStore?.load() ?? Promise.resolve(undefined))
       .then((state) => {
         if (isPersistedGovernance(state)) {
           this.#governance.restore(state);
+          if (state.ownerKey) {
+            const prefs = {
+              ownerKey: state.ownerKey,
+              mutedSiteHosts: (state.mutedSiteHosts ?? [])
+                .map((h) => normalizeSiteHost(h))
+                .filter((h): h is string => h !== null)
+                .slice(0, MAX_MUTED_SITE_HOSTS),
+              pausedUntilMs: state.pausedUntilMs ?? null,
+            };
+            const currentOwner = this.#ownerKey ?? ownerKeyFor(this.#identity);
+            if (currentOwner) this.#applyPersistedPrefs(currentOwner, prefs);
+            else this.#pendingPersistedPrefs = prefs;
+          }
           this.#publish();
         }
       })
@@ -482,8 +525,10 @@ export class ProactivityService implements ProactivityProvider {
       closed: (event) => this.#proposalListener?.closed?.(event),
       held: (event) => this.#proposalListener?.held?.(event),
       lost: () => {
-        if (!this.#proposalsUp) return;
+        const wasUp = this.#proposalsUp;
         this.#proposalsUp = false;
+        this.#proposalsHidePending = false;
+        if (!wasUp) return;
         this.#trackWindow(undefined);
         this.#proposalListener?.lost();
       },
@@ -522,14 +567,128 @@ export class ProactivityService implements ProactivityProvider {
     this.#cancelDebounce = undefined;
   }
 
+  #applyPersistedPrefs(
+    currentOwner: string,
+    prefs: { ownerKey: string; mutedSiteHosts: string[]; pausedUntilMs: number | null }
+  ) {
+    if (prefs.ownerKey !== currentOwner) return;
+    for (const host of prefs.mutedSiteHosts) {
+      if (
+        !this.#mutedSiteHosts.includes(host) &&
+        this.#mutedSiteHosts.length < MAX_MUTED_SITE_HOSTS
+      )
+        this.#mutedSiteHosts.push(host);
+    }
+    if (prefs.pausedUntilMs !== null) {
+      const now = this.#clock.now();
+      const remaining = prefs.pausedUntilMs - now;
+      if (remaining > 0) {
+        const capped = now + Math.min(remaining, MAX_TIMED_PAUSE_MS);
+        this.#pausedUntilMs =
+          this.#pausedUntilMs === null ? capped : Math.max(this.#pausedUntilMs, capped);
+      }
+    }
+    if (!this.#policyAllows() || this.#cardExcluded())
+      this.#hideCard("settings_changed");
+  }
+
+  #saveGovernance() {
+    if (!this.#deps.governanceStore) return;
+    const state: PersistedGovernance = this.#governance.persisted();
+    const ownerKey = this.#ownerKey ?? ownerKeyFor(this.#identity);
+    if (ownerKey) {
+      state.ownerKey = ownerKey;
+      if (this.#mutedSiteHosts.length > 0)
+        state.mutedSiteHosts = [...this.#mutedSiteHosts];
+      if (this.#pausedUntilMs !== null && this.#pausedUntilMs > this.#clock.now())
+        state.pausedUntilMs = this.#pausedUntilMs;
+    } else if (this.#pendingPersistedPrefs) {
+      state.ownerKey = this.#pendingPersistedPrefs.ownerKey;
+      if (this.#pendingPersistedPrefs.mutedSiteHosts.length > 0)
+        state.mutedSiteHosts = [...this.#pendingPersistedPrefs.mutedSiteHosts];
+      if (
+        this.#pendingPersistedPrefs.pausedUntilMs !== null &&
+        this.#pendingPersistedPrefs.pausedUntilMs > this.#clock.now()
+      )
+        state.pausedUntilMs = this.#pendingPersistedPrefs.pausedUntilMs;
+    }
+    this.#deps.governanceStore.save(state);
+  }
+
+  setSiteMutedPredicate(fn: ((host: string) => boolean) | undefined) {
+    this.#isSiteMutedExtra = fn;
+  }
+
+  pauseForMs(durationMs: number) {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    const now = this.#clock.now();
+    this.#pausedUntilMs = now + Math.min(Math.floor(durationMs), MAX_TIMED_PAUSE_MS);
+    this.#invalidate();
+    this.#clearPendingOcr();
+    this.#hideCard("paused");
+    this.#saveGovernance();
+    this.#publish();
+  }
+
+  isTimedPaused(now = this.#clock.now()): boolean {
+    if (this.#pausedUntilMs === null) return false;
+    if (now >= this.#pausedUntilMs) {
+      this.#pausedUntilMs = null;
+      this.#saveGovernance();
+      return false;
+    }
+    return true;
+  }
+
+  isSiteMuted(host: string): boolean {
+    const norm = normalizeSiteHost(host);
+    if (!norm) return false;
+    if (this.#mutedSiteHosts.some((muted) => siteMuteCovers(muted, norm))) return true;
+    return this.#isSiteMutedExtra?.(norm) === true;
+  }
+
+  #currentSiteMuted(): boolean {
+    return this.#currentSiteHost !== null && this.isSiteMuted(this.#currentSiteHost);
+  }
+
+  onPendingSiteMute(host: string) {
+    const norm = normalizeSiteHost(host);
+    if (!norm) return;
+    if (this.#currentSiteHost && siteMuteCovers(norm, this.#currentSiteHost)) {
+      this.#invalidate();
+      this.#clearPendingOcr();
+      this.#hideCard("settings_changed");
+    } else if (this.#cardExcluded()) {
+      this.#hideCard("settings_changed");
+    }
+  }
+
+  addMutedSiteHost(host: string) {
+    const norm = normalizeSiteHost(host);
+    if (!norm) return;
+    if (!this.#mutedSiteHosts.includes(norm)) {
+      this.#mutedSiteHosts.push(norm);
+      if (this.#mutedSiteHosts.length > MAX_MUTED_SITE_HOSTS)
+        this.#mutedSiteHosts.shift();
+    }
+    this.#saveGovernance();
+    if (this.#currentSiteHost && siteMuteCovers(norm, this.#currentSiteHost)) {
+      this.#invalidate();
+      this.#hideCard("settings_changed");
+    } else if (this.#cardExcluded()) {
+      this.#hideCard("settings_changed");
+    }
+  }
+
   // This controls metadata access. Side effects also require a current epoch and eligible focus.
-  #policyAllows() {
+  #policyAllows(preview = false) {
     const settings = this.#settings;
     return (
       this.#featureEnabled &&
       !!settings?.sensorEnabled &&
       (settings.fileLocalMatchEnabled || settings.fileCloudRankEnabled) &&
       !this.#paused &&
+      (preview || (!this.isTimedPaused() && !this.#currentSiteMuted())) &&
       !!this.#sensor &&
       this.#accessibilityGranted &&
       !!this.#identity.sessionId &&
@@ -552,6 +711,8 @@ export class ProactivityService implements ProactivityProvider {
     const settings = this.#settings;
     if (!settings) return true;
     if (settings.blockedAppBundleIds.includes(card.binding.appBundleId)) return true;
+    const siteHost = windowSiteHost(card.binding.focusAtShow.window);
+    if (siteHost && this.isSiteMuted(siteHost)) return true;
     const title = card.binding.focusAtShow.window?.title ?? "";
     const origin = card.binding.focusAtShow.window?.pageOrigin ?? "";
     return settings.blockedWindowPatterns.some(
@@ -617,7 +778,8 @@ export class ProactivityService implements ProactivityProvider {
     if (!enabled) {
       this.#hideCard("feature_off");
       // Lanes T and R's rows go with the card host, at once; an explicit card keeps the host alive.
-      if (this.#proposalsUp) this.hideProposals({ immediate: true });
+      if (this.#proposalsUp || this.#proposalsHidePending)
+        this.hideProposals({ immediate: true });
       this.#presenter.releaseProactivity();
     }
     await this.#syncSensorLifecycle();
@@ -640,6 +802,7 @@ export class ProactivityService implements ProactivityProvider {
     this.#engine.reset();
     this.#tracker.reset();
     this.#lastFocus = undefined;
+    this.#currentSiteHost = null;
     this.#lastFocusPrivacyVetoed = false;
     this.#lastText = "";
     this.#lastThreadAnchor = undefined;
@@ -667,6 +830,23 @@ export class ProactivityService implements ProactivityProvider {
       identity.sessionId !== this.#identity.sessionId ||
       identity.workspaceId !== this.#identity.workspaceId;
     this.#identity = identity;
+    const nextOwner = ownerKeyFor(identity);
+    if (nextOwner !== null) {
+      if (this.#ownerKey !== null && this.#ownerKey !== nextOwner) {
+        this.#ownerKey = nextOwner;
+        this.#pausedUntilMs = null;
+        this.#mutedSiteHosts = [];
+        this.#pendingPersistedPrefs = null;
+        this.#saveGovernance();
+      } else if (this.#ownerKey === null) {
+        this.#ownerKey = nextOwner;
+        if (this.#pendingPersistedPrefs) {
+          const prefs = this.#pendingPersistedPrefs;
+          this.#pendingPersistedPrefs = null;
+          this.#applyPersistedPrefs(nextOwner, prefs);
+        }
+      }
+    }
     if (changed) this.authorizationChanged();
   }
 
@@ -684,6 +864,7 @@ export class ProactivityService implements ProactivityProvider {
 
   showProposals(proposals: Omit<ProactiveProposalsShow, "type">) {
     this.#proposalsUp = true;
+    this.#proposalsHidePending = false;
     this.#proposalRect = proposals.anchorRect;
     this.#trackWindow(
       proposals.targetWindowNumber > 0 ? proposals.targetWindowNumber : undefined
@@ -695,10 +876,27 @@ export class ProactivityService implements ProactivityProvider {
   }
 
   hideProposals({ immediate = false }: { immediate?: boolean } = {}) {
-    if (!this.#proposalsUp) return;
+    if (!this.#proposalsUp && !(immediate && this.#proposalsHidePending)) return;
     this.#proposalsUp = false;
+    this.#proposalsHidePending = !immediate;
     this.#trackWindow(undefined);
     this.#presenter.hideProposals({ immediate });
+  }
+
+  showProposalPreview(preview: ProposalPreviewWire) {
+    this.#presenter.showProposalPreview(preview);
+  }
+
+  updateProposalPreview(preview: ProposalPreviewWire) {
+    this.#presenter.updateProposalPreview(preview);
+  }
+
+  collapseProposalPreview() {
+    this.#presenter.collapseProposalPreview();
+  }
+
+  proposalCopied(itemId: string) {
+    this.#presenter.proposalCopied(itemId);
   }
 
   #trackWindow(windowId: number | undefined) {
@@ -811,6 +1009,7 @@ export class ProactivityService implements ProactivityProvider {
     this.#arbiter.setExplicit("computer_use", false);
     this.#emitFunnelSummary(true);
     this.#proposalsUp = false;
+    this.#proposalsHidePending = false;
     this.#proposalWindow = undefined;
     this.#presenter.releaseProactivity();
     this.#stopWatching();
@@ -1173,6 +1372,7 @@ export class ProactivityService implements ProactivityProvider {
     this.#lastThreadAnchor = undefined;
     this.#clearIme();
     this.#cancelInFlightDecision();
+    this.#anchorObserver?.focusMoved?.(focusChangeEpoch);
     const card = this.#card;
     if (
       card &&
@@ -1201,8 +1401,14 @@ export class ProactivityService implements ProactivityProvider {
     const focus = veto ? withoutContent(raw) : raw;
     // Lanes T and R see the window and its anchor URL (never its text), or only that a privacy veto is in force.
     const privacyVetoed = anchorVetoed(raw, this.#environment, this.#vetoSettings());
+    this.#currentSiteHost = privacyVetoed ? null : windowSiteHost(raw.window);
     const url = raw.window?.anchorUrl;
-    const ref = !privacyVetoed && url && slackThread(url);
+    const ref =
+      !privacyVetoed &&
+      !this.isTimedPaused() &&
+      !this.#currentSiteMuted() &&
+      url &&
+      slackThread(url);
     if (ref && url && raw.window) {
       const { team, channel } = ref;
       const key = team + "/" + channel;
@@ -1313,7 +1519,20 @@ export class ProactivityService implements ProactivityProvider {
                 text: raw.element.value,
                 elementHash: raw.elementHash,
               }
-            : null;
+            : canReadBrowserDoc &&
+                raw.app &&
+                !raw.element?.editable &&
+                raw.element?.role === "AXWebArea" &&
+                typeof raw.element.value === "string"
+              ? {
+                  bundleId: raw.app.bundleId,
+                  appName: raw.app.name,
+                  title: raw.window?.title ?? null,
+                  text: raw.element.value,
+                  elementHash: raw.elementHash,
+                  readonlyWebArea: true,
+                }
+              : null;
       this.#anchorObserver?.focus({
         windowId: raw.window?.windowId ?? null,
         url: raw.window?.anchorUrl ?? null,
@@ -1420,7 +1639,7 @@ export class ProactivityService implements ProactivityProvider {
     this.#lastFocus = focus;
     this.#lastFocusPolicyEpoch = this.#policyEpoch;
     const contextChanged = this.#tracker.observe(focus, trackerKey);
-    const text = focus.element?.value ?? "";
+    const text = focus.element?.editable ? (focus.element.value ?? "") : "";
     if (text !== previousText || (threadAnchor && contextChanged))
       this.#lastChangeAtMs = this.#clock.now();
     this.#lastText = text;

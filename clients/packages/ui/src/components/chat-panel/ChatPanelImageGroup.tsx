@@ -5,6 +5,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useReducer,
   useRef,
   useState,
@@ -38,6 +39,12 @@ import { usePointerPressFeedback } from "./usePointerPressFeedback";
 
 export interface ChatPanelImageGroupImage {
   alt: string;
+  /** Stable identifier used to anchor deck/viewer selection when slots are inserted or removed. */
+  id?: string;
+  /** Optional full-resolution loader invoked on demand when the preview viewer opens or navigates to this image. */
+  loadFullImage?: (signal?: AbortSignal) => Promise<Blob | undefined>;
+  /** True while this slot's preview is still loading: renders an equal-sized non-interactive placeholder card. */
+  loading?: boolean;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
   onCopy?: () => Promise<boolean | void> | boolean | void;
   download?: ChatPanelMediaDownloadAction;
@@ -129,42 +136,58 @@ const measureActiveFilmstripSlideRect = (): SharedElementRect | null => {
 const CopyStateIcon = ({ copied }: { copied: boolean }) => (
   <span
     aria-hidden="true"
-    className="t-icon-swap size-2xl"
+    className="t-icon-swap size-3.5"
     data-state={copied ? "b" : "a"}
     data-swap-blur="none"
   >
-    <span className="t-icon inline-flex size-2xl" data-icon="a">
-      <CopyIcon className="size-2xl" />
+    <span className="t-icon inline-flex size-3.5" data-icon="a">
+      <CopyIcon className="size-3.5" />
     </span>
-    <span className="t-icon inline-flex size-2xl" data-icon="b">
-      <CheckIcon className="size-2xl text-fg-success-primary" />
+    <span className="t-icon inline-flex size-3.5" data-icon="b">
+      <CheckIcon className="size-3.5 text-fg-success-primary" />
     </span>
   </span>
 );
 
 interface ImageGroupBrowseState {
+  frontId: string | undefined;
   frontIndex: number;
   leftCount: number;
 }
 
 type ImageGroupBrowseAction =
-  | { count: number; step: 1 | -1; type: "rotate-deck" }
-  | { count: number; index: number; type: "align-preview" }
-  | { count: number; step: 1 | -1; type: "navigate-preview" };
+  | {
+      count: number;
+      frontId: string | undefined;
+      nextIndex: number;
+      step: 1 | -1;
+      type: "rotate-deck";
+    }
+  | {
+      count: number;
+      frontId: string | undefined;
+      index: number;
+      type: "align-preview";
+    };
 
 const normalizedImageIndex = (index: number, count: number): number =>
   count > 0 ? ((index % count) + count) % count : 0;
+
+const imageIdentity = (
+  image: ChatPanelImageGroupImage | undefined
+): string | undefined => (image ? (image.id ?? (image.src || undefined)) : undefined);
 
 const imageGroupBrowseReducer = (
   state: ImageGroupBrowseState,
   action: ImageGroupBrowseAction
 ): ImageGroupBrowseState => {
-  if (action.count <= 0) return { frontIndex: 0, leftCount: 0 };
+  if (action.count <= 0) return { frontId: undefined, frontIndex: 0, leftCount: 0 };
 
   if (action.type === "rotate-deck") {
     const leftCount = Math.min(Math.max(state.leftCount, 0), action.count - 1);
     return {
-      frontIndex: normalizedImageIndex(state.frontIndex + action.step, action.count),
+      frontId: action.frontId,
+      frontIndex: normalizedImageIndex(action.nextIndex, action.count),
       leftCount:
         action.step === 1
           ? Math.min(leftCount + 1, action.count - 1)
@@ -172,20 +195,18 @@ const imageGroupBrowseReducer = (
     };
   }
 
-  if (action.type === "align-preview") {
-    const index = Math.min(Math.max(action.index, 0), action.count - 1);
-    if (normalizedImageIndex(state.frontIndex, action.count) === index) {
-      return {
-        frontIndex: index,
-        leftCount: Math.min(Math.max(state.leftCount, 0), action.count - 1),
-      };
-    }
-    return { frontIndex: index, leftCount: index };
+  const index = Math.min(Math.max(action.index, 0), action.count - 1);
+  if (
+    state.frontId === action.frontId &&
+    normalizedImageIndex(state.frontIndex, action.count) === index
+  ) {
+    return {
+      frontId: action.frontId,
+      frontIndex: index,
+      leftCount: Math.min(Math.max(state.leftCount, 0), action.count - 1),
+    };
   }
-
-  const currentIndex = normalizedImageIndex(state.frontIndex, action.count);
-  const index = Math.min(Math.max(currentIndex + action.step, 0), action.count - 1);
-  return { frontIndex: index, leftCount: index };
+  return { frontId: action.frontId, frontIndex: index, leftCount: index };
 };
 
 /**
@@ -270,7 +291,7 @@ interface PendingFlip {
 }
 
 interface PendingFlight {
-  element: HTMLButtonElement;
+  element: HTMLElement;
   fromOpacity: string;
   fromTransform: string;
   step: 1 | -1;
@@ -291,10 +312,10 @@ interface PendingFlight {
  * so a wide screenshot shows whole instead of cropped to a portrait card.
  *
  * The 3:4 card crop is purely visual (`object-fit: cover` on the preview):
- * `src` keeps the source dimensions unless a native transport bound requires
- * a smaller encoded variant, and the preview modal shows those same bytes
- * complete via `object-fit: contain`. The card's CSS dimensions never request
- * a smaller bitmap, and agent attachment bytes follow a separate upload path.
+ * thumbnail cards render `src` (which may be a station thumbnail when remote
+ * previews are requested with `thumb=1`), and the preview viewer upgrades to
+ * the full original bytes on demand via `loadFullImage` while showing the
+ * image complete via `object-fit: contain`.
  */
 export const ChatPanelImageGroup = ({
   align = "end",
@@ -308,6 +329,7 @@ export const ChatPanelImageGroup = ({
   const cardsId = useId();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [browseState, dispatchBrowse] = useReducer(imageGroupBrowseReducer, {
+    frontId: undefined,
     frontIndex: 0,
     leftCount: 0,
   });
@@ -316,7 +338,7 @@ export const ChatPanelImageGroup = ({
   const [previewInstantMotion, setPreviewInstantMotion] = useState(false);
   const [sharedFlight, setSharedFlight] = useState<SharedElementFlight | null>(null);
   const cardsRef = useRef<HTMLDivElement | null>(null);
-  const cardElementsRef = useRef<(HTMLButtonElement | null)[]>([]);
+  const cardElementsRef = useRef<(HTMLElement | null)[]>([]);
   const previewReturnFocusRef = useRef<HTMLElement | null>(null);
   const copyResetTimerRef = useRef<CancelUiTimer | null>(null);
   const sharedLayerRef = useRef<HTMLDivElement | null>(null);
@@ -329,7 +351,7 @@ export const ChatPanelImageGroup = ({
   const sharedFlightPhaseRef = useRef<SharedElementFlight["phase"] | null>(null);
   const pendingFlightRef = useRef<PendingFlight | null>(null);
   const activeFlightsRef = useRef(
-    new Map<HTMLButtonElement, { animation: Animation; timer: CancelUiTimer }>()
+    new Map<HTMLElement, { animation: Animation; timer: CancelUiTimer }>()
   );
   const pendingFlipRef = useRef<PendingFlip | null>(null);
   const flipCleanupRef = useRef<(() => void) | null>(null);
@@ -339,16 +361,41 @@ export const ChatPanelImageGroup = ({
   const count = images.length;
   const stackable = count > STACK_THRESHOLD;
   const isExpanded = stackable ? expanded : true;
-  const front = normalizedImageIndex(browseState.frontIndex, count);
+  const anchoredIndex =
+    browseState.frontId !== undefined
+      ? images.findIndex((image) => imageIdentity(image) === browseState.frontId)
+      : -1;
+  const rawFront =
+    anchoredIndex >= 0
+      ? anchoredIndex
+      : normalizedImageIndex(browseState.frontIndex, count);
+  const firstReadyIndex = images.findIndex((image) => !image.loading);
+  const front =
+    images[rawFront]?.loading && firstReadyIndex >= 0 ? firstReadyIndex : rawFront;
   const frontImage = images[front];
+  const previewEntries = useMemo(
+    () => images.flatMap((image, index) => (image.loading ? [] : [{ image, index }])),
+    [images]
+  );
+  const previewImagesList = useMemo(
+    () => previewEntries.map(({ image }) => image),
+    [previewEntries]
+  );
+  const matchedPreviewPosition = previewEntries.findIndex(
+    (entry) => entry.index === front
+  );
+  const activePreviewPosition =
+    matchedPreviewPosition >= 0 ? matchedPreviewPosition : 0;
+  const activePreviewEntry = previewEntries[activePreviewPosition];
+  const activePreviewImage = activePreviewEntry?.image;
   const leftCount = Math.min(
     Math.max(browseState.leftCount, 0),
     Math.max(count - 1, 0)
   );
   const previewDownloadController = useChatPanelMediaDownloadController({
-    action: frontImage?.download,
+    action: activePreviewImage?.download,
     kind: "image",
-    source: frontImage?.src ?? "",
+    source: activePreviewImage?.src ?? "",
   });
 
   sharedFlightPhaseRef.current = sharedFlight?.phase ?? null;
@@ -365,9 +412,21 @@ export const ChatPanelImageGroup = ({
         sharedFlightPhaseRef.current = null;
         setSharedFlight(null);
       }
-      dispatchBrowse({ count, step, type: "navigate-preview" });
+      if (previewEntries.length === 0) return;
+      const currentPos = previewEntries.findIndex((entry) => entry.index === front);
+      const basePos = currentPos >= 0 ? currentPos : 0;
+      const nextPos = Math.min(Math.max(basePos + step, 0), previewEntries.length - 1);
+      const target = previewEntries[nextPos];
+      if (target) {
+        dispatchBrowse({
+          count,
+          frontId: imageIdentity(target.image),
+          index: target.index,
+          type: "align-preview",
+        });
+      }
     },
-    [count]
+    [count, front, previewEntries]
   );
 
   useEffect(() => {
@@ -380,9 +439,10 @@ export const ChatPanelImageGroup = ({
 
   useEffect(() => {
     if (!previewOpen) return;
+    const focusIndex = activePreviewEntry?.index ?? front;
     previewReturnFocusRef.current =
-      cardElementsRef.current[front] ?? previewReturnFocusRef.current;
-  }, [front, previewOpen]);
+      cardElementsRef.current[focusIndex] ?? previewReturnFocusRef.current;
+  }, [activePreviewEntry?.index, front, previewOpen]);
 
   useEffect(() => {
     if (previewOpen) return;
@@ -568,7 +628,7 @@ export const ChatPanelImageGroup = ({
     const maxOrder = stackDepthForSlot("0");
     let longestDelay = 0;
 
-    const pinnedCards: HTMLButtonElement[] = [];
+    const pinnedCards: HTMLElement[] = [];
     for (let index = 0; index < count; index += 1) {
       const element = cardElementsRef.current[index];
       const captured = flip.cards.get(index);
@@ -644,6 +704,15 @@ export const ChatPanelImageGroup = ({
   // brings the previous one back. Every card only ever moves one slot in the
   // click's direction, so plain CSS transitions carry the whole rotation.
   const rotate = (step: 1 | -1) => {
+    let nextIndex = front;
+    for (let tries = 1; tries <= count; tries += 1) {
+      const candidate = normalizedImageIndex(front + step * tries, count);
+      if (!images[candidate]?.loading) {
+        nextIndex = candidate;
+        break;
+      }
+    }
+    if (nextIndex === front) return;
     retireActiveFlights();
     const outgoing = cardElementsRef.current[front];
     if (outgoing && !isReducedMotionEnabled()) {
@@ -655,7 +724,13 @@ export const ChatPanelImageGroup = ({
         step,
       };
     }
-    dispatchBrowse({ count, step, type: "rotate-deck" });
+    dispatchBrowse({
+      count,
+      frontId: imageIdentity(images[nextIndex]),
+      nextIndex,
+      step,
+      type: "rotate-deck",
+    });
   };
 
   const toggleExpanded = () => {
@@ -707,16 +782,22 @@ export const ChatPanelImageGroup = ({
 
   const openPreview =
     (index: number) => (event: ReactMouseEvent<HTMLButtonElement>) => {
+      const image = images[index];
+      if (!image || image.loading) return;
       const trigger = event.currentTarget;
       previewReturnFocusRef.current = trigger;
-      dispatchBrowse({ count, index, type: "align-preview" });
+      dispatchBrowse({
+        count,
+        frontId: imageIdentity(image),
+        index,
+        type: "align-preview",
+      });
       const instant = event.detail === 0 || isReducedMotionEnabled();
       setPreviewInstantMotion(instant);
-      const image = images[index];
       const fromRect = instant ? null : measureElementRect(trigger);
       sharedAnimationRef.current?.cancel();
       sharedAnimationRef.current = null;
-      if (!instant && image && fromRect && typeof trigger.animate === "function") {
+      if (!instant && fromRect && typeof trigger.animate === "function") {
         const fromRadius = getComputedStyle(trigger).borderRadius || "12px";
         sharedFlightIdRef.current += 1;
         setSharedFlight({
@@ -753,14 +834,16 @@ export const ChatPanelImageGroup = ({
 
     if (!isReducedMotionEnabled() && !previewInstantMotion) {
       const fromRect = measureActiveFilmstripSlideRect();
-      const targetCard = cardElementsRef.current[front];
+      const closeIndex = activePreviewEntry?.index ?? front;
+      const targetCard = cardElementsRef.current[closeIndex];
       const toRect = measureElementRect(targetCard ?? null);
-      const image = images[front];
+      const image = images[closeIndex];
       if (
         fromRect &&
         toRect &&
         targetCard &&
         image &&
+        !image.loading &&
         typeof targetCard.animate === "function"
       ) {
         const toRadius = getComputedStyle(targetCard).borderRadius || "12px";
@@ -769,7 +852,7 @@ export const ChatPanelImageGroup = ({
           alt: image.alt,
           fromRadius: "0px",
           fromRect,
-          index: front,
+          index: closeIndex,
           phase: "closing",
           src: image.src,
           toRadius,
@@ -783,7 +866,8 @@ export const ChatPanelImageGroup = ({
     setPreviewOpen(false);
   };
 
-  const singleCopyAction = count === 1 ? images[0]?.onCopy : undefined;
+  const singleCopyAction =
+    count === 1 && !images[0]?.loading ? images[0]?.onCopy : undefined;
   const copyButtonLabel =
     copyState === "copied"
       ? "Image copied"
@@ -842,6 +926,20 @@ export const ChatPanelImageGroup = ({
             const slot = isExpanded
               ? undefined
               : stackSlotForDistance(index, front, count, leftCount);
+            if (image.loading) {
+              return (
+                <div
+                  aria-hidden="true"
+                  className="chat-panel-image-group-card"
+                  data-loading="true"
+                  data-stack-pos={slot}
+                  key={index}
+                  ref={(element) => {
+                    cardElementsRef.current[index] = element;
+                  }}
+                />
+              );
+            }
             const interactive = isExpanded || slot === "0";
             // Parked fan cards stay in layout for FLIP, but they must not keep
             // decoded bitmaps (or compositor layers) while opacity is 0.
@@ -951,28 +1049,28 @@ export const ChatPanelImageGroup = ({
             : ""}
         </span>
       </figure>
-      {previewOpen ? (
+      {previewOpen && previewImagesList.length > 0 ? (
         <ChatPanelMediaPreview
           actions={
-            frontImage?.onCopy || frontImage?.download ? (
+            activePreviewImage?.onCopy || activePreviewImage?.download ? (
               <>
-                {frontImage.onCopy ? (
+                {activePreviewImage.onCopy ? (
                   <button
                     aria-label={copyButtonLabel}
                     className="chat-panel-media-preview-action"
                     {...pressFeedback}
-                    onClick={() => void copyImage(frontImage.onCopy!)}
+                    onClick={() => void copyImage(activePreviewImage.onCopy!)}
                     title={copyButtonTitle}
                     type="button"
                   >
                     <CopyStateIcon copied={copyState === "copied"} />
                   </button>
                 ) : null}
-                {frontImage.download ? (
+                {activePreviewImage.download ? (
                   <ChatPanelMediaDownloadControl
                     buttonClassName="chat-panel-media-preview-action"
                     controller={previewDownloadController}
-                    icon={<DownloadIcon className="size-2xl" />}
+                    icon={<DownloadIcon className="size-3.5" />}
                     kind="image"
                   />
                 ) : null}
@@ -988,8 +1086,8 @@ export const ChatPanelImageGroup = ({
           variant="filmstrip"
         >
           <ChatPanelImageFilmstrip
-            images={images}
-            index={front}
+            images={previewImagesList}
+            index={activePreviewPosition}
             onNavigate={navigatePreview}
           />
         </ChatPanelMediaPreview>

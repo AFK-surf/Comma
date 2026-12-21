@@ -9026,6 +9026,28 @@
         "postgres.index/salix_conversations_qstate_backfill_idx=valid"
       ],
       "repair": "concurrent_index_retry"
+    },
+    {
+      "id": "comma-20261221120000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261221120000,
+      "source": "systems/apps/comma_core/priv/release_migrations/20261221120000_drop_proactive_v2_shadow_tables.exs",
+      "checksum": "sha256:0cc703b09a230c1b6526f5d17d2f0484ecbcc6b285cf830641edf3a83d24a601",
+      "phase": "contract",
+      "compatibility": {
+        "oldRuntimeRead": false,
+        "oldRuntimeWrite": false
+      },
+      "safety": {
+        "destructive": true,
+        "backupRequired": true
+      },
+      "postconditions": [
+        "postgres.table/comma_proactive_v2_states=absent",
+        "postgres.table/comma_proactive_v2_notes=absent",
+        "postgres.column/comma_recommendation_profiles.proactive_v2_revocation_generation=absent"
+      ]
     }
   ],
   "orderingConstraints": [

@@ -481,7 +481,7 @@ export const ProactiveFileCardPreview = ({
                 composer.current ? screenRect(composer.current) : undefined
               )
             }
-            size="sm"
+            size="medium"
           >
             {labels.tryOnDesktop}
           </Button>

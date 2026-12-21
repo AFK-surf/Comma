@@ -205,7 +205,7 @@ function DriveSpaceRow({
       <div
         className={cx(
           // Instant hover, like the file rows beside it.
-          "group/drive-space relative flex w-full min-w-0 cursor-default items-center gap-md rounded-lg px-md py-sm text-left outline-none",
+          "group/drive-space relative flex h-7 w-full min-w-0 cursor-default items-center gap-md rounded-md px-md py-xs text-left outline-none",
           "focus-visible:shadow-focus-gray",
           active || menu.isOpen
             ? "bg-sidebar-bg-item text-sidebar-text-highlight"
@@ -237,9 +237,9 @@ function DriveSpaceRow({
       >
         {/* The selected space reads as the open folder. */}
         {active ? (
-          <FolderOpenIcon aria-hidden className="size-5 shrink-0 text-quaternary" />
+          <FolderOpenIcon aria-hidden className="size-4 shrink-0 text-quaternary" />
         ) : (
-          <Folder1Icon aria-hidden className="size-5 shrink-0 text-quaternary" />
+          <Folder1Icon aria-hidden className="size-4 shrink-0 text-quaternary" />
         )}
         <span className="min-w-0 truncate text-sm">{space.name}</span>
         {space.synced || space.remote ? null : (
@@ -271,7 +271,7 @@ function DriveSpaceRow({
             }}
             type="button"
           >
-            <MoreHorizontalIcon aria-hidden className="size-5" />
+            <MoreHorizontalIcon aria-hidden className="size-3.5" />
           </button>
         )}
       </div>

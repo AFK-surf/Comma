@@ -17,6 +17,7 @@ import { ManualMainClock } from "../../test-clock";
 import { AuthEpochFence } from "../anchor-trigger";
 import {
   EphemeralPreviewManager,
+  extractMarkdownUrls,
   LEASE_RENEW_AHEAD_MS,
   nodeAtomicFs,
   type AtomicFs,
@@ -1710,5 +1711,175 @@ describe("Stage 4B-2: demo preview protocol, capability header, lease_only=1 & a
     expect(expRes).toEqual({ ok: false, errorCode: "draft_expired" });
     expect("preview" in expRes).toBe(false);
     expect(JSON.stringify(tExp.manager.state())).not.toContain(html);
+  });
+
+  it("extractMarkdownUrls rejects prefix/substring URL spoofing in openExternalSource", async () => {
+    const urls = extractMarkdownUrls(
+      "See [Spec](https://acme.example.test/docs/1234) and <https://beta.example.test/p>."
+    );
+    expect(urls).toContain("https://acme.example.test/docs/1234");
+    expect(urls).not.toContain("https://acme.example.test/docs/12");
+    expect(urls).toContain("https://beta.example.test/p");
+
+    const t = await preview();
+    t.fake.queue(
+      "preview",
+      ok(
+        draft(t.clock.now(), {
+          bodyMarkdown: "See [Spec](https://acme.example.test/docs/1234).",
+        })
+      )
+    );
+    await t.manager.previewDraft({ workspaceId: "ws-1", draftId: "draft-1" });
+
+    // Substring prefix of the link must be rejected!
+    expect(
+      await t.manager.openExternalSource({
+        url: "https://acme.example.test/docs/12",
+      })
+    ).toEqual({ ok: false });
+    expect(t.opened).toEqual([]);
+
+    // Exact URL is allowed.
+    expect(
+      await t.manager.openExternalSource({
+        url: "https://acme.example.test/docs/1234",
+      })
+    ).toEqual({ ok: true });
+    expect(t.opened).toEqual(["https://acme.example.test/docs/1234"]);
+  });
+
+  it("reopening a draft clears pending discard and concurrent discard of active rev closes open preview", async () => {
+    const t = await preview();
+    t.fake.queue("preview", ok(draft(t.clock.now(), { draftRev: 1 })));
+    await t.manager.previewDraft({ workspaceId: "ws-1", draftId: "draft-1" });
+
+    // Discard fails once -> queued in pendingDiscards.
+    t.fake.queue("discard", refused(503, "unavailable", true));
+    await t.manager.discardDraft({
+      workspaceId: "ws-1",
+      draftId: "draft-1",
+      draftRev: 1,
+    });
+    expect(t.manager.shown).toBeUndefined();
+
+    // Reopen the same draft immediately -> removes from pendingDiscards so flush does not discard it.
+    t.fake.queue("preview", ok(draft(t.clock.now(), { draftRev: 2 })));
+    const reopened = await t.manager.previewDraft({
+      workspaceId: "ws-1",
+      draftId: "draft-1",
+      draftRev: 2,
+    });
+    expect(reopened.ok).toBe(true);
+    await t.manager.flushPendingDiscards();
+    // Only the initial discard call happened; flush sent 0 extra discards.
+    expect(t.fake.called("discard")).toHaveLength(1);
+    expect(t.manager.shown?.draftRev).toBe(2);
+  });
+
+  it("P1-1: in-flight flushPendingDiscards invalidates reopened same-rev preview (open or loading) without affecting rev+1", async () => {
+    // (1) Same-rev reopen completes BEFORE in-flight flush succeeds -> open preview becomes draft_discarded
+    {
+      const t = await preview();
+      t.fake.queue("discard", refused(503, "unavailable", true));
+      await t.manager.discardDraft({
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 1,
+      });
+
+      t.fake.queue("discard", PENDING);
+      const flushing = t.manager.flushPendingDiscards();
+      await Promise.resolve();
+      const flushCall = t.fake.called("discard").at(-1)!;
+
+      // Reopen same rev while flush is in flight -> removes from pendingDiscards and opens preview
+      t.fake.queue("preview", ok(draft(t.clock.now(), { draftRev: 1 })));
+      const reopened = await t.manager.previewDraft({
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 1,
+      });
+      expect(reopened.ok).toBe(true);
+      expect(t.manager.shown?.draftRev).toBe(1);
+
+      // Flush succeeds -> must STILL invalidate the open same-rev preview!
+      flushCall.answer(
+        ok({ rowGeneration: 2, burnAtMs: t.clock.now() + 60_000, undoWindowMs: 10_000 })
+      );
+      await flushing;
+      expect(t.manager.shown).toBeUndefined();
+      expect(t.states.at(-1)).toMatchObject({
+        status: "error",
+        errorCode: "draft_discarded",
+        retryable: false,
+      });
+    }
+
+    // (2) In-flight flush succeeds BEFORE same-rev reopen finishes loading -> loading preview invalidated
+    {
+      const t = await preview();
+      t.fake.queue("discard", refused(503, "unavailable", true));
+      await t.manager.discardDraft({
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 1,
+      });
+
+      t.fake.queue("discard", PENDING);
+      t.fake.queue("preview", PENDING);
+
+      const flushing = t.manager.flushPendingDiscards();
+      await Promise.resolve();
+      const flushCall = t.fake.called("discard").at(-1)!;
+      const reopening = t.manager.previewDraft({
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 1,
+      });
+      await Promise.resolve();
+      const previewCall = t.fake.called("preview").at(-1)!;
+
+      // Flush succeeds while previewDraft is still loading
+      flushCall.answer(
+        ok({ rowGeneration: 2, burnAtMs: t.clock.now() + 60_000, undoWindowMs: 10_000 })
+      );
+      await flushing;
+      // Now preview resolves with the discarded rev=1 -> must be rejected as draft_discarded
+      previewCall.answer(ok(draft(t.clock.now(), { draftRev: 1 })));
+      const res = await reopening;
+      expect(res).toMatchObject({ ok: false, errorCode: "draft_discarded" });
+      expect(t.manager.shown).toBeUndefined();
+    }
+
+    // (3) Reopening newer rev (rev+1) is NOT invalidated by old rev=1 flush success
+    {
+      const t = await preview();
+      t.fake.queue("discard", refused(503, "unavailable", true));
+      await t.manager.discardDraft({
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 1,
+      });
+
+      t.fake.queue("discard", PENDING);
+      const flushing = t.manager.flushPendingDiscards();
+      await Promise.resolve();
+      const flushCall = t.fake.called("discard").at(-1)!;
+
+      t.fake.queue("preview", ok(draft(t.clock.now(), { draftRev: 2 })));
+      const reopened = await t.manager.previewDraft({
+        workspaceId: "ws-1",
+        draftId: "draft-1",
+        draftRev: 2,
+      });
+      expect(reopened.ok).toBe(true);
+
+      flushCall.answer(
+        ok({ rowGeneration: 2, burnAtMs: t.clock.now() + 60_000, undoWindowMs: 10_000 })
+      );
+      await flushing;
+      expect(t.manager.shown?.draftRev).toBe(2);
+    }
   });
 });

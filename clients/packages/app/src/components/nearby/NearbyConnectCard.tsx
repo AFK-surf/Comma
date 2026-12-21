@@ -105,7 +105,7 @@ export function NearbyConnectCard({
           hierarchy={unreadable ? "secondary-gray" : "primary"}
           isDisabled={busy || (!connected && read === "reading")}
           onPress={connected ? onSendFirst : unreadable ? onClose : onAccept}
-          size="lg"
+          size="large"
         >
           {connected
             ? m.nearby_send_first()

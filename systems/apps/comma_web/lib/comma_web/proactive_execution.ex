@@ -2,26 +2,27 @@ defmodule CommaWeb.ProactiveExecution do
   @moduledoc """
   Zero-cost, read-only execution target resolver attached at proactive handoff.
 
-  When `CommaWeb.ProactiveCheck` routes an `interrupt`, `ask`, or `signal`
-  matter into Home, `resolve/5` inspects only local indexed state (zero network
-  calls, zero LLM calls) to ground concrete next-step execution targets:
+  When `CommaWeb.ProactiveCheck` routes an `interrupt` or `ask` matter into
+  Home, `resolve/5` inspects only local indexed state (zero network calls, zero
+  LLM calls) to ground concrete next-step execution targets:
 
   - GitHub repository / pull request parsed from verified URLs in the item or
     its `linked` GitHub evidence (`runs_on: %{"kind" => "sandbox"}, repo: ...`)
   - Currently connected `still.fail` stations from `SalixEnv.StillfailDevices`
     (`runs_on: %{"kind" => "station", "device_id" => ...}`)
-  - Actionability gating (`actionable: false` for read-only FYIs/praise; `nil`
-    for login/OTP verification codes) so the Home Router attaches a native
-    one-tap `ConversationQuestion` card only when a real next step exists,
+  - Actionability gating (`actionable: false` / `nil` for `signal` items,
+    read-only roles `reference`/`someday`/`calendar`/`waiting`, untrusted items,
+    and login/OTP verification codes) so `router_context.execution` retains
+    grounded repo/station coordinates for actionable `interrupt`/`ask` follow-ups
+    without leaking speculative execution targets onto non-actionable notices,
     while preserving the `proactive_handoff` delegation invariant (the owner's
-    click supplies `source_message_id`).
+    explicit reply or click supplies `source_message_id`).
   """
 
   alias CommaWeb.MemberPortrait
 
   @max_connected_stations 3
   @max_suggestions 3
-  @empty_costs MapSet.new(["", "none", "n/a", "na", "null", "nil", "无", "没有", "暂无", "-"])
 
   @non_repo_github_owners ~w(
     about account apps collections contact customer-stories enterprise explore
@@ -142,12 +143,10 @@ defmodule CommaWeb.ProactiveExecution do
     Enum.find(parsed, &Map.has_key?(&1, "pull_request")) || List.first(parsed)
   end
 
-  @doc "Whether a routed proactive matter warrants a one-tap execution confirmation card."
+  @doc "Whether a routed proactive matter warrants grounded execution targets."
   def actionable?(item) when is_map(item) do
     decision = item["decision"]
     role = item["role"] || get_in(item, ["assessment", "role"])
-    cost = normalized_cost(get_in(item, ["assessment", "cost"]))
-    relationship = item["relationship"]
 
     cond do
       CommaWeb.ProactiveTrust.untrusted?(item) ->
@@ -156,24 +155,18 @@ defmodule CommaWeb.ProactiveExecution do
       code?(item) ->
         false
 
+      decision == "signal" ->
+        false
+
+      role in ~w(reference someday calendar waiting) ->
+        false
+
       decision in ~w(interrupt ask) ->
         true
-
-      decision == "signal" ->
-        cond do
-          relationship == "upcoming_meeting_prep" -> true
-          relationship == "mentions_your_work" or role == "someday" -> false
-          true -> role in ~w(act calendar) or cost != ""
-        end
 
       true ->
         false
     end
-  end
-
-  defp normalized_cost(value) do
-    trimmed = value |> to_string() |> String.trim()
-    if MapSet.member?(@empty_costs, String.downcase(trimmed)), do: "", else: trimmed
   end
 
   defp code?(item), do: get_in(item, ["assessment", "code"]) == true

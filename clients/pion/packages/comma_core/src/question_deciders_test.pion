@@ -1,0 +1,172 @@
+// `scope=main`'s question deciders (#8327, questionStates.test.ts and question.test.ts): which of a question's
+// deciders decides it (`preferDecider`), what the deciders outside a transcript make of its cards
+// (`externalDeciders`), which are kept (`recQd`: 512, the unconfirmed told apart), and which questions a read asks
+// about (`qIds`: 200, rotated).
+
+import "json"
+
+fn qd_msg(s : String) -> comma_protocol::SalixMessage {
+  match comma_protocol::decode_message(json::parse(s).unwrap_or(json::Json::Null), "$") {
+    Ok(m) => m
+    Err(e) => abort("bad message: " + e.to_string())
+  }
+}
+
+fn qd_question(id : String, seq : Int, independent~ : Bool = false) -> comma_protocol::SalixMessage {
+  qd_msg("{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"Pick\",\"multi_select\":false,\"allow_other\":true" + (if independent { ",\"independent\":true" } else { "" }) + ",\"choices\":[{\"id\":\"c1\",\"label\":\"Yes\"},{\"id\":\"c2\",\"label\":\"No\"}]}]}")
+}
+
+// (a person's answer on `q`'s card; `seq` 0: none; `delivery` "sending"/"failed" as a send stands; `at` created_at)
+fn qd_answer(id : String, q : String, seq~ : Int = 0, delivery~ : String = "", at~ : Int = 0, choice~ : String = "c1", root~ : String = "") -> comma_protocol::SalixMessage {
+  qd_msg("{\"message_id\":\"" + id + "\"" + (if seq > 0 { ",\"seq\":" + seq.to_string() } else { "" }) + ",\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":" + at.to_string() + (if delivery != "" { ",\"delivery\":\"" + delivery + "\"" } else { "" }) + (if root != "" { ",\"thread_root_message_id\":\"" + root + "\"" } else { "" }) + ",\"reply_to_message_id\":\"" + q + "\",\"content\":[{\"type\":\"question_answer\",\"question_message_id\":\"" + q + "\",\"choice_ids\":[\"" + choice + "\"]}]}")
+}
+
+// (a person's words replying to `q`)
+fn qd_reply(id : String, q : String, seq~ : Int = 0, delivery~ : String = "", at~ : Int = 0, root~ : String = "") -> comma_protocol::SalixMessage {
+  qd_msg("{\"message_id\":\"" + id + "\"" + (if seq > 0 { ",\"seq\":" + seq.to_string() } else { "" }) + ",\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":" + at.to_string() + (if delivery != "" { ",\"delivery\":\"" + delivery + "\"" } else { "" }) + (if root != "" { ",\"thread_root_message_id\":\"" + root + "\"" } else { "" }) + ",\"reply_to_message_id\":\"" + q + "\",\"content\":[{\"type\":\"text\",\"text\":\"words\"}]}")
+}
+
+fn qd_state_name(s : Option[CardState]) -> String {
+  match s {
+    None => "none"
+    Some(CardState::Open) => "open"
+    Some(CardState::Sending) => "sending"
+    Some(CardState::Answered(a)) => "answered:" + a.choice_ids.join(",")
+    Some(CardState::AnswerFailed(_)) => "failed"
+    Some(CardState::Replaced) => "replaced"
+    Some(CardState::Replied) => "replied"
+  }
+}
+
+fn qd_winner(c : ChatState, q : String) -> String {
+  match c.question_deciders.get(q) {
+    Some(m) => m.message_id
+    None => ""
+  }
+}
+
+fn qd_main_chat() -> ChatState {
+  let c = new_chat("g_1", "cnv_1")
+  c.kind = "user_chat"
+  c.message_scope = Some(comma_protocol::ThreadScope::Main)
+  c
+}
+
+test "question deciders: explicit beats direct, delivered beats sending beats failed, ties by seq or by time" {
+  let direct = qd_reply("d", "q", seq=5)
+  let explicit = qd_answer("e", "q", seq=9)
+  debug_assert(prefer_decider(Some(direct), explicit).message_id == "e", "explicit answer over a direct reply")
+  debug_assert(prefer_decider(Some(explicit), direct).message_id == "e", "either order")
+  let sending = qd_answer("s", "q", delivery="sending")
+  let failed = qd_answer("f", "q", delivery="failed")
+  debug_assert(prefer_decider(Some(sending), explicit).message_id == "e" && prefer_decider(Some(explicit), sending).message_id == "e", "delivered over sending")
+  debug_assert(prefer_decider(Some(failed), sending).message_id == "s" && prefer_decider(Some(sending), failed).message_id == "s", "sending over failed")
+  debug_assert(prefer_decider(Some(direct), failed).message_id == "f", "a failed explicit answer over a delivered direct reply")
+  let early = qd_answer("e1", "q", seq=3)
+  let late = qd_answer("e2", "q", seq=7)
+  debug_assert(prefer_decider(Some(late), early).message_id == "e1" && prefer_decider(Some(early), late).message_id == "e1", "delivered tie: the smaller seq")
+  let old = qd_answer("p1", "q", delivery="sending", at=100)
+  let new = qd_answer("p2", "q", delivery="sending", at=200)
+  debug_assert(prefer_decider(Some(old), new).message_id == "p2" && prefer_decider(Some(new), old).message_id == "p2", "pending tie: the newer")
+  debug_assert(decider_target_id(explicit) == Some("q") && decider_target_id(direct) == Some("q"), "target ids")
+  // (a seq-less delivered decider yields to one with a seq only when it is a send taken, `pending:`)
+  let taken = qd_answer("pending:question-answer:q", "q")
+  let seqless = qd_answer("x", "q")
+  debug_assert(prefer_decider(Some(taken), early).message_id == "e1", "a taken send yields to the message with a seq")
+  debug_assert(prefer_decider(Some(seqless), early).message_id == "x", "another seq-less message keeps its place")
+}
+
+test "question deciders: deciders outside the transcript answer or reply to its questions, independent ones only by an answer" {
+  let msgs = [qd_question("q1", 1), qd_question("q2", 2, independent=true), qd_question("q3", 3)]
+  // (no person's word in the transcript: q1 and q2 open, the later question replaces nothing after q3)
+  let none = settled_questions_in(msgs, false, [])
+  debug_assert(qd_state_name(none.get("q3")) == "none", "q3 open")
+  let ext = [qd_answer("a1", "q1", seq=10, root="r"), qd_reply("r2", "q2", seq=11, root="r"), qd_reply("r3", "q3", seq=12, root="r")]
+  let s = settled_questions_in(msgs, false, ext)
+  debug_assert(qd_state_name(s.get("q1")) == "answered:c1", "q1 answered by a folded answer: " + qd_state_name(s.get("q1")))
+  debug_assert(qd_state_name(s.get("q2")) == "none", "an independent question is not decided by a reply")
+  debug_assert(qd_state_name(s.get("q3")) == "replied", "q3 replied by a folded reply")
+  let s2 = settled_questions_in(msgs, false, [qd_answer("a2", "q2", delivery="sending"), qd_answer("a3", "q3", delivery="failed")])
+  debug_assert(qd_state_name(s2.get("q2")) == "sending" && qd_state_name(s2.get("q3")) == "failed", "a send on its way or failed shows as such")
+  // (an agent's message is no decider)
+  let agent = qd_msg("{\"message_id\":\"x\",\"seq\":20,\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"q3\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}]}")
+  debug_assert(qd_state_name(settled_questions_in(msgs, false, [agent]).get("q3")) == "none", "agent replies decide nothing")
+}
+
+test "question deciders: recorded per question, the best kept, confirmed only by the read that says the winner" {
+  let c = qd_main_chat()
+  c.messages = [qd_question("q1", 1)]
+  // (a direct reply to a question not in the transcript is not kept unless unseen ones are accepted)
+  rec_qd(c, [qd_reply("r_x", "q_far", seq=4)], accept_unseen=false, verified=false)
+  debug_assert(!c.question_deciders.contains("q_far"), "direct reply to an unseen question skipped")
+  rec_qd(c, [qd_answer("a_far", "q_far", seq=5)], accept_unseen=false, verified=false)
+  debug_assert(c.question_deciders.contains("q_far") && c.unverified_question_ids.contains("q_far"), "an answer is kept, unconfirmed")
+  // (live: a direct reply, unconfirmed)
+  rec_qd(c, [qd_reply("r1", "q1", seq=6)], accept_unseen=false, verified=false)
+  debug_assert(c.unverified_question_ids.contains("q1"), "live reply unconfirmed")
+  // (an authoritative read naming another, weaker decider confirms nothing)
+  rec_qd(c, [qd_reply("r0", "q1", seq=8)], accept_unseen=true, verified=true)
+  debug_assert(qd_winner(c, "q1") == "r1" && c.unverified_question_ids.contains("q1"), "losing verified decider leaves it unconfirmed")
+  // (the read naming the winner confirms it)
+  rec_qd(c, [qd_reply("r1", "q1", seq=6)], accept_unseen=true, verified=true)
+  debug_assert(!c.unverified_question_ids.contains("q1"), "the winner verified")
+  // (an explicit answer outranks; arriving live it is unconfirmed again)
+  rec_qd(c, [qd_answer("a1", "q1", seq=9)], accept_unseen=false, verified=false)
+  debug_assert(qd_winner(c, "q1") == "a1" && c.unverified_question_ids.contains("q1"), "answer wins, unconfirmed")
+  // (agents decide nothing)
+  rec_qd(c, [qd_msg("{\"message_id\":\"ag\",\"seq\":10,\"kind\":\"message\",\"actor_type\":\"agent\",\"reply_to_message_id\":\"q9\",\"content\":[]}")], accept_unseen=true, verified=true)
+  debug_assert(!c.question_deciders.contains("q9"), "agent ignored")
+}
+
+test "question deciders: past 512 the oldest go, never one of a question the transcript shows" {
+  let c = qd_main_chat()
+  c.messages = [qd_question("q_shown", 1)]
+  rec_qd(c, [qd_answer("a_shown", "q_shown", seq=2)], accept_unseen=true, verified=false)
+  for i in 0..<MAX_QUESTION_DECIDERS {
+    rec_qd(c, [qd_answer("a_" + i.to_string(), "q_" + i.to_string(), seq=10 + i)], accept_unseen=true, verified=false)
+  }
+  debug_assert(c.question_deciders.length() == MAX_QUESTION_DECIDERS, "bounded: " + c.question_deciders.length().to_string())
+  debug_assert(c.question_deciders.contains("q_shown"), "the shown question's decider kept")
+  debug_assert(!c.question_deciders.contains("q_0") && !c.unverified_question_ids.contains("q_0"), "the oldest off-screen one evicted with its unconfirmed mark")
+  debug_assert(c.question_deciders.contains("q_" + (MAX_QUESTION_DECIDERS - 1).to_string()), "the newest kept")
+}
+
+test "question deciders: degraded only under scope=main when the server says all or not indexed" {
+  let c = qd_main_chat()
+  debug_assert(!qd_degraded(c, Some(comma_protocol::ThreadScope::Main), Some(true)), "ready main")
+  debug_assert(qd_degraded(c, Some(comma_protocol::ThreadScope::All), Some(true)), "applied all")
+  debug_assert(qd_degraded(c, Some(comma_protocol::ThreadScope::Main), Some(false)), "not indexed")
+  debug_assert(!qd_degraded(c, None, None), "read says nothing, chat heard nothing")
+  c.threads_indexed = Some(false)
+  debug_assert(qd_degraded(c, None, None), "read says nothing, chat last heard not indexed")
+  debug_assert(!qd_degraded(c, Some(comma_protocol::ThreadScope::Main), None), "read's own scope wins")
+  c.message_scope = None
+  debug_assert(!qd_degraded(c, Some(comma_protocol::ThreadScope::All), Some(false)), "not folding: never degraded")
+}
+
+test "question deciders: kept deciders pruned to the kept transcript, the unconfirmed to the kept deciders" {
+  let kept : Map[String, Bool] = Map::new()
+  kept.set("q1", true)
+  kept.set("q2", true)
+  let ds = prune_deciders([qd_reply("r1", "q1", seq=3), qd_answer("a1", "q1", seq=5), qd_answer("a2", "q2", seq=4), qd_answer("a9", "q9", seq=6)], kept)
+  debug_assert(ds.length() == 2, "one per kept question")
+  for d in ds {
+    if decider_target_id(d) == Some("q1") {
+      debug_assert(d.message_id == "a1", "the best of q1's")
+    }
+  }
+  let un : Map[String, Bool] = Map::new()
+  un.set("q1", true)
+  un.set("q9", true)
+  debug_assert(prune_unverified(un, ds) == ["q1"], "q9's decider is gone, so is its mark")
+}
+
+test "question deciders: rot_slice goes round from where it left" {
+  let ids = ["a", "b", "c", "d", "e"]
+  debug_assert(rot_slice(ids, 10, 3) == (ids, 0), "all fit")
+  let (s1, n1) = rot_slice(ids, 2, 0)
+  let (s2, n2) = rot_slice(ids, 2, n1)
+  let (s3, n3) = rot_slice(ids, 2, n2)
+  debug_assert(s1 == ["a", "b"] && s2 == ["c", "d"] && s3 == ["e", "a"] && n3 == 1, "round")
+  debug_assert(rot_slice(ids, 0, 2) == ([], 0) && rot_slice([], 3, 2) == ([], 0), "none")
+}

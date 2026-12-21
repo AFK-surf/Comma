@@ -16,7 +16,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
 
   defdelegate materialize(state, limit), to: Materialize
 
-  # --- Field readers (StateCore.lean) ---
+  # --- Field readers ---
 
   def dual(value, key) when is_map(value) and is_binary(key) do
     Data.default(Data.get_in_map(value, key), Data.get_atom_key(value, key))
@@ -63,7 +63,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
   defp proper_list?([_ | rest]), do: proper_list?(rest)
   defp proper_list?(_), do: false
 
-  # --- Guards and streaks (StateCore.lean) ---
+  # --- Guards and streaks ---
 
   def waiting?(state) do
     Data.field(state, :status) === :idle and is_map(Data.field(state, :wait))
@@ -190,7 +190,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     end
   end
 
-  # --- Transcript readers (StateCore.lean) ---
+  # --- Transcript readers ---
 
   def pending_assistant_id(state) do
     trailing =
@@ -305,7 +305,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     end
   end
 
-  # --- Queue readers (StateCore.lean) ---
+  # --- Queue readers ---
 
   def queue_wake?(item) when is_map(item) do
     value =
@@ -430,7 +430,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     if queue_wake?(item), do: human_source_queue_item?(item), else: false
   end
 
-  # --- Wait identity (StateCore.lean) ---
+  # --- Wait identity ---
 
   def wait_fingerprint(wait) do
     payload = {
@@ -465,7 +465,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
 
   def wait_identity(_wait), do: {:error, :invalid_wait}
 
-  # --- Activation sources (StateCore.lean) ---
+  # --- Activation sources ---
 
   def active_human_source_ids(state) do
     last_ack = Data.default(Data.field(state, :last_ack_message_id), 0)
@@ -501,7 +501,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     end
   end
 
-  # --- Scheduler state (State.lean) ---
+  # --- Scheduler state ---
 
   def derived_state(state) do
     cond do
@@ -583,7 +583,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     end
   end
 
-  # --- Context size (State.lean) ---
+  # --- Context size ---
 
   def estimated_tokens(state) do
     bytes = TranscriptCore.context_bytes(state)
@@ -641,7 +641,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     end
   end
 
-  # --- Work index (State.lean) ---
+  # --- Work index ---
 
   def async_work_reasons(state) do
     raw = Data.field(state, :async_tool_calls)
@@ -723,7 +723,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     )
   end
 
-  # --- Transcript projections (State.lean) ---
+  # --- Transcript projections ---
 
   def covered_seq(state, compacted_through) do
     messages = Data.default(Data.field(state, :messages), [])
@@ -761,7 +761,7 @@ defmodule SalixVerifiedKernel.Session.Query.State do
     Data.add(archived, length(Data.as_list(Data.default(Data.field(state, :messages), []))))
   end
 
-  # --- Wait timeouts (State.lean) ---
+  # --- Wait timeouts ---
 
   def consecutive_timeouts(state) do
     messages = proper_list(Data.field(state, :messages))

@@ -137,7 +137,7 @@ fn mac_access_notice_node(parent : view::View, m : comma_app_state::AppModel, no
       let _ = parent.box(fn(n : view::View) -> Unit {
         let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
         let _ = words_node(n, fn() { if blocking { msg("plugins_mac_denied") } else { msg("plugins_mac_partial") } }, comma_tokens::type_small, fn() { comma_ui::colors().fg_warning_primary }, max_lines=1)
-        let b = comma_ui::button_node(n, fn() { msg("plugins_mac_open_settings") }, fn() { mac_do(m, comma_app_state::MacAppsAct::MacOpenSettings(requirement)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+        let b = comma_ui::button_node(n, fn() { msg("plugins_mac_open_settings") }, fn() { mac_do(m, comma_app_state::MacAppsAct::MacOpenSettings(requirement)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Medium)
         let _ = b.height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
       })
     }

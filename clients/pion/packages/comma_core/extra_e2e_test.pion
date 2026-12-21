@@ -4,8 +4,8 @@
 
 import "comma_protocol"
 
-fn wx_host(kept~ : Array[(String, String)] = [], kind~ : String = "") -> FakeHost {
-  let h = FakeHost::new(test_host_info())
+fn wx_host(kept~ : Array[(String, String)] = [], kind~ : String = "", direct_media~ : Bool = false) -> FakeHost {
+  let h = FakeHost::new(test_host_info(), direct_media~)
   for e in kept {
     h.store.set(e.0, e.1)
   }

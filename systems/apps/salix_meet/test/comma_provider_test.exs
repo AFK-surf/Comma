@@ -108,6 +108,13 @@ defmodule SalixMeet.CommaProviderTest do
       {:ok, %{"sent" => true}}
     end
 
+    def publish_artifacts(meeting_id, state, artifacts) do
+      case SystemsRuntime.get_env(:salix_meet, :comma_test_publish_artifacts_result, {:ok, []}) do
+        fun when is_function(fun, 3) -> fun.(meeting_id, state, artifacts)
+        other -> other
+      end
+    end
+
     def posts, do: Agent.get(__MODULE__, & &1.posts)
     def texts, do: Enum.map(posts(), & &1.text)
     def live_statuses, do: Agent.get(__MODULE__, & &1.live_statuses)
@@ -761,6 +768,69 @@ defmodule SalixMeet.CommaProviderTest do
     assert {:error, :fenced} = ProviderDispatcher.publish(%{}, payload)
     assert {:error, :not_claimable} = Store.claim_delivery(meeting_id, "test-retry")
     assert length(Chat.channel_replies()) == count_before
+  end
+
+  test "post_notes propagates transient publish_artifacts error without checkpointing comma_notes and succeeds on retry",
+       %{source: source} do
+    prev_task_id = SystemsRuntime.fetch_env(:salix_meet, :comma_test_task_id)
+    prev_pub = SystemsRuntime.fetch_env(:salix_meet, :comma_test_publish_artifacts_result)
+
+    on_exit(fn ->
+      case prev_task_id do
+        {:ok, v} -> SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, v)
+        :error -> SystemsRuntime.delete_env(:salix_meet, :comma_test_task_id)
+      end
+
+      case prev_pub do
+        {:ok, v} -> SystemsRuntime.put_env(:salix_meet, :comma_test_publish_artifacts_result, v)
+        :error -> SystemsRuntime.delete_env(:salix_meet, :comma_test_publish_artifacts_result)
+      end
+    end)
+
+    task_id = SalixStore.Ids.new_conversation_id()
+    SystemsRuntime.put_env(:salix_meet, :comma_test_task_id, task_id)
+
+    assert {:ok, %{"meeting_id" => meeting_id}} = CommaProvider.join_from_router(source, %{})
+
+    {:ok, _, _} =
+      Store.update_state_retrying(meeting_id, fn state ->
+        Map.merge(state, %{
+          "status" => "done",
+          "comma_ref" => Map.put(state["comma_ref"] || %{}, "task_conversation_id", task_id),
+          "summary" => %{
+            "title" => "Retryable Notes",
+            "key_points" => ["Point 1"],
+            "action_items" => []
+          }
+        })
+      end)
+
+    # First attempt: transient publish_artifacts error -> must NOT checkpoint comma_notes.
+    SystemsRuntime.put_env(
+      :salix_meet,
+      :comma_test_publish_artifacts_result,
+      {:error, :s3_unavailable}
+    )
+
+    {:ok, _state, _etag, claim} = Store.claim_delivery(meeting_id, "test-fail")
+    payload = %{"meeting_id" => meeting_id, "kind" => "summary", "delivery_claim" => claim}
+    assert {:error, :s3_unavailable} = ProviderDispatcher.publish(%{}, payload)
+
+    assert {:ok, %{"state" => state_after_fail}, _} = Store.get(meeting_id)
+    refute Map.has_key?(state_after_fail["delivery"] || %{}, "comma_notes")
+
+    # Second attempt: recovery -> succeeds and checkpoints comma_notes = "sent".
+    SystemsRuntime.put_env(
+      :salix_meet,
+      :comma_test_publish_artifacts_result,
+      {:ok, [%{"type" => "file", "path" => "/artifacts/meetings/x.ogg", "file_name" => "x.ogg"}]}
+    )
+
+    assert {:ok, %{"published" => true}} = ProviderDispatcher.publish(%{}, payload)
+
+    assert {:ok,
+            %{"state" => %{"delivery" => %{"comma_notes" => "sent", "status" => "published"}}}, _} =
+             Store.get(meeting_id)
   end
 
   defp runtime_status(meeting_id, status, source_id) do

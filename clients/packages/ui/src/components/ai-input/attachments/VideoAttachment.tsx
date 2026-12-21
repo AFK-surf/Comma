@@ -29,7 +29,7 @@ export const VideoAttachment = ({
   return (
     <MediaAttachmentTile
       attachment={attachment}
-      glyph={<VideoIcon className="size-5" />}
+      glyph={<VideoIcon className="size-4" />}
       onPreview={onPreview}
       onRemove={onRemove}
       overlay={

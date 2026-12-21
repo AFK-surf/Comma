@@ -99,7 +99,7 @@ export function UserSessionsPanel({ model }: { model: UserSessionsModel }) {
                       hierarchy="secondary-gray"
                       isDisabled={status !== "active"}
                       onPress={() => run(model.reviewRevoke(session))}
-                      size="sm"
+                      size="medium"
                     >
                       {messages.admin_revoke()}
                     </Button>
@@ -144,7 +144,7 @@ export function UserSessionsPanel({ model }: { model: UserSessionsModel }) {
                     hierarchy="secondary-gray"
                     isDisabled={state.loadingMore}
                     onPress={() => run(model.loadMore)}
-                    size="sm"
+                    size="medium"
                   >
                     {state.loadingMore
                       ? messages.admin_loading()
@@ -166,7 +166,7 @@ export function UserSessionsPanel({ model }: { model: UserSessionsModel }) {
             hierarchy="destructive"
             isDisabled={state.status === "loading"}
             onPress={() => run(model.reviewRevokeAll)}
-            size="sm"
+            size="medium"
           >
             {messages.admin_revoke_all()}
           </Button>

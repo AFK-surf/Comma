@@ -300,6 +300,27 @@ defmodule SalixAgent.ProjectKnowledgeContextTest do
     end
   end
 
+  test "returns :none immediately when project_knowledge_provider_mod is nil" do
+    SystemsRuntime.put_env(:salix_agent, :project_knowledge_provider_mod, nil)
+
+    session = %{
+      next_message_id: 2,
+      messages: [%{id: 1, role: "user", content: "What does Lin own in Atlas?"}]
+    }
+
+    assert :none = ProjectKnowledgeContext.prepare("agent-1", "session-1", session)
+
+    assert :none =
+             ProjectKnowledgeContext.retrieve_block(
+               "agent-1",
+               "session-1",
+               "What does Lin own in Atlas?",
+               "msg-1"
+             )
+
+    refute_received {:retrieved, _, _, _}
+  end
+
   defp restore(key, nil), do: SystemsRuntime.delete_env(:salix_agent, key)
   defp restore(key, value), do: SystemsRuntime.put_env(:salix_agent, key, value)
 end

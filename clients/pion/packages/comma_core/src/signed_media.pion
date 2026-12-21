@@ -1,0 +1,298 @@
+// File reads (files.ts). A whole read keeps one deadline across mint, direct GET, proxy and all continuations.
+// Only a native host can issue MediaGet. The signed URL never enters an authenticated request.
+import "comma_protocol"
+
+#derive(Eq)
+struct FileRead {
+  key : String
+  path : String
+  mint : String
+  whole : Bool
+  persist : Option[(String, String)]
+  offset : Int64
+  length : Int64
+  deadline : Int64
+  size : Int64
+  mime : String
+  chunks : Array[Bytes]
+}
+
+struct SignedMedia {
+  links : Map[String, comma_protocol::MediaLink]
+  recent : Array[String]
+  until : Map[String, Int64]
+  cooled : Array[String]
+  waiting : Map[String, Array[FileRead]]
+}
+
+fn signed_media() -> SignedMedia {
+  SignedMedia::{ links: Map::new(), recent: [], until: Map::new(), cooled: [], waiting: Map::new() }
+}
+
+fn file_mint_path(src : comma_protocol::FileSource, path : String) -> Option[String] {
+  match src {
+    comma_protocol::FileSource::Attachment(_, _, _, _) => Some(path + "/media")
+    comma_protocol::FileSource::GroupFile(_, _, _) => comma_protocol::media_link_path(src, false)
+    _ => None
+  }
+}
+
+fn touch_media_path(order : Array[String], path : String) -> Option[String] {
+  drop_from(order, path)
+  order.push(path)
+  if order.length() <= 128 {
+    return None
+  }
+  let oldest = order[0]
+  drop_from(order, oldest)
+  Some(oldest)
+}
+
+// Only the first refusal of the cached URL starts a cooldown. A later one may belong to a previous URL.
+fn Core::evict_media_url(self : Core, path : String, url : String) -> Bool {
+  let s = self.chatx.signed
+  match s.links.get(path) {
+    Some(link) if link.url == url => ()
+    _ => return false
+  }
+  s.links.remove(path)
+  drop_from(s.recent, path)
+  true
+}
+
+fn Core::mark_media_cooldown(self : Core, path : String) -> Unit {
+  let s = self.chatx.signed
+  if touch_media_path(s.cooled, path) is Some(old) {
+    s.until.remove(old)
+  }
+  s.until.set(path, self.now + 60000L)
+}
+
+fn Core::start_file_read(self : Core, src : comma_protocol::FileSource, path : String, key : String, whole : Bool, offset : Int64, length : Int64) -> Unit {
+  let mint = if self.direct_media { file_mint_path(src, path).unwrap_or("") } else { "" }
+  self.read_part(FileRead::{
+    key, path, mint, whole, offset, length, persist: if whole { persisted_icon_spec(src) } else { None },
+    deadline: self.now + comma_protocol::FILE_READ_TIMEOUT_MS, size: -1L, mime: "", chunks: [],
+  })
+}
+
+fn Core::read_part(self : Core, q : FileRead) -> Unit {
+  let left = q.deadline - self.now
+  if left <= 0L {
+    return self.finish_file(q, Err("timeout"))
+  }
+  if self.lease().is_none() {
+    return self.finish_file(q, Err("signed_out"))
+  }
+  let s = self.chatx.signed
+  if q.mint == "" || s.until.get(q.mint).unwrap_or(0L) > self.now {
+    return self.fetch_part({ ..q, mint: "" }, "")
+  }
+  match s.links.get(q.mint) {
+    Some(l) if l.expires_at > (self.now + 60000L) / 1000L => {
+      let _ = touch_media_path(s.recent, q.mint)
+      return self.fetch_part(q, l.url)
+    }
+    _ => ()
+  }
+  match s.waiting.get(q.mint) {
+    Some(readers) => readers.push(q)
+    None => {
+      s.waiting.set(q.mint, [q])
+      let timeout = if left < comma_protocol::REQUEST_TIMEOUT_MS { left } else { comma_protocol::REQUEST_TIMEOUT_MS }
+      if !self.chatx_request("POST", q.mint, [], Some(comma_protocol::jobj([])), ChatXReq::Mint(q.mint), timeout) {
+        s.waiting.remove(q.mint)
+        self.finish_file(q, Err("signed_out"))
+      }
+    }
+  }
+}
+
+fn Core::on_mint(self : Core, path : String, r : HttpResult, timed_out : Bool) -> Unit {
+  // product_answer may close the lease. Keep readers registered for reset_media_lease until it returns.
+  let gen = self.lease_gen()
+  let result : Result[comma_protocol::MediaLink, String] = match self.product_answer(r, timed_out, true) {
+    Ok(v) =>
+      match comma_protocol::decode_media_link(v, "$") {
+        Ok(l) => Ok(l)
+        Err(_) => Err("invalid_response")
+      }
+    Err(e) => Err(if e.status == Some(401) { "unauthorized" } else { e.code })
+  }
+  if gen != self.lease_gen() {
+    return
+  }
+  let s = self.chatx.signed
+  let readers = s.waiting.get(path).unwrap_or([])
+  s.waiting.remove(path)
+  match result {
+    Ok(l) => {
+      // A previous GET can fail while a replacement URL is being minted.
+      s.until.remove(path)
+      drop_from(s.cooled, path)
+      if touch_media_path(s.recent, path) is Some(old) {
+        s.links.remove(old)
+      }
+      s.links.set(path, l)
+      for q in readers {
+        self.fetch_part(q, l.url)
+      }
+    }
+    Err(e) => {
+      let mut cooled = false
+      for q in readers {
+        if e == "unauthorized" || e == "signed_out" || e == "too_large" || self.now >= q.deadline {
+          self.finish_file(q, Err(if self.now >= q.deadline { "timeout" } else { e }))
+        } else {
+          if !cooled {
+            self.mark_media_cooldown(path)
+            cooled = true
+          }
+          self.fetch_part({ ..q, mint: "" }, "")
+        }
+      }
+    }
+  }
+}
+
+fn Core::fetch_part(self : Core, q : FileRead, url : String) -> Unit {
+  let left = q.deadline - self.now
+  if left <= 0L {
+    return self.finish_file(q, Err("timeout"))
+  }
+  let range = comma_protocol::range_header(q.offset, q.length)
+  let req = ChatXReq::Read(q, url)
+  if url == "" {
+    if !self.chatx_request("GET", q.path, [("range", range)], None, req, left) {
+      self.finish_file(q, Err("signed_out"))
+    }
+    return
+  }
+  let id = self.fresh_id()
+  self.pending.set(id, Pending::ChatX(self.lease_gen(), self.chatx.epoch, req))
+  self.timeouts.set(id, self.set_timer(Timer::RequestTimeout(id), left))
+  self.emit(Effect::MediaGet(id, url, range, comma_protocol::FILE_READ_MAX + 1))
+}
+
+fn Core::on_part(self : Core, q : FileRead, url : String, r : HttpResult, timed_out : Bool) -> Unit {
+  if timed_out || self.now >= q.deadline {
+    return self.finish_file(q, Err("timeout"))
+  }
+  let direct = url != ""
+  let result : Result[comma_protocol::FileSpan, String] = match r {
+    HttpResult::Failed(msg) =>
+      if msg == "too_large" || msg == "signed_out" || msg == "unauthorized" { Err(msg) } else { Err(comma_protocol::api_network_error(msg).code) }
+    HttpResult::Answered(status, headers, body) =>
+      if status == 200 || status == 206 || status == 416 {
+        comma_protocol::span_of(status, headers, body, q.offset, q.length)
+      } else if direct {
+        // Storage has no Comma credentials. Its 401 says nothing about the account.
+        Err("media_fetch_failed")
+      } else {
+        let parsed = comma_protocol::parse_body(body)
+        if q.whole {
+          self.chatx.failed_status.set(q.key, status)
+        }
+        match comma_protocol::session_refusal(status, parsed) {
+          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+          comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+          comma_protocol::SessionRefusal::NotSession => ()
+        }
+        Err(comma_protocol::api_refusal("GET", "", status, parsed).code)
+      }
+  }
+  match result {
+    Err(e) if direct && e != "too_large" && e != "signed_out" && e != "unauthorized" => {
+      if self.evict_media_url(q.mint, url) {
+        self.mark_media_cooldown(q.mint)
+      }
+      self.fetch_part({ ..q, mint: "" }, "")
+    }
+    Err(e) => self.finish_file(q, Err(e))
+    Ok(part) => {
+      if !q.whole {
+        return self.finish_file(q, Ok(part))
+      }
+      let n = part.bytes.length().to_int64()
+      if q.offset == 0L {
+        if part.size > comma_protocol::FILE_READ_MAX.to_int64() {
+          return self.finish_file(q, Err("too_large"))
+        }
+        if n == part.size {
+          return self.finish_file(q, Ok(part))
+        }
+        if n == 0L || n > part.size {
+          return self.finish_file(q, Err("invalid_response"))
+        }
+      } else if n == 0L || part.size != q.size || q.offset + n > q.size {
+        return self.finish_file(q, Err("invalid_response"))
+      }
+      let next = q.offset + n
+      let mime = if q.offset == 0L { part.media_type } else { q.mime }
+      q.chunks.push(part.bytes)
+      if next < part.size {
+        return self.read_part({ ..q, offset: next, length: part.size - next, size: part.size, mime })
+      }
+      let bytes = StringBuilder::new()
+      for chunk in q.chunks {
+        bytes.write_string(chunk.to_string())
+      }
+      self.finish_file(q, Ok(comma_protocol::FileSpan::{ bytes: bytes.to_string().to_bytes(), media_type: mime, size: part.size }))
+    }
+  }
+}
+
+fn Core::finish_file(self : Core, q : FileRead, result : Result[comma_protocol::FileSpan, String]) -> Unit {
+  let x = self.chatx
+  if q.whole {
+    drop_from(x.loading, q.key)
+    match result {
+      Ok(s) => {
+        x.failed_status.remove(q.key)
+        self.cache_put(q.key, s)
+        match q.persist {
+          Some((owner, key)) => self.persist_icon(owner, key, s)
+          None => ()
+        }
+      }
+      Err(e) => x.failed.set(q.key, e)
+    }
+  } else {
+    let key = q.key + "@" + q.offset.to_string()
+    drop_from(x.spans_loading, key)
+    match result {
+      Ok(s) => self.span_put(key, s)
+      Err(e) => x.failed.set(key, e)
+    }
+  }
+}
+
+// A lease can rotate without replacing the account. Drop its URLs and wake any outstanding readers.
+fn Core::reset_media_lease(self : Core) -> Unit {
+  let s = self.chatx.signed
+  self.chatx.signed = signed_media()
+  for path in s.waiting.keys() {
+    for q in s.waiting.get(path).unwrap_or([]) {
+      self.finish_file(q, Err("signed_out"))
+    }
+  }
+  let ids : Array[Int] = []
+  for id in self.pending.keys() {
+    match self.pending.get(id) {
+      Some(Pending::ChatX(_, epoch, ChatXReq::Read(q, _))) => {
+        ids.push(id)
+        if epoch == self.chatx.epoch {
+          self.finish_file(q, Err("signed_out"))
+        }
+      }
+      Some(Pending::ChatX(_, _, ChatXReq::Mint(_))) => ids.push(id)
+      _ => ()
+    }
+  }
+  for id in ids {
+    self.cancel_request(id)
+  }
+  if ids.length() > 0 {
+    self.bump_chatx()
+  }
+}

@@ -292,3 +292,52 @@ test "Archive: forged ZIP64, TAR, PAX and gzip bytes are refused or bounded, nev
   }
   debug_assert(archive_read_all(fpd_bytes(gz), "x.tar.gz") is Err(_) && archive_read_all(fpd_bytes(gz), "notes.gz") is Err(_), "a name over the trailer: refused")
 }
+
+test "CH2 zip keeps the leaf and bounds directory depth" {
+  let path = StringBuilder()
+  for _ in 0..<4000 {
+    path.write_string("a/")
+  }
+  path.write_string("f.txt")
+  match zip_entries(fpd_zip([(path.to_string(), "x")])) {
+    Ok(p) => {
+      let tree = archive_tree(p.entries)
+      let rows = archive_rows(tree, Map::new())
+      debug_assert(rows.length() == 65 && p.folders == 64 && tree[0].file_count == 1, "bounded tree")
+      debug_assert(rows[rows.length() - 1].node.path == path.to_string(), "full leaf path")
+    }
+    Err(_) => debug_assert(false, "deep ZIP")
+  }
+}
+
+test "CH2 gzip empty member" {
+  match gunzip(fpd_bytes([31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])) {
+    Ok(out) => debug_assert(out.length() == 0, "empty")
+    Err(_) => debug_assert(false, "valid member")
+  }
+}
+
+test "Deflate: overlapping copies and stored data cross the growing buffer and stop at the prefix limit" {
+  // Raw Deflate for 4096 repetitions of "abcd".
+  let compressed = fpd_bytes([237, 195, 49, 13, 0, 0, 8, 3, 48, 173, 131, 249, 215, 128, 12, 158, 54, 105, 102, 27, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 85, 245, 245, 1])
+  let stored = Bytes::new(16389)
+  for i, x in [1, 0, 64, 255, 191] {
+    stored[i] = x.to_byte()
+  }
+  for i in 0..<16384 {
+    stored[i + 5] = (97 + i % 4).to_byte()
+  }
+  for src in [compressed, stored] {
+    for limit in [0, 4096, 4097, 16384, 65536] {
+      match inflate_start(src, 0, src.length(), limit) {
+        Some(out) => {
+          debug_assert(out.length() == (if limit < 16384 { limit } else { 16384 }), "exact prefix")
+          for i in 0..<out.length() {
+            debug_assert(out[i].to_int() == 97 + i % 4, "preserve bytes across growth")
+          }
+        }
+        None => debug_assert(false, "valid Deflate")
+      }
+    }
+  }
+}

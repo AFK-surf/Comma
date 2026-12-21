@@ -496,7 +496,11 @@ export function SettingsModelsPage({
                 models.filter((model) => servedModel(model) && isOn(model)).length,
                 servedCount
               )}
-              <Button hierarchy="link-color" onPress={() => setMode("all")} size="xs">
+              <Button
+                hierarchy="link-color"
+                onPress={() => setMode("all")}
+                size="small"
+              >
                 {t.restoreAll}
               </Button>
             </span>
@@ -796,7 +800,7 @@ function LockedVendorRow({
           hierarchy="link-color"
           iconLeading={<PlusSmallIcon />}
           onPress={onAdd}
-          size="xs"
+          size="small"
         >
           {t.vendors.add}
         </Button>
@@ -915,7 +919,7 @@ function DefaultModelField({
           hierarchy="secondary-gray"
           iconTrailing={<ChevronDownIcon className="size-4" />}
           isDisabled={disabled}
-          size="sm"
+          size="medium"
         >
           <span className="bft-model-menu-value">
             {current ? <ModelVendorIcon vendor={vendorIdOf(current)} /> : null}

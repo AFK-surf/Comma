@@ -103,7 +103,7 @@ export function AppLinkRoute({ token }: { token: string }) {
                     `${getActiveCommaConfig().urlScheme}://apps/link/${token}`
                   )
                 }
-                size="xs"
+                size="small"
               >
                 {messages.mini_app_open_in_mac()}
               </Button>
@@ -114,7 +114,7 @@ export function AppLinkRoute({ token }: { token: string }) {
                   hierarchy="secondary-gray"
                   isPending={pending === "remix"}
                   onPress={() => void remix()}
-                  size="xs"
+                  size="small"
                 >
                   {messages.mini_app_remix()}
                 </Button>
@@ -122,7 +122,7 @@ export function AppLinkRoute({ token }: { token: string }) {
                   hierarchy="primary"
                   isPending={pending === "add"}
                   onPress={() => void add()}
-                  size="xs"
+                  size="small"
                 >
                   {messages.mini_app_add()}
                 </Button>

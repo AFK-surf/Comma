@@ -25,11 +25,20 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
   @quiet_ms 180_000
   @retry_s 100
+  @lock_retry_s 2
   @preview_lease_ms 60_000
   @intent_ttl_ms 15 * 60 * 1_000
   @intent_wait_ms 55_000
 
-  def intent_done_topic(draft_id), do: "proactive:tr:intent_done:" <> draft_id
+  def lock_retry_s, do: @lock_retry_s
+
+  def intent_done_topic(owner_id, workspace_id, draft_id),
+    do: "proactive:tr:intent_done:" <> owner_id <> ":" <> workspace_id <> ":" <> draft_id
+
+  def generation_done_topic(owner_id, workspace_id, root_key, evidence_rev) do
+    "proactive_tr:gen_done:" <>
+      SalixStore.Crypto.hex(Jason.encode!([owner_id, workspace_id, root_key, evidence_rev]))
+  end
 
   @doc "Resolves the deliverable format for a PRD draft (`nil` for image/demo/nil)."
   def deliverable_format(row, entry \\ nil)
@@ -139,6 +148,8 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   end
 
   def draft(%{"workspace_id" => workspace, "owner_id" => owner} = args) do
+    local_writing? = args["anchor_type"] == "desktop_note" or args["local_writing"] == true
+
     with true <- Availability.lane_tr_enabled_for?(owner),
          {:ok, user} <- Comma.Accounts.get_user(owner),
          {:ok, c, ports} <- context(user, %{}, workspace),
@@ -148,11 +159,43 @@ defmodule CommaWeb.ProactiveTr.Drafts do
          {:ok, root} <- root_for(scope, anchor),
          true <- root.root_key == args["root_key"],
          view when not is_nil(view) <- MailInteraction.tr_view(Home.entry(scope, root.mail_key)),
-         false <- view["accepted"] or view["dismissed"] or is_map(view["tr"]["draft"]) do
+         false <-
+           view["accepted"] or view["dismissed"] or is_map(view["tr"]["draft"]) or
+             is_map(view["tr"]["intent"]) do
       draft_root(scope, root, view, ports, args)
     else
-      _ -> :ok
+      _ ->
+        cleanup_background_staged(local_writing?, args)
+        :ok
     end
+  end
+
+  defp cleanup_background_staged(local_writing?, args) do
+    ProactiveLocalDocs.delete_staged(if(local_writing?, do: :writing, else: :docs), args)
+  end
+
+  defp snooze_local_writing_or_drop(args, ports, wait_sec) do
+    cur_now_ms = ProactiveTr.now_ms(ports)
+
+    expires_at_ms =
+      case args["local_writing_expires_at_ms"] do
+        exp when is_integer(exp) -> exp
+        _ -> cur_now_ms + ProactiveLocalDocs.ttl_ms()
+      end
+
+    if cur_now_ms + wait_sec * 1_000 >= expires_at_ms do
+      cleanup_background_staged(true, args)
+      :ok
+    else
+      {:snooze, wait_sec}
+    end
+  end
+
+  defp background_claimed_or_settled?(fresh_view) do
+    is_map(fresh_view) and
+      (fresh_view["accepted"] or fresh_view["dismissed"] or
+         is_map(get_in(fresh_view, ["tr", "draft"])) or
+         is_map(get_in(fresh_view, ["tr", "intent"])))
   end
 
   @terminal ~w(tr_already_accepted tr_rewrite_limit source_revoked profile_reset proactivity_unavailable)a
@@ -160,70 +203,250 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     root = Map.put(root, :companions, args["companion_anchors"])
     expected_rev = args["evidence_rev"]
     kind = args["artifact_kind"] || "prd"
-    eval = view["tr"]["eval"]
-
     local_writing? = root.anchor_type == "desktop_note" or args["local_writing"] == true
 
-    with true <- is_map(eval) and Map.get(eval, "kind", "prd") == kind,
-         {:ok, _} <- draft_cfg(kind, scope, ports) do
-      locale = Comma.Accounts.locale(scope.owner_id)
+    if local_writing? do
+      case ProactiveLocalDocs.acquire_root_gen_flight(
+             scope.owner_id,
+             scope.workspace_id,
+             root.root_key,
+             expected_rev
+           ) do
+        :busy ->
+          fresh_view = MailInteraction.tr_view(Home.entry(scope, root.mail_key))
 
-      result =
-        with {:ok, read} <-
-               if(local_writing?,
-                 do:
-                   with(
-                     :error <- ProactiveLocalDocs.take_writing(args),
-                     do: {:skip, :stale_writing}
-                   ),
-                 else: ProactiveAnchorRead.read(scope, root, :draft, ports)
-               ),
-             :ok <- wait_for(read),
-             :ok <- check(read["evidence_rev"] == expected_rev, :evidence_changed),
-             :ok <- check(read["complete"] == true, :incomplete),
-             :ok <- quiet_enough(view, read, ports),
-             {:ok, _} <- draft_cfg(kind, scope, ports),
-             :ok <- admit_draft(kind, scope, root, read["evidence_rev"], ports),
-             input =
-               if(local_writing?,
-                 do: read,
-                 else: ProactiveLocalDocs.take(read, args)
-               ),
-             {:ok, draft} <- generate_draft(kind, scope, input, ports, locale),
-             :ok <- ProactiveLocalDocs.check_output(draft, input),
-             :ok <- Availability.check_lane_tr(scope.owner_id) do
-          write_draft(scope, root, view, read, draft, ports)
-        end
+          if background_claimed_or_settled?(fresh_view) do
+            cleanup_background_staged(true, args)
+            :ok
+          else
+            snooze_local_writing_or_drop(args, ports, @lock_retry_s)
+          end
 
-      case result do
-        {:ok, _} ->
-          result
+        {:error, :unavailable} ->
+          snooze_local_writing_or_drop(args, ports, @lock_retry_s)
 
-        {:skip, :stale_writing} ->
-          :ok
+        {:ok, gen_token} ->
+          try do
+            entry = Home.entry(scope, root.mail_key)
+            fresh_view = MailInteraction.tr_view(entry)
+            fresh_eval = is_map(fresh_view) && get_in(fresh_view, ["tr", "eval"])
 
-        {:error, reason} when reason in [:rate_limited, :daily_budget_exhausted] ->
-          source = ProactiveAnchorRead.source_id(scope, root.anchor_type)
-          ms = Usage.retry_after_ms(scope.owner_id, source, now(ports))
-          {:snooze, max(1, div(ms + 999, 1000))}
+            with true <- is_map(fresh_view),
+                 false <- background_claimed_or_settled?(fresh_view),
+                 true <- is_map(fresh_eval) and fresh_eval["rev"] == expected_rev,
+                 :ok <- Home.check_scope_allowed(scope, root.anchor, entry),
+                 {:ok, exec_kind} <- resolve_worker_kind(fresh_eval, kind, scope, ports) do
+              execute_draft_root(
+                scope,
+                root,
+                fresh_view,
+                ports,
+                args,
+                exec_kind,
+                expected_rev,
+                true
+              )
+            else
+              _ ->
+                cleanup_background_staged(true, args)
+                :ok
+            end
+          after
+            ProactiveLocalDocs.release_root_gen_flight(
+              scope.owner_id,
+              scope.workspace_id,
+              root.root_key,
+              expected_rev,
+              gen_token
+            )
 
-        {:error, :transient} ->
-          {:snooze, @retry_s}
-
-        {:skip, {:wait, seconds}} ->
-          {:snooze, seconds}
-
-        {:skip, reason} when reason in [:not_quiet, :evidence_changed, :already_dispatched] ->
-          {:error, reason}
-
-        {:error, reason} when reason in @terminal ->
-          result
-
-        other ->
-          failed(scope, root, view, args, elem_or(other))
+            broadcast_generation_done(scope, root.root_key, expected_rev)
+          end
       end
     else
-      _ -> :ok
+      eval = view["tr"]["eval"]
+
+      with true <- is_map(eval) and eval["rev"] == expected_rev,
+           entry = Home.entry(scope, root.mail_key),
+           :ok <- Home.check_scope_allowed(scope, root.anchor, entry),
+           {:ok, exec_kind} <- resolve_worker_kind(eval, kind, scope, ports) do
+        execute_draft_root(scope, root, view, ports, args, exec_kind, expected_rev, false)
+      else
+        _ ->
+          cleanup_background_staged(false, args)
+          :ok
+      end
+    end
+  end
+
+  defp execute_draft_root(scope, root, view, ports, args, exec_kind, expected_rev, local_writing?) do
+    locale = Comma.Accounts.locale(scope.owner_id)
+    now_ms = ProactiveTr.now_ms(ports)
+
+    result =
+      case with_draft_reservation(
+             exec_kind,
+             scope,
+             root,
+             expected_rev,
+             ports,
+             fn tracked_ports ->
+               draft_with_reservation(
+                 scope,
+                 root,
+                 view,
+                 ports,
+                 tracked_ports,
+                 args,
+                 exec_kind,
+                 expected_rev,
+                 local_writing?,
+                 locale,
+                 now_ms
+               )
+             end
+           ) do
+        {:reserve_error, reason}
+        when reason in [
+               :daily_budget_exhausted,
+               :image_budget_exhausted,
+               :demo_budget_exhausted
+             ] ->
+          {:draft_budget_exhausted, reason}
+
+        {:reserve_error, reason} ->
+          {:error, reason}
+
+        {:reserve_other, other} ->
+          other
+
+        {:reserved, inner} ->
+          inner
+      end
+
+    case result do
+      {:ok, _} ->
+        result
+
+      {:skip, :stale_writing} ->
+        :ok
+
+      {:skip, :already_delivered} ->
+        cleanup_background_staged(local_writing?, args)
+        :ok
+
+      {:error, reason}
+      when reason in [
+             :scope_muted,
+             :draft_unavailable,
+             :intent_active,
+             :stale_eval_rev,
+             :image_unconfigured,
+             :demo_unconfigured
+           ] ->
+        cleanup_background_staged(local_writing?, args)
+        :ok
+
+      {:draft_budget_exhausted, _reason} ->
+        ms = Usage.draft_retry_after_ms(scope.owner_id, exec_kind, now(ports))
+        wait_sec = max(1, div(ms + 999, 1000))
+
+        if local_writing? do
+          snooze_local_writing_or_drop(args, ports, wait_sec)
+        else
+          {:snooze, wait_sec}
+        end
+
+      {:error, reason} when reason in [:rate_limited, :daily_budget_exhausted] ->
+        source = ProactiveAnchorRead.source_id(scope, root.anchor_type)
+        ms = Usage.retry_after_ms(scope.owner_id, source, now(ports))
+        {:snooze, max(1, div(ms + 999, 1000))}
+
+      {:error, :transient} ->
+        {:snooze, @retry_s}
+
+      {:skip, {:wait, seconds}} ->
+        {:snooze, seconds}
+
+      {:skip, reason} when reason in [:not_quiet, :evidence_changed, :already_dispatched] ->
+        cleanup_background_staged(local_writing?, args)
+        {:error, reason}
+
+      {:error, reason} when reason in @terminal ->
+        cleanup_background_staged(local_writing?, args)
+        result
+
+      other ->
+        cleanup_background_staged(local_writing?, args)
+        failed(scope, root, view, args, elem_or(other))
+    end
+  end
+
+  defp with_draft_reservation(kind, scope, root, rev, ports, fun) when is_function(fun, 1) do
+    case reserve_draft(kind, scope, root, rev, ports) do
+      {:ok, usage_id} ->
+        dispatched = :atomics.new(1, signed: false)
+        tracked_ports = track_provider_ports(kind, ports, dispatched)
+
+        try do
+          {:reserved, fun.(tracked_ports)}
+        after
+          if :atomics.get(dispatched, 1) == 0 do
+            Usage.release_reservation(scope.owner_id, usage_id)
+          end
+        end
+
+      {:error, reason} ->
+        {:reserve_error, reason}
+
+      other ->
+        {:reserve_other, other}
+    end
+  end
+
+  defp draft_with_reservation(
+         scope,
+         root,
+         view,
+         ports,
+         tracked_ports,
+         args,
+         kind,
+         expected_rev,
+         local_writing?,
+         locale,
+         now_ms
+       ) do
+    with {:ok, read} <-
+           if(local_writing?,
+             do:
+               with(
+                 :error <- ProactiveLocalDocs.take_writing(args, now_ms: now_ms),
+                 do: {:skip, :stale_writing}
+               ),
+             else: ProactiveAnchorRead.read(scope, root, :draft, ports)
+           ),
+         :ok <- wait_for(read),
+         :ok <- check(read["evidence_rev"] == expected_rev, :evidence_changed),
+         :ok <- check(read["complete"] == true, :incomplete),
+         :ok <- quiet_enough(view, read, ports),
+         {:ok, _} <- draft_cfg(kind, scope, ports),
+         :ok <-
+           if(is_map(get_in(Home.entry(scope, root.mail_key) || %{}, ["tr", "intent"])),
+             do: {:skip, :already_delivered},
+             else: :ok
+           ) do
+      input =
+        if(local_writing?,
+          do: read,
+          else: ProactiveLocalDocs.take(read, args, now_ms: now_ms)
+        )
+
+      with {:ok, draft} <- generate_draft(kind, scope, input, tracked_ports, locale),
+           :ok <- ProactiveLocalDocs.check_output(draft, input),
+           :ok <- Availability.check_lane_tr(scope.owner_id) do
+        write_draft(scope, root, view, read, draft, ports)
+      end
     end
   end
 
@@ -241,6 +464,132 @@ defmodule CommaWeb.ProactiveTr.Drafts do
       })
 
       {:error, reason}
+    end
+  end
+
+  defp resolve_worker_kind(eval, kind, scope, ports) do
+    eval_kind = Map.get(eval, "kind", "prd")
+    r_ok? = (eval["r"] || 0) >= ProactiveTr.r_bar()
+
+    cond do
+      eval_kind == kind ->
+        case draft_cfg(kind, scope, ports) do
+          {:ok, _} ->
+            {:ok, kind}
+
+          _ when kind in ["demo", "image"] and r_ok? ->
+            case draft_cfg("prd", scope, ports) do
+              {:ok, _} -> {:ok, "prd"}
+              _ -> :skip
+            end
+
+          _ ->
+            :skip
+        end
+
+      kind == "prd" and eval_kind in ["demo", "image"] and r_ok? ->
+        case draft_cfg("prd", scope, ports) do
+          {:ok, _} -> {:ok, "prd"}
+          _ -> :skip
+        end
+
+      kind in ["demo", "image"] and eval_kind == "prd" and r_ok? ->
+        case draft_cfg("prd", scope, ports) do
+          {:ok, _} -> {:ok, "prd"}
+          _ -> :skip
+        end
+
+      true ->
+        :skip
+    end
+  end
+
+  @pre_dispatch_errors [
+    :recommendation_model_unavailable,
+    :proactivity_unavailable,
+    :image_unconfigured,
+    :demo_unconfigured,
+    :missing_config,
+    :invalid_billing_owner,
+    :unconfigured
+  ]
+
+  defp pre_dispatch_error?({:error, reason}) when reason in @pre_dispatch_errors, do: true
+  defp pre_dispatch_error?({:error, {:billing_unavailable, _}}), do: true
+  defp pre_dispatch_error?({:error, %{provider: "catalog"}}), do: true
+  defp pre_dispatch_error?({:error, %{"provider" => "catalog"}}), do: true
+  defp pre_dispatch_error?(_), do: false
+
+  defp track_provider_ports("image", ports, dispatched) do
+    ports
+    |> wrap_port_2(:image_brief, dispatched)
+    |> wrap_port_3(:image_gen, dispatched)
+  end
+
+  defp track_provider_ports("demo", ports, dispatched) do
+    wrap_port_2(ports, :demo, dispatched)
+  end
+
+  defp track_provider_ports(_kind, ports, dispatched) do
+    wrap_port_2(ports, :llm, dispatched)
+  end
+
+  defp deferred_dispatch_port?(ports, key) do
+    case Map.get(ports, :__deferred_dispatch_keys__) do
+      %MapSet{} = set -> MapSet.member?(set, key)
+      _ -> false
+    end
+  end
+
+  defp wrap_port_2(ports, key, dispatched) do
+    if is_function(ports[key], 2) do
+      orig = ports[key]
+      deferred? = deferred_dispatch_port?(ports, key)
+      mark = fn -> :atomics.put(dispatched, 1, 1) end
+
+      Map.put(ports, key, fn a, b ->
+        b_with_hook = if is_list(b), do: Keyword.put(b, :on_dispatch, mark), else: b
+
+        if deferred? do
+          orig.(a, b_with_hook)
+        else
+          result = orig.(a, b_with_hook)
+
+          if pre_dispatch_error?(result) do
+            result
+          else
+            mark.()
+            result
+          end
+        end
+      end)
+    else
+      ports
+    end
+  end
+
+  defp wrap_port_3(ports, key, dispatched) do
+    if is_function(ports[key], 3) do
+      orig = ports[key]
+      deferred? = deferred_dispatch_port?(ports, key)
+      mark = fn -> :atomics.put(dispatched, 1, 1) end
+
+      Map.put(ports, key, fn a, b, c ->
+        if deferred? and key == :image_gen do
+          ProactiveImage.dispatch_image_gen(a, b, c, on_dispatch: mark)
+        else
+          result = orig.(a, b, c)
+
+          if pre_dispatch_error?(result) do
+            result
+          else
+            mark.()
+            result
+          end
+        end
+      end)
+    else
+      ports
     end
   end
 
@@ -326,24 +675,6 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
-  defp admit_draft("prd", scope, root, _, ports) do
-    Usage.admit(scope.owner_id, scope.workspace_id, :draft, root.root_key, now(ports))
-  end
-
-  defp admit_draft(kind, scope, root, rev, ports) do
-    {admit, exhausted} =
-      case kind do
-        "image" -> {&Usage.admit_image/5, :image_budget_exhausted}
-        "demo" -> {&Usage.admit_demo/5, :demo_budget_exhausted}
-      end
-
-    case admit.(scope.owner_id, scope.workspace_id, root.root_key, rev, now(ports)) do
-      {:error, :already_dispatched} -> {:skip, :already_dispatched}
-      {:error, :daily_budget_exhausted} -> {:error, exhausted}
-      other -> other
-    end
-  end
-
   # A rerun is delivered only after the thread was quiet for 3 minutes.
   defp quiet_enough(view, read, ports) do
     rerun? = (view["tr"]["drafted"] || []) != []
@@ -383,6 +714,18 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     artifact_kind = Map.get(prd, :artifact_kind, "prd")
     format = if artifact_kind == "prd", do: ProactivePrd.deliverable_format(read), else: nil
 
+    replaces =
+      case ProactiveDrafts.for_root(scope.workspace_id, scope.owner_id, root.root_key) do
+        %{} = existing ->
+          if ProactiveDrafts.readable?(existing, now(ports)) and
+               not held?(Home.entry(scope, root.mail_key), existing.id),
+             do: existing.id,
+             else: nil
+
+        nil ->
+          nil
+      end
+
     attrs =
       %{
         expected_reset_generation: scope.reset_generation,
@@ -405,6 +748,9 @@ defmodule CommaWeb.ProactiveTr.Drafts do
           draft_id when is_binary(draft_id) -> Map.put(map, :draft_id, draft_id)
           _ -> map
         end
+      end)
+      |> then(fn map ->
+        if is_binary(replaces), do: Map.put(map, :replaces, replaces), else: map
       end)
 
     result =
@@ -434,15 +780,156 @@ defmodule CommaWeb.ProactiveTr.Drafts do
           end)
 
         with :ok <- Availability.check_lane_tr(scope.owner_id),
+             fresh_entry when is_map(fresh_entry) <-
+               Home.entry(scope, root.mail_key) || {:error, :draft_unavailable},
+             :ok <- Home.check_scope_allowed(scope, root.anchor, fresh_entry),
+             :ok <-
+               if(is_binary(handle[:replaced_id]) and held?(fresh_entry, handle.replaced_id),
+                 do: {:error, :draft_rev_changed},
+                 else: :ok
+               ),
+             :ok <-
+               check_write_commit_state(
+                 fresh_entry,
+                 view,
+                 read,
+                 artifact_kind,
+                 handle.draft_id,
+                 opts
+               ),
              {:ok, _} <- Home.mail_tr(scope, cmd) do
           :ok
         end
       end)
 
-    with {:ok, row} <- result do
-      Reaper.schedule(row, row.expires_at, ports)
-      broadcast_draft_ready(row, format)
-      {:ok, row}
+    case result do
+      {:ok, row} ->
+        Reaper.schedule(row, row.expires_at, ports)
+        broadcast_draft_ready(row, format)
+        {:ok, row}
+
+      {:error, {:fulfill_intent, intent_id, device}} ->
+        if Keyword.get(opts, :fulfill_retry) == true do
+          {:error, :intent_active}
+        else
+          if is_function(ports[:before_fulfill_retry], 1) do
+            ports[:before_fulfill_retry].(intent_id)
+          end
+
+          case write_draft(scope, root, view, read, prd, ports,
+                 draft_id: intent_id,
+                 already_delivered: true,
+                 device_id: device,
+                 fulfill_retry: true
+               ) do
+            {:ok, row} ->
+              ProactiveLocalDocs.delete_intent_and_writing(
+                scope.owner_id,
+                scope.workspace_id,
+                intent_id
+              )
+
+              case ensure_preview_artifact(scope, row, ports) do
+                {:ok, loaded} ->
+                  entry = Home.entry(scope, loaded.mail_key)
+
+                  broadcast_intent_done(
+                    scope,
+                    intent_id,
+                    {:ok, preview_payload(loaded, entry, false, false, ports)}
+                  )
+
+                _ ->
+                  :ok
+              end
+
+              {:ok, row}
+
+            {:error, :stale_eval_rev} ->
+              ProactiveLocalDocs.delete_intent_and_writing(
+                scope.owner_id,
+                scope.workspace_id,
+                intent_id
+              )
+
+              withdraw_home_intent(scope, %{
+                "mail_key" => root.mail_key,
+                "intent_epoch" => view["intent_epoch"],
+                "id" => intent_id
+              })
+
+              broadcast_intent_done(scope, intent_id, {:error, :draft_unavailable})
+              {:error, :stale_eval_rev}
+
+            other ->
+              other
+          end
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp check_write_commit_state(fresh_entry, view, read, artifact_kind, draft_id, opts) do
+    cond do
+      Keyword.get(opts, :fulfill_retry) == true ->
+        check_fulfill_retry_commit_state(fresh_entry, view, read, artifact_kind, draft_id)
+
+      Keyword.get(opts, :already_delivered) == true ->
+        fresh_intent = get_in(fresh_entry, ["tr", "intent"])
+
+        if fresh_entry["message_id"] == view["intent_epoch"] and
+             is_map(fresh_intent) and
+             fresh_intent["draft_id"] == draft_id and
+             fresh_intent["evidence_rev"] == read["evidence_rev"] and
+             fresh_intent["artifact_kind"] == artifact_kind,
+           do: :ok,
+           else: {:error, :draft_unavailable}
+
+      true ->
+        check_background_commit_state(fresh_entry, view, read, artifact_kind)
+    end
+  end
+
+  defp check_fulfill_retry_commit_state(fresh_entry, view, read, artifact_kind, draft_id) do
+    fresh_intent = get_in(fresh_entry, ["tr", "intent"])
+
+    cond do
+      get_in(fresh_entry, ["tr", "eval", "rev"]) != read["evidence_rev"] ->
+        {:error, :stale_eval_rev}
+
+      fresh_entry["message_id"] == view["intent_epoch"] and
+        is_map(fresh_intent) and
+        fresh_intent["draft_id"] == draft_id and
+        fresh_intent["evidence_rev"] == read["evidence_rev"] and
+          fresh_intent["artifact_kind"] == artifact_kind ->
+        :ok
+
+      true ->
+        {:error, :draft_unavailable}
+    end
+  end
+
+  defp check_background_commit_state(fresh_entry, view, read, artifact_kind) do
+    fresh_intent = get_in(fresh_entry, ["tr", "intent"])
+
+    cond do
+      get_in(fresh_entry, ["tr", "eval", "rev"]) != read["evidence_rev"] ->
+        {:error, :stale_eval_rev}
+
+      is_nil(fresh_intent) ->
+        :ok
+
+      is_map(fresh_intent) and is_binary(fresh_intent["draft_id"]) and
+        fresh_intent["evidence_rev"] == read["evidence_rev"] and
+        fresh_intent["artifact_kind"] == artifact_kind and
+          fresh_entry["message_id"] == view["intent_epoch"] ->
+        device = get_in(fresh_entry, ["tr", "delivered_device"])
+        {:error, {:fulfill_intent, fresh_intent["draft_id"], device}}
+
+      true ->
+        {:error, :intent_active}
     end
   end
 
@@ -465,97 +952,186 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     now_ms = ProactiveTr.now_ms(ports)
 
     with {:ok, _} <- draft_cfg(kind, scope, ports) do
-      existing = get_in(value, ["tr", "intent"])
+      case ProactiveLocalDocs.acquire_root_gen_flight(
+             scope.owner_id,
+             scope.workspace_id,
+             root.root_key,
+             read["evidence_rev"]
+           ) do
+        :busy ->
+          {:skip, :already_dispatched}
 
-      if is_map(existing) and existing["evidence_rev"] == read["evidence_rev"] do
-        {:skip, :already_delivered}
-      else
-        stage_args =
-          %{
-            "root_key" => root.root_key,
-            "evidence_rev" => read["evidence_rev"]
-          }
-          |> ProactiveLocalDocs.stage_writing(read, ttl_ms: @intent_ttl_ms)
+        {:error, :unavailable} ->
+          {:error, :stage_failed}
 
-        case stage_args["context_token"] do
-          token when is_binary(token) ->
-            expires_at_ms = now_ms + @intent_ttl_ms
-            fmt = if kind == "prd", do: ProactivePrd.deliverable_format(read), else: nil
+        {:ok, gen_token} ->
+          try do
+            case Home.entry(scope, root.mail_key) do
+              %{} = fresh_entry ->
+                fresh_view = MailInteraction.tr_view(fresh_entry)
+                existing = get_in(fresh_entry, ["tr", "intent"])
+                old_draft_id = is_map(existing) && existing["draft_id"]
 
-            draft_id =
-              "pdr_" <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(18), padding: false)
+                cond do
+                  fresh_view["accepted"] or fresh_view["dismissed"] or
+                      Home.scope_suppressed?(scope, root.anchor, fresh_entry) ->
+                    {:skip, :already_handled}
 
-            title = safe_intent_title(read["title"], fmt, kind)
+                  fresh_entry["message_id"] != value["message_id"] or
+                      get_in(fresh_entry, ["tr", "eval", "rev"]) != read["evidence_rev"] ->
+                    {:skip, :evidence_changed}
 
-            intent_meta = %{
-              "id" => draft_id,
-              "draft_rev" => 0,
-              "intent_only" => true,
-              "artifact_kind" => kind,
-              "deliverable_format" => fmt,
-              "title" => title,
-              "context_token" => token,
-              "owner_user_id" => scope.owner_id,
-              "workspace_id" => scope.workspace_id,
-              "profile_id" => scope.profile.id,
-              "reset_generation" => scope.reset_generation,
-              "root_key" => root.root_key,
-              "mail_key" => root.mail_key,
-              "anchor_type" => root.anchor_type,
-              "anchor_key" => root.anchor_key,
-              "anchor" => root.anchor,
-              "subject" => root.subject,
-              "intent_epoch" => value["message_id"],
-              "evidence_rev" => read["evidence_rev"],
-              "device_id" => device_id,
-              "expires_at_ms" => expires_at_ms
-            }
+                  is_map(get_in(fresh_entry, ["tr", "draft"])) ->
+                    {:skip, :already_delivered}
 
-            with :ok <-
-                   ProactiveLocalDocs.stage_intent(
-                     scope.owner_id,
-                     scope.workspace_id,
-                     draft_id,
-                     intent_meta,
-                     ttl_ms: @intent_ttl_ms,
-                     now_ms: now_ms
-                   ),
-                 {:ok, next_value} <-
-                   record_home_intent(
-                     scope,
-                     root,
-                     value,
-                     draft_id,
-                     kind,
-                     fmt,
-                     read["evidence_rev"],
-                     expires_at_ms,
-                     now_ms,
-                     device_id,
-                     deliver_before_ms
-                   ) do
-              intent = %{
-                id: draft_id,
-                draft_rev: 0,
-                intent_only: true,
-                artifact_kind: kind,
-                deliverable_format: fmt,
-                title: title,
-                expires_at_ms: expires_at_ms
-              }
+                  is_map(existing) and existing["evidence_rev"] == read["evidence_rev"] ->
+                    {:skip, :already_delivered}
 
-              {:ok, intent, next_value}
-            else
-              error ->
-                ProactiveLocalDocs.delete_intent(scope.owner_id, scope.workspace_id, draft_id)
-                _ = ProactiveLocalDocs.pop_writing(stage_args)
-                error
+                  kind in ["image", "demo"] and
+                      Usage.artifact_dispatched?(
+                        scope.owner_id,
+                        kind,
+                        root.root_key,
+                        read["evidence_rev"],
+                        now(ports)
+                      ) ->
+                    {:skip, :already_dispatched}
+
+                  true ->
+                    stage_intent_draft_locked(
+                      scope,
+                      root,
+                      value,
+                      read,
+                      kind,
+                      device_id,
+                      deliver_before_ms,
+                      now_ms,
+                      old_draft_id
+                    )
+                end
+
+              _ ->
+                {:error, :draft_unavailable}
             end
+          after
+            ProactiveLocalDocs.release_root_gen_flight(
+              scope.owner_id,
+              scope.workspace_id,
+              root.root_key,
+              read["evidence_rev"],
+              gen_token
+            )
 
-          _ ->
-            {:error, :stage_failed}
-        end
+            broadcast_generation_done(scope, root.root_key, read["evidence_rev"])
+          end
       end
+    end
+  end
+
+  defp stage_intent_draft_locked(
+         scope,
+         root,
+         value,
+         read,
+         kind,
+         device_id,
+         deliver_before_ms,
+         now_ms,
+         old_draft_id
+       ) do
+    stage_args =
+      %{
+        "root_key" => root.root_key,
+        "evidence_rev" => read["evidence_rev"]
+      }
+      |> ProactiveLocalDocs.stage_writing(read, ttl_ms: @intent_ttl_ms, now_ms: now_ms)
+
+    case stage_args["context_token"] do
+      token when is_binary(token) ->
+        expires_at_ms = now_ms + @intent_ttl_ms
+        fmt = if kind == "prd", do: ProactivePrd.deliverable_format(read), else: nil
+
+        draft_id =
+          "pdr_" <> Base.url_encode64(SystemsRuntime.Proc.random_bytes(18), padding: false)
+
+        title = safe_intent_title(read["title"], fmt, kind)
+
+        intent_meta = %{
+          "id" => draft_id,
+          "draft_rev" => 0,
+          "intent_only" => true,
+          "artifact_kind" => kind,
+          "deliverable_format" => fmt,
+          "title" => title,
+          "context_token" => token,
+          "owner_user_id" => scope.owner_id,
+          "workspace_id" => scope.workspace_id,
+          "profile_id" => scope.profile.id,
+          "reset_generation" => scope.reset_generation,
+          "root_key" => root.root_key,
+          "mail_key" => root.mail_key,
+          "anchor_type" => root.anchor_type,
+          "anchor_key" => root.anchor_key,
+          "anchor" => root.anchor,
+          "subject" => root.subject,
+          "intent_epoch" => value["message_id"],
+          "evidence_rev" => read["evidence_rev"],
+          "device_id" => device_id,
+          "expires_at_ms" => expires_at_ms
+        }
+
+        with :ok <-
+               ProactiveLocalDocs.stage_intent(
+                 scope.owner_id,
+                 scope.workspace_id,
+                 draft_id,
+                 intent_meta,
+                 ttl_ms: @intent_ttl_ms,
+                 now_ms: now_ms
+               ),
+             {:ok, next_value} <-
+               record_home_intent(
+                 scope,
+                 root,
+                 value,
+                 draft_id,
+                 kind,
+                 fmt,
+                 read["evidence_rev"],
+                 expires_at_ms,
+                 now_ms,
+                 device_id,
+                 deliver_before_ms
+               ) do
+          if is_binary(old_draft_id) and old_draft_id != draft_id do
+            ProactiveLocalDocs.delete_intent_and_writing(
+              scope.owner_id,
+              scope.workspace_id,
+              old_draft_id
+            )
+          end
+
+          intent = %{
+            id: draft_id,
+            draft_rev: 0,
+            intent_only: true,
+            artifact_kind: kind,
+            deliverable_format: fmt,
+            title: title,
+            expires_at_ms: expires_at_ms
+          }
+
+          {:ok, intent, next_value}
+        else
+          error ->
+            ProactiveLocalDocs.delete_intent(scope.owner_id, scope.workspace_id, draft_id)
+            ProactiveLocalDocs.delete_staged(:writing, stage_args)
+            error
+        end
+
+      _ ->
+        {:error, :stage_failed}
     end
   end
 
@@ -604,7 +1180,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
         |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
         |> String.replace(~r/\s+/u, " ")
         |> String.trim()
-        |> String.slice(0, 160)
+        |> Comma.ProactiveText.clip_utf8_bytes(160)
       else
         ""
       end
@@ -648,34 +1224,45 @@ defmodule CommaWeb.ProactiveTr.Drafts do
       {:ok, intent} ->
         case readable(c, id, ports) do
           {:ok, _row} ->
-            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            cleanup_intent_redis(c, intent)
             {:persisted, preview_persisted(c, id, expected, opts, ports, false)}
 
           _ ->
-            with :ok <- ensure_artifact_supported(%{artifact_kind: intent["artifact_kind"]}, opts),
-                 true <- expected in [nil, 0] || {:error, :draft_rev_changed} do
-              {:on_demand,
-               %{
-                 user: user,
-                 session: session,
-                 c: c,
-                 ports: ports,
-                 id: id,
-                 workspace_id: c.workspace_id,
-                 expected: expected,
-                 opts: opts
-               }}
+            entry = Home.entry(c, intent["mail_key"])
+
+            cond do
+              Home.scope_suppressed?(c, intent["anchor"], entry) ->
+                cleanup_intent_redis(c, intent)
+                withdraw_home_intent(c, intent)
+                {:error, :scope_muted}
+
+              true ->
+                with :ok <-
+                       ensure_artifact_supported(%{artifact_kind: intent["artifact_kind"]}, opts),
+                     true <- expected in [nil, 0] || {:error, :draft_rev_changed} do
+                  {:on_demand,
+                   %{
+                     user: user,
+                     session: session,
+                     c: c,
+                     ports: ports,
+                     id: id,
+                     workspace_id: c.workspace_id,
+                     expected: expected,
+                     opts: opts
+                   }}
+                end
             end
         end
 
       {:error, :draft_expired} ->
         case readable(c, id, ports) do
           {:ok, _row} ->
-            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            ProactiveLocalDocs.delete_intent_and_writing(c.owner_id, c.workspace_id, id)
             {:persisted, preview_persisted(c, id, expected, opts, ports, false)}
 
           _ ->
-            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            ProactiveLocalDocs.delete_intent_and_writing(c.owner_id, c.workspace_id, id)
             withdraw_home_intent_by_draft_id(c, id)
             {:expired, {:error, :draft_expired}}
         end
@@ -715,7 +1302,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
             run_on_demand_materialization(c, intent, ctx.expected, ctx.opts, ports)
 
           {:error, :draft_expired} ->
-            ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, id)
+            ProactiveLocalDocs.delete_intent_and_writing(c.owner_id, c.workspace_id, id)
 
             case readable(c, id, ports) do
               {:ok, _row} ->
@@ -734,29 +1321,29 @@ defmodule CommaWeb.ProactiveTr.Drafts do
         end
 
       :atomics.put(notified, 1, 1)
-      broadcast_intent_done(id, result)
+      broadcast_intent_done(c, id, result)
       result
     rescue
       _ ->
         :atomics.put(notified, 1, 1)
-        broadcast_intent_done(id, {:error, :draft_failed})
+        broadcast_intent_done(c, id, {:error, :draft_failed})
         {:error, :draft_failed}
     catch
       _kind, _reason ->
         :atomics.put(notified, 1, 1)
-        broadcast_intent_done(id, {:error, :draft_failed})
+        broadcast_intent_done(c, id, {:error, :draft_failed})
         {:error, :draft_failed}
     after
       ProactiveLocalDocs.release_intent_flight(id, c.owner_id, c.workspace_id, flight_token)
 
       if :atomics.get(notified, 1) == 0 do
-        broadcast_intent_done(id, {:error, :draft_failed})
+        broadcast_intent_done(c, id, {:error, :draft_failed})
       end
     end
   end
 
   defp wait_for_leader_flight(%{c: c, ports: ports, id: id} = ctx) do
-    topic = intent_done_topic(id)
+    topic = intent_done_topic(c.owner_id, c.workspace_id, id)
     pubsub? = SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil
 
     if pubsub?, do: :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
@@ -766,8 +1353,8 @@ defmodule CommaWeb.ProactiveTr.Drafts do
         {:ok, payload} ->
           {:ok, payload}
 
-        {:error, :draft_rev_changed} ->
-          {:error, :draft_rev_changed}
+        {:error, reason} when reason in [:draft_rev_changed, :unsupported_artifact_kind] ->
+          {:error, reason}
 
         _ when pubsub? ->
           timer_ref =
@@ -779,14 +1366,28 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
           try do
             SystemsRuntime.Proc.receive do
+              {:intent_done, ^id, {:ok, payload}} ->
+                with :ok <- ensure_artifact_supported(payload, ctx.opts),
+                     true <-
+                       preview_rev_matches?(ctx.expected, payload.draft_rev, false) ||
+                         {:error, :draft_rev_changed} do
+                  {:ok, payload}
+                end
+
               {:intent_done, ^id, result} ->
                 result
 
               :proactive_intent_flight_timeout ->
                 case preview_persisted(c, id, ctx.expected, ctx.opts, ports, false) do
-                  {:ok, payload} -> {:ok, payload}
-                  {:error, :draft_rev_changed} -> {:error, :draft_rev_changed}
-                  _ -> {:error, :draft_failed}
+                  {:ok, payload} ->
+                    {:ok, payload}
+
+                  {:error, reason}
+                  when reason in [:draft_rev_changed, :unsupported_artifact_kind] ->
+                    {:error, reason}
+
+                  _ ->
+                    {:error, :draft_failed}
                 end
             end
           after
@@ -810,11 +1411,11 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
-  defp broadcast_intent_done(draft_id, result) do
+  defp broadcast_intent_done(c, draft_id, result) do
     if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) do
       Phoenix.PubSub.broadcast(
         SalixWeb.PubSub,
-        intent_done_topic(draft_id),
+        intent_done_topic(c.owner_id, c.workspace_id, draft_id),
         {:intent_done, draft_id, result}
       )
     end
@@ -824,7 +1425,202 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     _ -> :ok
   end
 
-  defp run_on_demand_materialization(c, intent, expected, opts, ports) do
+  defp broadcast_generation_done(c, root_key, evidence_rev) do
+    if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) do
+      Phoenix.PubSub.broadcast(
+        SalixWeb.PubSub,
+        generation_done_topic(c.owner_id, c.workspace_id, root_key, evidence_rev),
+        {:generation_done, root_key, evidence_rev}
+      )
+    end
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
+  defp wait_for_root_gen_flight(c, root_key, evidence_rev, draft_id, ports) do
+    topic = generation_done_topic(c.owner_id, c.workspace_id, root_key, evidence_rev)
+    pubsub? = SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil
+
+    if pubsub?, do: :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
+
+    try do
+      cond do
+        match?({:ok, _row}, readable(c, draft_id, ports)) ->
+          :ready
+
+        ProactiveLocalDocs.root_gen_flight_active?(
+          c.owner_id,
+          c.workspace_id,
+          root_key,
+          evidence_rev
+        ) == false ->
+          :released
+
+        pubsub? ->
+          timer_ref =
+            SystemsClock.send_after(
+              SystemsRuntime.Proc.self(),
+              :proactive_root_gen_timeout,
+              @intent_wait_ms
+            )
+
+          try do
+            SystemsRuntime.Proc.receive do
+              {:generation_done, ^root_key, ^evidence_rev} -> :released
+              :proactive_root_gen_timeout -> :timeout
+            end
+          after
+            SystemsClock.cancel_timer(timer_ref)
+            drain_root_gen_timer()
+          end
+
+        true ->
+          :timeout
+      end
+    after
+      if pubsub?, do: Phoenix.PubSub.unsubscribe(SalixWeb.PubSub, topic)
+    end
+  end
+
+  defp drain_root_gen_timer do
+    SystemsRuntime.Proc.receive do
+      :proactive_root_gen_timeout -> drain_root_gen_timer()
+    after
+      0 -> :ok
+    end
+  end
+
+  defp run_under_root_gen_flight(
+         c,
+         scope,
+         root,
+         view,
+         intent,
+         kind,
+         draft_id,
+         expected,
+         opts,
+         ports,
+         retries
+       ) do
+    rev = intent["evidence_rev"]
+
+    case ProactiveLocalDocs.acquire_root_gen_flight(
+           c.owner_id,
+           c.workspace_id,
+           root.root_key,
+           rev
+         ) do
+      {:ok, gen_token} ->
+        try do
+          case readable(c, draft_id, ports) do
+            {:ok, _row} ->
+              cleanup_intent_redis(c, intent)
+              {:persisted_result, preview_persisted(c, draft_id, expected, opts, ports, false)}
+
+            _ ->
+              fresh_entry = Home.entry(scope, root.mail_key)
+
+              cond do
+                Home.scope_suppressed?(scope, intent["anchor"], fresh_entry) ->
+                  {:error, :scope_muted}
+
+                get_in(fresh_entry || %{}, ["tr", "intent", "draft_id"]) != draft_id ->
+                  {:error, :stale_intent}
+
+                true ->
+                  case with_draft_reservation(
+                         kind,
+                         scope,
+                         root,
+                         rev,
+                         ports,
+                         fn tracked_ports ->
+                           case pop_and_commit_intent(
+                                  c,
+                                  scope,
+                                  root,
+                                  view,
+                                  intent,
+                                  kind,
+                                  tracked_ports
+                                ) do
+                             {:ok, payload} ->
+                               ProactiveLocalDocs.delete_intent(
+                                 c.owner_id,
+                                 c.workspace_id,
+                                 draft_id
+                               )
+
+                               {:ok, payload}
+
+                             {:error, reason} ->
+                               ProactiveLocalDocs.delete_intent(
+                                 c.owner_id,
+                                 c.workspace_id,
+                                 draft_id
+                               )
+
+                               {:on_demand_error, reason}
+                           end
+                         end
+                       ) do
+                    {:reserved, {:ok, payload}} -> {:ok, payload}
+                    other -> other
+                  end
+              end
+          end
+        after
+          ProactiveLocalDocs.release_root_gen_flight(
+            c.owner_id,
+            c.workspace_id,
+            root.root_key,
+            rev,
+            gen_token
+          )
+
+          broadcast_generation_done(c, root.root_key, rev)
+        end
+
+      :busy ->
+        case wait_for_root_gen_flight(c, root.root_key, rev, draft_id, ports) do
+          :ready ->
+            cleanup_intent_redis(c, intent)
+            {:persisted_result, preview_persisted(c, draft_id, expected, opts, ports, false)}
+
+          :released ->
+            case readable(c, draft_id, ports) do
+              {:ok, _row} ->
+                cleanup_intent_redis(c, intent)
+                {:persisted_result, preview_persisted(c, draft_id, expected, opts, ports, false)}
+
+              _ when retries > 0 ->
+                {:retried,
+                 run_on_demand_materialization(c, intent, expected, opts, ports, retries - 1)}
+
+              _ ->
+                {:error, :generation_in_flight}
+            end
+
+          :timeout ->
+            case readable(c, draft_id, ports) do
+              {:ok, _row} ->
+                cleanup_intent_redis(c, intent)
+                {:persisted_result, preview_persisted(c, draft_id, expected, opts, ports, false)}
+
+              _ ->
+                {:error, :generation_in_flight}
+            end
+        end
+
+      {:error, :unavailable} ->
+        {:error, :generation_in_flight}
+    end
+  end
+
+  defp run_on_demand_materialization(c, intent, expected, opts, ports, retries \\ 1) do
     kind = intent["artifact_kind"] || "prd"
     draft_id = intent["id"]
 
@@ -845,24 +1641,85 @@ defmodule CommaWeb.ProactiveTr.Drafts do
              do: :already_materialized,
              else: :ok
            ),
+         true <-
+           not Home.scope_suppressed?(scope, intent["anchor"], entry) || {:error, :scope_muted},
+         true <-
+           get_in(view, ["tr", "intent", "draft_id"]) == draft_id || {:error, :stale_intent},
          {:ok, _} <- draft_cfg(kind, scope, ports),
-         {:ok, usage_id} <- reserve_draft(kind, scope, root, intent["evidence_rev"], ports) do
-      case pop_and_commit_intent(c, scope, root, view, intent, kind, usage_id, ports) do
-        {:ok, payload} ->
-          ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
-          {:ok, payload}
-
-        {:error, reason} ->
-          ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
-          {:error, reason}
-      end
+         {:ok, payload} <-
+           run_under_root_gen_flight(
+             c,
+             scope,
+             root,
+             view,
+             intent,
+             kind,
+             draft_id,
+             expected,
+             opts,
+             ports,
+             retries
+           ) do
+      {:ok, payload}
     else
+      {:persisted_result, result} ->
+        result
+
+      {:retried, result} ->
+        result
+
+      {:reserved, {:on_demand_error, reason}} ->
+        {:error, reason}
+
+      {:reserve_other, {:skip, :already_dispatched}} ->
+        cleanup_intent_redis(c, intent)
+
+        case readable(c, draft_id, ports) do
+          {:ok, _row} ->
+            preview_persisted(c, draft_id, expected, opts, ports, false)
+
+          _ ->
+            withdraw_home_intent(c, intent)
+            {:error, :already_dispatched}
+        end
+
+      {:reserve_other, {:skip, reason}} ->
+        {:error, reason}
+
+      {:reserve_error, reason}
+      when reason in [
+             :daily_budget_exhausted,
+             :image_budget_exhausted,
+             :demo_budget_exhausted,
+             :rate_limited,
+             :proactivity_unavailable,
+             :consent_revoked
+           ] ->
+        {:error, reason}
+
+      {:reserve_error, reason} ->
+        cleanup_intent_redis(c, intent)
+        record_on_demand_failure(c, intent)
+        {:error, if(is_atom(reason), do: reason, else: :draft_failed)}
+
       :already_materialized ->
-        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+        cleanup_intent_redis(c, intent)
         preview_persisted(c, draft_id, expected, opts, ports, false)
 
+      {:error, :generation_in_flight} ->
+        {:error, :draft_failed}
+
+      {:error, :scope_muted} ->
+        cleanup_intent_redis(c, intent)
+        withdraw_home_intent(c, intent)
+        {:error, :scope_muted}
+
+      {:error, :stale_intent} ->
+        cleanup_intent_redis(c, intent)
+        {:error, :draft_unavailable}
+
       {:skip, :already_dispatched} ->
-        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+        cleanup_intent_redis(c, intent)
 
         case readable(c, draft_id, ports) do
           {:ok, _row} ->
@@ -896,33 +1753,31 @@ defmodule CommaWeb.ProactiveTr.Drafts do
              :intent_epoch_changed,
              :draft_unavailable
            ] ->
-        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+        cleanup_intent_redis(c, intent)
         err
 
       {:error, reason} ->
-        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+        cleanup_intent_redis(c, intent)
         record_on_demand_failure(c, intent)
         {:error, if(is_atom(reason), do: reason, else: :draft_failed)}
 
       _ ->
-        ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, draft_id)
+        cleanup_intent_redis(c, intent)
         record_on_demand_failure(c, intent)
         {:error, :draft_failed}
     end
   end
 
-  defp pop_and_commit_intent(c, scope, root, view, intent, kind, usage_id, ports) do
-    with {:ok, read} <- pop_intent_writing(intent),
+  defp pop_and_commit_intent(c, scope, root, view, intent, kind, ports) do
+    with {:ok, read} <- pop_intent_writing(intent, ProactiveTr.now_ms(ports)),
          :ok <- check(read["evidence_rev"] == intent["evidence_rev"], :evidence_changed) do
       commit_materialized_intent(c, scope, root, view, intent, kind, read, ports)
     else
       {:error, :draft_expired} ->
-        Usage.release_reservation(scope.owner_id, usage_id)
         withdraw_home_intent(c, intent)
         {:error, :draft_expired}
 
       {:skip, :evidence_changed} ->
-        Usage.release_reservation(scope.owner_id, usage_id)
         record_on_demand_failure(c, intent)
         {:error, :evidence_changed}
     end
@@ -933,6 +1788,12 @@ defmodule CommaWeb.ProactiveTr.Drafts do
          {:ok, draft} <- generate_draft(kind, scope, read, ports, locale),
          :ok <- ProactiveLocalDocs.check_output(draft, read),
          :ok <- Availability.check_lane_tr(scope.owner_id),
+         :ok <-
+           if(
+             Home.scope_suppressed?(scope, intent["anchor"], Home.entry(scope, root.mail_key)),
+             do: {:error, :scope_muted},
+             else: :ok
+           ),
          {:ok, row} <-
            write_draft(scope, root, view, read, draft, ports,
              draft_id: intent["id"],
@@ -950,7 +1811,22 @@ defmodule CommaWeb.ProactiveTr.Drafts do
           {:error, :draft_failed}
       end
     else
+      {:error, :scope_muted} ->
+        cleanup_intent_redis(c, intent)
+        withdraw_home_intent(c, intent)
+        {:error, :scope_muted}
+
+      {:error, :draft_unavailable} ->
+        cleanup_intent_redis(c, intent)
+        {:error, :draft_unavailable}
+
+      {:error, :draft_rev_changed} ->
+        cleanup_intent_redis(c, intent)
+        withdraw_home_intent(c, intent)
+        {:error, :draft_rev_changed}
+
       {:skip, reason} ->
+        withdraw_home_intent(c, intent)
         {:error, reason}
 
       {:error, reason} ->
@@ -963,15 +1839,28 @@ defmodule CommaWeb.ProactiveTr.Drafts do
     end
   end
 
-  defp pop_intent_writing(intent) do
-    case ProactiveLocalDocs.pop_writing(%{
-           "root_key" => intent["root_key"],
-           "evidence_rev" => intent["evidence_rev"],
-           "context_token" => intent["context_token"]
-         }) do
+  defp pop_intent_writing(intent, now_ms) do
+    case ProactiveLocalDocs.pop_writing(
+           %{
+             "root_key" => intent["root_key"],
+             "evidence_rev" => intent["evidence_rev"],
+             "context_token" => intent["context_token"]
+           },
+           now_ms: now_ms
+         ) do
       {:ok, read} -> {:ok, read}
       :error -> {:error, :draft_expired}
     end
+  end
+
+  defp cleanup_intent_redis(c, intent) do
+    ProactiveLocalDocs.delete_staged(:writing, %{
+      "root_key" => intent["root_key"],
+      "evidence_rev" => intent["evidence_rev"],
+      "context_token" => intent["context_token"]
+    })
+
+    ProactiveLocalDocs.delete_intent(c.owner_id, c.workspace_id, intent["id"])
   end
 
   defp ensure_preview_artifact(c, row, ports) do
@@ -1041,7 +1930,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
           draft_id: row.id,
           draft_rev: row.draft_rev,
           artifact_kind: row.artifact_kind,
-          title: row.title,
+          title: Comma.ProactiveText.clip_utf8_bytes(row.title || "", 160),
           expires_at_ms: DateTime.to_unix(row.expires_at, :millisecond)
         }
         |> then(fn map ->
@@ -1149,6 +2038,7 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
     row
     |> Map.take(~w(draft_rev root_key mail_key title artifact_kind)a)
+    |> Map.update(:title, "", &Comma.ProactiveText.clip_utf8_bytes(&1, 160))
     |> Map.put(:draft_id, row.id)
     |> Map.put(:expires_at_ms, DateTime.to_unix(row.expires_at, :millisecond))
     |> then(fn map ->
@@ -1363,13 +2253,62 @@ defmodule CommaWeb.ProactiveTr.Drafts do
              MailInteraction.tr_steers_per_window() || {:error, :tr_rewrite_limit},
          {:ok, stale?, updated?} <- freshness(scope, row, ports),
          prev_format = deliverable_format(row, entry),
-         {:ok, steered} <- run_steer(scope, row, req["instruction"], ports),
-         :ok <- Availability.check_lane_tr(scope.owner_id),
-         {:ok, updated} <- commit_steered(scope, row, steered, prev_format, ports) do
+         {:ok, updated} <-
+           steer_with_flight_lock(scope, row, req["instruction"], prev_format, ports) do
       Reaper.schedule(updated, updated.expires_at, ports)
       broadcast_draft_ready(updated, prev_format)
       updated_entry = Home.entry(scope, updated.mail_key)
       {:ok, preview_payload(updated, updated_entry, stale?, updated?, ports)}
+    end
+  end
+
+  defp steer_with_flight_lock(scope, row, instruction, prev_format, ports) do
+    case ProactiveLocalDocs.acquire_steer_flight(
+           scope.owner_id,
+           scope.workspace_id,
+           row.id,
+           row.draft_rev
+         ) do
+      {:ok, flight_token} ->
+        try do
+          with :ok <- reverify_steer_under_lock(scope, row, ports),
+               {:ok, steered} <- run_steer(scope, row, instruction, ports),
+               :ok <- Availability.check_lane_tr(scope.owner_id) do
+            commit_steered(scope, row, steered, prev_format, ports)
+          end
+        after
+          ProactiveLocalDocs.release_steer_flight(
+            scope.owner_id,
+            scope.workspace_id,
+            row.id,
+            row.draft_rev,
+            flight_token
+          )
+        end
+
+      :busy ->
+        {:error, :draft_rev_changed}
+
+      {:error, :unavailable} ->
+        {:error, :unavailable}
+    end
+  end
+
+  defp reverify_steer_under_lock(scope, row, ports) do
+    with {:ok, current} <-
+           ProactiveDrafts.get_readable(row.id, scope.owner_id, scope.workspace_id, now(ports)),
+         true <- current.id == row.id || {:error, :draft_rev_changed},
+         true <- current.draft_rev == row.draft_rev || {:error, :draft_rev_changed},
+         entry when is_map(entry) <-
+           Home.entry(scope, current.mail_key) || {:error, :draft_unavailable},
+         true <- held?(entry, current.id) || {:error, :draft_unavailable},
+         %{} = view <- MailInteraction.tr_view(entry),
+         true <- not view["accepted"] || {:error, :already_accepted},
+         true <- not view["dismissed"] || {:error, :proposal_dismissed},
+         true <-
+           MailInteraction.tr_steered_count(entry, ProactiveTr.now_ms(ports)) <
+             MailInteraction.tr_steers_per_window() || {:error, :tr_rewrite_limit} do
+      :ok
     end
   end
 
@@ -1401,26 +2340,40 @@ defmodule CommaWeb.ProactiveTr.Drafts do
   defp decode_steer(%{"markdown" => md} = map, fallback_title, source_markdown)
        when is_binary(md) do
     trimmed = String.trim(md)
+    raw_title = map["title"]
 
     cond do
+      not String.valid?(md) or String.contains?(md, <<0>>) ->
+        {:error, :invalid_draft}
+
+      is_binary(raw_title) and
+          (not String.valid?(raw_title) or String.contains?(raw_title, <<0>>)) ->
+        {:error, :invalid_draft}
+
       trimmed == "" ->
         {:error, :invalid_draft}
 
       byte_size(trimmed) > ProactiveDrafts.max_body_bytes() ->
         {:error, :draft_too_large}
 
+      dangerous_link_scheme?(trimmed) ->
+        {:error, :invalid_draft}
+
       fabricated_urls_or_citations?(trimmed, source_markdown) ->
         {:error, :invalid_draft}
 
       true ->
         title =
-          case map["title"] do
+          case raw_title do
             t when is_binary(t) ->
               t = t |> String.replace(~r/\s+/, " ") |> String.trim()
-              if t != "", do: String.slice(t, 0, 160), else: fallback_title
+
+              if t != "",
+                do: Comma.ProactiveText.clip_utf8_bytes(t, 160),
+                else: Comma.ProactiveText.clip_utf8_bytes(fallback_title, 160)
 
             _ ->
-              fallback_title
+              Comma.ProactiveText.clip_utf8_bytes(fallback_title, 160)
           end
 
         {:ok, %{title: title, markdown: trimmed}}
@@ -1429,29 +2382,126 @@ defmodule CommaWeb.ProactiveTr.Drafts do
 
   defp decode_steer(_, _fallback_title, _source_markdown), do: {:error, :invalid_draft}
 
-  @any_url_re ~r/https?:\/\/[^\s<>)\]"'`]+/i
-  @trailing_url_punct_re ~r/[.,;:!?]+$/
-  @citation_tag_re ~r/\b(?:root|e\d+|local)#[A-Za-z0-9._:-]+/
+  @any_url_re ~r/https?:\/\/(?:[^\s<>()\[\]"'`。，；：！？、）》」』】]|\([^\s<>()\[\]"'`。，；：！？、）》」』】]*\))+/iu
+  @trailing_url_punct_re ~r/[.,;:!?。，；：！？、）》」』】]+$/u
+  @citation_tag_re ~r/\b(?:root|e\d+|local)(?:#[A-Za-z0-9._:-]+)+/
+  @fenced_code_re ~r/(?:^|\n)[ \t]*(?:```+|~~~+)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```+|~~~+)[ \t]*(?=\n|$)|\z)/
+  @inline_code_re ~r/`+[^`]*`+/
+  @md_link_target_re ~r/\]\(\s*((?:[^()\n]|\([^()\n]*\))+)\s*\)/
+  @ref_link_target_re ~r/^\s*\[[^\]]+\]:\s*([^\s]+)/m
+  @autolink_re ~r/<([^<>\s]+)>/
+  @html_link_attr_re ~r/\b(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i
+  @dangerous_scheme_fast_re ~r/\]\(\s*<?\s*(?:javascript|data|file|vbscript)\s*:/i
+  @dangerous_schemes ~w(javascript: data: file: vbscript:)
+
+  defp strip_markdown_code(text) when is_binary(text) do
+    text
+    |> String.replace(@fenced_code_re, "\n")
+    |> String.replace(@inline_code_re, "")
+  end
+
+  defp dangerous_link_scheme?(text) when is_binary(text) do
+    cleaned = strip_markdown_code(text)
+
+    Regex.match?(@dangerous_scheme_fast_re, cleaned) or
+      [@md_link_target_re, @ref_link_target_re, @autolink_re, @html_link_attr_re]
+      |> Enum.flat_map(fn re ->
+        Regex.scan(re, cleaned, capture: :all_but_first)
+        |> Enum.map(fn groups -> Enum.find(groups, &(&1 != "")) end)
+        |> Enum.reject(&is_nil/1)
+      end)
+      |> Enum.any?(fn target ->
+        normalized =
+          target
+          |> String.replace(~r/[\s\x00-\x1F]+/, "")
+          |> String.trim_leading("<")
+          |> String.downcase()
+
+        Enum.any?(@dangerous_schemes, &String.starts_with?(normalized, &1))
+      end)
+  end
 
   defp fabricated_urls_or_citations?(output_markdown, source_markdown) do
-    allowed = source_markdown || ""
+    allowed_text = source_markdown || ""
+    allowed_urls = extract_normalized_urls(allowed_text)
+    allowed_cites = extract_citation_tags(allowed_text)
 
     bad_url? =
-      Regex.scan(@any_url_re, output_markdown)
-      |> Enum.any?(fn [raw] ->
-        url = String.replace(raw, @trailing_url_punct_re, "")
-        url != "" and not String.contains?(allowed, url)
-      end)
+      output_markdown
+      |> extract_normalized_urls()
+      |> Enum.any?(&(not MapSet.member?(allowed_urls, &1)))
 
     bad_cite? =
-      Regex.scan(@citation_tag_re, output_markdown)
-      |> Enum.any?(fn [tag] -> not String.contains?(allowed, tag) end)
+      output_markdown
+      |> extract_citation_tags()
+      |> Enum.any?(&(not MapSet.member?(allowed_cites, &1)))
 
     bad_url? or bad_cite?
   end
 
+  defp extract_normalized_urls(text) do
+    md_res = [@md_link_target_re, @ref_link_target_re]
+    other_res = [@autolink_re, @html_link_attr_re]
+    explicit_res = md_res ++ other_res
+
+    md_urls =
+      md_res
+      |> Enum.flat_map(fn re ->
+        Regex.scan(re, text, capture: :all_but_first)
+        |> Enum.map(fn groups -> Enum.find(groups, &(&1 != "")) end)
+        |> Enum.reject(&is_nil/1)
+      end)
+      |> Enum.map(fn raw ->
+        raw
+        |> String.trim()
+        |> String.split(~r/\s+/, parts: 2)
+        |> hd()
+        |> String.trim_leading("<")
+        |> String.trim_trailing(">")
+        |> String.trim()
+      end)
+      |> Enum.filter(&Regex.match?(~r/^https?:\/\//i, &1))
+
+    other_urls =
+      other_res
+      |> Enum.flat_map(fn re ->
+        Regex.scan(re, text, capture: :all_but_first)
+        |> Enum.map(fn groups -> Enum.find(groups, &(&1 != "")) end)
+        |> Enum.reject(&is_nil/1)
+      end)
+      |> Enum.map(fn raw ->
+        raw
+        |> String.trim()
+        |> String.trim_leading("<")
+        |> String.trim_trailing(">")
+        |> String.trim()
+      end)
+      |> Enum.filter(&Regex.match?(~r/^https?:\/\//i, &1))
+
+    bare_text = Enum.reduce(explicit_res, text, &String.replace(&2, &1, " "))
+
+    bare_urls =
+      @any_url_re
+      |> Regex.scan(bare_text)
+      |> Enum.map(fn [raw] ->
+        raw |> String.replace(@trailing_url_punct_re, "") |> String.trim()
+      end)
+      |> Enum.reject(&(&1 == ""))
+
+    MapSet.new(md_urls ++ other_urls ++ bare_urls)
+  end
+
+  defp extract_citation_tags(text) do
+    @citation_tag_re
+    |> Regex.scan(text)
+    |> Enum.map(fn [tag] -> String.replace(tag, @trailing_url_punct_re, "") end)
+    |> Enum.reject(&(&1 == ""))
+    |> MapSet.new()
+  end
+
   defp commit_steered(scope, row, steered, prev_format, ports) do
     attrs = %{
+      draft_id: row.id,
       expected_rev: row.draft_rev,
       expected_reset_generation: scope.reset_generation,
       profile_id: row.profile_id,

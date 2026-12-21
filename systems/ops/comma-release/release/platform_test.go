@@ -172,7 +172,7 @@ func TestLifecycleEpochJobUsesCandidateImageAndKeepsTokenOutOfJobIdentity(t *tes
 
 func TestReleaseJobsRequestAutopilotEvictionProtection(t *testing.T) {
 	p := KubectlPlatform{Spec: EnvironmentSpec{Namespace: "comma"}}
-	for _, stage := range []string{"plan", "online", "cutover", "provider", "legacy-online", "legacy-cutover", "session-lifecycle-epoch-assert"} {
+	for _, stage := range []string{"plan", "online", "cutover", "provider", "session-lifecycle-epoch-assert"} {
 		t.Run(stage, func(t *testing.T) {
 			job := p.jobManifest(JobSpec{Name: stage, Stage: stage, Image: "image"}, map[string]string{})
 			template := job["spec"].(map[string]any)["template"].(map[string]any)
@@ -186,13 +186,13 @@ func TestReleaseJobsRequestAutopilotEvictionProtection(t *testing.T) {
 
 func TestOfflineCutoverJobResourcesStayScopedToCutover(t *testing.T) {
 	p := KubectlPlatform{Spec: EnvironmentSpec{Namespace: "comma"}}
-	for _, stage := range []string{"cutover", "legacy-cutover", "plan", "online", "provider", "legacy-plan", "legacy-online", "legacy-provider", "session-lifecycle-epoch-assert"} {
+	for _, stage := range []string{"cutover", "plan", "online", "provider", "session-lifecycle-epoch-assert"} {
 		t.Run(stage, func(t *testing.T) {
 			manifest := p.jobManifest(JobSpec{Name: stage, Stage: stage, Image: "image"}, map[string]string{})
 			template := manifest["spec"].(map[string]any)["template"].(map[string]any)
 			container := template["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 			resources, present := container["resources"].(map[string]any)
-			if stage != "cutover" && stage != "legacy-cutover" {
+			if stage != "cutover" {
 				if present {
 					t.Fatal("non-cutover Job requested offline import resources")
 				}

@@ -135,7 +135,7 @@ function OrgSwitcher({ context }: { context: BftOrgContext | undefined }) {
         aria-label={`${t.orgSwitcher}: ${context.org.name}`}
         className="bft-org-switcher bft-org-trigger"
         hierarchy="tertiary-gray"
-        size="sm"
+        size="medium"
       >
         <span className="bft-org-trigger-content">
           <span className="bft-org-name">{context.org.name}</span>
@@ -190,7 +190,7 @@ function UserMenu({
         aria-label={`${t.accountMenu}: ${label}`}
         className="bft-avatar-button"
         hierarchy="tertiary-gray"
-        size="sm"
+        size="medium"
       >
         <span aria-hidden="true" className="bft-avatar">
           {initials(user.name, user.email)}

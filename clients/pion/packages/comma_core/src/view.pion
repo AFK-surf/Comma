@@ -222,7 +222,9 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
       }
       let fold_replies = should_fold_thread_replies(c)
       for s in c.sends {
-        if fold_replies && c.reply_for.contains(s.client_request_id) {
+        // (folded: a thread reply and a card's answer are the thread's and the card's, no bubble of the chat's:
+        // `visibleMainPending`)
+        if fold_replies && (c.reply_for.contains(s.client_request_id) || s.client_request_id.starts_with("question-answer:")) {
           continue
         }
         match s.status {

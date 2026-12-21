@@ -1,9 +1,9 @@
 export const menuSurfaceClasses =
   "rounded-xl border-[length:var(--border-width-0-5)] border-primary bg-popup-secondary text-sm text-secondary shadow-lg outline-none";
 
-export const menuClasses = `w-60 py-sm ${menuSurfaceClasses}`;
+export const menuClasses = `w-60 py-xs ${menuSurfaceClasses}`;
 /** Compact surface for short edit actions (Cut/Copy/Paste) — hug content instead of the task-menu width. */
-export const menuCompactClasses = `w-fit min-w-44 py-sm ${menuSurfaceClasses}`;
+export const menuCompactClasses = `w-fit min-w-44 py-xs ${menuSurfaceClasses}`;
 export const menuEmbeddedClasses = "w-full outline-none";
 
 export const menuItemGutterClasses = "px-sm";
@@ -14,10 +14,10 @@ export const menuItemClasses = {
   gutter: menuItemGutterClasses,
   content:
     "flex min-w-0 select-none transition-[background-color,color] duration-[var(--motion-duration-feedback-out)] ease-[var(--motion-easing-smooth-out)] motion-reduce:transition-none",
-  row: `items-center gap-lg ${menuItemRowChromeClasses} py-sm font-medium`,
+  row: `min-h-7 items-center gap-md ${menuItemRowChromeClasses} py-xs font-medium`,
   sidebar:
     "text-sidebar-text-secondary duration-[var(--motion-duration-menu-exit)] ease-[var(--motion-easing-surface-smooth-out)]",
-  tile: "min-h-[var(--spacing-7xl)] flex-col items-center justify-center rounded-sm bg-fg-button-secondary px-md py-sm text-sm font-medium text-primary shadow-xs ring-1 ring-primary ring-inset",
+  tile: "min-h-11 flex-col items-center justify-center rounded-sm bg-fg-button-secondary px-sm py-xs text-xs font-medium text-primary shadow-xs ring-1 ring-primary ring-inset",
   interactive: "cursor-pointer",
   active: "bg-quaternary",
   activeSidebar: "bg-quaternary text-sidebar-text-highlight",
@@ -31,10 +31,10 @@ export const menuItemClasses = {
   destructive: "text-error-primary",
   leading: "flex min-w-0 flex-1 items-center gap-md",
   leadingTile: "flex min-w-0 flex-col items-center justify-center gap-xs",
-  icon: "comma-icon-slot flex size-xl shrink-0 items-center justify-center [&_svg]:size-full",
+  icon: "comma-icon-slot flex size-3.5 shrink-0 items-center justify-center [&_svg]:size-full",
   iconSidebar: "text-sidebar-icon-primary",
   iconTile:
-    "comma-icon-slot flex size-2xl shrink-0 items-center justify-center [&_svg]:size-full",
+    "comma-icon-slot flex size-xl shrink-0 items-center justify-center [&_svg]:size-full",
   iconHovered: "text-fg-secondary",
   label: "min-w-0 flex-1 truncate",
   labelTile: "min-w-0 text-center",

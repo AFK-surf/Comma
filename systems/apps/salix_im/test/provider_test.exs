@@ -4465,11 +4465,38 @@ defmodule SalixIM.ProviderTest do
       assert length(MockSlack.requests("chat.postMessage")) == 1
       assert Enum.all?(MockSlack.requests("chat.update"), &(&1.params["ts"] == "30.100"))
 
-      # Another thread, and the same thread of another connect, keep their own cards.
+      # Another thread or another Slack connect keeps its own independent card,
+      # and another connect's Task cannot post through this connect.
+      other_connect_id = "sl2"
+
+      seed_connect(group_id, other_connect_id, "slack", %{
+        "tenant_id" => tenant,
+        "app_id" => "A2",
+        "signing_secret" => "task-card-signing-secret-2",
+        "workspace_id" => "T1",
+        "workspace_name" => "Acme",
+        "bot_user_id" => "Ubot2",
+        "bot_token" => "xoxb-test-2",
+        "oauth_completed_at" => 1
+      })
+
       {elsewhere, _worker} = task!.("Answer another thread", source.(connect_id, "31.000"))
-      {other_connect, _worker} = task!.("Answer for another app", source.("other", "30.000"))
+
+      {other_connect, _worker} =
+        task!.("Answer for another app", source.(other_connect_id, "30.000"))
+
       assert {:ok, elsewhere_card} = post.(elsewhere, "31.000")
-      assert {:ok, other_connect_card} = post.(other_connect, "30.000")
+
+      assert {:error, "Task card destination must match the Task's original reply source"} =
+               post.(other_connect, "30.000")
+
+      assert {:ok, other_connect_card} =
+               call(router_id, "slack", "slack.post_task_card", other_connect_id, %{
+                 "conversation_id" => other_connect,
+                 "channel" => "C-roll",
+                 "thread_ts" => "30.000"
+               })
+
       refute Map.has_key?(elsewhere_card, "rollup_conversation_id")
       refute Map.has_key?(other_connect_card, "rollup_conversation_id")
       assert eventually(fn -> length(MockSlack.requests("chat.postMessage")) == 3 end)
@@ -4478,6 +4505,88 @@ defmodule SalixIM.ProviderTest do
              |> Enum.drop(1)
              |> Enum.map(&slack_task_card_from_request(&1)["title"])
              |> Enum.sort() == ["Answer another thread", "Answer for another app"]
+    end
+
+    test "SlackTaskCard rejects cross-channel/thread/connect posts, allows idempotent retry and Tasks without reply source",
+         %{
+           tenant: tenant,
+           group_id: group_id,
+           agent_id: router_id,
+           slack_connect_id: connect_id
+         } do
+      source_refs = %{
+        "task_reply_source" => %{
+          "provider" => "slack",
+          "connect_id" => connect_id,
+          "channel" => "C-origin",
+          "thread_ts" => "40.000",
+          "source_message_id" => "im_provider:slack:#{connect_id}:C-origin:40.000"
+        }
+      }
+
+      {sourced_task, _worker} =
+        create_slack_task!(tenant, group_id, router_id, "Scoped Slack task",
+          source_refs: source_refs
+        )
+
+      {slash_task, _worker} =
+        create_slack_task!(tenant, group_id, router_id, "Slash command task without reply source")
+
+      err = {:error, "Task card destination must match the Task's original reply source"}
+
+      assert err ==
+               call(router_id, "slack", "slack.post_task_card", connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "channel" => "C-other",
+                 "thread_ts" => "40.000"
+               })
+
+      assert err ==
+               call(router_id, "slack", "slack.post_task_card", connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "channel" => "C-origin",
+                 "thread_ts" => "41.000"
+               })
+
+      assert MockSlack.requests("chat.postMessage") == []
+
+      MockSlack.respond("chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C-origin",
+        "ts" => "40.100"
+      })
+
+      assert {:ok, %{"delivery_status" => "queued", "task_id" => first_task_id}} =
+               call(router_id, "slack", "slack.post_task_card", connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "channel" => "C-origin",
+                 "thread_ts" => "40.000"
+               })
+
+      # In-place idempotent retry with matching (and whitespace-padded) coordinates
+      # keeps one task_id, one participant, and one chat.postMessage.
+      assert {:ok, %{"delivery_status" => _, "task_id" => retry_task_id}} =
+               call(router_id, "slack", "slack.post_task_card", connect_id, %{
+                 "conversation_id" => sourced_task,
+                 "channel" => " C-origin ",
+                 "thread_ts" => " 40.000 "
+               })
+
+      assert retry_task_id == first_task_id
+
+      assert {:ok, %{"participants" => participants}} =
+               Conversations.list_group_conversation_participants(group_id, sourced_task)
+
+      assert length(Enum.filter(participants, &(&1["provider"] == "slack"))) == 1
+      assert eventually(fn -> length(MockSlack.requests("chat.postMessage")) == 1 end)
+
+      # Tasks without task_reply_source still allow manual posting.
+      assert {:ok, %{"delivery_status" => "queued"}} =
+               call(router_id, "slack", "slack.post_task_card", connect_id, %{
+                 "conversation_id" => slash_task,
+                 "channel" => "C-manual",
+                 "thread_ts" => "42.000"
+               })
     end
 
     test "Task-card publication errors name the failing precondition", %{
@@ -8326,12 +8435,19 @@ defmodule SalixIM.ProviderTest do
       assert {:ok, %{ok: true, status: "queued"}} =
                feishu_thread_event(connect, "om_follow_again", "omt_thread", "oc_thread")
 
-      # Leaving a thread never followed changes nothing and says so the same way.
+      # Leaving a thread never followed persists `:left` so triage and derived joins stay quiet.
       assert {:ok, %{"status" => "left"}} =
                call(router_id, "feishu", "feishu.leave_thread", "fs-thread-leave", %{
                  "chat_id" => "oc_thread",
                  "thread_id" => "omt_never"
                })
+
+      assert SalixIM.ProviderConnects.feishu_thread_participation_status(
+               connect,
+               "oc_thread",
+               "omt_never"
+             ) ==
+               :left
     end
 
     test "Feishu thread handed to a Task: its messages enter the Task, and the Task answers in it",

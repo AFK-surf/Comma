@@ -230,6 +230,10 @@ for (const [key, value] of Object.entries(opacity))
   emitTheme(`opacity-${kebab(key)}`, value);
 for (const [key, value] of Object.entries(zIndex))
   emitTheme(`z-index-${kebab(key)}`, value);
+// Tailwind's `border`, `border-{t,b,l,r,x,y}`, and `divide-{x,y}` utilities read
+// `--default-border-width`. Bind it to `--border-width-default` so 2x Retina displays
+// automatically get 0.5px hairlines while 1x displays keep 1px.
+emitTheme("default-border-width", "var(--border-width-default)");
 // Tailwind's `font-normal` utility reads this built-in theme key. Keep it
 // aliased to Comma's Regular token so Preflight/utilities cannot reintroduce 400.
 emitTheme("font-weight-normal", fontWeight.regular);
@@ -314,6 +318,21 @@ for (const [key, value] of Object.entries(taskWorkspaceLayout)) {
 for (const [key, value] of Object.entries(meetingRecorderLayout)) {
   emit(`meeting-recorder-${kebab(key)}`, value, "px");
 }
+lines.push("}", "");
+
+lines.push("@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) {");
+lines.push("  :root,");
+lines.push('  [data-theme="Light mode"] {');
+lines.push("    --border-width-default: 0.5px;");
+lines.push("  }");
+lines.push("}", "");
+
+lines.push("@supports (font-size: round(up, 1rem, 1px)) {");
+lines.push("  @media not (min-resolution: 2dppx) {");
+lines.push("    :root {");
+lines.push("      --text-micro: min(round(up, 0.6875rem, 2px), var(--text-mini));");
+lines.push("    }");
+lines.push("  }");
 lines.push("}", "");
 
 // Nested `[data-theme="Light mode"]` islands (theme swatches) must re-apply

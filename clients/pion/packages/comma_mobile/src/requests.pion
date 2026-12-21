@@ -107,8 +107,8 @@ fn secure_request(parent : view::View, model : comma_app_state::AppModel, card :
     }
     let _ = form.box(fn(foot : view::View) -> Unit {
       let _ = foot.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lies_along(view::Live::Is(view::Lies::End))
-      let _ = comma_ui::button_node(foot, fn() { comma_app::msg("agent_request_decline") }, fn() { clear(); model.act(comma_app_state::AppAction::CardSkip(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm)
-      let _ = comma_ui::button_node(foot, fn() { comma_app::msg("chat_question_send") }, submit, disabled=fn() { let _ = revision.get(); !ready(read_values()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm)
+      let _ = comma_ui::button_node(foot, fn() { comma_app::msg("agent_request_decline") }, fn() { clear(); model.act(comma_app_state::AppAction::CardSkip(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Medium)
+      let _ = comma_ui::button_node(foot, fn() { comma_app::msg("chat_question_send") }, submit, disabled=fn() { let _ = revision.get(); !ready(read_values()) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium)
     })
   })
   parent.show(fn() { !is_open() }, fn(receipt : view::View) -> Unit {

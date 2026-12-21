@@ -426,16 +426,18 @@ defmodule SalixAgent.SubscriptionOwnerTest do
     # An internal gateway (a platform-only source, the platform tenant's
     # records) is the platform's to name: the public-destination rule is a
     # member's, so lmhub keeps working against the cluster's own addresses.
+    platform = SalixStore.Ids.platform_tenant_id()
     previous = SystemsRuntime.get_env(:salix_agent, :egress_destination)
 
     on_exit(fn ->
       SystemsRuntime.put_env(:salix_agent, :egress_destination, previous)
+      Store.query("DELETE FROM subscription_accounts WHERE tenant_id=$1", [platform])
     end)
 
     SystemsRuntime.put_env(:salix_agent, :egress_destination, SalixAgent.Egress.Destination)
 
     assert {:ok, account} =
-             AccountPool.create(SalixStore.Ids.platform_tenant_id(), %{
+             AccountPool.create(platform, %{
                "credential_kind" => "provider_api_key",
                "source" => "lmhub",
                "api_key" => "lmhub-key",

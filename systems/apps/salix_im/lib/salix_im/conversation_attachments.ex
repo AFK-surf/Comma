@@ -236,11 +236,12 @@ defmodule SalixIM.ConversationAttachments do
   def materialize_delivery(_agent_id, %{"message_content" => content}), do: {:ok, content}
 
   @doc """
-  Projects owner-bound user upload `"file"` blocks (such as uploaded meeting
-  recordings) zero-copy into the receiving Agent's VFS on delivery.
+  Projects owner-bound user uploads zero-copy into the receiving Agent's VFS on
+  delivery: `"file"` blocks (such as uploaded meeting recordings) and the
+  uploads that `"text"` blocks name (`(workspace file: /uploads/…)`).
 
-  Only blocks whose `"path"` matches an owner-bound entry in `owner_uploads`
-  (authorized at message acceptance from the Group Router VFS) are projected.
+  Only paths that match an owner-bound entry in `owner_uploads` (authorized at
+  message acceptance from the Group Router VFS) are projected.
   Caller-supplied `"blob_ref"` metadata is always stripped and never trusted.
   """
   def materialize_user_uploads(
@@ -331,6 +332,32 @@ defmodule SalixIM.ConversationAttachments do
       :error ->
         {:ok, block, nil}
     end
+  end
+
+  # The composer names each upload in the words. The upload goes to the path the
+  # words say, where a Task's first Message already has it (`ModelMentionTask`).
+  # Upload paths are unique: a file already there is this upload, which the
+  # receiving Agent may have changed since.
+  defp materialize_user_upload_block(
+         agent_id,
+         source_agent_id,
+         _message_id,
+         _index,
+         %{"type" => "text", "text" => text} = block,
+         bound_by_path
+       )
+       when is_binary(text) and agent_id != source_agent_id do
+    @user_upload
+    |> Regex.scan(text, capture: :all_but_first)
+    |> Enum.reduce_while({:ok, block, nil}, fn [path, _name], ok ->
+      with %{"blob_ref" => ref} <- bound_by_path[path],
+           {:error, _absent} <- AgentWorkspace.file_ref(agent_id, path),
+           {:error, reason} <- AgentWorkspace.put_ref(agent_id, path, ref, preserve_error: true) do
+        {:halt, {:error, {:conversation_attachment, path, reason}}}
+      else
+        _unbound_or_shared -> {:cont, ok}
+      end
+    end)
   end
 
   defp materialize_user_upload_block(

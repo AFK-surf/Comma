@@ -1,7 +1,8 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { Button as AriaButton } from "react-aria-components";
 import { CrossLargeIcon } from "../../icons";
-import { aiInputAttachmentClose } from "../styles";
+import { cx } from "../../utils";
+import { aiInputAttachmentClose, aiInputAttachmentCloseOnHover } from "../styles";
 import type { AiInputAttachment } from "../types";
 
 /** What every staged tile takes: its attachment, and who hears it removed. */
@@ -25,7 +26,10 @@ export const AttachmentRemoveButton = ({
   return (
     <AriaButton
       aria-label={messages.ui_ai_remove_attachment({ name: attachment.name })}
-      className={aiInputAttachmentClose}
+      className={cx(
+        aiInputAttachmentClose,
+        attachment.state !== "error" && aiInputAttachmentCloseOnHover
+      )}
       onPress={handleRemove}
     >
       <CrossLargeIcon className="size-2.5" />
